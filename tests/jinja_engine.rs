@@ -8,14 +8,9 @@ use serde_json::{Value, json};
 
 /// Byte-exact parity with llama-server's `/apply-template`.
 ///
-/// NOTE: `{{ tool | tojson }}` emits object keys in insertion order. MiniJinja's `preserve_order`
-/// feature only orders MiniJinja's own maps; `serde_json::Value` still sorts object keys unless
-/// **serde_json's** `preserve_order` feature is enabled. Without it the two `<tools>` lines are
-/// key-sorted and cannot match llama-server byte for byte, even though the other 4,700+ bytes do.
-/// This test is ignored until that Cargo.toml feature is enabled; it is verified to pass
-/// byte-for-byte (4,799 bytes) with `serde_json = { version = "1", features = ["preserve_order"] }`.
+/// `serde_json/preserve_order` is enabled in Cargo.toml so `{{ tool | tojson }}` emits object keys in
+/// insertion order, matching llama-server byte for byte (4,799 bytes).
 #[test]
-#[ignore = "needs serde_json/preserve_order: otherwise tojson sorts keys in the <tools> block"]
 fn qwen38_sharp_matches_llama_server_apply_template() {
     let template = include_str!("data/qwen38-sharp.jinja");
     let ctx: Value = serde_json::from_str(include_str!("data/qwen38-sharp.context.json")).unwrap();
