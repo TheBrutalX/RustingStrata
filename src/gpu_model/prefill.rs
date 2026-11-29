@@ -7,7 +7,6 @@ use crate::cpu_worker::TMAX;
 use crate::backend::{BATCHED, Backend, Buf, GEMM_BM, SAME_X};
 use crate::expert_cache::MATS;
 use crate::model::Model;
-use rayon::prelude::*;
 use crate::weights::Prefetch;
 
 /// Experts staged per group when a layer routes to experts outside the cache. Staging holds three groups.
@@ -64,6 +63,8 @@ impl Scratch {
         let (ye, shg, shy, sg) = (take(k * ne), take(c.n_ff_shexp), take(ne), take(1));
         let hr = take(if c.hadamard.is_some() { ne } else { 0 });  // Gyro files: the rotated h
         let mut total = at.max(mix_end);
+        // A dense rotated file rotates mixer inputs too, so its "hr" overlaps neither region.
+        let hr = if c.hadamard.as_ref().is_some_and(|r| r.dense) { total += ne * chunk; total - ne * chunk } else { hr };
         let (mut xn, mut lo, mut hg, mut pk, mut pq, mut pg, mut pn, mut pv, mut inj, mut mix, mut mo, mut emb) = Default::default();
         if c.hc_n > 0 {
             at = base;
@@ -147,9 +148,8 @@ impl GpuModel<'_> {
         // so the later chunks run with the placement the first ones showed (0 = off, the default; untested on real hardware).
         let every = std::env::var("STRATA_PF_ADAPT").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
         let nchunks = tokens.len().div_ceil(chunk);
-        let cur = self.cur;
         for (i, ch) in tokens.chunks(chunk).enumerate() {
-            if i > 0 { between(self)?; self.use_slot(cur); }
+            if i > 0 { between(self)?; }
             self.prefill_chunk(ch, None, None)?;
             crate::term::prefilled(ch.len());
             if every > 0 && (i + 1) % every == 0 && i + 1 < nchunks { self.adapt_experts()?; }
@@ -167,8 +167,17 @@ impl GpuModel<'_> {
             (None, Some(hr)) => s.hc_read(hr, s.x.addr(), 1, &s.hc_at())?,
             _ => unreachable!(),
         }
+        let h = s.dense_head(h, 1)?;
         g.gemv(s.output.as_ref().unwrap(), h, s.logits.addr())?;
         g.get::<f32>(&s.logits, 0, s.m.cfg.n_vocab)
+    }
+
+    /// A dense rotated file (`config::Hadamard::dense`): the head reads H(s·h), in place over `nr` rows at `h`.
+    fn dense_head(&self, h: u64, nr: usize) -> anyhow::Result<u64> {
+        if let Some((s, r)) = self.hada.as_ref().zip(self.m.cfg.hadamard.as_ref()).filter(|(_, r)| r.dense) {
+            self.gpu.hadamard(h, 0, s[0].addr(), 0, h, self.m.cfg.n_embd, r.block, nr)?;
+        }
+        Ok(h)
     }
 
     /// Move the hot missed experts into VRAM (all parts of a split model). A fully resident cache has no hot missed
@@ -202,20 +211,7 @@ impl GpuModel<'_> {
         anyhow::ensure!(sys <= keep && keep < tokens.len(), "prefill_cached: sys {sys}, keep {keep} of {} tokens", tokens.len());
         self.reset_shortlist();
         self.note_short_tokens(tokens);
-        // The first unified-KV version does not reuse a saved/stashed prompt prefix: its position lives in the
-        // slot's own KV, and a reclaimed slot would silently read rows another slot now owns. A full prefill keeps
-        // the slot's position and capacity consistent; the prompt cache can come back once the prefix ownership is
-        // tracked per slot.
-        let (sys, keep, reused) = if self.kv_budget > 0 {
-            let reused = self.cache_begin_unified(tokens, keep)?;
-            (0, keep, reused)
-        } else {
-            let reused = self.cache_begin(tokens, keep)?;
-            // The restored/stashed state must leave the write cursor at the prefix it reused; a stale `pos` from the
-            // previous request would make `prefill_with` reserve `pos + remaining` instead of the prompt length.
-            self.pos = reused;
-            (sys, keep, reused)
-        };
+        let reused = self.cache_begin(tokens, keep)?;
         if sys > reused {
             self.prefill_with(&tokens[reused..sys], between)?;
             self.stash(&tokens[..sys])?;
@@ -229,11 +225,7 @@ impl GpuModel<'_> {
                 crate::say!("warning: could not save prompt cache: {e:#}");
             }
         }
-        // A restored state can be longer than the HTTP prompt-cache prefix (`keep`), e.g. a parked conversation or a
-        // stashed system block. Start at the further of the two, or the full state would be prefilled a second time.
-        let start = if reused >= tokens.len() { tokens.len() - 1 } else { keep.max(from) };
-        if reused >= tokens.len() { self.pos = start; self.history.truncate(start); }
-        let logits = self.prefill_with(&tokens[start..], between)?;
+        let logits = self.prefill_with(&tokens[keep..], between)?;
         self.ext_draft_sync_prompt(tokens)?;
         if let Some(ng) = self.ngram.as_mut() { ng.begin(tokens); }
         Ok((logits, reused))
@@ -256,8 +248,6 @@ impl GpuModel<'_> {
             n
         } else if extends {
             self.restore_state()?;
-            let ids = self.saved_ids.clone();
-            self.history_set_all(&ids);
             hit
         } else if stashed > 0 {
             self.park()?;
@@ -271,27 +261,7 @@ impl GpuModel<'_> {
         // The stash stays valid while its KV entries do: this prompt rewrites them only past `reused`. A parked state
         // brings its own KV, which may have been computed in other chunks.
         if best.is_some() || stashed == 0 && self.sys.as_ref().is_some_and(|s| reused < s.3.len()) { self.sys = None; }
-        anyhow::ensure!(self.history.len() == reused, "cache_begin: history {} tokens, reused {reused}", self.history.len());
         Ok(reused)
-    }
-
-    /// `cache_begin` for `--kv-unified`: reuse only an intact saved prefix, never park or stash a multi-GB KV in host
-    /// RAM. A diverging prompt resets the slot; a reclaimed slot has already lost its `saved_ids`/history.
-    fn cache_begin_unified(&mut self, tokens: &[u32], keep: usize) -> anyhow::Result<usize> {
-        self.rope_offset = 0;
-        let hit = self.saved_ids.len();
-        let extends = hit > 0 && hit <= keep && hit <= self.kv_rows() && self.saved_pos == hit
-            && self.saved_owner == self.owner && tokens[..keep].starts_with(&self.saved_ids);
-        if extends {
-            self.restore_state()?;
-            let ids = self.saved_ids.clone();
-            self.history_set_all(&ids);
-            anyhow::ensure!(self.history.len() == hit, "cache_begin_unified: history {} tokens, reused {hit}", self.history.len());
-            Ok(hit)
-        } else {
-            self.reset()?;
-            Ok(0)
-        }
     }
 
     /// `prefill_cached` for several slots in shared forwards (models with `batch_cap`): `jobs` holds (slot, owner,
@@ -320,7 +290,7 @@ impl GpuModel<'_> {
             self.use_slot(sl);
             self.kv_need(sl, tokens.len())?;
             self.owner = owner;
-            let n = if self.kv_budget > 0 { self.cache_begin_unified(tokens, keep)? } else { self.cache_begin(tokens, keep)? };
+            let n = self.cache_begin(tokens, keep)?;
             if dense {
                 if sys > n { self.pos = sys; self.stash(&tokens[..sys])?; }
                 if keep > n.max(sys) {
@@ -393,32 +363,13 @@ impl GpuModel<'_> {
         self.dflash_commit_ctx()?;
         // Missed experts are read from the mapped weights in the order the staging copies take them.
         let pre = self.cache.is_some().then(Prefetch::start);
-        let mut owned: (Vec<f32>, Vec<f32>) = (Vec::new(), Vec::new());
+        let owned: (Vec<f32>, Vec<f32>);
         let (emb, pe): (&[f32], &[f32]) = match input {
             Some(v) => v,
             None => {
                 let hcn = self.m.cfg.hc_n.max(1);
                 let pe = if self.ple_ring.is_some() { toks.iter().flat_map(|&tk| self.m.ple_embed(&mut self.ple_prev, tk)).collect() } else { vec![] };
-                let ne = self.m.cfg.n_embd;
-                let mut emb = vec![0f32; toks.len() * hcn * ne];
-                // The token rows dequantize independently: spread them over the rayon pool. At 8k tokens this is
-                // ~75 ms on one thread, and it runs while the previous chunk's kernels are still in flight.
-                if hcn == 1 && pe.is_empty() {
-                    let w = self.m.w.get("token_embd.weight")?;
-                    let nv = self.m.cfg.n_vocab;
-                    emb.par_chunks_mut(ne).zip(toks.par_iter()).for_each(|(dst, &tk)| {
-                        w.row((tk as usize).min(nv.saturating_sub(1)), dst);
-                    });
-                } else {
-                    for (i, &tk) in toks.iter().enumerate() {
-                        let e = self.m.embed(tk);
-                        for r in 0..hcn {
-                            let o = (i * hcn + r) * ne;
-                            emb[o..o + ne].copy_from_slice(&e);
-                        }
-                    }
-                }
-                owned = (emb, pe);
+                owned = (toks.iter().flat_map(|&tk| self.m.embed(tk).repeat(hcn)).collect(), pe);
                 (&owned.0, &owned.1)
             }
         };
@@ -461,6 +412,17 @@ impl GpuModel<'_> {
             if let Some(i) = v.iter().position(|a| !a.is_finite()) { tr.push_str(&format!(" (non-finite row {})", i / w)); }
             Ok(())
         };
+        // A dense rotated file (`config::Hadamard::dense`): the matrices that read h read its rotation (`hm`, region
+        // hr), except ssm_beta and ssm_alpha; the attention and ssm_out outputs and the SwiGLU output are rotated
+        // before their matrices. SAME_X never spans h and hr.
+        let dense = self.hada.as_ref().zip(c.hadamard.as_ref()).filter(|(_, r)| r.dense);
+        let hm = if dense.is_some() { at(l.hr) } else { h };
+        let rot = |src: u64, n: usize, perm: u64, t: usize| -> anyhow::Result<u64> {
+            let Some((s, r)) = dense else { return Ok(src) };
+            g.hadamard(src, 0, s[if n == ne { 0 } else { 1 }].addr(), perm, at(l.hr), n, r.block, t)?;
+            Ok(at(l.hr))
+        };
+        let sx = if dense.is_some() { 0 } else { SAME_X };
         for (il, ly) in self.layers.iter().enumerate().map(|(i, ly)| (self.first + i, ly)).chain(mtp.map(|mh| (c.n_layer, &mh.layer))) {
             if il < c.n_layer {
                 if let (Some(pff), Some(eg)) = (&pf.feat, self.mtp.as_ref().and_then(|mh| mh.eagle.as_ref()).filter(|_| fill)) {
@@ -478,14 +440,8 @@ impl GpuModel<'_> {
                 if skip == 0 { g.dtod(&self.x, 0, &pf.slab, 4 * l.h, 4 * ne)?; }
                 g.dtod(&pf.slab, 0, &pf.slab, 4 * (l.h + (1 - skip) * ne), 4 * (t - 1) * ne)?;
                 g.dtod(&pf.slab, 4 * (t - 1) * ne, &self.x, 0, 4 * ne)?;
-                // The chunk's token rows are already dequantized above (hcn == 1 here): reuse them for the draft
-                // layer instead of a second serial pass over the token embedding table.
-                if input.is_none() && !owned.0.is_empty() && c.hc_n == 0 {
-                    g.put(&owned.0[skip * ne..], &pf.slab, 0)?;
-                } else {
-                    let emb: Vec<f32> = toks[skip..].iter().flat_map(|&tk| self.m.embed(tk)).collect();
-                    g.put(&emb, &pf.slab, 0)?;
-                }
+                let emb: Vec<f32> = toks[skip..].iter().flat_map(|&tk| self.m.embed(tk)).collect();
+                g.put(&emb, &pf.slab, 0)?;
                 t -= skip;
                 g.rms_norm(x, ne, mh.enorm.ptr, at(l.a), 2 * ne, ne, t, eps)?;
                 g.rms_norm(h, ne, mh.hnorm.ptr, at(l.a + ne), 2 * ne, ne, t, eps)?;
@@ -522,6 +478,7 @@ impl GpuModel<'_> {
                     _ => unreachable!(),
                 }
             }
+            if dense.is_some() { rot(h, ne, 0, t)?; }
             match &ly.mixer {
                 Mixer::Delta { qkv, gate, beta, alpha, dt_bias, a, conv_w, norm, out, conv, s, .. } => {
                     let (eb, eg) = (at(l.e), at(l.e + n * nv));
@@ -536,10 +493,10 @@ impl GpuModel<'_> {
                         }
                         v
                     };
-                    g.gemm_dense(qkv, t, h, ne, at(l.a), channels, bf)?;
+                    g.gemm_dense(qkv, t, hm, ne, at(l.a), channels, bf)?;
                     // The qkv GEMM above already quantized `h`; when it did not (IQ2_XS, or a shape the int8 GEMM
                     // skips), prepare it now so beta, alpha and the gate can all reuse one copy.
-                    g.prequant_gemm_x(gate, t, h, ne)?;
+                    if dense.is_none() { g.prequant_gemm_x(gate, t, h, ne)?; }
                     match rows {
                         // A row a slot: each its own conv state, in row order.
                         Some((sl, _)) => for (r0, r1) in runs(sl) {
@@ -550,7 +507,7 @@ impl GpuModel<'_> {
                     }
                     // The beta and alpha GEMMs (16 blocks each) run beside the norm: batch launches alternate streams.
                     g.batch(&mut || {
-                        g.gemm_dense(beta, t, h, ne, eb, nv, SAME_X | bf)?;
+                        g.gemm_dense(beta, t, h, ne, eb, nv, sx | bf)?;
                         g.l2_norm(at(l.c), dk, 2 * nk, channels, t * 2 * nk, eps)?;
                         g.gemm_dense(alpha, t, h, ne, eg, nv, SAME_X | bf)
                     })?;
@@ -575,15 +532,16 @@ impl GpuModel<'_> {
                     // one slot read each other's state, so those go in order, outside a batch.
                     if rows.is_some_and(|(sl, _)| runs(sl).len() > 1) {
                         scan()?;
-                        g.gemm_dense(gate, t, h, ne, at(l.b), c.ssm_d_inner, SAME_X | bf)?;
+                        g.gemm_dense(gate, t, hm, ne, at(l.b), c.ssm_d_inner, sx | bf)?;
                     } else {
-                        g.batch(&mut || { scan()?; g.gemm_dense(gate, t, h, ne, at(l.b), c.ssm_d_inner, SAME_X | bf) })?;
+                        g.batch(&mut || { scan()?; g.gemm_dense(gate, t, hm, ne, at(l.b), c.ssm_d_inner, sx | bf) })?;
                     }
                     probe(&mut tr, "deltanet", &pf.slab, at(l.d), c.ssm_d_inner, t)?;
                     probe(&mut tr, "state", &s[self.cur], s[self.cur].addr(), s[self.cur].len() / 4, 1)?;
                     probe(&mut tr, "z", &pf.slab, at(l.b), c.ssm_d_inner, t)?;
                     if ly.hc.is_some() { g.norm_gate_sig(at(l.d), norm.ptr, at(l.b), dv, t * nv, eps, 0)?; } else { g.norm_gate(at(l.d), norm.ptr, at(l.b), dv, t * nv, eps)?; }
-                    g.gemm_dense(out, t, at(l.d), c.ssm_d_inner, mx, ne, mact | bf)?;
+                    let perm = self.bufs.get("hperm").map_or(0, |b| b.addr());
+                    g.gemm_dense(out, t, rot(at(l.d), c.ssm_d_inner, perm, t)?, c.ssm_d_inner, mx, ne, mact | bf)?;
                 }
                 Mixer::Attn { q, k, v, qn, kn, o, sink, .. } if let Some((_, splits)) = rows => {
                     // As `batch_rows` on a dense model: each row reads and extends its own slot's KV.
@@ -591,24 +549,24 @@ impl GpuModel<'_> {
                     let qs = if c.q_gate { 2 * hd } else { hd };
                     let bt = self.bt.as_ref().unwrap();
                     let kvt = bt.kvt.addr() + (8 * (il - self.first) * 2 * bt.rows) as u64;
-                    g.gemm_dense(q, t, h, ne, at(l.a), nh * qs, BATCHED)?;
-                    g.gemm_dense(k, t, h, ne, kraw, kv, SAME_X | BATCHED)?;
-                    g.gemm_dense(v, t, h, ne, vv, kv, SAME_X | BATCHED)?;
+                    g.gemm_dense(q, t, hm, ne, at(l.a), nh * qs, BATCHED)?;
+                    g.gemm_dense(k, t, hm, ne, kraw, kv, SAME_X | BATCHED)?;
+                    g.gemm_dense(v, t, hm, ne, vv, kv, SAME_X | BATCHED)?;
                     let win = c.swa.get(il).copied().unwrap_or(false).then_some(c.n_swa).unwrap_or(0);
                     g.rms_norm_rope_qk_rows(at(l.a), qs, qn.ptr, at(l.b), nh, kraw, kn.ptr, kk, nkv, hd, eps, c.n_rot, step, &c.rope, vv, kvt, t)?;
                     g.attn_rows(at(l.b), if c.q_gate { at(l.a) } else { 0 }, at(l.d), bt.attp.addr(), step, nh, nkv, hd, 1.0 / (hd as f32).sqrt(), t,
                                 sink.as_ref().map_or(0, |s| s.ptr), win, kvt, splits)?;
-                    g.gemm_dense(o, t, at(l.d), nh * hd, mx, ne, mact | BATCHED)?;
+                    g.gemm_dense(o, t, rot(at(l.d), nh * hd, 0, t)?, nh * hd, mx, ne, mact | BATCHED)?;
                 }
                 Mixer::Attn { q, k, v, qn, kn, o, kc, vc, qsa, sink } => {
                     let (kraw, kk, vv) = (at(l.c), at(l.c + n * kv), at(l.c + 2 * n * kv));
                     let qs = if c.q_gate { 2 * hd } else { hd };
                     let use_rope = c.rope_layer.get(il).copied().unwrap_or(true);
-                    g.gemm_dense(q, t, h, ne, at(l.a), nh * qs, 0)?;
+                    g.gemm_dense(q, t, hm, ne, at(l.a), nh * qs, 0)?;
                     g.rms_norm(at(l.a), qs, qn.ptr, at(l.b), hd, hd, t * nh, eps)?;
                     if use_rope { g.rope_neox(at(l.b), hd, t * nh, nh, c.n_rot, rope, &c.rope)?; }
-                    g.gemm_dense(k, t, h, ne, kraw, kv, SAME_X)?;
-                    g.gemm_dense(v, t, h, ne, vv, kv, SAME_X)?;
+                    g.gemm_dense(k, t, hm, ne, kraw, kv, SAME_X)?;
+                    g.gemm_dense(v, t, hm, ne, vv, kv, SAME_X)?;
                     g.rms_norm(kraw, hd, kn.ptr, kk, hd, hd, t * nkv, eps)?;
                     if use_rope { g.rope_neox(kk, hd, t * nkv, nkv, c.n_rot, rope, &c.rope)?; }
                     g.kv_store(kk, vv, kc[self.cur].addr(), vc[self.cur].addr(), kv, t, step, hd)?;
@@ -649,7 +607,7 @@ impl GpuModel<'_> {
                     probe(&mut tr, "k", &pf.slab, kk, kv, t)?;
                     probe(&mut tr, "v", &pf.slab, vv, kv, t)?;
                     probe(&mut tr, "attn", &pf.slab, at(l.d), nh * hd, t)?;
-                    g.gemm_dense(o, t, at(l.d), nh * hd, mx, ne, mact)?;
+                    g.gemm_dense(o, t, rot(at(l.d), nh * hd, 0, t)?, nh * hd, mx, ne, mact)?;
                 }
             }
             probe(&mut tr, "| mixer", &pf.slab, x, d, t)?;
@@ -676,11 +634,13 @@ impl GpuModel<'_> {
                     _ => unreachable!(),
                 }
             }
+            if dense.is_some() { rot(h, ne, 0, t)?; }
             match &ly.ffn {
                 Ffn::Dense { gate, up, down } => {
-                    g.gemm_dense(gate, t, h, ne, at(l.ge), c.n_ff, bf)?;
-                    g.gemm_dense(up, t, h, ne, at(l.ge), c.n_ff, 1 | SAME_X | bf)?;
+                    g.gemm_dense(gate, t, hm, ne, at(l.ge), c.n_ff, bf)?;
+                    g.gemm_dense(up, t, hm, ne, at(l.ge), c.n_ff, 1 | SAME_X | bf)?;
                     probe(&mut tr, "gate_up", &pf.slab, at(l.ge), c.n_ff, t)?;
+                    if let Some((s, r)) = dense { g.hadamard(at(l.ge), 0, s[1].addr(), 0, at(l.ge), c.n_ff, r.block, t)?; }
                     if let Some((mk, _, mhc_f)) = &ly.mhc {
                         g.gemm_dense(down, t, at(l.ge), c.n_ff, at(l.mo), ne, 0)?;
                         let leave_bit = if mk & 2 != 0 { 0x200 } else { 0 };
@@ -823,7 +783,7 @@ impl GpuModel<'_> {
                     // Gyro files: the routed experts read the rotated h and the rotated SwiGLU output (`config::Hadamard`).
                     let rot = self.hada.as_ref().zip(c.hadamard.as_ref());
                     let (hx, same) = match rot {
-                        Some((s, r)) => { g.hadamard(h, 0, s[0].addr(), at(l.hr), ne, r.block, t)?; (at(l.hr), 0) }
+                        Some((s, r)) => { g.hadamard(h, 0, s[0].addr(), 0, at(l.hr), ne, r.block, t)?; (at(l.hr), 0) }
                         None => (h, SAME_X),
                     };
                     let copy = |j: usize| -> anyhow::Result<()> {
@@ -861,7 +821,7 @@ impl GpuModel<'_> {
                                 }
                                 for &((s0, n0), lo, hi) in downs {
                                     let ge = at(l.ge) + (4 * lo * c.n_ff_exp) as u64;
-                                    if let Some((s, r)) = rot { g.hadamard(ge, 0, s[1].addr(), ge, c.n_ff_exp, r.block, hi - lo)?; }
+                                    if let Some((s, r)) = rot { g.hadamard(ge, 0, s[1].addr(), 0, ge, c.n_ff_exp, r.block, hi - lo)?; }
                                     g.gemm(md.ty, md.rows, md.cols, tp(s0), n0, at(l.ge) + (4 * lo * c.n_ff_exp) as u64, c.n_ff_exp, hi - lo, 0, at(l.ye) + (4 * lo * ne) as u64, ne, 0)?;
                                 }
                                 if let Some(j) = *cp { copy(j)?; }
@@ -995,7 +955,6 @@ impl GpuModel<'_> {
             df.pend_ctx = 0;
         }
         self.pos += toks.len();
-        self.history.extend_from_slice(toks);
         let Some(nx) = self.next.as_deref_mut() else { return Ok(()) };
         let xs = self.gpu.get::<f32>(&self.pf.as_ref().unwrap().slab, 0, toks.len() * d)?;
         nx.prefill_chunk(toks, Some((&xs, pe)), None)
@@ -1011,7 +970,9 @@ impl GpuModel<'_> {
     /// every row; else only for the rows that ask for logits (a prompt's last row), in row order.
     fn batch_rows(&mut self, rows: &[(usize, u32, bool)], all: bool) -> anyhow::Result<Vec<(u32, Vec<f32>)>> {
         let t = rows.len();
-        let pos: Vec<usize> = rows.iter().enumerate().map(|(r, &(s, ..))| *self.slot_pos_mut(s) + rows[..r].iter().filter(|x| x.0 == s).count()).collect();
+        // ponytail: the attention-only branch below has no dense rotation; no such file exists yet (Bonsai has GDN).
+        anyhow::ensure!(!self.bt.as_ref().is_some_and(|b| b.dense) || !self.m.cfg.hadamard.as_ref().is_some_and(|r| r.dense), "step_batch: dense Hadamard needs recurrent layers");
+        let pos: Vec<usize> = rows.iter().enumerate().map(|(r, &(s, ..))| self.slot_pos(s) + rows[..r].iter().filter(|x| x.0 == s).count()).collect();
         let heads: Vec<usize> = (0..t).filter(|&r| all || rows[r].2).collect();
         for (&(s, ..), &p) in rows.iter().zip(&pos) { self.kv_need(s, p + 1)?; }
         // Recurrent layers or experts: the layers of `prefill_chunk` in rows mode (`Batch::dense` is the forward below).
@@ -1090,7 +1051,8 @@ impl GpuModel<'_> {
             if nr == 0 { vec![] } else {
             if all { g.rms_norm(x, ne, on, at(l.a), ne, ne, t, eps)?; }
             else { for (j, &r) in heads.iter().enumerate() { g.rms_norm(at(r * ne), ne, on, at(l.a + j * ne), ne, ne, 1, eps)?; } }
-            g.gemm_dense(tl.output.as_ref().unwrap(), nr, at(l.a), ne, bt.logits.addr(), nvoc, BATCHED)?;
+            let hx = tl.dense_head(at(l.a), nr)?;
+            g.gemm_dense(tl.output.as_ref().unwrap(), nr, hx, ne, bt.logits.addr(), nvoc, BATCHED)?;
             g.argmax_rows(bt.logits.addr(), nvoc, nr, bt.amax.addr())?;
             let am = g.get::<i32>(&bt.amax, 0, nr)?;
             heads.iter().zip(am).enumerate()
@@ -1101,7 +1063,6 @@ impl GpuModel<'_> {
         let mut q = Some(&mut *self);
         while let Some(p) = q {
             for &(s, ..) in rows { *p.slot_pos_mut(s) += 1; }
-            for &(s, tok, _) in rows { p.slot_ids_mut(s).push(tok); }
             p.row_tokens += t;
             p.after_experts(t, p.row_tokens)?;
             q = p.next.as_deref_mut();

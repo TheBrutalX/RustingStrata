@@ -430,7 +430,7 @@ planning and growing.
 Avoid archiving noise:
 
 - `--slot-archive-min-tokens 256`: do not archive tiny states;
-- `--slot-archive-min-delta 1024`: do not rewrite a lineage unless it grew by at least this many tokens since the
+- `--slot-archive-min-delta 16384`: do not rewrite a lineage unless it grew by at least this many tokens since the
   last checkpoint;
 - skip if the current history is byte-identical to the newest entry for that lineage (same `id`);
 - never archive a busy slot (`held[slot] || prefill[slot]`), a slot with `pos != history.len()`, or an empty slot.
@@ -613,7 +613,7 @@ With q8 KV on the 35B-A3B layout, SLOT-SAVE measures about 10.9 GB per 1M tokens
 --slot-archive-dir DIR        enable the archive; created 0700 if missing
 --slot-archive-gb N           logical budget in GiB (default 50; 1 GiB = 2^30 bytes)
 --slot-archive-min-tokens N   do not archive states shorter than N (default 256)
---slot-archive-min-delta N    minimum growth since the last checkpoint (default 1024)
+--slot-archive-min-delta N    minimum growth since the last checkpoint (default 16384)
 --slot-archive-versions N     keep N entries per lineage (default 1)
 --slot-archive-ttl DURATION   expire unpinned entries idle longer than this (default 0, off)
 --slot-archive-per-key-gb N   per-owner quota in GiB (default 0, off)

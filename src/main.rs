@@ -10,11 +10,13 @@ use rusting_strata::model::{Model, State};
 use rusting_strata::{backend, gpu_model::GpuModel};
 use rusting_strata::{config::ModelConfig, gguf::Gguf, hf, ops, ops::Sampler, quant::GgmlType, serve, tokenizer::Tokenizer};
 use rusting_strata::chat::{Hold, Msg, Template, Think};
+use rusting_strata::jinja::JinjaTemplate;
 use rusting_strata::slot_archive::{self, Archive, ArchiveConfig, ArchiveEntry, Lease};
 use rusting_strata::vision::{self, VisionProjector};
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::{collections::BTreeMap, net::{TcpListener, TcpStream}, sync::atomic::Ordering::Relaxed, path::{Path, PathBuf}, time::{Duration, Instant, SystemTime}};
+use std::sync::Arc;
 
 #[derive(Parser)]
 #[command(name = "rustingstrata", version, about = "Rust inference engine for Qwen3.5/3.6-family GGUF models")]
@@ -171,6 +173,11 @@ struct Engine {
     /// Let the model think before answering (chat and `serve`); `--think false` turns it off. A request's `chat_template_kwargs.enable_thinking` overrides it in `serve`.
     #[arg(long = "think", default_value_t = true, action = clap::ArgAction::Set, num_args = 0..=1, default_missing_value = "true")]
     think_default: bool,
+    /// Render prompts with the model's own `tokenizer.chat_template` (llama.cpp's `--jinja`) instead of the
+    /// built-in renderer. Off by default. `serve` also exposes `POST /apply-template` from that template, whether
+    /// or not this flag is on. Tool calls in replies are still parsed from `<tool_call>` XML.
+    #[arg(long)]
+    jinja: bool,
     /// Cap tokens inside `<think>` in `chat` and `serve`, then inject `</think>\n\n` so the model answers immediately (0 = unlimited). A request's `thinking_budget` overrides it.
     #[arg(long, default_value_t = 0)]
     thinking_budget: usize,
@@ -303,8 +310,8 @@ struct Hosting {
     #[arg(long, value_name = "N", default_value_t = 256)]
     slot_archive_min_tokens: usize,
     /// Do not write a new archive entry unless the conversation grew by at least this many tokens since the
-    /// longest archived prefix [default: 1024].
-    #[arg(long, value_name = "N", default_value_t = 1024)]
+    /// longest archived prefix [default: 16384].
+    #[arg(long, value_name = "N", default_value_t = 16384)]
     slot_archive_min_delta: usize,
     /// Archive entries kept per conversation lineage [default: 1].
     #[arg(long, value_name = "N", default_value_t = 1)]
@@ -510,6 +517,22 @@ impl Engine {
             set_kv_env_for(&self.kv, self.k.as_deref(), self.v.as_deref())?;
         }
         Ok(())
+    }
+
+    /// `--vram-margin` for Inkling 2, whose forward keeps its own VRAM state outside the `dev` budget: the weights
+    /// leave that much of every device free and the expert pool leaves what the K/V growth to the context still needs.
+    /// Before the model opens the GPUs, so the weight budget is computed with it. The other model families never call
+    /// this and keep the budget their fraction of free VRAM gives.
+    fn inkling_margin(&self) -> anyhow::Result<()> {
+        let mb = vram_margins(&self.vram_margin, &self.device)?;
+        rusting_strata::deepseek::mat::dev_set_margin_mb(&mb);
+        Ok(())
+    }
+
+    /// The per-device `--vram-margin` (MB) a model of its own forward gets: Some for Inkling 2, None for the others.
+    fn own_margin(&self, g: &Gguf) -> anyhow::Result<Option<Vec<usize>>> {
+        let ink = g.get("general.architecture").ok().and_then(|v| v.as_str()).is_some_and(rusting_strata::inkling2::is_arch);
+        Ok(ink.then(|| vram_margins(&self.vram_margin, &self.device)).transpose()?)
     }
 
     /// Models on their own code path never call `Engine::runner`, the only place that reads a calibration file.
@@ -743,6 +766,15 @@ impl Engine {
         let Some(arch) = g.get("general.architecture").ok().and_then(|v| v.as_str()) else { return };
         if !rusting_strata::config::OWN_ARCHS.contains(&arch) { return; }
         let mtp = self.mtp.is_some_and(|n| n > 0) || self.mtp_model.is_some();
+        // GigaChat 4 drafts one token a step with the MTP block of its own file.
+        if arch == rusting_strata::gigachat4::ARCH {
+            rusting_strata::gigachat4::MTP.store(self.mtp.is_some_and(|n| n > 0), std::sync::atomic::Ordering::Relaxed);
+            if self.mtp.is_some_and(|n| n > 1) { say!("warning: '{arch}' models draft one MTP token a step: --mtp counts as 1"); }
+            if self.mtp_model.is_some() || self.draft_model.is_some() || self.spec_type != "none" {
+                say!("warning: '{arch}' models draft only with the MTP block of the file: --mtp-model, --draft-model and --spec-type are ignored");
+            }
+            return;
+        }
         // Inkling 2 drafts with a DSpark file (`--draft-model`) and with n-grams (`--spec-type`); it has no MTP head.
         if rusting_strata::inkling2::is_arch(arch) {
             if mtp { say!("warning: '{arch}' models have no MTP drafts: --mtp and --mtp-model are ignored"); }
@@ -1113,7 +1145,7 @@ fn bench_record(meta: &BenchMeta, results: &[BenchResult], expert: Option<&Exper
     v["results"] = json!(results);
     if let Some(e) = expert {
         v["expert"] = json!({
-            "hit_rate_pct": round1(100.0 * e.hits as f64 / (e.hits + e.misses).max(1) as f64),
+            "hit_rate_pct": if e.hits + e.misses == 0 { 100.0 } else { round1(100.0 * e.hits as f64 / (e.hits + e.misses) as f64) },
             "misses": e.misses,
             "swaps": e.swaps,
             "resident": e.resident,
@@ -1691,6 +1723,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 return rusting_strata::raon::chat::generate(&g, &prompt, n, engine.draft_model.as_deref());
             }
             if g.get("general.architecture").ok().and_then(|v| v.as_str()) .is_some_and(rusting_strata::inkling2::is_arch) {
+                engine.inkling_margin()?;
                 let prompt = if prompt == "-" { let mut s = String::new(); std::io::stdin().read_to_string(&mut s)?; s } else { prompt };
                 let max_ctx = 0;
                 let mmproj = engine.mmproj_for(&model);
@@ -1763,6 +1796,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             let mut ink = if g.get("general.architecture").ok().and_then(|v| v.as_str()).is_some_and(rusting_strata::inkling2::is_arch) {
                 rusting_strata::inkling2::chat::gpu_defaults();
                 engine.ds_env()?;
+                engine.inkling_margin()?;
                 Some(rusting_strata::inkling2::forward::Inkling2Model::new_with_ctx(&g, n)?)
             } else {
                 None
@@ -2072,6 +2106,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 return rusting_strata::raon::chat::chat(&g, system, n, think, engine.draft_model.as_deref());
             }
             if g.get("general.architecture").ok().and_then(|v| v.as_str()) .is_some_and(rusting_strata::inkling2::is_arch) {
+                engine.inkling_margin()?;
                 let max_ctx = 0;
                 let mmproj = engine.mmproj_for(&model);
                 let opts = rusting_strata::inkling2::chat::Inkling2Opts {
@@ -2105,6 +2140,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             let mut r = engine.runner(&m, &model)?;
             let mut smp = engine.sampler();
             let tpl = template(&g);
+            let (jinja, _) = jinja_for(&g, &engine)?;
             let mut msgs: Vec<Msg> = system.iter().map(|s| Msg::new("system", s)).collect();
             let stdin = std::io::stdin();
             loop {
@@ -2115,7 +2151,10 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 if line.trim().is_empty() { continue; }
                 msgs.push(Msg::new("user", line.trim_end()));
                 let _live = term::Live::start();
-                let prompt = tpl.render(&msgs, &[], think, engine.preserve_thinking, true);
+                let prompt = match &jinja {
+                    Some(j) => j.render(&serve::jinja_context(&msgs, &Value::Array(vec![]), &Default::default(), think, engine.preserve_thinking, true)?)?,
+                    None => tpl.render(&msgs, &[], think, engine.preserve_thinking, true),
+                };
                 let (ids, logits) = match &image_input {
                     Some(input) => {
                         let p = build_image_prompt(&tok, input, &image, &prompt)?;
@@ -2124,7 +2163,11 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                         (ids, logits)
                     }
                     None => {
-                        let (ids, logits, _) = r.chat(&tok, &prompt, &tpl.render(&msgs, &[], think, engine.preserve_thinking, false), "")?;
+                        let history = match &jinja {
+                            Some(j) => j.render(&serve::jinja_context(&msgs, &Value::Array(vec![]), &Default::default(), think, engine.preserve_thinking, false)?)?,
+                            None => tpl.render(&msgs, &[], think, engine.preserve_thinking, false),
+                        };
+                        let (ids, logits, _) = r.chat(&tok, &prompt, &history, "")?;
                         (ids, logits)
                     }
                 };
@@ -2644,9 +2687,13 @@ fn bench_deepseek(g: &Gguf, model: &Path, pp: &[usize], tg: usize, reps: usize, 
     write_bench_json(json_out, &meta, &results, expert.as_ref())
 }
 
-/// `strata bench` for a token-by-token forward (GPU matvecs when enabled).
+/// `strata bench` for a token-by-token forward (GPU matvecs when enabled); `$decode` runs the greedy tokens and
+/// returns their count (`step` after step by default).
 macro_rules! bench_tokenwise {
     ($name:ident, $model:ty) => {
+        bench_tokenwise!($name, $model, |m: &mut $model, logits: Vec<f32>, eos: &[u32], tg: usize| decode_greedy_big(&mut |t| m.step(t), logits, eos, tg), 0);
+    };
+    ($name:ident, $model:ty, $decode:expr, $mtp:expr) => {
 fn $name(g: &Gguf, model: &Path, pp: &[usize], tg: usize, reps: usize, json_out: Option<PathBuf>, engine: &mut Engine) -> anyhow::Result<()> {
     rusting_strata::deepseek::chat::gpu_defaults();
     let tok = Tokenizer::from_gguf(g)?;
@@ -2662,7 +2709,7 @@ fn $name(g: &Gguf, model: &Path, pp: &[usize], tg: usize, reps: usize, json_out:
             let logits = m.prefill(&ids);
             p.push(n as f64 / t.elapsed().as_secs_f64());
             let t = Instant::now();
-            let k = decode_greedy_big(&mut |t| m.step(t), logits, &eos, tg);
+            let k = ($decode)(&mut m, logits, &eos, tg);
             d.push(k as f64 / t.elapsed().as_secs_f64());
         }
         let (prefill, decode_stat) = (Stat::of(&p), Stat::of(&d));
@@ -2679,7 +2726,7 @@ fn $name(g: &Gguf, model: &Path, pp: &[usize], tg: usize, reps: usize, json_out:
         ctx: engine.ctx,
         chunk: 1,
         kv: &engine.kv,
-        mtp: 0,
+        mtp: $mtp,
         tg,
         reps,
     };
@@ -2689,7 +2736,13 @@ fn $name(g: &Gguf, model: &Path, pp: &[usize], tg: usize, reps: usize, json_out:
 }
 bench_tokenwise!(bench_hy4, rusting_strata::hy4::forward::Hy4Model);
 bench_tokenwise!(bench_kolibri, rusting_strata::kolibri::forward::KolibriModel);
-bench_tokenwise!(bench_gigachat4, rusting_strata::gigachat4::forward::GigaChat4Model);
+bench_tokenwise!(bench_gigachat4, rusting_strata::gigachat4::forward::GigaChat4Model, |m: &mut rusting_strata::gigachat4::forward::GigaChat4Model, logits: Vec<f32>, eos: &[u32], tg: usize| {
+    let mut k = 0;
+    m.drafts = (0, 0);
+    rusting_strata::gigachat4::chat::greedy_run(m, &mut None, logits, eos, tg, |_| { k += 1; true });
+    if m.drafts.0 > 0 { say!("MTP drafts accepted {}/{}", m.drafts.1, m.drafts.0); }
+    k
+}, rusting_strata::gigachat4::MTP.load(std::sync::atomic::Ordering::Relaxed) as usize);
 bench_tokenwise!(bench_raon, rusting_strata::raon::forward::RaonModel);
 
 /// `strata bench` for Gemma 4, with the `gpu_defaults` of its generate and chat paths.
@@ -2744,6 +2797,7 @@ fn bench_inkling2(g: &Gguf, model: &Path, pp: &[usize], tg: usize, reps: usize, 
     // The same defaults `chat`, `generate` and `serve` set: without them the plain weights spread over both cards,
     // `Device::new` refuses the second one and the whole benchmark runs the host path (about a fifth of the speed).
     rusting_strata::inkling2::chat::gpu_defaults();
+    engine.inkling_margin()?;
     let tok = Tokenizer::from_gguf(g)?;
     let max_ctx = engine.ctx.max(pp.iter().copied().max().unwrap_or(0) + tg + 64);
     let opts = rusting_strata::inkling2::chat::Inkling2Opts {
@@ -2791,7 +2845,12 @@ fn bench_inkling2(g: &Gguf, model: &Path, pp: &[usize], tg: usize, reps: usize, 
     if m.drafts.0 > 0 {
         say!("speculative drafts accepted {}/{} ({:.1}%)", m.drafts.1, m.drafts.0, 100.0 * m.drafts.1 as f64 / m.drafts.0 as f64);
     }
-    let expert = big_expert_stats(m.cfg.n_layer, m.cfg.n_expert);
+    // A layer whose experts are one slab on a card makes no expert-cache lookups, so its tensors count as resident here;
+    // the hit rate is that of the cache alone (with every layer in slabs there is no lookup, and it says 100%).
+    let expert = big_expert_stats(m.cfg.n_layer, m.cfg.n_expert).map(|mut e| {
+        e.resident = (e.resident + 3 * m.slab_layers() * m.cfg.n_expert).min(e.total);
+        e
+    });
     let backend = rusting_strata::deepseek::mat::dev_info().map_or("cpu", |i| i.0);
     let meta = BenchMeta {
         backend,
@@ -3485,6 +3544,7 @@ fn decode(r: &mut Runner, tok: &Tokenizer, mtp: bool, smp: &mut Sampler, mut log
     // With a logit_bias or grammar every token is picked from the logits here: no speculation, no argmax on the GPU.
     let free = smp.limit.is_none();
     'outer: while out.len() < n {
+        smp.in_think = in_think;
         let next = match ahead.take() { Some(t) => t, None => smp.pick(&logits)? as u32 };
         if eos.contains(&next) { stopped = true; break; }
         let toks = match r {
@@ -3650,6 +3710,54 @@ fn template(g: &Gguf) -> Template {
     t
 }
 
+/// The raw GGUF template (kept so `/apply-template` works even without `--jinja`) and its compiled renderer when
+/// `--jinja` is on. A template minijinja cannot compile is a load error only with the flag: the built-in path stays
+/// usable by default.
+fn jinja_for(g: &Gguf, e: &Engine) -> anyhow::Result<(Option<Arc<JinjaTemplate>>, Option<Arc<String>>)> {
+    let source = g.meta.get("tokenizer.chat_template").and_then(|v| v.as_str()).map(str::to_owned);
+    let compiled = if e.jinja {
+        match &source {
+            Some(s) => { say!("jinja template: on"); Some(Arc::new(JinjaTemplate::new(s).context("GGUF tokenizer.chat_template")?)) }
+            None => { say!("jinja template: no tokenizer.chat_template in the GGUF; using the built-in renderer"); None }
+        }
+    } else { None };
+    Ok((compiled, source.map(Arc::new)))
+}
+
+/// Longest shared prefix of two strings, cut at a character boundary. Used to find the part of a Jinja-rendered
+/// prompt that an earlier request already prefilled: render with and without the generation prompt (and with only
+/// the system messages) and compare the strings, rather than rendering message prefixes as the built-in renderer does.
+fn common_prefix(a: &str, b: &str) -> String {
+    let n = a.bytes().zip(b.bytes()).take_while(|(x, y)| x == y).count();
+    let n = (0..=n).rev().find(|&i| a.is_char_boundary(i)).unwrap_or(0);
+    a[..n].to_string()
+}
+
+/// The prompt, its system/tools block and the history prefix a request extends. The built-in path keeps its exact
+/// rendering (including `render_open` for a continued assistant message); the Jinja path renders full prompts and
+/// derives the reusable prefixes from the rendered strings.
+fn render_chat(tpl: Template, jinja: Option<&JinjaTemplate>, req: &serve::ChatRequest,
+    think: bool, preserve: bool) -> anyhow::Result<(String, String, String)> {
+    let n_sys = req.messages.iter().take_while(|m| m.role == "system").count();
+    if let Some(j) = jinja {
+        let full = j.render(&req.jinja_context(think, preserve, true)?).context("render chat prompt")?;
+        let no_gen = j.render(&req.jinja_context(think, preserve, false)?).context("render chat prefix")?;
+        // A request with no system messages must not render an empty message list: the GGUF template
+        // calls raise_exception('No messages provided.') in that case.
+        let sys = if n_sys == 0 { String::new() } else {
+            j.render(&serve::jinja_context(&req.messages[..n_sys], &req.raw_tools, &req.chat_template_kwargs,
+                think, preserve, false)?).context("render system prefix")?
+        };
+        return Ok((full.clone(), common_prefix(&full, &sys), common_prefix(&full, &no_gen)));
+    }
+    let open = tpl.render_open(&req.messages, &req.tools, think, preserve);
+    let n_hist = req.messages.len() - open.is_some() as usize;
+    let prompt = open.unwrap_or_else(|| tpl.render(&req.messages, &req.tools, think, preserve, true));
+    let system = tpl.render(&req.messages[..n_sys], &req.tools, think, preserve, false);
+    let history = tpl.render(&req.messages[..n_hist], &req.tools, think, preserve, false);
+    Ok((prompt, system, history))
+}
+
 /// Reply text without the thinking part (the template drops it from history too).
 /// Streams one (reasoning, answer) pair as `reasoning_content` and `content` deltas.
 fn send_split(w: &mut impl Write, chunk: &impl Fn(serde_json::Value, Option<&str>) -> serde_json::Value, (r, a): (String, String)) -> anyhow::Result<()> {
@@ -3661,7 +3769,17 @@ fn send_split(w: &mut impl Write, chunk: &impl Fn(serde_json::Value, Option<&str
 fn answer(s: &str) -> String { s.rsplit_once("</think>").map_or(s, |x| x.1).trim().to_string() }
 
 /// A model `serve` has loaded.
-struct Loaded<'a> { r: Runner<'a>, tok: &'a Tokenizer, tpl: Template, name: String, path: PathBuf }
+struct Loaded<'a> {
+    r: Runner<'a>,
+    tok: &'a Tokenizer,
+    tpl: Template,
+    /// The GGUF renderer, only with `--jinja` and a template that compiles.
+    jinja: Option<Arc<JinjaTemplate>>,
+    /// The raw GGUF template, so `/apply-template` can render even with the built-in renderer selected.
+    jinja_source: Option<Arc<String>>,
+    name: String,
+    path: PathBuf,
+}
 
 /// What `serve` keeps across model loads.
 struct Serving {
@@ -3799,7 +3917,7 @@ impl Serving {
     fn wants_model(&self, q: &anyhow::Result<serve::Request>) -> bool {
         let Ok(r) = q else { return false };
         let keys = self.keys.read().unwrap();
-        r.method == "POST" && r.json && matches!(r.path.split('?').next(), Some("/v1/chat/completions" | "/v1/messages" | "/v1/messages/count_tokens"))
+        r.method == "POST" && r.json && matches!(r.path.split('?').next(), Some("/v1/chat/completions" | "/v1/messages" | "/v1/messages/count_tokens" | "/apply-template"))
             && (keys.any() || serve::host_ok(&r.host, &self.addr, &self.allowed_hosts)) && keys.who(&r.auth).is_some()
     }
     /// SIGTERM came and the requests accepted before it are answered: `serve` returns None, so the expert profile
@@ -4905,7 +5023,7 @@ impl Serving {
     /// up to `TMAX` slots share a forward.
     fn serve_slots(&self, l: &mut Loaded, e: &Engine) -> Next {
         use std::sync::mpsc::{TryRecvError, channel};
-        let Loaded { r, tok, tpl, name, path } = l;
+        let Loaded { r, tok, tpl, jinja, jinja_source, name, path } = l;
         let Runner::Gpu(g) = r else { unreachable!() };
         let (tx, jobs) = channel::<Job>();
         let (next, live) = (std::sync::Mutex::new(None), std::sync::atomic::AtomicUsize::new(0));
@@ -4933,10 +5051,11 @@ impl Serving {
                         Ok(x) if let Some(p) = self.other(&x.1, Some(path)) => { *self.parked.lock().unwrap() = Some(x); wake = Some(p); }
                         Ok((c, q, i, hold)) => {
                             live.fetch_add(1, Relaxed);
-                            let (tx, tok, tpl, name, path, next, live, last) = (tx.clone(), &**tok, *tpl, name.clone(), path.clone(), &next, &live, &last);
+                            let (tx, tok, tpl, jinja, jinja_source, name, path, next, live, last) =
+                                (tx.clone(), &**tok, *tpl, jinja.clone(), jinja_source.clone(), name.clone(), path.clone(), &next, &live, &last);
                             sc.spawn(move || {
                                 let chat = self.wants_model(&q);
-                                let mut l = Loaded { r: Runner::Slot(Client { tx, slot: None, owner: 0, conn: None, started: None, spec, row: 0 }), tok, tpl, name, path };
+                                let mut l = Loaded { r: Runner::Slot(Client { tx, slot: None, owner: 0, conn: None, started: None, spec, row: 0 }), tok, tpl, jinja, jinja_source, name, path };
                                 let mut nx = None;
                                 // A panic still gives back the counts below, so the model thread can switch models.
                                 let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handle(c, q, Some(&mut l), e, self, i, &mut nx)))
@@ -5239,8 +5358,10 @@ fn serve_model(model: &Path, mut engine: Engine, s: &Serving, w: &mut Option<Tcp
     let arch = g.get("general.architecture")?.as_str().context("general.architecture")?;
     s.stats.lock().unwrap().ctx_train = g.meta.get(&format!("{arch}.context_length")).and_then(|v| v.as_u64());
     let tok = Tokenizer::from_gguf(&g)?;
-    // Declared before the model, so it is dropped after it.
-    let _own = rusting_strata::config::OWN_ARCHS.contains(&arch).then(OwnState::new);
+    // Declared before the model, so it is dropped after it. `--vram-margin` reaches the `dev` budget only for
+    // Inkling 2: its pool and graphs need the room, the other architectures keep the fraction's budget.
+    let margin_mb = engine.own_margin(&g)?;
+    let _own = rusting_strata::config::OWN_ARCHS.contains(&arch).then(|| OwnState::new(margin_mb.as_deref()));
     let (aux_g, m);
     let mut r = if _own.is_some() {
         let mmproj = engine.mmproj_for(model);
@@ -5274,7 +5395,9 @@ fn serve_model(model: &Path, mut engine: Engine, s: &Serving, w: &mut Option<Tcp
         st.own = matches!(r, Runner::Own(_));
         gpu_stats(&r, &mut st);
     }
-    let mut l = Loaded { r, tok: &tok, tpl: if _own.is_some() { Template::Xml } else { template(&g) }, name: name.clone(), path: model.to_path_buf() };
+    let (jinja, jinja_source) = jinja_for(&g, &engine)?;
+    let mut l = Loaded { r, tok: &tok, tpl: if _own.is_some() { Template::Xml } else { template(&g) }, jinja, jinja_source,
+        name: name.clone(), path: model.to_path_buf() };
     say!("loaded {}", l.name);
     if let Some(mut w) = w.take() {
         let b = json!({"loaded": l.name}).to_string();
@@ -5309,13 +5432,17 @@ fn gpu_stats(r: &Runner, s: &mut serve::Stats) {
 struct OwnState(Vec<(&'static str, Option<std::ffi::OsString>)>);
 
 impl OwnState {
-    fn new() -> OwnState {
+    /// Called before a model of its own forward opens the GPUs: `margin` is the Inkling 2 `--vram-margin` (None for
+    /// the other architectures, which keep the budget their fraction of free VRAM gives).
+    fn new(margin: Option<&[usize]>) -> OwnState {
+        if let Some(mb) = margin { rusting_strata::deepseek::mat::dev_set_margin_mb(mb) }
         OwnState(["STRATA_DS_GPU", "STRATA_DS_GPU_FRACTION", "STRATA_DS_GPU_EXPERTS", "STRATA_DS_NOEVICT", "STRATA_GLM_PREFETCH"].map(|k| (k, std::env::var_os(k))).into())
     }
 }
 
 impl Drop for OwnState {
     fn drop(&mut self) {
+        // `dev_free` clears the margin too.
         rusting_strata::deepseek::mat::dev_free();
         for (k, v) in &self.0 {
             unsafe { match v { Some(v) => std::env::set_var(k, v), None => std::env::remove_var(k) } }
@@ -5352,10 +5479,68 @@ fn open_browser(url: &str) {
 /// One Messages API stream event.
 fn sse(w: &mut impl Write, v: serde_json::Value) -> anyhow::Result<()> { Ok(write!(w, "event: {}\ndata: {v}\n\n", v["type"].as_str().unwrap_or_default())?) }
 
-/// Streamed reply text as a Messages API text block (index 0), started by the first piece.
-fn text_delta(w: &mut impl Write, opened: &mut bool, t: &str) -> anyhow::Result<()> {
-    if !std::mem::replace(opened, true) { sse(w, json!({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}))?; }
-    sse(w, json!({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": t}}))
+/// A whole reply split into (reasoning, answer) at `</think>`, as a streamed reply is split piece by piece.
+fn split_think(open: bool, text: &str) -> (String, String) {
+    let mut th = Think::new(open);
+    let (mut r, mut a) = th.feed(text);
+    let (r2, a2) = th.finish();
+    r += &r2;
+    a += &a2;
+    (r, a)
+}
+
+/// The content of a whole Messages API reply: the reasoning as a `thinking` block (its signature empty: a local model
+/// has none to give), then the answer as a `text` block, then the tool calls.
+fn anthropic_content(reasoning: &str, text: &str, uses: Vec<serde_json::Value>) -> Vec<serde_json::Value> {
+    let thinking = (!reasoning.is_empty()).then(|| json!({"type": "thinking", "thinking": reasoning, "signature": ""}));
+    let text = (!text.is_empty()).then(|| json!({"type": "text", "text": text}));
+    thinking.into_iter().chain(text).chain(uses).collect()
+}
+
+/// A streamed Messages API reply: the reasoning as a `thinking` block, then the answer as a `text` block. Each block
+/// starts with its first piece and stops before the next one starts; `next` is the index the next block (a tool
+/// call) takes. A thinking block gets an empty `signature_delta` before it stops, as the API requires.
+struct AnthStream { think: Think, open: Option<bool>, next: usize }
+
+impl AnthStream {
+    fn new(think_open: bool) -> AnthStream { AnthStream { think: Think::new(think_open), open: None, next: 0 } }
+    /// Sends what is safe to send of `t` (a `</think>` split over two pieces waits for the second).
+    fn feed(&mut self, w: &mut impl Write, t: &str) -> anyhow::Result<()> {
+        let p = self.think.feed(t);
+        self.send(w, p)
+    }
+    /// Sends `rest` and what the splitter still holds, then stops the open block.
+    fn finish(&mut self, w: &mut impl Write, rest: &str) -> anyhow::Result<()> {
+        self.feed(w, rest)?;
+        let p = self.think.finish();
+        self.send(w, p)?;
+        self.close(w)
+    }
+    fn send(&mut self, w: &mut impl Write, (r, a): (String, String)) -> anyhow::Result<()> {
+        self.piece(w, true, &r)?;
+        self.piece(w, false, &a)
+    }
+    fn piece(&mut self, w: &mut impl Write, thinking: bool, t: &str) -> anyhow::Result<()> {
+        if t.is_empty() { return Ok(()); }
+        if self.open != Some(thinking) {
+            self.close(w)?;
+            // The same shape as a whole reply's block; the (empty) signature also comes as a `signature_delta` at the end.
+            let block = if thinking { json!({"type": "thinking", "thinking": "", "signature": ""}) } else { json!({"type": "text", "text": ""}) };
+            sse(w, json!({"type": "content_block_start", "index": self.next, "content_block": block}))?;
+            self.open = Some(thinking);
+        }
+        let delta = if thinking { json!({"type": "thinking_delta", "thinking": t}) } else { json!({"type": "text_delta", "text": t}) };
+        sse(w, json!({"type": "content_block_delta", "index": self.next, "delta": delta}))
+    }
+    fn close(&mut self, w: &mut impl Write) -> anyhow::Result<()> {
+        let Some(thinking) = self.open.take() else { return Ok(()) };
+        if thinking {
+            sse(w, json!({"type": "content_block_delta", "index": self.next, "delta": {"type": "signature_delta", "signature": ""}}))?;
+        }
+        sse(w, json!({"type": "content_block_stop", "index": self.next}))?;
+        self.next += 1;
+        Ok(())
+    }
 }
 
 fn llama_timings(l: &serve::Last) -> serde_json::Value {
@@ -5401,8 +5586,8 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, mut l: Option<&mu
     // Claude Code adds `?beta=true`.
     let route = path.split('?').next().unwrap_or_default();
     // Customer keys may not load models, download files or read the server's stats.
-    if !who.admin && !matches!(route, "/v1/chat/completions" | "/v1/messages" | "/v1/messages/count_tokens" | "/v1/models" | "/tokenize" | "/detokenize") {
-        return send(&mut w, "403 Forbidden", json!({"error": {"message": "this key may use only /v1/chat/completions, /v1/messages (and count_tokens), /v1/models, /tokenize and /detokenize", "type": "permission_error"}}));
+    if !who.admin && !matches!(route, "/v1/chat/completions" | "/v1/messages" | "/v1/messages/count_tokens" | "/v1/models" | "/tokenize" | "/detokenize" | "/apply-template") {
+        return send(&mut w, "403 Forbidden", json!({"error": {"message": "this key may use only /v1/chat/completions, /v1/messages (and count_tokens), /v1/models, /tokenize, /detokenize and /apply-template", "type": "permission_error"}}));
     }
     match (method.as_str(), route) {
         // Explicit per-slot state files (llama.cpp routes). Admin-only: the key guard above already restricts the
@@ -5738,6 +5923,33 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, mut l: Option<&mu
             });
             send(&mut w, "202 Accepted", json!(*s.dl.lock().unwrap()))
         }
+        // llama-server's /apply-template: the same body as a chat request, rendered with the GGUF's own
+        // tokenizer.chat_template. It works with or without --jinja, and customer keys may use it to check a
+        // prompt before sending the chat request. `add_generation_prompt` may be set to false to see a prefix.
+        ("POST", "/apply-template") => {
+            let Some(l) = l else { return send(&mut w, "503 Service Unavailable", json!({"error": {"message": "no model loaded", "type": "server_error"}})) };
+            let Some(src) = l.jinja_source.as_deref() else {
+                return send(&mut w, "400 Bad Request", json!({"error": {"message": "the GGUF has no tokenizer.chat_template", "type": "invalid_request_error"}}));
+            };
+            let req = match serve::chat_request(&body) {
+                Ok(q) => q,
+                Err(err) => return send(&mut w, "400 Bad Request", json!({"error": {"message": format!("{err:#}"), "type": "invalid_request_error"}})),
+            };
+            let generate = serde_json::from_slice::<Value>(&body).ok()
+                .and_then(|v| v["add_generation_prompt"].as_bool()).unwrap_or(true);
+            let j = match l.jinja.as_deref() {
+                Some(j) => (*j).clone(),
+                None => match JinjaTemplate::new(src) {
+                    Ok(j) => j,
+                    Err(err) => return send(&mut w, "400 Bad Request", json!({"error": {"message": format!("compile GGUF chat template: {err:#}"), "type": "invalid_request_error"}})),
+                },
+            };
+            match req.jinja_context(e.think_default, e.preserve_thinking, generate)
+                .and_then(|ctx| j.render(&ctx).context("render GGUF chat template")) {
+                Ok(prompt) => send(&mut w, "200 OK", json!({"prompt": prompt})),
+                Err(err) => send(&mut w, "400 Bad Request", json!({"error": {"message": format!("{err:#}"), "type": "invalid_request_error"}})),
+            }
+        }
         // llama.cpp's tokenizer endpoints.
         ("POST", p @ ("/tokenize" | "/detokenize")) => {
             let Some(l) = l else { return send(&mut w, "503 Service Unavailable", json!({"error": {"message": "no model loaded", "type": "server_error"}})) };
@@ -5752,7 +5964,9 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, mut l: Option<&mu
             if anthropic_refused(&mut w, &l.r) { return Ok(()); }
             match serve::messages_body(&body).and_then(|b| serve::chat_request(&b)) {
                 Ok(req) => {
-                    let prompt = l.tpl.render(&req.messages, &req.tools, req.think.unwrap_or(e.think_default), req.preserve_thinking.unwrap_or(e.preserve_thinking), true);
+                    let think = req.think.unwrap_or(e.think_default);
+                    let preserve = req.preserve_thinking.unwrap_or(e.preserve_thinking);
+                    let (prompt, _, _) = render_chat(l.tpl, l.jinja.as_deref(), &req, think, preserve)?;
                     let images: Vec<String> = req.messages.iter().flat_map(|m| m.images.iter().cloned()).collect();
                     let n = if images.is_empty() { l.tok.encode(&prompt)?.len() } else {
                         let mmproj = e.mmproj_for(&l.path);
@@ -5771,7 +5985,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, mut l: Option<&mu
             let Some(l) = l else { return send(&mut w, "503 Service Unavailable", json!({"error": {"message": "no model loaded", "type": "server_error"}})) };
             if anth && anthropic_refused(&mut w, &l.r) { return Ok(()); }
             let _live = term::Live::start();
-            let (r, tok, tpl, name) = (&mut l.r, &l.tok, l.tpl, l.name.as_str());
+            let (r, tok, tpl, jinja, name) = (&mut l.r, &l.tok, l.tpl, l.jinja.as_deref(), l.name.as_str());
             match r { Runner::Gpu(g) => g.owner = who.id, Runner::Slot(c) => (c.owner, c.conn) = (who.id, w.try_clone().ok()), _ => {} }
             let mut req = match if anth { serve::messages_body(&body) } else { Ok(body.clone()) }.and_then(|b| serve::chat_request(&b)) {
                 Ok(q) => q,
@@ -5826,13 +6040,9 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, mut l: Option<&mu
             if head_sent { return send(&mut w, "", json!({"error": {"message": "the model changed while this request waited; send it again", "type": "server_error"}})); }
             // Room is checked on the full prompt before any state changes.
             let preserve = req.preserve_thinking.unwrap_or(e.preserve_thinking);
-            // An assistant message at the end is continued, not answered: the prompt stops inside it.
-            let open = tpl.render_open(&req.messages, &req.tools, req.think.unwrap_or(e.think_default), preserve);
-            let n_hist = req.messages.len() - open.is_some() as usize;
-            let prompt = open.unwrap_or_else(|| tpl.render(&req.messages, &req.tools, req.think.unwrap_or(e.think_default), preserve, true));
-            // The system and tools block, which compacted or rewritten conversations keep.
-            let n_sys = req.messages.iter().take_while(|m| m.role == "system").count();
-            let system = tpl.render(&req.messages[..n_sys], &req.tools, req.think.unwrap_or(e.think_default), preserve, false);
+            // The prompt, the system/tools block and the history prefix. With `--jinja` the prefixes are derived
+            // from renders of the GGUF template; without it this is the same rendering as before.
+            let (prompt, system, render_history) = render_chat(tpl, jinja, &req, req.think.unwrap_or(e.think_default), preserve)?;
             let images: Vec<String> = req.messages.iter().flat_map(|m| m.images.iter().cloned()).collect();
             let image_input = if images.is_empty() { None } else {
                 let mmproj = e.mmproj_for(&l.path);
@@ -5875,9 +6085,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, mut l: Option<&mu
             if n == 0 { return send(&mut w, "400 Bad Request", json!({"error": {"message": serve::too_long(ids.len(), e.ctx), "type": "invalid_request_error"}})); }
             // The message history the prompt extends (`Runner::chat` computes the same `keep`). The archive is a
             // single-slot path here: `--parallel` chats go through `Sched`, not `Runner::Gpu`.
-            let chat_history = if vision_prompt.is_none() {
-                tpl.render(&req.messages[..n_hist], &req.tools, req.think.unwrap_or(e.think_default), preserve, false)
-            } else { String::new() };
+            let chat_history = if vision_prompt.is_none() { render_history } else { String::new() };
             let chat_keep = if s.archive.is_some() && vision_prompt.is_none() {
                 let h = tok.encode(&chat_history)?;
                 if ids.starts_with(&h) { h.len() } else { 0 }
@@ -5893,12 +6101,12 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, mut l: Option<&mu
             let tools = req.tool_calls && !req.tools.is_empty();
             let mut cached = 0;
             let mut k = 0;  // tokens decoded
-            let mut opened = false;  // Messages API stream: the text block has started
             let mut hold = Hold::new(tools, req.stop);
             let mut streamed = Vec::new();  // the tool-call arguments a stream has sent
             // A prompt that ends in an open think block makes the reply start with reasoning, up to `</think>`.
             let think_open = prompt.trim_end().ends_with("<think>");
             let mut think = Think::new(think_open);
+            let mut blocks = AnthStream::new(think_open);  // a Messages API stream's content blocks
             let n_system = tok.encode(&system)?.len();
             let (mut t0, mut t1) = (Instant::now(), Instant::now());
             // Under `--parallel` a request is busy (and its prefill timed) from when the model takes it, not while it
@@ -5946,7 +6154,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, mut l: Option<&mu
                     let t = hold.push(t);
                     if req.stream {
                         if !t.is_empty() {
-                            if !anth { send_split(&mut w, &chunk, think.feed(&t))?; } else { text_delta(&mut w, &mut opened, &t)?; }
+                            if !anth { send_split(&mut w, &chunk, think.feed(&t))?; } else { blocks.feed(&mut w, &t)?; }
                             last_stream_activity = Instant::now();
                         } else if last_stream_activity.elapsed() >= Duration::from_secs(15) {
                             w.write_all(b": keep-alive\n\n")?;
@@ -6006,8 +6214,16 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, mut l: Option<&mu
                     if stream { c["index"] = k.into(); }
                     c
                 }).collect();
-                if stream { json!({"tool_calls": c}) }
-                else { json!({"role": "assistant", "content": if content.is_empty() { None } else { Some(content) }, "tool_calls": c}) }
+                if stream {
+                    // A stream sent the reasoning already, as `reasoning_content` deltas before the calls.
+                    json!({"tool_calls": c})
+                } else {
+                    // The text before the calls opens with the reasoning when the prompt ended in an open think block.
+                    let (r, a) = split_think(think_open, content);
+                    let mut m = json!({"role": "assistant", "content": if a.is_empty() { None } else { Some(a) }, "tool_calls": c});
+                    if !r.is_empty() { m["reasoning_content"] = r.into(); }
+                    m
+                }
             };
             if anth {
                 let reason = if calls.is_some() { "tool_use" } else if stop { "end_turn" } else { "max_tokens" };
@@ -6015,15 +6231,15 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, mut l: Option<&mu
                 let uses: Vec<_> = calls.iter().flat_map(|c| &c.1).enumerate().map(|(k, (f, a))| json!({"type": "tool_use", "id": format!("toolu_{i}_{k}"),
                     "name": f, "input": serde_json::from_str::<serde_json::Value>(a).unwrap_or(json!({}))})).collect();
                 if !req.stream {
-                    let text = calls.as_ref().map_or(&hold.text, |c| &c.0);
-                    let content: Vec<_> = (!text.is_empty()).then(|| json!({"type": "text", "text": text})).into_iter().chain(uses).collect();
+                    let (reasoning, text) = split_think(think_open, calls.as_ref().map_or(&hold.text, |c| &c.0));
+                    let content = anthropic_content(&reasoning, &text, uses);
                     return send(&mut w, "200 OK", json!({"id": format!("msg_{i}"), "type": "message", "role": "assistant", "model": name, "content": content,
                         "stop_reason": reason, "stop_sequence": null, "usage": usage, "timings": timings}));
                 }
-                if calls.is_none() && !hold.rest().is_empty() { text_delta(&mut w, &mut opened, hold.rest())?; }
-                if opened { sse(&mut w, json!({"type": "content_block_stop", "index": 0}))?; }
+                // A parsed call's text stays held back: only the text before it (already sent) goes out.
+                blocks.finish(&mut w, if calls.is_none() { hold.rest() } else { "" })?;
                 for (k, u) in uses.iter().enumerate() {
-                    let (index, input) = (k + opened as usize, u["input"].to_string());
+                    let (index, input) = (blocks.next + k, u["input"].to_string());
                     let mut start = u.clone();
                     start["input"] = json!({});
                     sse(&mut w, json!({"type": "content_block_start", "index": index, "content_block": start}))?;
@@ -6052,10 +6268,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, mut l: Option<&mu
                 Ok(write!(w, "data: {last}\n\ndata: [DONE]\n\n")?)
             } else {
                 let message = match &calls { Some(c) => calls_json(c, false), None => {
-                    let mut th = Think::new(think_open);
-                    let (mut r, mut a) = th.feed(&hold.text);
-                    let (r2, a2) = th.finish();
-                    r += &r2; a += &a2;
+                    let (r, a) = split_think(think_open, &hold.text);
                     if r.is_empty() { json!({"role": "assistant", "content": a}) } else { json!({"role": "assistant", "content": a, "reasoning_content": r}) }
                 } };
                 send(&mut w, "200 OK", json!({"id": id, "object": "chat.completion", "created": created, "model": name,
@@ -6063,6 +6276,70 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, mut l: Option<&mu
             }
         }
         _ => send(&mut w, "404 Not Found", json!({"error": {"message": format!("no route {method} {path}"), "type": "not_found"}})),
+    }
+}
+
+#[cfg(test)]
+mod messages_api_tests {
+    use super::*;
+
+    /// The events a Messages API stream wrote, one line each.
+    fn events(out: &[u8]) -> Vec<String> {
+        String::from_utf8_lossy(out).split("\n\n").filter_map(|e| e.lines().find_map(|l| l.strip_prefix("data: "))).map(|d| {
+            let e: serde_json::Value = serde_json::from_str(d).unwrap();
+            let (i, d) = (&e["index"], &e["delta"]);
+            match e["type"].as_str().unwrap() {
+                "content_block_start" => format!("start {i} {}", e["content_block"]["type"].as_str().unwrap()),
+                "content_block_stop" => format!("stop {i}"),
+                _ => match d["type"].as_str().unwrap() {
+                    "thinking_delta" => format!("{i} thinking {:?}", d["thinking"].as_str().unwrap()),
+                    "text_delta" => format!("{i} text {:?}", d["text"].as_str().unwrap()),
+                    t => format!("{i} {t} {:?}", d["signature"].as_str().unwrap_or("")),
+                },
+            }
+        }).collect()
+    }
+
+    #[test]
+    fn streamed_reasoning_is_a_thinking_block_before_the_text() {
+        let (mut out, mut b) = (Vec::new(), AnthStream::new(true));
+        for p in ["Let me", " think.\n</th", "ink>\n\nThe answer", " is 4."] { b.feed(&mut out, p).unwrap(); }
+        b.finish(&mut out, "").unwrap();
+        assert_eq!(events(&out), ["start 0 thinking", r#"0 thinking "Let me""#, r#"0 thinking " think.\n""#, r#"0 signature_delta """#,
+            "stop 0", "start 1 text", r#"1 text "The answer""#, r#"1 text " is 4.""#, "stop 1"]);
+        assert_eq!(b.next, 2);  // a tool call would be block 2
+        // The thinking block starts with the same fields as a whole reply's: an empty signature included.
+        let start: serde_json::Value = serde_json::from_str(String::from_utf8_lossy(&out).lines()
+            .find_map(|l| l.strip_prefix("data: ")).unwrap()).unwrap();
+        assert_eq!(start["content_block"], json!({"type": "thinking", "thinking": "", "signature": ""}));
+    }
+
+    #[test]
+    fn streamed_reply_without_think_block_is_one_text_block() {
+        let (mut out, mut b) = (Vec::new(), AnthStream::new(false));
+        b.feed(&mut out, "Hi").unwrap();
+        b.finish(&mut out, " there").unwrap();
+        assert_eq!(events(&out), ["start 0 text", r#"0 text "Hi""#, r#"0 text " there""#, "stop 0"]);
+        assert_eq!(b.next, 1);
+    }
+
+    #[test]
+    fn reasoning_cut_off_by_max_tokens_still_stops_its_block() {
+        let (mut out, mut b) = (Vec::new(), AnthStream::new(true));
+        b.feed(&mut out, "still thinking").unwrap();
+        b.finish(&mut out, "").unwrap();
+        assert_eq!(events(&out), ["start 0 thinking", r#"0 thinking "still thinking""#, r#"0 signature_delta """#, "stop 0"]);
+    }
+
+    #[test]
+    fn whole_reply_puts_reasoning_in_a_thinking_block() {
+        let (r, a) = split_think(true, "Reasoning.\n</think>\n\n391");
+        assert_eq!((r.as_str(), a.as_str()), ("Reasoning.", "391"));
+        assert_eq!(split_think(false, "no think block"), (String::new(), "no think block".to_string()));
+        let types = |c: Vec<serde_json::Value>| c.iter().map(|b| b["type"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+        assert_eq!(types(anthropic_content(&r, &a, vec![json!({"type": "tool_use"})])), ["thinking", "text", "tool_use"]);
+        assert_eq!(types(anthropic_content("", "391", vec![])), ["text"]);
+        assert_eq!(anthropic_content(&r, &a, vec![])[0], json!({"type": "thinking", "thinking": "Reasoning.", "signature": ""}));
     }
 }
 
@@ -6186,6 +6463,25 @@ mod flag_tests {
         use clap::Parser;
         let Some(super::Cmd::Serve { mcp, .. }) = super::Cli::try_parse_from(["rustingstrata", "serve", "--mcp", "/tmp/m.json"]).unwrap().cmd else { panic!() };
         assert_eq!(mcp, Some(std::path::PathBuf::from("/tmp/m.json")));
+    }
+
+    #[test]
+    fn jinja_is_off_by_default_and_parses() {
+        use clap::Parser;
+        let engine = |args: &[&str]| {
+            let Some(super::Cmd::Serve { engine, .. }) = super::Cli::try_parse_from(args).unwrap().cmd else { panic!("serve expected") };
+            engine
+        };
+        assert!(!engine(&["rustingstrata", "serve"]).jinja);
+        assert!(engine(&["rustingstrata", "serve", "--jinja"]).jinja);
+        let Some(super::Cmd::Chat { engine, .. }) = super::Cli::try_parse_from(["rustingstrata", "chat", "--model", "m.gguf", "--jinja"]).unwrap().cmd else { panic!("chat expected") };
+        assert!(engine.jinja);
+    }
+
+    #[test]
+    fn common_prefix_stops_at_a_character_boundary() {
+        assert_eq!(super::common_prefix("abcé!", "abcé?"), "abcé");
+        assert_eq!(super::common_prefix("abc", "xyz"), "");
     }
 
     #[test]
@@ -6446,7 +6742,7 @@ mod bench_tests {
     fn own_state_restores_the_environment() {
         // Safety: no other test reads this variable.
         unsafe { std::env::remove_var("STRATA_GLM_PREFETCH") };
-        let st = super::OwnState::new();
+        let st = super::OwnState::new(None);
         unsafe { std::env::set_var("STRATA_GLM_PREFETCH", "2") };
         drop(st);
         assert!(std::env::var_os("STRATA_GLM_PREFETCH").is_none());
@@ -6798,7 +7094,7 @@ mod archive_delta_tests {
 
     #[test]
     fn exact_duplicates_are_never_below_min_delta() {
-        // The default --slot-archive-min-delta is 1024: an exact duplicate (delta 0) is still touched, not skipped.
+        // The default --slot-archive-min-delta is 16384: an exact duplicate (delta 0) is still touched, not skipped.
         assert!(!below_min_delta(4096, Some(4096), 1024));
         // No archived prefix at all: always worth a new entry (min_tokens is checked separately).
         assert!(!below_min_delta(4096, None, 1024));

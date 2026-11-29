@@ -1,7 +1,7 @@
 //! The small HTTP/1.1 subset `rustingstrata serve` speaks (std::net, one request per connection) and its chat request.
 
 use crate::chat::{Json, Msg, tool_def};
-use anyhow::{Context, bail};
+use anyhow::{Context, Result, bail};
 use serde_json::Value;
 use std::io::{BufRead, Read};
 use std::path::{Path, PathBuf};
@@ -421,6 +421,8 @@ pub struct ChatRequest {
     pub messages: Vec<Msg>,
     /// Tool definitions as the template prints them (`chat::tool_def`).
     pub tools: Vec<Json>,
+    /// The tools array as the request gave it, for a GGUF template (`tojson(tools)` prints this one).
+    pub raw_tools: Value,
     /// Whether to look for tool calls in the reply (`tool_choice` other than "none"). "required" and a named
     /// function are not enforced: the model may still answer in text.
     pub tool_calls: bool,
@@ -430,6 +432,9 @@ pub struct ChatRequest {
     pub think: Option<bool>,
     /// Optional reasoning effort (`"none"|"minimal"|"low"|"medium"|"high"|"xhigh"|"max"` or float in `[0.0, 0.99]`).
     pub reasoning_effort: Option<String>,
+    /// The whole `chat_template_kwargs` object, including keys this server does not otherwise read. The Jinja
+    /// renderer flattens it into the template context; the top-level `reasoning_effort` wins over a value here.
+    pub chat_template_kwargs: serde_json::Map<String, Value>,
     /// Maximum tokens allowed inside `<think>` before forcing `</think>\n\n` (0 = unlimited).
     pub thinking_budget: Option<usize>,
     /// `chat_template_kwargs.preserve_thinking`; the server's `--preserve-thinking` when absent.
@@ -468,6 +473,10 @@ pub fn chat_request(body: &[u8]) -> anyhow::Result<ChatRequest> {
         Json::Null => vec![],
         Json::Arr(a) => a.iter().map(tool_def).collect::<anyhow::Result<_>>()?,
         _ => bail!("tools must be an array"),
+    };
+    let raw_tools = match j.get("tools") {
+        Json::Arr(a) => serde_json::to_value(a).unwrap_or(Value::Array(vec![])),
+        _ => Value::Array(vec![]),
     };
     let tool_calls = match &v["tool_choice"] {
         Value::Null => true,
@@ -533,7 +542,13 @@ pub fn chat_request(body: &[u8]) -> anyhow::Result<ChatRequest> {
             x => Some(x.as_u64().context("chat_template_kwargs.thinking_budget must be an integer >= 0")? as usize),
         },
     };
-    Ok(ChatRequest { messages, tools, tool_calls, max_tokens, stream: v["stream"].as_bool().unwrap_or(false), include_usage, think, reasoning_effort, thinking_budget,
+    // Keep every kwarg for the GGUF renderer, not only the ones sampled above. A top-level `reasoning_effort`
+    // has priority, as it does for the parsed field, and keeps its JSON type (numbers matter to some templates).
+    let mut chat_template_kwargs = v["chat_template_kwargs"].as_object().cloned().unwrap_or_default();
+    if !v["reasoning_effort"].is_null() {
+        chat_template_kwargs.insert("reasoning_effort".into(), v["reasoning_effort"].clone());
+    }
+    Ok(ChatRequest { messages, tools, raw_tools, tool_calls, max_tokens, stream: v["stream"].as_bool().unwrap_or(false), include_usage, think, reasoning_effort, thinking_budget, chat_template_kwargs,
         preserve_thinking: v["chat_template_kwargs"]["preserve_thinking"].as_bool(),
         temperature: num("temperature", |f| f >= 0.0, "a number >= 0")?, top_k: int("top_k", 0)?.map(|n| n as usize),
         top_p: num("top_p", |f| f > 0.0 && f <= 1.0, "a number in (0, 1]")?,
@@ -549,6 +564,47 @@ pub fn chat_request(body: &[u8]) -> anyhow::Result<ChatRequest> {
         dry_base: num("dry_base", |f| f > 1.0 && f <= 4.0, "a number in (1, 4]")?,
         dry_allowed_length: int("dry_allowed_length", 1)?.map(|n| n as usize), seed: int("seed", 0)?, stop,
         logit_bias: crate::grammar::parse_bias(&v["logit_bias"])?, grammar, head_sent: false })
+}
+
+/// The llama.cpp-shaped context a GGUF `tokenizer.chat_template` receives: `messages`, `tools`, the request's
+/// `chat_template_kwargs` flattened at the top level, the server's thinking defaults where the request has no
+/// say, and `add_generation_prompt`. Unknown kwargs (`terse`, `arrow_memory`, `status_line`, ...) are passed
+/// through unchanged: custom templates read them. `think`/`preserve` are the effective values, already resolved
+/// from the request or the server flags by the caller.
+pub fn jinja_context(messages: &[Msg], tools: &Value, kwargs: &serde_json::Map<String, Value>,
+    think: bool, preserve: bool, generate: bool) -> Result<Value> {
+    let mut ctx = kwargs.clone();
+    ctx.entry("enable_thinking").or_insert_with(|| Value::Bool(think));
+    ctx.entry("preserve_thinking").or_insert_with(|| Value::Bool(preserve));
+    ctx.insert("add_generation_prompt".into(), Value::Bool(generate));
+    let mut msgs = Vec::with_capacity(messages.len());
+    for m in messages {
+        let mut o = serde_json::json!({"role": m.role, "content": m.content});
+        if let Some(r) = &m.reasoning { o["reasoning_content"] = Value::String(r.clone()); }
+        if let Some(id) = &m.tool_call_id { o["tool_call_id"] = Value::String(id.clone()); }
+        if !m.calls.is_empty() {
+            let calls = m.calls.iter().enumerate().map(|(i, c)| {
+                Ok(serde_json::json!({
+                    "id": format!("call_{i}"),
+                    "type": "function",
+                    "function": {"name": c.name, "arguments": serde_json::to_value(&c.args)?},
+                }))
+            }).collect::<Result<Vec<_>>>()?;
+            o["tool_calls"] = Value::Array(calls);
+        }
+        msgs.push(o);
+    }
+    ctx.insert("messages".into(), Value::Array(msgs));
+    ctx.insert("tools".into(), tools.clone());
+    Ok(Value::Object(ctx))
+}
+
+impl ChatRequest {
+    /// [`jinja_context`] for this request, with the server's thinking defaults applied only when the request
+    /// does not set the kwarg itself.
+    pub fn jinja_context(&self, think: bool, preserve: bool, generate: bool) -> Result<Value> {
+        jinja_context(&self.messages, &self.raw_tools, &self.chat_template_kwargs, think, preserve, generate)
+    }
 }
 
 /// What the chat page's side panel shows about the server, kept by the request loop and answered by the reader
@@ -881,7 +937,8 @@ pub fn detokenize(tok: &crate::tokenizer::Tokenizer, body: &[u8]) -> anyhow::Res
 
 /// An Anthropic Messages API request (`POST /v1/messages`, what Claude Code sends) as the OpenAI chat request
 /// `chat_request` reads: the system blocks become a system message, `tool_use` blocks tool calls, `tool_result`
-/// blocks tool messages, and `thinking: {"type": "enabled"}` turns thinking on. Images and server tools are dropped.
+/// blocks tool messages, and `thinking: {"type": "enabled"}` / `{"type": "disabled"}` turns thinking on / off.
+/// Images and server tools are dropped.
 pub fn messages_body(body: &[u8]) -> anyhow::Result<Vec<u8>> {
     let j: Json = serde_json::from_slice(body)?;
     let s = |x: &str| Json::Str(x.into());
@@ -952,11 +1009,34 @@ pub fn messages_body(body: &[u8]) -> anyhow::Result<Vec<u8>> {
     for (from, to) in [("max_tokens", "max_tokens"), ("temperature", "temperature"), ("top_p", "top_p"), ("min_p", "min_p"), ("top_k", "top_k"), ("stop_sequences", "stop"), ("stream", "stream")] {
         if !matches!(j.get(from), Json::Null) { out.push((to, j.get(from).clone())); }
     }
-    if j.get("thinking").get("type").as_str() == Some("enabled") {
-        out.push(("chat_template_kwargs", obj(vec![("enable_thinking", Json::Bool(true))])));
-        if !matches!(j.get("thinking").get("budget_tokens"), Json::Null) {
-            out.push(("thinking_budget", j.get("thinking").get("budget_tokens").clone()));
+    match j.get("thinking").get("type").as_str() {
+        Some("enabled") => {
+            out.push(("chat_template_kwargs", obj(vec![("enable_thinking", Json::Bool(true))])));
+            if !matches!(j.get("thinking").get("budget_tokens"), Json::Null) {
+                out.push(("thinking_budget", j.get("thinking").get("budget_tokens").clone()));
+            }
         }
+        // Without this the server default (`--think`) applies, and a client could not turn thinking off.
+        Some("disabled") => out.push(("chat_template_kwargs", obj(vec![("enable_thinking", Json::Bool(false))]))),
+        _ => {}
     }
     Ok(obj(out).dump().into_bytes())
+}
+
+#[cfg(test)]
+mod messages_tests {
+    use super::messages_body;
+
+    /// `thinking` maps to the template's `enable_thinking`, both ways, and its budget to `thinking_budget`.
+    #[test]
+    fn thinking_turns_thinking_on_and_off() {
+        let mapped = |thinking: &str| {
+            let body = format!(r#"{{"model":"m","max_tokens":8,"messages":[{{"role":"user","content":"hi"}}]{thinking}}}"#);
+            let v: serde_json::Value = serde_json::from_slice(&messages_body(body.as_bytes()).unwrap()).unwrap();
+            (v["chat_template_kwargs"]["enable_thinking"].clone(), v["thinking_budget"].clone())
+        };
+        assert_eq!(mapped(r#","thinking":{"type":"enabled","budget_tokens":512}"#), (serde_json::json!(true), serde_json::json!(512)));
+        assert_eq!(mapped(r#","thinking":{"type":"disabled"}"#), (serde_json::json!(false), serde_json::Value::Null));
+        assert_eq!(mapped(""), (serde_json::Value::Null, serde_json::Value::Null));  // the server default
+    }
 }

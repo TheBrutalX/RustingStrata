@@ -113,6 +113,8 @@ other MCP clients use, and pass it with `--mcp <file>` (or `STRATA_MCP`; the def
 - `--mtp [N]` speculative decoding with the model's draft head. Greedy tokens stay the same; sampling keeps its
   distribution. Needs a GGUF with an MTP head (for example the Qwen3.6-35B-A3B MTP files).
   Qwen3.8-Flash-Next (`qwen4exp`) takes its head from a companion file: `--mtp-model mtp-...-shared-Q8_0.gguf`.
+  GigaChat 4 (`gigachat4`) drafts one token a step with the MTP block of its own file (`--mtp 1`, greedy decode on
+  a GPU, not with a grammar). It is off by default; at a near tie the greedy output can differ from a run without it.
   Drafts only pay when most experts are in VRAM: on the 12 GB reference machine with the IQ2_XS file (CPU experts
   on most tokens) `--mtp 1` decodes slower than no drafts. With a `--device 0,1` split the head runs on the
   last device (EAGLE3 heads excepted: those decode without drafts on a split).
@@ -218,6 +220,18 @@ other MCP clients use, and pass it with `--mcp <file>` (or `STRATA_MCP`; the def
 - `--thinking-budget N` (`chat` and `serve`) ends the thinking block after `N` tokens by inserting `</think>`,
   so the model goes on to the answer (0, the default, is no limit). A request overrides it with
   `thinking_budget` or `chat_template_kwargs.thinking_budget` (Anthropic: `thinking.budget_tokens`).
+- `--jinja` (`chat` and `serve`; off by default) renders prompts with the model's own `tokenizer.chat_template`
+  from the GGUF, like llama.cpp's `--jinja`. Without it the built-in renderer picks a format from markers in the
+  template text and produces exactly the prompts it did before. With it every `chat_template_kwargs` key is put
+  at the top level of the template context, including keys this server does not otherwise read (`terse`,
+  `decisive`, `arrow_memory`, `status_line`, `think_cadence`, ...), alongside the OpenAI `tools` array and
+  `add_generation_prompt`. `enable_thinking` and `preserve_thinking` come from the request when it sets them,
+  else from `--think`/`--preserve-thinking`; `reasoning_effort` comes from the request (top level or kwarg).
+  Qwen3.8 "sharp"/"froggeric" templates rendered this way are byte-identical to llama-server's
+  `/apply-template`; other model families still use the built-in renderer unless the flag is given. Tool calls
+  in replies are parsed from `<tool_call>` XML on both paths. Prefix reuse works with the flag too: the reusable
+  system and history prefixes are the shared prefixes of renders with and without the generation prompt, so
+  `usage.prompt_tokens_details.cached_tokens` keeps working.
 - `--short N` prompts shorter than `N` tokens skip the batched prefill and go token by token (default: from
   `rustingstrata calibrate`, else 32).
 - `--allowed-hosts ai-server.lan` (or `STRATA_ALLOWED_HOSTS`) allows a LAN name when `serve` is bound to `0.0.0.0`.
@@ -322,11 +336,14 @@ other MCP clients use, and pass it with `--mcp <file>` (or `STRATA_MCP`; the def
 - A request whose last message has role `assistant` (and no tool calls) continues that message: the reply holds only
   the new text. The chat page's continue button uses this.
 - Thinking is on by default (`--think false` turns it off). A request overrides it with `chat_template_kwargs.enable_thinking`
-  (Anthropic: `thinking: {"type": "enabled"}`; `enable_thinking: false` turns it off for that request).
+  (Anthropic: `thinking: {"type": "enabled"}` or `{"type": "disabled"}`).
   Inkling 2 has no setting without thinking: at effort 0 (`--think false`, `enable_thinking: false` or
   `reasoning_effort: "none"`) the model itself still writes a short thinking block, in llama.cpp too. So with thinking
   off the engine makes the reply start with the answer. A request that declares tools keeps the short thinking block,
   because the tool calls get worse without it. A `reasoning_effort` in the request has priority over `enable_thinking`.
+- The reasoning comes apart from the answer: as `reasoning_content` on `/v1/chat/completions` (also in a reply that
+  ends in tool calls), and as a `thinking` block before the `text` block on `/v1/messages`. Streamed, that block's
+  pieces are `thinking_delta`s, and it stops after an empty `signature_delta` (a local model has no signature).
 - `tools` and `tool_choice` work as in the OpenAI API: calls come back as `tool_calls` with `finish_reason:
   "tool_calls"`. `tool_choice: "required"` does not force a call. A streamed chat on `/v1/chat/completions` sends each
   call's name as soon as the model writes it, and for a model with `<function=..>` calls (Qwen3.5, Qwen3.6, Qwen3
@@ -340,7 +357,13 @@ other MCP clients use, and pass it with `--mcp <file>` (or `STRATA_MCP`; the def
   (`~/.local/share/rusting_strata/usage.json` on Linux). `rustingstrata stats` prints the totals over all runs, by model
   and by API key name (`open` without `--api-keys`): requests, prompt, cached and reply tokens, prefill and decode
   speed, and the first and last day. Delete the file to start again. `--usage-log` still writes one line per request.
-- The prompt follows the model's own chat template, rendered like llama.cpp's `--jinja`.
+- The prompt follows a built-in renderer picked from the model's chat template unless `--jinja` is given; with it,
+  the GGUF's real `tokenizer.chat_template` is rendered as in llama.cpp. Both paths accept the same request body.
+- `POST /apply-template` mirrors llama-server's route: it takes the same body as `/v1/chat/completions`
+  (`messages`, `tools`, `chat_template_kwargs`) and answers `{"prompt": "<rendered prompt>"}`. It always uses the
+  GGUF's template, even without `--jinja`, with `add_generation_prompt` true unless the body sets it to `false`;
+  it needs a loaded model with `tokenizer.chat_template`. Customer keys may call it, so a client can check the
+  prompt a request will produce before sending it (and compare with llama.cpp).
 - `POST /tokenize` and `POST /detokenize` work as in llama.cpp's server: `{"content": "text", "add_special": false,
   "with_pieces": false}` gives `{"tokens": [...]}` (with pieces each entry is `{"id", "piece"}`, and a piece that is
   not whole UTF-8 is its list of bytes), and `{"tokens": [...]}` gives `{"content": "text"}`. `add_special` puts the
@@ -615,8 +638,9 @@ where), a layer's FFN runs on the card that holds it, and the attention and tail
 
 `STRATA_DS_FAST_KERNELS` selects the kernels:
 
-- `auto` (default): the tiled controllers, `ink_attn_128` and the 16-query prefill (`kp16`) only when the run has more
-  than one device. One card keeps the `main` kernels, so the greedy output does not change.
+- `auto` (default): the tiled controllers, the 128-key decode attention (`ink_attn_128`, with `--kv q4`
+  `ink_attn_128_q4`) and the 16-query prefill (`kp16`, f16 cache) only when the run has more than one device. One card
+  keeps the `main` kernels, so the greedy output does not change.
 - `1`: force them on one card (the one-card kernel numbers in the PR).
 - `0`: force the old kernels on two cards (the A/B).
 
@@ -629,7 +653,7 @@ The two-card plan uses these knobs:
 |---|---|---|
 | `STRATA_DS_FAST_KERNELS` | `auto` | as above; one card keeps the old kernels unless forced |
 | `STRATA_DS_PLAIN_FIRST` | unset; `chat`/`serve`/`bench` set `1` | keep the plain weights on GPU 0, where the decode state lives |
-| `STRATA_DS_PF_TOKENS` | 256 one card, 512 two | tokens of one prompt chunk (at most 2048) |
+| `STRATA_DS_PF_TOKENS` | 2048 one card, 512 two | tokens of one prompt chunk (at most 2048) |
 | `STRATA_DS_KV_TOKENS` | `--ctx` | KV rows GPU 0 must still be able to take before it gives up a slab |
 | `STRATA_DS_PROF` | unset | print `inkling2: preloaded N/24 ...` and the per-chunk profile |
 | `STRATA_DS_NO_AFFINITY` | unset | pick the GPU per expert instead of per stacked tensor |
@@ -650,7 +674,9 @@ When the model files fit in RAM with 4 GiB to spare, they are read into the page
 start and nothing is dropped, so experts that run on the CPU do not wait for the drive on their first use.
 `STRATA_PRELOAD=1` forces that, `STRATA_PRELOAD=0` turns it off. On Linux the RAM is the cgroup's memory limit when
 that is lower than the machine's RAM (a container or a systemd unit with `MemoryMax`), since the page cache counts
-toward the limit.
+toward the limit. A limit set outside the container's own cgroup namespace is not visible: Docker inside an LXC
+container sees no limit and the host's RAM, so give the Docker container its own `--memory` (or set
+`STRATA_PRELOAD=0` and, on ZFS, `STRATA_DIRECT_ROWS=1`).
 A file on a network file system (SMB, NFS, a FUSE mount) is not read ahead, because that asks the server for the whole
 file at once: its pages are read when they are used (`STRATA_PRELOAD=1` reads it ahead all the same).
 
