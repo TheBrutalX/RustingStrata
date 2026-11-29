@@ -3500,6 +3500,7 @@ fn decode(r: &mut Runner, tok: &Tokenizer, mtp: bool, smp: &mut Sampler, mut log
     // With a logit_bias or grammar every token is picked from the logits here: no speculation, no argmax on the GPU.
     let free = smp.limit.is_none();
     'outer: while out.len() < n {
+        smp.in_think = in_think;
         let next = match ahead.take() { Some(t) => t, None => smp.pick(&logits)? as u32 };
         if eos.contains(&next) { stopped = true; break; }
         let toks = match r {
@@ -3543,9 +3544,6 @@ fn decode(r: &mut Runner, tok: &Tokenizer, mtp: bool, smp: &mut Sampler, mut log
             _ => { logits = r.step(next)?; vec![next] }
         };
         for t in toks {
-            // Tokens in the reasoning block are structural: do not let presence/frequency penalties accumulate
-            // from them, or a low-temperature model cannot emit `</think>` once it has thought before.
-            if in_think { smp.unnote(t as usize); }
             if eos.contains(&t) { stopped = true; break 'outer; }
             if out.len() == n { break; }
             out.push(t);

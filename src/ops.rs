@@ -149,6 +149,8 @@ pub struct Sampler {
     /// The returned tokens in order (outside tool calls), for DRY.
     pub hist: Vec<usize>,
     pub in_tool: bool,
+    /// True while the reply is inside a `<think>` block: reasoning tokens are not penalised.
+    pub in_think: bool,
     /// The request's `logit_bias` and grammar, applied after the penalties.
     pub limit: Option<crate::grammar::Constraint>,
 }
@@ -162,7 +164,7 @@ impl Sampler {
         Sampler { temp: 0.0, top_k: 0, top_p: 1.0, min_p: 0.0, rng: 1, presence: 0.0, frequency: 0.0, repeat: 1.0, last_n: 64,
             seen: Default::default(),
             dry_mult: 0.0, dry_base: 1.75, dry_allowed: 2, dry_breakers: Default::default(), tool_tags: None,
-            hist: Vec::new(), in_tool: false, limit: None }
+            hist: Vec::new(), in_tool: false, in_think: false, limit: None }
     }
 
     /// The logits with the repeat, presence, frequency and DRY penalties applied, or None when there is nothing to change.
@@ -192,6 +194,7 @@ impl Sampler {
 
     /// `penalized`, then the bias and grammar of `limit`.
     fn adjusted(&self, logits: &[f32]) -> Option<Vec<f32>> {
+        if self.in_think { return None; }
         let mut l = self.penalized(logits);
         if let Some(c) = &self.limit { c.apply(l.get_or_insert_with(|| logits.to_vec()), self.temp <= 0.0); }
         l
@@ -220,6 +223,7 @@ impl Sampler {
 
     /// Records a token the reply now has (done by `pick` and `accept` for the tokens they return).
     pub fn note(&mut self, t: usize) {
+        if self.in_think { return; }
         if let Some(c) = &mut self.limit { c.accept(t as u32); }
         if let Some((open, close)) = self.tool_tags {
             if t == open { self.in_tool = true; return; }
