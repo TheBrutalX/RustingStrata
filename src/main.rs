@@ -310,8 +310,8 @@ struct Hosting {
     #[arg(long, value_name = "N", default_value_t = 256)]
     slot_archive_min_tokens: usize,
     /// Do not write a new archive entry unless the conversation grew by at least this many tokens since the
-    /// longest archived prefix [default: 1024].
-    #[arg(long, value_name = "N", default_value_t = 1024)]
+    /// longest archived prefix [default: 16384].
+    #[arg(long, value_name = "N", default_value_t = 16384)]
     slot_archive_min_delta: usize,
     /// Archive entries kept per conversation lineage [default: 1].
     #[arg(long, value_name = "N", default_value_t = 1)]
@@ -6917,7 +6917,7 @@ mod archive_delta_tests {
 
     #[test]
     fn exact_duplicates_are_never_below_min_delta() {
-        // The default --slot-archive-min-delta is 1024: an exact duplicate (delta 0) is still touched, not skipped.
+        // The default --slot-archive-min-delta is 16384: an exact duplicate (delta 0) is still touched, not skipped.
         assert!(!below_min_delta(4096, Some(4096), 1024));
         // No archived prefix at all: always worth a new entry (min_tokens is checked separately).
         assert!(!below_min_delta(4096, None, 1024));
