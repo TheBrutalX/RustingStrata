@@ -230,6 +230,16 @@ impl Sampler {
         self.hist.push(t);
     }
 
+    /// Remove one occurrence of a token from the penalties, without touching the RNG. Used for the `<think>` and
+    /// `</think>` markers: they are structural, not part of the reply, and penalising them (presence/frequency)
+    /// makes a low-temperature model unable to close the thinking block on the next turn.
+    pub fn unnote(&mut self, t: usize) {
+        if let Some(n) = self.seen.get_mut(&t) {
+            if *n > 1 { *n -= 1; } else { self.seen.remove(&t); }
+        }
+        if let Some(i) = self.hist.iter().rposition(|&x| x == t) { self.hist.remove(i); }
+    }
+
     pub fn pick(&mut self, logits: &[f32]) -> anyhow::Result<usize> {
         let pen = self.adjusted(logits);
         let logits = pen.as_deref().unwrap_or(logits);
