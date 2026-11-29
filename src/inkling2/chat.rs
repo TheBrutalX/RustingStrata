@@ -618,11 +618,11 @@ fn template_and_calls() {
     call.reasoning = Some("plan".into());
     call.calls = vec![Call { name: "get".into(), args: obj(r#"{"n":3,"city":"Kyiv"}"#) }];
     assert_eq!(render(&[Msg::new("user", "hi"), call, Msg::new("tool", "sun")], &[tool], false),
-        "<|message_system|>tool_declare<|content_xml|>[{\"description\":\"weather\",\"name\":\"get\",\"parameters\":{\"properties\":{},\"type\":\"object\"},\"type\":\"function\"}]<|end_message|>\
+        "<|message_system|>tool_declare<|content_xml|>[{\"description\":\"weather\",\"name\":\"get\",\"parameters\":{\"type\":\"object\",\"properties\":{}},\"type\":\"function\"}]<|end_message|>\
          <|message_system|><|content_text|>Thinking effort level: 0<|end_message|>\
          <|message_user|><|content_text|>hi<|end_message|>\
          <|message_model|><|content_thinking|>plan<|end_message|>\
-         <|message_model|>get<|content_invoke_tool_json|>{\"name\":\"get\",\"args\":{\"city\":\"Kyiv\",\"n\":3}}<|end_message|><|content_model_end_sampling|>\
+         <|message_model|>get<|content_invoke_tool_json|>{\"name\":\"get\",\"args\":{\"n\":3,\"city\":\"Kyiv\"}}<|end_message|><|content_model_end_sampling|>\
          <|message_tool|>get<|content_text|>sun<|end_message|>");
     assert_eq!(parse_call(r#"{"name":"get","args":{"city":"Kyiv","n":3}}"#), Some(("get".into(), r#"{"city":"Kyiv","n":3}"#.into())));
     for (inp, want) in [
