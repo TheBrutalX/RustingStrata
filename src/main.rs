@@ -3698,8 +3698,12 @@ fn render_chat(tpl: Template, jinja: Option<&JinjaTemplate>, req: &serve::ChatRe
     if let Some(j) = jinja {
         let full = j.render(&req.jinja_context(think, preserve, true)?).context("render chat prompt")?;
         let no_gen = j.render(&req.jinja_context(think, preserve, false)?).context("render chat prefix")?;
-        let sys = j.render(&serve::jinja_context(&req.messages[..n_sys], &req.raw_tools, &req.chat_template_kwargs,
-            think, preserve, false)?).context("render system prefix")?;
+        // A request with no system messages must not render an empty message list: the GGUF template
+        // calls raise_exception('No messages provided.') in that case.
+        let sys = if n_sys == 0 { String::new() } else {
+            j.render(&serve::jinja_context(&req.messages[..n_sys], &req.raw_tools, &req.chat_template_kwargs,
+                think, preserve, false)?).context("render system prefix")?
+        };
         return Ok((full.clone(), common_prefix(&full, &sys), common_prefix(&full, &no_gen)));
     }
     let open = tpl.render_open(&req.messages, &req.tools, think, preserve);
