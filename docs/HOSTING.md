@@ -162,9 +162,9 @@ chunk.
 - **Customer keys** (`--api-keys FILE`). One `name key` pair a line, `#` starts a comment (so a key cannot contain
   `#`). Keys must be at least 16 characters, names and keys must not repeat, and the admin key must not be among
   them. A customer key reaches only `POST /v1/chat/completions`,
-  `POST /v1/messages`, `POST /v1/messages/count_tokens` and `GET /v1/models`; other routes answer `403`. It sees
-  only the loaded model in `/v1/models`, and the `model` of its requests never loads another one. The name goes into
-  the usage log.
+  `POST /v1/messages`, `POST /v1/messages/count_tokens`, `POST /apply-template` and `GET /v1/models`; other routes
+  answer `403`. It sees only the loaded model in `/v1/models`, and the `model` of its requests never loads another
+  one. The name goes into the usage log.
 - **Changing the key file.** The server reads the file again when it changes, and the next request uses the new
   keys; replies being generated go on. A file that cannot be read or does not parse keeps the old keys (the server
   log says why). A file with no keys removes all customer keys when there is an admin key; without one it is refused,
@@ -180,6 +180,21 @@ chunk.
   line moves. To cut off a customer who used up a prepaid budget, sum the usage log per key and remove the key.
 - With customer keys and no admin key, nobody can use the admin routes.
 - With no key at all the server is open to anyone who reaches it. That is meant for a local machine only.
+
+### Chat templates and `/apply-template`
+
+`serve --jinja` renders chat prompts with the loaded GGUF's own `tokenizer.chat_template`, like llama.cpp's
+`--jinja`; it is off by default, so an existing deployment keeps its current prompts byte for byte. The whole
+`chat_template_kwargs` object is passed to the template at the top level (unknown keys included), with the
+OpenAI `tools` array, `enable_thinking`/`preserve_thinking` from the request or the server flags, `reasoning_effort`
+from the request, and `add_generation_prompt`. Qwen3.8 "sharp"/"froggeric" templates then match llama-server's
+output; other families still use the built-in renderer unless the flag is set. Tool calls in replies are parsed
+from `<tool_call>` XML on both paths. Prefix reuse and `cached_tokens` still work with the flag.
+
+`POST /apply-template` takes the same body as `/v1/chat/completions` and returns `{"prompt": "..."}`. It uses the
+GGUF template regardless of `--jinja`, and customer keys may call it; a client can use it to verify the exact
+prompt before sending a chat request, or to compare against llama-server. It answers `400` when no model with a
+`tokenizer.chat_template` is loaded.
 
 When the server is reached through a LAN name while bound to `0.0.0.0` (for example `http://ai-server.lan:8080`),
 add that name to the Host check: `--allowed-hosts ai-server.lan,ai-server.local` or

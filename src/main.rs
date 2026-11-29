@@ -10,11 +10,13 @@ use rusting_strata::model::{Model, State};
 use rusting_strata::{backend, gpu_model::GpuModel};
 use rusting_strata::{config::ModelConfig, gguf::Gguf, hf, ops, ops::Sampler, quant::GgmlType, serve, tokenizer::Tokenizer};
 use rusting_strata::chat::{Hold, Msg, Template, Think};
+use rusting_strata::jinja::JinjaTemplate;
 use rusting_strata::slot_archive::{self, Archive, ArchiveConfig, ArchiveEntry, Lease};
 use rusting_strata::vision::{self, VisionProjector};
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::{collections::BTreeMap, net::{TcpListener, TcpStream}, sync::atomic::Ordering::Relaxed, path::{Path, PathBuf}, time::{Duration, Instant, SystemTime}};
+use std::sync::Arc;
 
 #[derive(Parser)]
 #[command(name = "rustingstrata", version, about = "Rust inference engine for Qwen3.5/3.6-family GGUF models")]
@@ -171,6 +173,11 @@ struct Engine {
     /// Let the model think before answering (chat and `serve`); `--think false` turns it off. A request's `chat_template_kwargs.enable_thinking` overrides it in `serve`.
     #[arg(long = "think", default_value_t = true, action = clap::ArgAction::Set, num_args = 0..=1, default_missing_value = "true")]
     think_default: bool,
+    /// Render prompts with the model's own `tokenizer.chat_template` (llama.cpp's `--jinja`) instead of the
+    /// built-in renderer. Off by default. `serve` also exposes `POST /apply-template` from that template, whether
+    /// or not this flag is on. Tool calls in replies are still parsed from `<tool_call>` XML.
+    #[arg(long)]
+    jinja: bool,
     /// Cap tokens inside `<think>` in `chat` and `serve`, then inject `</think>\n\n` so the model answers immediately (0 = unlimited). A request's `thinking_budget` overrides it.
     #[arg(long, default_value_t = 0)]
     thinking_budget: usize,
@@ -2105,6 +2112,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             let mut r = engine.runner(&m, &model)?;
             let mut smp = engine.sampler();
             let tpl = template(&g);
+            let (jinja, _) = jinja_for(&g, &engine)?;
             let mut msgs: Vec<Msg> = system.iter().map(|s| Msg::new("system", s)).collect();
             let stdin = std::io::stdin();
             loop {
@@ -2115,7 +2123,10 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 if line.trim().is_empty() { continue; }
                 msgs.push(Msg::new("user", line.trim_end()));
                 let _live = term::Live::start();
-                let prompt = tpl.render(&msgs, &[], think, engine.preserve_thinking, true);
+                let prompt = match &jinja {
+                    Some(j) => j.render(&serve::jinja_context(&msgs, &Value::Array(vec![]), &Default::default(), think, engine.preserve_thinking, true)?)?,
+                    None => tpl.render(&msgs, &[], think, engine.preserve_thinking, true),
+                };
                 let (ids, logits) = match &image_input {
                     Some(input) => {
                         let p = build_image_prompt(&tok, input, &image, &prompt)?;
@@ -2124,7 +2135,11 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                         (ids, logits)
                     }
                     None => {
-                        let (ids, logits, _) = r.chat(&tok, &prompt, &tpl.render(&msgs, &[], think, engine.preserve_thinking, false), "")?;
+                        let history = match &jinja {
+                            Some(j) => j.render(&serve::jinja_context(&msgs, &Value::Array(vec![]), &Default::default(), think, engine.preserve_thinking, false)?)?,
+                            None => tpl.render(&msgs, &[], think, engine.preserve_thinking, false),
+                        };
+                        let (ids, logits, _) = r.chat(&tok, &prompt, &history, "")?;
                         (ids, logits)
                     }
                 };
@@ -3650,6 +3665,50 @@ fn template(g: &Gguf) -> Template {
     t
 }
 
+/// The raw GGUF template (kept so `/apply-template` works even without `--jinja`) and its compiled renderer when
+/// `--jinja` is on. A template minijinja cannot compile is a load error only with the flag: the built-in path stays
+/// usable by default.
+fn jinja_for(g: &Gguf, e: &Engine) -> anyhow::Result<(Option<Arc<JinjaTemplate>>, Option<Arc<String>>)> {
+    let source = g.meta.get("tokenizer.chat_template").and_then(|v| v.as_str()).map(str::to_owned);
+    let compiled = if e.jinja {
+        match &source {
+            Some(s) => { say!("jinja template: on"); Some(Arc::new(JinjaTemplate::new(s).context("GGUF tokenizer.chat_template")?)) }
+            None => { say!("jinja template: no tokenizer.chat_template in the GGUF; using the built-in renderer"); None }
+        }
+    } else { None };
+    Ok((compiled, source.map(Arc::new)))
+}
+
+/// Longest shared prefix of two strings, cut at a character boundary. Used to find the part of a Jinja-rendered
+/// prompt that an earlier request already prefilled: render with and without the generation prompt (and with only
+/// the system messages) and compare the strings, rather than rendering message prefixes as the built-in renderer does.
+fn common_prefix(a: &str, b: &str) -> String {
+    let n = a.bytes().zip(b.bytes()).take_while(|(x, y)| x == y).count();
+    let n = (0..=n).rev().find(|&i| a.is_char_boundary(i)).unwrap_or(0);
+    a[..n].to_string()
+}
+
+/// The prompt, its system/tools block and the history prefix a request extends. The built-in path keeps its exact
+/// rendering (including `render_open` for a continued assistant message); the Jinja path renders full prompts and
+/// derives the reusable prefixes from the rendered strings.
+fn render_chat(tpl: Template, jinja: Option<&JinjaTemplate>, req: &serve::ChatRequest,
+    think: bool, preserve: bool) -> anyhow::Result<(String, String, String)> {
+    let n_sys = req.messages.iter().take_while(|m| m.role == "system").count();
+    if let Some(j) = jinja {
+        let full = j.render(&req.jinja_context(think, preserve, true)?).context("render chat prompt")?;
+        let no_gen = j.render(&req.jinja_context(think, preserve, false)?).context("render chat prefix")?;
+        let sys = j.render(&serve::jinja_context(&req.messages[..n_sys], &req.raw_tools, &req.chat_template_kwargs,
+            think, preserve, false)?).context("render system prefix")?;
+        return Ok((full.clone(), common_prefix(&full, &sys), common_prefix(&full, &no_gen)));
+    }
+    let open = tpl.render_open(&req.messages, &req.tools, think, preserve);
+    let n_hist = req.messages.len() - open.is_some() as usize;
+    let prompt = open.unwrap_or_else(|| tpl.render(&req.messages, &req.tools, think, preserve, true));
+    let system = tpl.render(&req.messages[..n_sys], &req.tools, think, preserve, false);
+    let history = tpl.render(&req.messages[..n_hist], &req.tools, think, preserve, false);
+    Ok((prompt, system, history))
+}
+
 /// Reply text without the thinking part (the template drops it from history too).
 /// Streams one (reasoning, answer) pair as `reasoning_content` and `content` deltas.
 fn send_split(w: &mut impl Write, chunk: &impl Fn(serde_json::Value, Option<&str>) -> serde_json::Value, (r, a): (String, String)) -> anyhow::Result<()> {
@@ -3661,7 +3720,17 @@ fn send_split(w: &mut impl Write, chunk: &impl Fn(serde_json::Value, Option<&str
 fn answer(s: &str) -> String { s.rsplit_once("</think>").map_or(s, |x| x.1).trim().to_string() }
 
 /// A model `serve` has loaded.
-struct Loaded<'a> { r: Runner<'a>, tok: &'a Tokenizer, tpl: Template, name: String, path: PathBuf }
+struct Loaded<'a> {
+    r: Runner<'a>,
+    tok: &'a Tokenizer,
+    tpl: Template,
+    /// The GGUF renderer, only with `--jinja` and a template that compiles.
+    jinja: Option<Arc<JinjaTemplate>>,
+    /// The raw GGUF template, so `/apply-template` can render even with the built-in renderer selected.
+    jinja_source: Option<Arc<String>>,
+    name: String,
+    path: PathBuf,
+}
 
 /// What `serve` keeps across model loads.
 struct Serving {
@@ -3799,7 +3868,7 @@ impl Serving {
     fn wants_model(&self, q: &anyhow::Result<serve::Request>) -> bool {
         let Ok(r) = q else { return false };
         let keys = self.keys.read().unwrap();
-        r.method == "POST" && r.json && matches!(r.path.split('?').next(), Some("/v1/chat/completions" | "/v1/messages" | "/v1/messages/count_tokens"))
+        r.method == "POST" && r.json && matches!(r.path.split('?').next(), Some("/v1/chat/completions" | "/v1/messages" | "/v1/messages/count_tokens" | "/apply-template"))
             && (keys.any() || serve::host_ok(&r.host, &self.addr, &self.allowed_hosts)) && keys.who(&r.auth).is_some()
     }
     /// SIGTERM came and the requests accepted before it are answered: `serve` returns None, so the expert profile
@@ -4905,7 +4974,7 @@ impl Serving {
     /// up to `TMAX` slots share a forward.
     fn serve_slots(&self, l: &mut Loaded, e: &Engine) -> Next {
         use std::sync::mpsc::{TryRecvError, channel};
-        let Loaded { r, tok, tpl, name, path } = l;
+        let Loaded { r, tok, tpl, jinja, jinja_source, name, path } = l;
         let Runner::Gpu(g) = r else { unreachable!() };
         let (tx, jobs) = channel::<Job>();
         let (next, live) = (std::sync::Mutex::new(None), std::sync::atomic::AtomicUsize::new(0));
@@ -4933,10 +5002,11 @@ impl Serving {
                         Ok(x) if let Some(p) = self.other(&x.1, Some(path)) => { *self.parked.lock().unwrap() = Some(x); wake = Some(p); }
                         Ok((c, q, i, hold)) => {
                             live.fetch_add(1, Relaxed);
-                            let (tx, tok, tpl, name, path, next, live, last) = (tx.clone(), &**tok, *tpl, name.clone(), path.clone(), &next, &live, &last);
+                            let (tx, tok, tpl, jinja, jinja_source, name, path, next, live, last) =
+                                (tx.clone(), &**tok, *tpl, jinja.clone(), jinja_source.clone(), name.clone(), path.clone(), &next, &live, &last);
                             sc.spawn(move || {
                                 let chat = self.wants_model(&q);
-                                let mut l = Loaded { r: Runner::Slot(Client { tx, slot: None, owner: 0, conn: None, started: None, spec, row: 0 }), tok, tpl, name, path };
+                                let mut l = Loaded { r: Runner::Slot(Client { tx, slot: None, owner: 0, conn: None, started: None, spec, row: 0 }), tok, tpl, jinja, jinja_source, name, path };
                                 let mut nx = None;
                                 // A panic still gives back the counts below, so the model thread can switch models.
                                 let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handle(c, q, Some(&mut l), e, self, i, &mut nx)))
@@ -5274,7 +5344,9 @@ fn serve_model(model: &Path, mut engine: Engine, s: &Serving, w: &mut Option<Tcp
         st.own = matches!(r, Runner::Own(_));
         gpu_stats(&r, &mut st);
     }
-    let mut l = Loaded { r, tok: &tok, tpl: if _own.is_some() { Template::Xml } else { template(&g) }, name: name.clone(), path: model.to_path_buf() };
+    let (jinja, jinja_source) = jinja_for(&g, &engine)?;
+    let mut l = Loaded { r, tok: &tok, tpl: if _own.is_some() { Template::Xml } else { template(&g) }, jinja, jinja_source,
+        name: name.clone(), path: model.to_path_buf() };
     say!("loaded {}", l.name);
     if let Some(mut w) = w.take() {
         let b = json!({"loaded": l.name}).to_string();
@@ -5401,8 +5473,8 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, mut l: Option<&mu
     // Claude Code adds `?beta=true`.
     let route = path.split('?').next().unwrap_or_default();
     // Customer keys may not load models, download files or read the server's stats.
-    if !who.admin && !matches!(route, "/v1/chat/completions" | "/v1/messages" | "/v1/messages/count_tokens" | "/v1/models" | "/tokenize" | "/detokenize") {
-        return send(&mut w, "403 Forbidden", json!({"error": {"message": "this key may use only /v1/chat/completions, /v1/messages (and count_tokens), /v1/models, /tokenize and /detokenize", "type": "permission_error"}}));
+    if !who.admin && !matches!(route, "/v1/chat/completions" | "/v1/messages" | "/v1/messages/count_tokens" | "/v1/models" | "/tokenize" | "/detokenize" | "/apply-template") {
+        return send(&mut w, "403 Forbidden", json!({"error": {"message": "this key may use only /v1/chat/completions, /v1/messages (and count_tokens), /v1/models, /tokenize, /detokenize and /apply-template", "type": "permission_error"}}));
     }
     match (method.as_str(), route) {
         // Explicit per-slot state files (llama.cpp routes). Admin-only: the key guard above already restricts the
@@ -5738,6 +5810,33 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, mut l: Option<&mu
             });
             send(&mut w, "202 Accepted", json!(*s.dl.lock().unwrap()))
         }
+        // llama-server's /apply-template: the same body as a chat request, rendered with the GGUF's own
+        // tokenizer.chat_template. It works with or without --jinja, and customer keys may use it to check a
+        // prompt before sending the chat request. `add_generation_prompt` may be set to false to see a prefix.
+        ("POST", "/apply-template") => {
+            let Some(l) = l else { return send(&mut w, "503 Service Unavailable", json!({"error": {"message": "no model loaded", "type": "server_error"}})) };
+            let Some(src) = l.jinja_source.as_deref() else {
+                return send(&mut w, "400 Bad Request", json!({"error": {"message": "the GGUF has no tokenizer.chat_template", "type": "invalid_request_error"}}));
+            };
+            let req = match serve::chat_request(&body) {
+                Ok(q) => q,
+                Err(err) => return send(&mut w, "400 Bad Request", json!({"error": {"message": format!("{err:#}"), "type": "invalid_request_error"}})),
+            };
+            let generate = serde_json::from_slice::<Value>(&body).ok()
+                .and_then(|v| v["add_generation_prompt"].as_bool()).unwrap_or(true);
+            let j = match l.jinja.as_deref() {
+                Some(j) => (*j).clone(),
+                None => match JinjaTemplate::new(src) {
+                    Ok(j) => j,
+                    Err(err) => return send(&mut w, "400 Bad Request", json!({"error": {"message": format!("compile GGUF chat template: {err:#}"), "type": "invalid_request_error"}})),
+                },
+            };
+            match req.jinja_context(e.think_default, e.preserve_thinking, generate)
+                .and_then(|ctx| j.render(&ctx).context("render GGUF chat template")) {
+                Ok(prompt) => send(&mut w, "200 OK", json!({"prompt": prompt})),
+                Err(err) => send(&mut w, "400 Bad Request", json!({"error": {"message": format!("{err:#}"), "type": "invalid_request_error"}})),
+            }
+        }
         // llama.cpp's tokenizer endpoints.
         ("POST", p @ ("/tokenize" | "/detokenize")) => {
             let Some(l) = l else { return send(&mut w, "503 Service Unavailable", json!({"error": {"message": "no model loaded", "type": "server_error"}})) };
@@ -5752,7 +5851,9 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, mut l: Option<&mu
             if anthropic_refused(&mut w, &l.r) { return Ok(()); }
             match serve::messages_body(&body).and_then(|b| serve::chat_request(&b)) {
                 Ok(req) => {
-                    let prompt = l.tpl.render(&req.messages, &req.tools, req.think.unwrap_or(e.think_default), req.preserve_thinking.unwrap_or(e.preserve_thinking), true);
+                    let think = req.think.unwrap_or(e.think_default);
+                    let preserve = req.preserve_thinking.unwrap_or(e.preserve_thinking);
+                    let (prompt, _, _) = render_chat(l.tpl, l.jinja.as_deref(), &req, think, preserve)?;
                     let images: Vec<String> = req.messages.iter().flat_map(|m| m.images.iter().cloned()).collect();
                     let n = if images.is_empty() { l.tok.encode(&prompt)?.len() } else {
                         let mmproj = e.mmproj_for(&l.path);
@@ -5771,7 +5872,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, mut l: Option<&mu
             let Some(l) = l else { return send(&mut w, "503 Service Unavailable", json!({"error": {"message": "no model loaded", "type": "server_error"}})) };
             if anth && anthropic_refused(&mut w, &l.r) { return Ok(()); }
             let _live = term::Live::start();
-            let (r, tok, tpl, name) = (&mut l.r, &l.tok, l.tpl, l.name.as_str());
+            let (r, tok, tpl, jinja, name) = (&mut l.r, &l.tok, l.tpl, l.jinja.as_deref(), l.name.as_str());
             match r { Runner::Gpu(g) => g.owner = who.id, Runner::Slot(c) => (c.owner, c.conn) = (who.id, w.try_clone().ok()), _ => {} }
             let mut req = match if anth { serve::messages_body(&body) } else { Ok(body.clone()) }.and_then(|b| serve::chat_request(&b)) {
                 Ok(q) => q,
@@ -5826,13 +5927,9 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, mut l: Option<&mu
             if head_sent { return send(&mut w, "", json!({"error": {"message": "the model changed while this request waited; send it again", "type": "server_error"}})); }
             // Room is checked on the full prompt before any state changes.
             let preserve = req.preserve_thinking.unwrap_or(e.preserve_thinking);
-            // An assistant message at the end is continued, not answered: the prompt stops inside it.
-            let open = tpl.render_open(&req.messages, &req.tools, req.think.unwrap_or(e.think_default), preserve);
-            let n_hist = req.messages.len() - open.is_some() as usize;
-            let prompt = open.unwrap_or_else(|| tpl.render(&req.messages, &req.tools, req.think.unwrap_or(e.think_default), preserve, true));
-            // The system and tools block, which compacted or rewritten conversations keep.
-            let n_sys = req.messages.iter().take_while(|m| m.role == "system").count();
-            let system = tpl.render(&req.messages[..n_sys], &req.tools, req.think.unwrap_or(e.think_default), preserve, false);
+            // The prompt, the system/tools block and the history prefix. With `--jinja` the prefixes are derived
+            // from renders of the GGUF template; without it this is the same rendering as before.
+            let (prompt, system, render_history) = render_chat(tpl, jinja, &req, req.think.unwrap_or(e.think_default), preserve)?;
             let images: Vec<String> = req.messages.iter().flat_map(|m| m.images.iter().cloned()).collect();
             let image_input = if images.is_empty() { None } else {
                 let mmproj = e.mmproj_for(&l.path);
@@ -5875,9 +5972,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, mut l: Option<&mu
             if n == 0 { return send(&mut w, "400 Bad Request", json!({"error": {"message": serve::too_long(ids.len(), e.ctx), "type": "invalid_request_error"}})); }
             // The message history the prompt extends (`Runner::chat` computes the same `keep`). The archive is a
             // single-slot path here: `--parallel` chats go through `Sched`, not `Runner::Gpu`.
-            let chat_history = if vision_prompt.is_none() {
-                tpl.render(&req.messages[..n_hist], &req.tools, req.think.unwrap_or(e.think_default), preserve, false)
-            } else { String::new() };
+            let chat_history = if vision_prompt.is_none() { render_history } else { String::new() };
             let chat_keep = if s.archive.is_some() && vision_prompt.is_none() {
                 let h = tok.encode(&chat_history)?;
                 if ids.starts_with(&h) { h.len() } else { 0 }
@@ -6186,6 +6281,25 @@ mod flag_tests {
         use clap::Parser;
         let Some(super::Cmd::Serve { mcp, .. }) = super::Cli::try_parse_from(["rustingstrata", "serve", "--mcp", "/tmp/m.json"]).unwrap().cmd else { panic!() };
         assert_eq!(mcp, Some(std::path::PathBuf::from("/tmp/m.json")));
+    }
+
+    #[test]
+    fn jinja_is_off_by_default_and_parses() {
+        use clap::Parser;
+        let engine = |args: &[&str]| {
+            let Some(super::Cmd::Serve { engine, .. }) = super::Cli::try_parse_from(args).unwrap().cmd else { panic!("serve expected") };
+            engine
+        };
+        assert!(!engine(&["rustingstrata", "serve"]).jinja);
+        assert!(engine(&["rustingstrata", "serve", "--jinja"]).jinja);
+        let Some(super::Cmd::Chat { engine, .. }) = super::Cli::try_parse_from(["rustingstrata", "chat", "--model", "m.gguf", "--jinja"]).unwrap().cmd else { panic!("chat expected") };
+        assert!(engine.jinja);
+    }
+
+    #[test]
+    fn common_prefix_stops_at_a_character_boundary() {
+        assert_eq!(super::common_prefix("abcé!", "abcé?"), "abcé");
+        assert_eq!(super::common_prefix("abc", "xyz"), "");
     }
 
     #[test]

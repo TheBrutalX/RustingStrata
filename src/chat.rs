@@ -2,6 +2,10 @@
 //! `tokenizer.chat_template`, and parses tool calls out of a reply. Two template families are covered, picked by
 //! markers in the template text: Qwen3.6 (`<function=..>` XML calls) and Qwen3 2507 / Qwen3-Next (JSON calls).
 //! `tests/serve.rs` checks the output byte for byte against llama-server's `/apply-template`.
+//!
+//! Tool-call *parsing* of a reply always uses this built-in renderer, including with `serve --jinja`: the custom
+//! templates that the GGUF renderer matches (Qwen3.8 "sharp"/"froggeric") emit `<tool_call>` XML calls. Only prompt
+//! rendering is switched by `--jinja`.
 
 use anyhow::{Context, bail};
 use serde::de::{Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
@@ -12,6 +16,26 @@ use serde::de::{Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
 pub enum Json { Null, Bool(bool), Num(serde_json::Number), Str(String), Arr(Vec<Json>), Obj(Vec<(String, Json)>) }
 
 static NULL: Json = Json::Null;
+
+/// Serialize in object key order, so a tool definition or call arguments given to a Jinja template keep the
+/// client's order. This is used by the GGUF-template path only; the built-in renderer uses [`Json::dump`].
+impl serde::Serialize for Json {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Json::Null => s.serialize_none(),
+            Json::Bool(b) => s.serialize_bool(*b),
+            Json::Num(n) => n.serialize(s),
+            Json::Str(x) => s.serialize_str(x),
+            Json::Arr(a) => a.serialize(s),
+            Json::Obj(o) => {
+                use serde::ser::SerializeMap;
+                let mut m = s.serialize_map(Some(o.len()))?;
+                for (k, v) in o { m.serialize_entry(k, v)?; }
+                m.end()
+            }
+        }
+    }
+}
 
 impl Json {
     /// Field `k` of an object; null when missing or not an object.
@@ -115,14 +139,22 @@ impl<'de> Deserialize<'de> for Json {
 /// One chat message. `content` is already text (content parts joined with newlines, as llama.cpp does), with one
 /// `<image>` placeholder per image in `images`.
 #[derive(Clone, Debug, PartialEq)]
-pub struct Msg { pub role: String, pub content: String, pub reasoning: Option<String>, pub calls: Vec<Call>, pub images: Vec<String> }
+pub struct Msg {
+    pub role: String,
+    pub content: String,
+    pub reasoning: Option<String>,
+    pub calls: Vec<Call>,
+    pub images: Vec<String>,
+    /// `tool_call_id` of a tool result; handed to a GGUF template (the built-in renderers do not use it).
+    pub tool_call_id: Option<String>,
+}
 
 /// A tool call in an assistant message; `args` is the parsed arguments object.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Call { pub name: String, pub args: Json }
 
 impl Msg {
-    pub fn new(role: &str, content: &str) -> Msg { Msg { role: role.into(), content: content.into(), reasoning: None, calls: vec![], images: vec![] } }
+    pub fn new(role: &str, content: &str) -> Msg { Msg { role: role.into(), content: content.into(), reasoning: None, calls: vec![], images: vec![], tool_call_id: None } }
 
     /// Parses one OpenAI message. Roles are limited to the ones the templates know, because the role goes into the
     /// prompt verbatim. OpenAI's `developer` role means `system` and is read as one (#136).
@@ -188,7 +220,8 @@ impl Msg {
             }).collect::<anyhow::Result<_>>()?,
             _ => bail!("tool_calls must be an array on an assistant message"),
         };
-        Ok(Msg { role: role.into(), content, reasoning: m.get("reasoning_content").as_str().map(Into::into), calls, images })
+        Ok(Msg { role: role.into(), content, reasoning: m.get("reasoning_content").as_str().map(Into::into), calls, images,
+            tool_call_id: m.get("tool_call_id").as_str().map(Into::into) })
     }
 }
 

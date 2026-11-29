@@ -218,6 +218,18 @@ other MCP clients use, and pass it with `--mcp <file>` (or `STRATA_MCP`; the def
 - `--thinking-budget N` (`chat` and `serve`) ends the thinking block after `N` tokens by inserting `</think>`,
   so the model goes on to the answer (0, the default, is no limit). A request overrides it with
   `thinking_budget` or `chat_template_kwargs.thinking_budget` (Anthropic: `thinking.budget_tokens`).
+- `--jinja` (`chat` and `serve`; off by default) renders prompts with the model's own `tokenizer.chat_template`
+  from the GGUF, like llama.cpp's `--jinja`. Without it the built-in renderer picks a format from markers in the
+  template text and produces exactly the prompts it did before. With it every `chat_template_kwargs` key is put
+  at the top level of the template context, including keys this server does not otherwise read (`terse`,
+  `decisive`, `arrow_memory`, `status_line`, `think_cadence`, ...), alongside the OpenAI `tools` array and
+  `add_generation_prompt`. `enable_thinking` and `preserve_thinking` come from the request when it sets them,
+  else from `--think`/`--preserve-thinking`; `reasoning_effort` comes from the request (top level or kwarg).
+  Qwen3.8 "sharp"/"froggeric" templates rendered this way are byte-identical to llama-server's
+  `/apply-template`; other model families still use the built-in renderer unless the flag is given. Tool calls
+  in replies are parsed from `<tool_call>` XML on both paths. Prefix reuse works with the flag too: the reusable
+  system and history prefixes are the shared prefixes of renders with and without the generation prompt, so
+  `usage.prompt_tokens_details.cached_tokens` keeps working.
 - `--short N` prompts shorter than `N` tokens skip the batched prefill and go token by token (default: from
   `rustingstrata calibrate`, else 32).
 - `--allowed-hosts ai-server.lan` (or `STRATA_ALLOWED_HOSTS`) allows a LAN name when `serve` is bound to `0.0.0.0`.
@@ -340,7 +352,13 @@ other MCP clients use, and pass it with `--mcp <file>` (or `STRATA_MCP`; the def
   (`~/.local/share/rusting_strata/usage.json` on Linux). `rustingstrata stats` prints the totals over all runs, by model
   and by API key name (`open` without `--api-keys`): requests, prompt, cached and reply tokens, prefill and decode
   speed, and the first and last day. Delete the file to start again. `--usage-log` still writes one line per request.
-- The prompt follows the model's own chat template, rendered like llama.cpp's `--jinja`.
+- The prompt follows a built-in renderer picked from the model's chat template unless `--jinja` is given; with it,
+  the GGUF's real `tokenizer.chat_template` is rendered as in llama.cpp. Both paths accept the same request body.
+- `POST /apply-template` mirrors llama-server's route: it takes the same body as `/v1/chat/completions`
+  (`messages`, `tools`, `chat_template_kwargs`) and answers `{"prompt": "<rendered prompt>"}`. It always uses the
+  GGUF's template, even without `--jinja`, with `add_generation_prompt` true unless the body sets it to `false`;
+  it needs a loaded model with `tokenizer.chat_template`. Customer keys may call it, so a client can check the
+  prompt a request will produce before sending it (and compare with llama.cpp).
 - `POST /tokenize` and `POST /detokenize` work as in llama.cpp's server: `{"content": "text", "add_special": false,
   "with_pieces": false}` gives `{"tokens": [...]}` (with pieces each entry is `{"id", "piece"}`, and a piece that is
   not whole UTF-8 is its list of bytes), and `{"tokens": [...]}` gives `{"content": "text"}`. `add_special` puts the
