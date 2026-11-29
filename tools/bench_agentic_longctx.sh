@@ -57,6 +57,14 @@ from agentic_client import AgenticClient, ToolBox, DEFAULT_TOOLS
 keys = {"llama.cpp": os.environ.get("LLAMA_KEY", ""), "strata": os.environ.get("STRATA_KEY", "")}
 models = {"llama.cpp": os.environ.get("LLAMA_MODEL", ""), "strata": os.environ.get("STRATA_MODEL", "")}
 labels = {"llama.cpp": "llama.cpp", "strata": os.environ.get("STRATA_LABEL", "strata")}
+engines = [("llama.cpp", llama), ("strata", strata)]
+only = os.environ.get("ONLY_ENGINE", "").lower()
+if only == "llama":
+    engines = engines[:1]
+elif only == "strata":
+    engines = engines[1:]
+elif only:
+    raise SystemExit(f"ONLY_ENGINE must be llama or strata, got {only}")
 prompt = open(os.path.join(script_dir, "data", "agentic-longctx-prompt.txt")).read()
 instructions = open(os.path.join(script_dir, "data", "agentic-instructions.md")).read()
 
@@ -78,7 +86,7 @@ def health(url, key):
         return False
 
 clients = {}
-for name, url in (("llama.cpp", llama), ("strata", strata)):
+for name, url in engines:
     if not health(url, keys[name]):
         raise SystemExit(f"{name} is not healthy at {url}")
     c = AgenticClient(url, keys[name], models[name] or None, timeout=timeout)
