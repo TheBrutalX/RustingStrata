@@ -95,6 +95,10 @@ fn environment() -> Environment<'static> {
     env.add_filter("slice_from", |v: Vec<String>, n: usize| -> Vec<String> {
         v.into_iter().skip(n).collect()
     });
+    env.add_filter("slice_tail", |v: Vec<String>, n: usize| -> Vec<String> {
+        let skip = v.len().saturating_sub(n);
+        v.into_iter().skip(skip).collect()
+    });
     env.add_filter(
         "slice_range",
         |v: Vec<String>, a: usize, b: usize| -> Vec<String> {
@@ -107,6 +111,15 @@ fn environment() -> Environment<'static> {
 /// Rewrite Python string methods into MiniJinja tests/filters. Indexing or slicing directly after a filter is
 /// not valid MiniJinja syntax (`x|splitstr(' ')[0]`), so those become `|at(0)` / `|slice_to(2)` etc. The pass
 /// repeats until stable to handle chained splits. Templates with none of these methods are left untouched.
+/// Python's `[-N:]` takes the last N entries; MiniJinja's `|slice_from` needs a non-negative start.
+fn slice_from_expr(start: &str) -> String {
+    if let Some(n) = start.strip_prefix('-') {
+        format!("|slice_tail({n})")
+    } else {
+        format!("|slice_from({start})")
+    }
+}
+
 fn preprocess(src: &str) -> String {
     const PYTHON_METHODS: [&str; 5] = [
         ".startswith(",
@@ -183,14 +196,14 @@ fn rewrite_split_indices(s: &str) -> String {
             if a.is_empty() {
                 None
             } else {
-                Some(format!("|slice_from({a})"))
+                Some(slice_from_expr(a))
             }
         } else if let Some((a, z)) = idx.split_once(':') {
             let (a, z) = (a.trim(), z.trim());
             match (a.is_empty(), z.is_empty()) {
                 (true, true) => None,
                 (true, false) => Some(format!("|slice_to({z})")),
-                (false, true) => Some(format!("|slice_from({a})")),
+                (false, true) => Some(slice_from_expr(a)),
                 (false, false) => Some(format!("|slice_range({a},{z})")),
             }
         } else {
@@ -228,6 +241,13 @@ mod tests {
     fn leaves_shim_free_templates_untouched() {
         let src = "{{ 'plain' }} {{ unknown_kwarg is defined }}";
         assert_eq!(preprocess(src), src);
+    }
+
+    #[test]
+    fn negative_slice_tail_works() {
+        let tpl = JinjaTemplate::new("{{ xs.split('/')[-2:]|join('/') }}").unwrap();
+        let ctx = serde_json::json!({"xs": "a/b/c/d"});
+        assert_eq!(tpl.render(&ctx).unwrap(), "c/d");
     }
 
     #[test]
