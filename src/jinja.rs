@@ -3,47 +3,64 @@
 //! llama.cpp executes the template from the model file (`--jinja`). Some families (notably the Qwen3.8
 //! "sharp"/"froggeric" custom templates) use a handful of Python string methods that Jinja2 has but MiniJinja
 //! does not: `startswith`, `endswith`, `split`, `lstrip`, `rstrip`, plus indexing/slicing the result of
-//! `split`. [`preprocess`] rewrites those to MiniJinja tests/filters, and [`JinjaTemplate::render`] registers
+//! `split`. [`preprocess`] rewrites those to MiniJinja tests/filters, and [`environment`] registers
 //! the equivalents. With those shims the rendered prompt is byte-identical to llama-server's
-//! `/apply-template` for the same context.
+//! `/apply-template` for the same context (provided `serde_json` preserves object key order so
+//! `tool | tojson` emits the same JSON as llama.cpp).
 
 use anyhow::{Context, Result};
 use minijinja::value::Serde;
 use minijinja::{Environment, Error, ErrorKind, Value};
 
-/// A compiled-source chat template. The source is preprocessed once; the environment is built per render so the
-/// struct is cheap to store and can be shared behind an `Arc`.
+const TEMPLATE_NAME: &str = "chat";
+
+/// A compiled-source chat template.
+///
+/// The source is preprocessed and compiled once in [`JinjaTemplate::new`]; rendering only looks up the
+/// already compiled template, so the environment is not rebuilt per request. The preprocessed source is
+/// owned by the environment, so the struct is cheap to clone and can be shared behind an `Arc`.
 #[derive(Clone, Debug)]
 pub struct JinjaTemplate {
-    source: String,
+    env: Environment<'static>,
 }
 
 impl JinjaTemplate {
     pub fn new(source: &str) -> Result<Self> {
         let source = preprocess(source);
-        // Fail early on templates we cannot compile, rather than on the first chat request.
-        let mut env = environment()?;
-        env.add_template("chat", &source).context("compile chat template")?;
-        Ok(Self { source })
+        let mut env = environment();
+        env.add_template_owned(TEMPLATE_NAME.to_string(), source)
+            .with_context(|| format!("compile chat template ({TEMPLATE_NAME})"))?;
+        // `add_template` already parses, but make sure lookups fail here (at construction) rather than
+        // on the first chat request if the environment is ever changed.
+        env.get_template(TEMPLATE_NAME)
+            .with_context(|| format!("look up chat template ({TEMPLATE_NAME})"))?;
+        Ok(Self { env })
     }
 
     /// Render the template with a context shaped like llama.cpp's: `messages`, `tools` and the request's
     /// `chat_template_kwargs` flattened at the top level (`enable_thinking`, `preserve_thinking`,
-    /// `reasoning_effort`, `add_generation_prompt`, ...).
+    /// `reasoning_effort`, `add_generation_prompt`, ...). Unknown keys are passed through untouched and
+    /// simply ignored by the template, just like llama.cpp's context.
     pub fn render(&self, ctx: &serde_json::Value) -> Result<String> {
-        let mut env = environment()?;
-        env.add_template("chat", &self.source).context("compile chat template")?;
-        let t = env.get_template("chat").context("get chat template")?;
-        t.render(Value::from(Serde(ctx))).context("render chat template")
+        let template = self
+            .env
+            .get_template(TEMPLATE_NAME)
+            .with_context(|| format!("look up chat template ({TEMPLATE_NAME})"))?;
+        template
+            .render(Value::from(Serde(ctx)))
+            .context("render chat template")
     }
 }
 
-fn environment() -> Result<Environment<'static>> {
+fn environment() -> Environment<'static> {
     let mut env = Environment::new();
     // The template calls raise_exception on malformed content; surface it as a render error.
-    env.add_function("raise_exception", |msg: String| -> std::result::Result<(), Error> {
-        Err(Error::new(ErrorKind::InvalidOperation, msg))
-    });
+    env.add_function(
+        "raise_exception",
+        |msg: String| -> std::result::Result<(), Error> {
+            Err(Error::new(ErrorKind::InvalidOperation, msg))
+        },
+    );
     env.add_test("startingwith", |v: String, p: String| v.starts_with(&p));
     env.add_test("endingwith", |v: String, p: String| v.ends_with(&p));
     env.add_filter("splitstr", |v: String, sep: String| -> Vec<String> {
@@ -57,7 +74,11 @@ fn environment() -> Result<Environment<'static>> {
     });
     env.add_filter("at", |v: Vec<String>, i: i64| -> String {
         let j = if i < 0 { v.len() as i64 + i } else { i };
-        if j < 0 || j as usize >= v.len() { String::new() } else { v[j as usize].clone() }
+        if j < 0 || j as usize >= v.len() {
+            String::new()
+        } else {
+            v[j as usize].clone()
+        }
     });
     env.add_filter("slice_to", |v: Vec<String>, n: usize| -> Vec<String> {
         v.into_iter().take(n).collect()
@@ -65,24 +86,40 @@ fn environment() -> Result<Environment<'static>> {
     env.add_filter("slice_from", |v: Vec<String>, n: usize| -> Vec<String> {
         v.into_iter().skip(n).collect()
     });
-    env.add_filter("slice_range", |v: Vec<String>, a: usize, b: usize| -> Vec<String> {
-        v.into_iter().skip(a).take(b.saturating_sub(a)).collect()
-    });
-    Ok(env)
+    env.add_filter(
+        "slice_range",
+        |v: Vec<String>, a: usize, b: usize| -> Vec<String> {
+            v.into_iter().skip(a).take(b.saturating_sub(a)).collect()
+        },
+    );
+    env
 }
 
 /// Rewrite Python string methods into MiniJinja tests/filters. Indexing or slicing directly after a filter is
 /// not valid MiniJinja syntax (`x|splitstr(' ')[0]`), so those become `|at(0)` / `|slice_to(2)` etc. The pass
-/// repeats until stable to handle chained splits.
+/// repeats until stable to handle chained splits. Templates with none of these methods are left untouched.
 fn preprocess(src: &str) -> String {
-    let mut s = src.replace(".startswith(", " is startingwith(")
+    const PYTHON_METHODS: [&str; 5] = [
+        ".startswith(",
+        ".endswith(",
+        ".split(",
+        ".lstrip(",
+        ".rstrip(",
+    ];
+    if !PYTHON_METHODS.iter().any(|method| src.contains(method)) {
+        return src.to_string();
+    }
+    let mut s = src
+        .replace(".startswith(", " is startingwith(")
         .replace(".endswith(", " is endingwith(")
         .replace(".split(", "|splitstr(")
         .replace(".lstrip(", "|lstripstr(")
         .replace(".rstrip(", "|rstripstr(");
     loop {
         let next = rewrite_split_indices(&s);
-        if next == s { return s; }
+        if next == s {
+            return s;
+        }
         s = next;
     }
 }
@@ -100,7 +137,9 @@ fn rewrite_split_indices(s: &str) -> String {
         while k < b.len() && depth > 0 {
             let c = b[k];
             if let Some(q) = quote {
-                if c == q { quote = None; }
+                if c == q {
+                    quote = None;
+                }
             } else if c == b'\'' || c == b'"' {
                 quote = Some(c);
             } else if c == b'(' {
@@ -111,23 +150,47 @@ fn rewrite_split_indices(s: &str) -> String {
             k += 1;
         }
         out.push_str(&s[j..k]);
-        if k < b.len() && b[k] == b'[' {
-            let e = s[k..].find(']').map_or(b.len(), |x| k + x);
-            let idx = s[k + 1..e].trim();
-            let filter = if let Some(rest) = idx.strip_prefix(':') {
-                format!("|slice_to({})", rest.trim())
-            } else if let Some(a) = idx.strip_suffix(':') {
-                format!("|slice_from({})", a.trim())
-            } else if let Some((a, z)) = idx.split_once(':') {
-                format!("|slice_range({},{})", a.trim(), z.trim())
-            } else {
-                format!("|at({idx})")
-            };
-            out.push_str(&filter);
-            pos = e + 1;
-        } else {
+        if k >= b.len() || b[k] != b'[' {
             pos = k;
+            continue;
         }
+        // Leave malformed input alone rather than swallowing the rest of the template.
+        let Some(rel_end) = s[k + 1..].find(']') else {
+            out.push_str(&s[k..]);
+            pos = b.len();
+            continue;
+        };
+        let e = k + 1 + rel_end;
+        let idx = s[k + 1..e].trim();
+        let filter = if let Some(rest) = idx.strip_prefix(':') {
+            let rest = rest.trim();
+            if rest.is_empty() {
+                None
+            } else {
+                Some(format!("|slice_to({rest})"))
+            }
+        } else if let Some(a) = idx.strip_suffix(':') {
+            let a = a.trim();
+            if a.is_empty() {
+                None
+            } else {
+                Some(format!("|slice_from({a})"))
+            }
+        } else if let Some((a, z)) = idx.split_once(':') {
+            let (a, z) = (a.trim(), z.trim());
+            match (a.is_empty(), z.is_empty()) {
+                (true, true) => None,
+                (true, false) => Some(format!("|slice_to({z})")),
+                (false, true) => Some(format!("|slice_from({a})")),
+                (false, false) => Some(format!("|slice_range({a},{z})")),
+            }
+        } else {
+            Some(format!("|at({idx})"))
+        };
+        if let Some(filter) = filter {
+            out.push_str(&filter);
+        }
+        pos = e + 1;
     }
     out.push_str(&s[pos..]);
     out
@@ -142,8 +205,20 @@ mod tests {
         let src = "{%- set x = a.split(' ')[0].split('-')[-1] %}{{ a.startswith('x') }}{{ a|splitstr(' ')[:2]|join(',') }}";
         let out = preprocess(src);
         assert!(out.contains(" is startingwith('x')"), "{out}");
-        assert!(out.contains("|splitstr(' ')|at(0)|splitstr('-')|at(-1)"), "{out}");
-        assert!(out.contains("|splitstr(' ')|slice_to(2)|join(',')"), "{out}");
+        assert!(
+            out.contains("|splitstr(' ')|at(0)|splitstr('-')|at(-1)"),
+            "{out}"
+        );
+        assert!(
+            out.contains("|splitstr(' ')|slice_to(2)|join(',')"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn leaves_shim_free_templates_untouched() {
+        let src = "{{ 'plain' }} {{ unknown_kwarg is defined }}";
+        assert_eq!(preprocess(src), src);
     }
 
     #[test]
