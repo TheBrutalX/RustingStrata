@@ -9,7 +9,7 @@
 //! `tool | tojson` emits the same JSON as llama.cpp).
 
 use anyhow::{Context, Result};
-use minijinja::value::Serde;
+use minijinja::value::{Serde, ValueKind, from_args};
 use minijinja::{Environment, Error, ErrorKind, Value};
 
 const TEMPLATE_NAME: &str = "chat";
@@ -61,6 +61,15 @@ fn environment() -> Environment<'static> {
             Err(Error::new(ErrorKind::InvalidOperation, msg))
         },
     );
+    // Qwen3.8 templates call `.items()` on tool-call argument maps; MiniJinja exposes `|items` instead.
+    env.set_unknown_method_callback(|state, value, method, args| {
+        if value.kind() == ValueKind::Map && method == "items" {
+            let _: () = from_args(args)?;
+            state.apply_filter("items", &[value.clone()])
+        } else {
+            Err(Error::from(ErrorKind::UnknownMethod))
+        }
+    });
     env.add_test("startingwith", |v: String, p: String| v.starts_with(&p));
     env.add_test("endingwith", |v: String, p: String| v.ends_with(&p));
     env.add_filter("splitstr", |v: String, sep: String| -> Vec<String> {
@@ -219,6 +228,13 @@ mod tests {
     fn leaves_shim_free_templates_untouched() {
         let src = "{{ 'plain' }} {{ unknown_kwarg is defined }}";
         assert_eq!(preprocess(src), src);
+    }
+
+    #[test]
+    fn map_items_method_works() {
+        let tpl = JinjaTemplate::new("{% for k, v in a.items() %}{{ k }}={{ v }};{% endfor %}").unwrap();
+        let ctx = serde_json::json!({"a": {"x": 1, "y": "z"}});
+        assert_eq!(tpl.render(&ctx).unwrap(), "x=1;y=z;");
     }
 
     #[test]
