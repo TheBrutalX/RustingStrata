@@ -519,6 +519,22 @@ impl Engine {
         Ok(())
     }
 
+    /// `--vram-margin` for Inkling 2, whose forward keeps its own VRAM state outside the `dev` budget: the weights
+    /// leave that much of every device free and the expert pool leaves what the K/V growth to the context still needs.
+    /// Before the model opens the GPUs, so the weight budget is computed with it. The other model families never call
+    /// this and keep the budget their fraction of free VRAM gives.
+    fn inkling_margin(&self) -> anyhow::Result<()> {
+        let mb = vram_margins(&self.vram_margin, &self.device)?;
+        rusting_strata::deepseek::mat::dev_set_margin_mb(&mb);
+        Ok(())
+    }
+
+    /// The per-device `--vram-margin` (MB) a model of its own forward gets: Some for Inkling 2, None for the others.
+    fn own_margin(&self, g: &Gguf) -> anyhow::Result<Option<Vec<usize>>> {
+        let ink = g.get("general.architecture").ok().and_then(|v| v.as_str()).is_some_and(rusting_strata::inkling2::is_arch);
+        Ok(ink.then(|| vram_margins(&self.vram_margin, &self.device)).transpose()?)
+    }
+
     /// Models on their own code path never call `Engine::runner`, the only place that reads a calibration file.
     /// Apply the measured chunk through the environment those engines actually read. Context and threads are not
     /// searched (they are memory choices), so this never touches the global CTX: doing that once made an explicit
@@ -750,6 +766,15 @@ impl Engine {
         let Some(arch) = g.get("general.architecture").ok().and_then(|v| v.as_str()) else { return };
         if !rusting_strata::config::OWN_ARCHS.contains(&arch) { return; }
         let mtp = self.mtp.is_some_and(|n| n > 0) || self.mtp_model.is_some();
+        // GigaChat 4 drafts one token a step with the MTP block of its own file.
+        if arch == rusting_strata::gigachat4::ARCH {
+            rusting_strata::gigachat4::MTP.store(self.mtp.is_some_and(|n| n > 0), std::sync::atomic::Ordering::Relaxed);
+            if self.mtp.is_some_and(|n| n > 1) { say!("warning: '{arch}' models draft one MTP token a step: --mtp counts as 1"); }
+            if self.mtp_model.is_some() || self.draft_model.is_some() || self.spec_type != "none" {
+                say!("warning: '{arch}' models draft only with the MTP block of the file: --mtp-model, --draft-model and --spec-type are ignored");
+            }
+            return;
+        }
         // Inkling 2 drafts with a DSpark file (`--draft-model`) and with n-grams (`--spec-type`); it has no MTP head.
         if rusting_strata::inkling2::is_arch(arch) {
             if mtp { say!("warning: '{arch}' models have no MTP drafts: --mtp and --mtp-model are ignored"); }
@@ -1120,7 +1145,7 @@ fn bench_record(meta: &BenchMeta, results: &[BenchResult], expert: Option<&Exper
     v["results"] = json!(results);
     if let Some(e) = expert {
         v["expert"] = json!({
-            "hit_rate_pct": round1(100.0 * e.hits as f64 / (e.hits + e.misses).max(1) as f64),
+            "hit_rate_pct": if e.hits + e.misses == 0 { 100.0 } else { round1(100.0 * e.hits as f64 / (e.hits + e.misses) as f64) },
             "misses": e.misses,
             "swaps": e.swaps,
             "resident": e.resident,
@@ -1698,6 +1723,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 return rusting_strata::raon::chat::generate(&g, &prompt, n, engine.draft_model.as_deref());
             }
             if g.get("general.architecture").ok().and_then(|v| v.as_str()) .is_some_and(rusting_strata::inkling2::is_arch) {
+                engine.inkling_margin()?;
                 let prompt = if prompt == "-" { let mut s = String::new(); std::io::stdin().read_to_string(&mut s)?; s } else { prompt };
                 let max_ctx = 0;
                 let mmproj = engine.mmproj_for(&model);
@@ -1770,6 +1796,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             let mut ink = if g.get("general.architecture").ok().and_then(|v| v.as_str()).is_some_and(rusting_strata::inkling2::is_arch) {
                 rusting_strata::inkling2::chat::gpu_defaults();
                 engine.ds_env()?;
+                engine.inkling_margin()?;
                 Some(rusting_strata::inkling2::forward::Inkling2Model::new_with_ctx(&g, n)?)
             } else {
                 None
@@ -2079,6 +2106,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 return rusting_strata::raon::chat::chat(&g, system, n, think, engine.draft_model.as_deref());
             }
             if g.get("general.architecture").ok().and_then(|v| v.as_str()) .is_some_and(rusting_strata::inkling2::is_arch) {
+                engine.inkling_margin()?;
                 let max_ctx = 0;
                 let mmproj = engine.mmproj_for(&model);
                 let opts = rusting_strata::inkling2::chat::Inkling2Opts {
@@ -2659,9 +2687,13 @@ fn bench_deepseek(g: &Gguf, model: &Path, pp: &[usize], tg: usize, reps: usize, 
     write_bench_json(json_out, &meta, &results, expert.as_ref())
 }
 
-/// `strata bench` for a token-by-token forward (GPU matvecs when enabled).
+/// `strata bench` for a token-by-token forward (GPU matvecs when enabled); `$decode` runs the greedy tokens and
+/// returns their count (`step` after step by default).
 macro_rules! bench_tokenwise {
     ($name:ident, $model:ty) => {
+        bench_tokenwise!($name, $model, |m: &mut $model, logits: Vec<f32>, eos: &[u32], tg: usize| decode_greedy_big(&mut |t| m.step(t), logits, eos, tg), 0);
+    };
+    ($name:ident, $model:ty, $decode:expr, $mtp:expr) => {
 fn $name(g: &Gguf, model: &Path, pp: &[usize], tg: usize, reps: usize, json_out: Option<PathBuf>, engine: &mut Engine) -> anyhow::Result<()> {
     rusting_strata::deepseek::chat::gpu_defaults();
     let tok = Tokenizer::from_gguf(g)?;
@@ -2677,7 +2709,7 @@ fn $name(g: &Gguf, model: &Path, pp: &[usize], tg: usize, reps: usize, json_out:
             let logits = m.prefill(&ids);
             p.push(n as f64 / t.elapsed().as_secs_f64());
             let t = Instant::now();
-            let k = decode_greedy_big(&mut |t| m.step(t), logits, &eos, tg);
+            let k = ($decode)(&mut m, logits, &eos, tg);
             d.push(k as f64 / t.elapsed().as_secs_f64());
         }
         let (prefill, decode_stat) = (Stat::of(&p), Stat::of(&d));
@@ -2694,7 +2726,7 @@ fn $name(g: &Gguf, model: &Path, pp: &[usize], tg: usize, reps: usize, json_out:
         ctx: engine.ctx,
         chunk: 1,
         kv: &engine.kv,
-        mtp: 0,
+        mtp: $mtp,
         tg,
         reps,
     };
@@ -2704,7 +2736,13 @@ fn $name(g: &Gguf, model: &Path, pp: &[usize], tg: usize, reps: usize, json_out:
 }
 bench_tokenwise!(bench_hy4, rusting_strata::hy4::forward::Hy4Model);
 bench_tokenwise!(bench_kolibri, rusting_strata::kolibri::forward::KolibriModel);
-bench_tokenwise!(bench_gigachat4, rusting_strata::gigachat4::forward::GigaChat4Model);
+bench_tokenwise!(bench_gigachat4, rusting_strata::gigachat4::forward::GigaChat4Model, |m: &mut rusting_strata::gigachat4::forward::GigaChat4Model, logits: Vec<f32>, eos: &[u32], tg: usize| {
+    let mut k = 0;
+    m.drafts = (0, 0);
+    rusting_strata::gigachat4::chat::greedy_run(m, &mut None, logits, eos, tg, |_| { k += 1; true });
+    if m.drafts.0 > 0 { say!("MTP drafts accepted {}/{}", m.drafts.1, m.drafts.0); }
+    k
+}, rusting_strata::gigachat4::MTP.load(std::sync::atomic::Ordering::Relaxed) as usize);
 bench_tokenwise!(bench_raon, rusting_strata::raon::forward::RaonModel);
 
 /// `strata bench` for Gemma 4, with the `gpu_defaults` of its generate and chat paths.
@@ -2759,6 +2797,7 @@ fn bench_inkling2(g: &Gguf, model: &Path, pp: &[usize], tg: usize, reps: usize, 
     // The same defaults `chat`, `generate` and `serve` set: without them the plain weights spread over both cards,
     // `Device::new` refuses the second one and the whole benchmark runs the host path (about a fifth of the speed).
     rusting_strata::inkling2::chat::gpu_defaults();
+    engine.inkling_margin()?;
     let tok = Tokenizer::from_gguf(g)?;
     let max_ctx = engine.ctx.max(pp.iter().copied().max().unwrap_or(0) + tg + 64);
     let opts = rusting_strata::inkling2::chat::Inkling2Opts {
@@ -2806,7 +2845,12 @@ fn bench_inkling2(g: &Gguf, model: &Path, pp: &[usize], tg: usize, reps: usize, 
     if m.drafts.0 > 0 {
         say!("speculative drafts accepted {}/{} ({:.1}%)", m.drafts.1, m.drafts.0, 100.0 * m.drafts.1 as f64 / m.drafts.0 as f64);
     }
-    let expert = big_expert_stats(m.cfg.n_layer, m.cfg.n_expert);
+    // A layer whose experts are one slab on a card makes no expert-cache lookups, so its tensors count as resident here;
+    // the hit rate is that of the cache alone (with every layer in slabs there is no lookup, and it says 100%).
+    let expert = big_expert_stats(m.cfg.n_layer, m.cfg.n_expert).map(|mut e| {
+        e.resident = (e.resident + 3 * m.slab_layers() * m.cfg.n_expert).min(e.total);
+        e
+    });
     let backend = rusting_strata::deepseek::mat::dev_info().map_or("cpu", |i| i.0);
     let meta = BenchMeta {
         backend,
@@ -5314,8 +5358,10 @@ fn serve_model(model: &Path, mut engine: Engine, s: &Serving, w: &mut Option<Tcp
     let arch = g.get("general.architecture")?.as_str().context("general.architecture")?;
     s.stats.lock().unwrap().ctx_train = g.meta.get(&format!("{arch}.context_length")).and_then(|v| v.as_u64());
     let tok = Tokenizer::from_gguf(&g)?;
-    // Declared before the model, so it is dropped after it.
-    let _own = rusting_strata::config::OWN_ARCHS.contains(&arch).then(OwnState::new);
+    // Declared before the model, so it is dropped after it. `--vram-margin` reaches the `dev` budget only for
+    // Inkling 2: its pool and graphs need the room, the other architectures keep the fraction's budget.
+    let margin_mb = engine.own_margin(&g)?;
+    let _own = rusting_strata::config::OWN_ARCHS.contains(&arch).then(|| OwnState::new(margin_mb.as_deref()));
     let (aux_g, m);
     let mut r = if _own.is_some() {
         let mmproj = engine.mmproj_for(model);
@@ -5386,13 +5432,17 @@ fn gpu_stats(r: &Runner, s: &mut serve::Stats) {
 struct OwnState(Vec<(&'static str, Option<std::ffi::OsString>)>);
 
 impl OwnState {
-    fn new() -> OwnState {
+    /// Called before a model of its own forward opens the GPUs: `margin` is the Inkling 2 `--vram-margin` (None for
+    /// the other architectures, which keep the budget their fraction of free VRAM gives).
+    fn new(margin: Option<&[usize]>) -> OwnState {
+        if let Some(mb) = margin { rusting_strata::deepseek::mat::dev_set_margin_mb(mb) }
         OwnState(["STRATA_DS_GPU", "STRATA_DS_GPU_FRACTION", "STRATA_DS_GPU_EXPERTS", "STRATA_DS_NOEVICT", "STRATA_GLM_PREFETCH"].map(|k| (k, std::env::var_os(k))).into())
     }
 }
 
 impl Drop for OwnState {
     fn drop(&mut self) {
+        // `dev_free` clears the margin too.
         rusting_strata::deepseek::mat::dev_free();
         for (k, v) in &self.0 {
             unsafe { match v { Some(v) => std::env::set_var(k, v), None => std::env::remove_var(k) } }
@@ -5429,10 +5479,68 @@ fn open_browser(url: &str) {
 /// One Messages API stream event.
 fn sse(w: &mut impl Write, v: serde_json::Value) -> anyhow::Result<()> { Ok(write!(w, "event: {}\ndata: {v}\n\n", v["type"].as_str().unwrap_or_default())?) }
 
-/// Streamed reply text as a Messages API text block (index 0), started by the first piece.
-fn text_delta(w: &mut impl Write, opened: &mut bool, t: &str) -> anyhow::Result<()> {
-    if !std::mem::replace(opened, true) { sse(w, json!({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}))?; }
-    sse(w, json!({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": t}}))
+/// A whole reply split into (reasoning, answer) at `</think>`, as a streamed reply is split piece by piece.
+fn split_think(open: bool, text: &str) -> (String, String) {
+    let mut th = Think::new(open);
+    let (mut r, mut a) = th.feed(text);
+    let (r2, a2) = th.finish();
+    r += &r2;
+    a += &a2;
+    (r, a)
+}
+
+/// The content of a whole Messages API reply: the reasoning as a `thinking` block (its signature empty: a local model
+/// has none to give), then the answer as a `text` block, then the tool calls.
+fn anthropic_content(reasoning: &str, text: &str, uses: Vec<serde_json::Value>) -> Vec<serde_json::Value> {
+    let thinking = (!reasoning.is_empty()).then(|| json!({"type": "thinking", "thinking": reasoning, "signature": ""}));
+    let text = (!text.is_empty()).then(|| json!({"type": "text", "text": text}));
+    thinking.into_iter().chain(text).chain(uses).collect()
+}
+
+/// A streamed Messages API reply: the reasoning as a `thinking` block, then the answer as a `text` block. Each block
+/// starts with its first piece and stops before the next one starts; `next` is the index the next block (a tool
+/// call) takes. A thinking block gets an empty `signature_delta` before it stops, as the API requires.
+struct AnthStream { think: Think, open: Option<bool>, next: usize }
+
+impl AnthStream {
+    fn new(think_open: bool) -> AnthStream { AnthStream { think: Think::new(think_open), open: None, next: 0 } }
+    /// Sends what is safe to send of `t` (a `</think>` split over two pieces waits for the second).
+    fn feed(&mut self, w: &mut impl Write, t: &str) -> anyhow::Result<()> {
+        let p = self.think.feed(t);
+        self.send(w, p)
+    }
+    /// Sends `rest` and what the splitter still holds, then stops the open block.
+    fn finish(&mut self, w: &mut impl Write, rest: &str) -> anyhow::Result<()> {
+        self.feed(w, rest)?;
+        let p = self.think.finish();
+        self.send(w, p)?;
+        self.close(w)
+    }
+    fn send(&mut self, w: &mut impl Write, (r, a): (String, String)) -> anyhow::Result<()> {
+        self.piece(w, true, &r)?;
+        self.piece(w, false, &a)
+    }
+    fn piece(&mut self, w: &mut impl Write, thinking: bool, t: &str) -> anyhow::Result<()> {
+        if t.is_empty() { return Ok(()); }
+        if self.open != Some(thinking) {
+            self.close(w)?;
+            // The same shape as a whole reply's block; the (empty) signature also comes as a `signature_delta` at the end.
+            let block = if thinking { json!({"type": "thinking", "thinking": "", "signature": ""}) } else { json!({"type": "text", "text": ""}) };
+            sse(w, json!({"type": "content_block_start", "index": self.next, "content_block": block}))?;
+            self.open = Some(thinking);
+        }
+        let delta = if thinking { json!({"type": "thinking_delta", "thinking": t}) } else { json!({"type": "text_delta", "text": t}) };
+        sse(w, json!({"type": "content_block_delta", "index": self.next, "delta": delta}))
+    }
+    fn close(&mut self, w: &mut impl Write) -> anyhow::Result<()> {
+        let Some(thinking) = self.open.take() else { return Ok(()) };
+        if thinking {
+            sse(w, json!({"type": "content_block_delta", "index": self.next, "delta": {"type": "signature_delta", "signature": ""}}))?;
+        }
+        sse(w, json!({"type": "content_block_stop", "index": self.next}))?;
+        self.next += 1;
+        Ok(())
+    }
 }
 
 fn llama_timings(l: &serve::Last) -> serde_json::Value {
@@ -5993,12 +6101,12 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, mut l: Option<&mu
             let tools = req.tool_calls && !req.tools.is_empty();
             let mut cached = 0;
             let mut k = 0;  // tokens decoded
-            let mut opened = false;  // Messages API stream: the text block has started
             let mut hold = Hold::new(tools, req.stop);
             let mut streamed = Vec::new();  // the tool-call arguments a stream has sent
             // A prompt that ends in an open think block makes the reply start with reasoning, up to `</think>`.
             let think_open = prompt.trim_end().ends_with("<think>");
             let mut think = Think::new(think_open);
+            let mut blocks = AnthStream::new(think_open);  // a Messages API stream's content blocks
             let n_system = tok.encode(&system)?.len();
             let (mut t0, mut t1) = (Instant::now(), Instant::now());
             // Under `--parallel` a request is busy (and its prefill timed) from when the model takes it, not while it
@@ -6046,7 +6154,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, mut l: Option<&mu
                     let t = hold.push(t);
                     if req.stream {
                         if !t.is_empty() {
-                            if !anth { send_split(&mut w, &chunk, think.feed(&t))?; } else { text_delta(&mut w, &mut opened, &t)?; }
+                            if !anth { send_split(&mut w, &chunk, think.feed(&t))?; } else { blocks.feed(&mut w, &t)?; }
                             last_stream_activity = Instant::now();
                         } else if last_stream_activity.elapsed() >= Duration::from_secs(15) {
                             w.write_all(b": keep-alive\n\n")?;
@@ -6106,8 +6214,16 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, mut l: Option<&mu
                     if stream { c["index"] = k.into(); }
                     c
                 }).collect();
-                if stream { json!({"tool_calls": c}) }
-                else { json!({"role": "assistant", "content": if content.is_empty() { None } else { Some(content) }, "tool_calls": c}) }
+                if stream {
+                    // A stream sent the reasoning already, as `reasoning_content` deltas before the calls.
+                    json!({"tool_calls": c})
+                } else {
+                    // The text before the calls opens with the reasoning when the prompt ended in an open think block.
+                    let (r, a) = split_think(think_open, content);
+                    let mut m = json!({"role": "assistant", "content": if a.is_empty() { None } else { Some(a) }, "tool_calls": c});
+                    if !r.is_empty() { m["reasoning_content"] = r.into(); }
+                    m
+                }
             };
             if anth {
                 let reason = if calls.is_some() { "tool_use" } else if stop { "end_turn" } else { "max_tokens" };
@@ -6115,15 +6231,15 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, mut l: Option<&mu
                 let uses: Vec<_> = calls.iter().flat_map(|c| &c.1).enumerate().map(|(k, (f, a))| json!({"type": "tool_use", "id": format!("toolu_{i}_{k}"),
                     "name": f, "input": serde_json::from_str::<serde_json::Value>(a).unwrap_or(json!({}))})).collect();
                 if !req.stream {
-                    let text = calls.as_ref().map_or(&hold.text, |c| &c.0);
-                    let content: Vec<_> = (!text.is_empty()).then(|| json!({"type": "text", "text": text})).into_iter().chain(uses).collect();
+                    let (reasoning, text) = split_think(think_open, calls.as_ref().map_or(&hold.text, |c| &c.0));
+                    let content = anthropic_content(&reasoning, &text, uses);
                     return send(&mut w, "200 OK", json!({"id": format!("msg_{i}"), "type": "message", "role": "assistant", "model": name, "content": content,
                         "stop_reason": reason, "stop_sequence": null, "usage": usage, "timings": timings}));
                 }
-                if calls.is_none() && !hold.rest().is_empty() { text_delta(&mut w, &mut opened, hold.rest())?; }
-                if opened { sse(&mut w, json!({"type": "content_block_stop", "index": 0}))?; }
+                // A parsed call's text stays held back: only the text before it (already sent) goes out.
+                blocks.finish(&mut w, if calls.is_none() { hold.rest() } else { "" })?;
                 for (k, u) in uses.iter().enumerate() {
-                    let (index, input) = (k + opened as usize, u["input"].to_string());
+                    let (index, input) = (blocks.next + k, u["input"].to_string());
                     let mut start = u.clone();
                     start["input"] = json!({});
                     sse(&mut w, json!({"type": "content_block_start", "index": index, "content_block": start}))?;
@@ -6152,10 +6268,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, mut l: Option<&mu
                 Ok(write!(w, "data: {last}\n\ndata: [DONE]\n\n")?)
             } else {
                 let message = match &calls { Some(c) => calls_json(c, false), None => {
-                    let mut th = Think::new(think_open);
-                    let (mut r, mut a) = th.feed(&hold.text);
-                    let (r2, a2) = th.finish();
-                    r += &r2; a += &a2;
+                    let (r, a) = split_think(think_open, &hold.text);
                     if r.is_empty() { json!({"role": "assistant", "content": a}) } else { json!({"role": "assistant", "content": a, "reasoning_content": r}) }
                 } };
                 send(&mut w, "200 OK", json!({"id": id, "object": "chat.completion", "created": created, "model": name,
@@ -6163,6 +6276,70 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, mut l: Option<&mu
             }
         }
         _ => send(&mut w, "404 Not Found", json!({"error": {"message": format!("no route {method} {path}"), "type": "not_found"}})),
+    }
+}
+
+#[cfg(test)]
+mod messages_api_tests {
+    use super::*;
+
+    /// The events a Messages API stream wrote, one line each.
+    fn events(out: &[u8]) -> Vec<String> {
+        String::from_utf8_lossy(out).split("\n\n").filter_map(|e| e.lines().find_map(|l| l.strip_prefix("data: "))).map(|d| {
+            let e: serde_json::Value = serde_json::from_str(d).unwrap();
+            let (i, d) = (&e["index"], &e["delta"]);
+            match e["type"].as_str().unwrap() {
+                "content_block_start" => format!("start {i} {}", e["content_block"]["type"].as_str().unwrap()),
+                "content_block_stop" => format!("stop {i}"),
+                _ => match d["type"].as_str().unwrap() {
+                    "thinking_delta" => format!("{i} thinking {:?}", d["thinking"].as_str().unwrap()),
+                    "text_delta" => format!("{i} text {:?}", d["text"].as_str().unwrap()),
+                    t => format!("{i} {t} {:?}", d["signature"].as_str().unwrap_or("")),
+                },
+            }
+        }).collect()
+    }
+
+    #[test]
+    fn streamed_reasoning_is_a_thinking_block_before_the_text() {
+        let (mut out, mut b) = (Vec::new(), AnthStream::new(true));
+        for p in ["Let me", " think.\n</th", "ink>\n\nThe answer", " is 4."] { b.feed(&mut out, p).unwrap(); }
+        b.finish(&mut out, "").unwrap();
+        assert_eq!(events(&out), ["start 0 thinking", r#"0 thinking "Let me""#, r#"0 thinking " think.\n""#, r#"0 signature_delta """#,
+            "stop 0", "start 1 text", r#"1 text "The answer""#, r#"1 text " is 4.""#, "stop 1"]);
+        assert_eq!(b.next, 2);  // a tool call would be block 2
+        // The thinking block starts with the same fields as a whole reply's: an empty signature included.
+        let start: serde_json::Value = serde_json::from_str(String::from_utf8_lossy(&out).lines()
+            .find_map(|l| l.strip_prefix("data: ")).unwrap()).unwrap();
+        assert_eq!(start["content_block"], json!({"type": "thinking", "thinking": "", "signature": ""}));
+    }
+
+    #[test]
+    fn streamed_reply_without_think_block_is_one_text_block() {
+        let (mut out, mut b) = (Vec::new(), AnthStream::new(false));
+        b.feed(&mut out, "Hi").unwrap();
+        b.finish(&mut out, " there").unwrap();
+        assert_eq!(events(&out), ["start 0 text", r#"0 text "Hi""#, r#"0 text " there""#, "stop 0"]);
+        assert_eq!(b.next, 1);
+    }
+
+    #[test]
+    fn reasoning_cut_off_by_max_tokens_still_stops_its_block() {
+        let (mut out, mut b) = (Vec::new(), AnthStream::new(true));
+        b.feed(&mut out, "still thinking").unwrap();
+        b.finish(&mut out, "").unwrap();
+        assert_eq!(events(&out), ["start 0 thinking", r#"0 thinking "still thinking""#, r#"0 signature_delta """#, "stop 0"]);
+    }
+
+    #[test]
+    fn whole_reply_puts_reasoning_in_a_thinking_block() {
+        let (r, a) = split_think(true, "Reasoning.\n</think>\n\n391");
+        assert_eq!((r.as_str(), a.as_str()), ("Reasoning.", "391"));
+        assert_eq!(split_think(false, "no think block"), (String::new(), "no think block".to_string()));
+        let types = |c: Vec<serde_json::Value>| c.iter().map(|b| b["type"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+        assert_eq!(types(anthropic_content(&r, &a, vec![json!({"type": "tool_use"})])), ["thinking", "text", "tool_use"]);
+        assert_eq!(types(anthropic_content("", "391", vec![])), ["text"]);
+        assert_eq!(anthropic_content(&r, &a, vec![])[0], json!({"type": "thinking", "thinking": "Reasoning.", "signature": ""}));
     }
 }
 
@@ -6565,7 +6742,7 @@ mod bench_tests {
     fn own_state_restores_the_environment() {
         // Safety: no other test reads this variable.
         unsafe { std::env::remove_var("STRATA_GLM_PREFETCH") };
-        let st = super::OwnState::new();
+        let st = super::OwnState::new(None);
         unsafe { std::env::set_var("STRATA_GLM_PREFETCH", "2") };
         drop(st);
         assert!(std::env::var_os("STRATA_GLM_PREFETCH").is_none());
