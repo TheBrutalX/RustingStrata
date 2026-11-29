@@ -19,6 +19,7 @@
 #   TEMP        sampling temperature (default 0.1)
 #   SEED        fixed seed (default 1234)
 #   MAX_TURNS   agent tool turns before scoring (default 6)
+#   MAX_TOKENS  max tokens per reply (default 2048)
 #   REQUEST_TIMEOUT  seconds per HTTP request (default 1800)
 #
 # Requires python3 (stdlib urllib only) and both servers already up. No GPU access from this script.
@@ -39,18 +40,19 @@ RUNS=${RUNS:-3}
 TEMP=${TEMP:-0.1}
 SEED=${SEED:-1234}
 MAX_TURNS=${MAX_TURNS:-6}
+MAX_TOKENS=${MAX_TOKENS:-2048}
 REQUEST_TIMEOUT=${REQUEST_TIMEOUT:-1800}
 
 command -v python3 >/dev/null 2>&1 || fail "python3 is required"
 mkdir -p "$OUT_DIR" || fail "cannot create $OUT_DIR"
 
-python3 - "$LLAMA_URL" "$STRATA_URL" "$OUT_DIR" "$CTX_MIN" "$RUNS" "$TEMP" "$SEED" "$MAX_TURNS" "$REQUEST_TIMEOUT" "$(cd "$(dirname "$0")" && pwd)" <<'PY'
+python3 - "$LLAMA_URL" "$STRATA_URL" "$OUT_DIR" "$CTX_MIN" "$RUNS" "$TEMP" "$SEED" "$MAX_TURNS" "$REQUEST_TIMEOUT" "$(cd "$(dirname "$0")" && pwd)" "$MAX_TOKENS" <<'PY'
 import json, os, sys, urllib.request
 
 llama, strata, out_dir = sys.argv[1], sys.argv[2], sys.argv[3]
 ctx_min, runs = int(sys.argv[4]), int(sys.argv[5])
 temp, seed, max_turns = float(sys.argv[6]), int(sys.argv[7]), int(sys.argv[8])
-timeout, script_dir = int(sys.argv[9]), sys.argv[10]
+timeout, script_dir, max_tokens = int(sys.argv[9]), sys.argv[10], int(sys.argv[11])
 sys.path.insert(0, script_dir)
 from agentic_client import AgenticClient, ToolBox, DEFAULT_TOOLS
 
@@ -115,7 +117,7 @@ for name, client in clients.items():
         toolbox = ToolBox(sandbox, instructions)
         try:
             res = client.run(prompt, tools=DEFAULT_TOOLS, temperature=temp, seed=seed,
-                             max_tokens=2048, max_turns=max_turns, toolbox=toolbox,
+                             max_tokens=max_tokens, max_turns=max_turns, toolbox=toolbox,
                              template_kwargs={"arrow_memory": False})
         except Exception as e:
             results.append({"engine": labels[name], "run": run, "error": str(e)})
