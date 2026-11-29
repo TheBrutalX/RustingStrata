@@ -150,6 +150,6 @@ mod tests {
     fn renders_context_with_compatibility_filters() {
         let tpl = JinjaTemplate::new("{{ text.startswith('a') }} {{ text.endswith('z') }} {{ text.split('-')[1] }} {{ text.split('-')[:2]|join('+') }}").unwrap();
         let ctx = serde_json::json!({"text": "abc-def-z"});
-        assert_eq!(tpl.render(&ctx).unwrap(), "false true def abc+def");
+        assert_eq!(tpl.render(&ctx).unwrap(), "True True def abc+def");
     }
 }
