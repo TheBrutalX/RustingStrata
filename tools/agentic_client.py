@@ -93,6 +93,10 @@ class AgenticClient:
         self.timeout = timeout
 
     def _post(self, route, body):
+        import os
+        if os.environ.get("DUMP_BODIES"):
+            with open(os.environ["DUMP_BODIES"], "a") as f:
+                f.write(json.dumps({"route": route, "body": body}) + "\n")
         headers = {"Content-Type": "application/json"}
         if self.key:
             headers["Authorization"] = "Bearer " + self.key
@@ -111,11 +115,11 @@ class AgenticClient:
             return json.load(r)["data"][0]["id"]
 
     def token_count(self, text):
-        tok, _ = self._post("/tokenize", {"content": text})
+        tok, _ = self._post("/tokenize", {"model": self.model_id(), "content": text})
         return len(tok.get("tokens", []))
 
     def run(self, prompt, tools=None, temperature=0.1, seed=1234, max_tokens=512,
-            max_turns=6, toolbox=None):
+            max_turns=6, toolbox=None, template_kwargs=None):
         tools = DEFAULT_TOOLS if tools is None else tools
         toolbox = toolbox or ToolBox("/tmp/opencode/agentic-client", "")
         messages = [{"role": "user", "content": prompt}]
@@ -123,6 +127,8 @@ class AgenticClient:
         for turn in range(max_turns):
             body = {"model": self.model_id(), "messages": messages, "tools": tools,
                     "temperature": temperature, "seed": seed, "stream": False, "max_tokens": max_tokens}
+            if template_kwargs:
+                body["chat_template_kwargs"] = template_kwargs
             reply, wall = self._post("/v1/chat/completions", body)
             transcript.append(reply)
             wall_total += wall

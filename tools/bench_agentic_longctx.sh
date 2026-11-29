@@ -115,7 +115,8 @@ for name, client in clients.items():
         toolbox = ToolBox(sandbox, instructions)
         try:
             res = client.run(prompt, tools=DEFAULT_TOOLS, temperature=temp, seed=seed,
-                             max_tokens=512, max_turns=max_turns, toolbox=toolbox)
+                             max_tokens=2048, max_turns=max_turns, toolbox=toolbox,
+                             template_kwargs={"arrow_memory": False})
         except Exception as e:
             results.append({"engine": labels[name], "run": run, "error": str(e)})
             print(f"{labels[name]} run {run}: failed: {e}", flush=True)
@@ -144,6 +145,8 @@ for name, client in clients.items():
               f"turns {rec['turns']}, decode {rec['decode_tok_s']} tok/s, wall {rec['wall_s']}s", flush=True)
         with open(os.path.join(out_dir, f"{labels[name].replace('.','_')}-run{run}.json"), "w") as f:
             json.dump(rec, f, indent=2)
+        with open(os.path.join(out_dir, f"{labels[name].replace('.','_')}-run{run}-transcript.json"), "w") as f:
+            json.dump({"calls": toolbox.calls, "transcript": res["transcript"]}, f, indent=2)
 
 report = {"prompt_file": "tools/data/agentic-longctx-prompt.txt", "prompt_tokens": counts,
           "ctx_min": ctx_min, "runs": runs, "temperature": temp, "seed": seed,
