@@ -3490,14 +3490,6 @@ fn decode(r: &mut Runner, tok: &Tokenizer, mtp: bool, smp: &mut Sampler, mut log
           think_cap: Option<(bool, usize)>,
           emit: &mut dyn FnMut(&str) -> anyhow::Result<bool>) -> anyhow::Result<(Vec<u32>, bool)> {
     let eos = tok.eos_ids();
-    // Thinking markers are structural, not reply text: exclude them from penalties so a low-temperature model can
-    // still close `<think>` on a later turn (llama.cpp does not penalise the reasoning block).
-    let think_marker = |s: &str| {
-        let v = tok.encode(s).ok()?;
-        (v.len() == 1).then_some(v[0] as usize)
-    };
-    let think_open = think_marker("<think>");
-    let think_close = think_marker("</think>");
     // `ahead`: the next token when `spec_step` or `step_greedy` already picked it.
     // `start`: the first token whose text is not emitted yet (the text before it ends on a whole character).
     let (mut out, mut start, mut row, mut ahead, mut stopped) = (Vec::new(), 0, 0, None, false);
@@ -3550,13 +3542,10 @@ fn decode(r: &mut Runner, tok: &Tokenizer, mtp: bool, smp: &mut Sampler, mut log
             Runner::Slot(c) if free && smp.temp <= 0.0 => { ahead = Some(c.step(next, false)?.0); vec![next] }
             _ => { logits = r.step(next)?; vec![next] }
         };
-        if think_open.is_some() || think_close.is_some() {
-            for &t in &toks {
-                let t = t as usize;
-                if Some(t) == think_open || Some(t) == think_close { smp.unnote(t); }
-            }
-        }
         for t in toks {
+            // Tokens in the reasoning block are structural: do not let presence/frequency penalties accumulate
+            // from them, or a low-temperature model cannot emit `</think>` once it has thought before.
+            if in_think { smp.unnote(t as usize); }
             if eos.contains(&t) { stopped = true; break 'outer; }
             if out.len() == n { break; }
             out.push(t);
