@@ -458,6 +458,10 @@ pub struct ChatRequest {
     /// `logit_bias`, and a GBNF `grammar` the reply must follow (see `crate::grammar`).
     pub logit_bias: Vec<(crate::grammar::BiasKey, f32)>,
     pub grammar: Option<std::sync::Arc<crate::grammar::Grammar>>,
+    /// Optional conversation (session) id, from the top-level `conversation_id` (`conversation` is an alias). It
+    /// scopes RAM slot reuse and archive restore/save like a session id; when absent, the old token-prefix behavior
+    /// is unchanged.
+    pub conversation_id: Option<String>,
     /// The response head went out while the request waited in the queue (`Queued`): the handler must not write it.
     pub head_sent: bool,
 }
@@ -483,6 +487,14 @@ pub fn chat_request(body: &[u8]) -> anyhow::Result<ChatRequest> {
         Value::String(s) if ["auto", "required", "none"].contains(&s.as_str()) => s != "none",
         Value::Object(o) if o.get("type").and_then(Value::as_str) == Some("function") => true,
         _ => bail!("tool_choice must be \"auto\", \"required\", \"none\" or a function"),
+    };
+    // Optional conversation (session) id. `conversation_id` wins; `conversation` is an alias for clients that
+    // use llama.cpp's name. Absent or null leaves slot/archive matching by tokens alone.
+    let conversation_id = match (&v["conversation_id"], &v["conversation"]) {
+        (Value::String(s), _) => Some(s.clone()),
+        (Value::Null, Value::String(s)) => Some(s.clone()),
+        (Value::Null, Value::Null) => None,
+        _ => bail!("conversation_id must be a string"),
     };
     // Optional fields: absent or null means the default, anything else must be valid.
     let int = |k: &str, min: u64| match &v[k] {
@@ -563,7 +575,7 @@ pub fn chat_request(body: &[u8]) -> anyhow::Result<ChatRequest> {
         dry_multiplier: num("dry_multiplier", |f| (0.0..=5.0).contains(&f), "a number in [0, 5]")?,
         dry_base: num("dry_base", |f| f > 1.0 && f <= 4.0, "a number in (1, 4]")?,
         dry_allowed_length: int("dry_allowed_length", 1)?.map(|n| n as usize), seed: int("seed", 0)?, stop,
-        logit_bias: crate::grammar::parse_bias(&v["logit_bias"])?, grammar, head_sent: false })
+        logit_bias: crate::grammar::parse_bias(&v["logit_bias"])?, grammar, conversation_id, head_sent: false })
 }
 
 /// The llama.cpp-shaped context a GGUF `tokenizer.chat_template` receives: `messages`, `tools`, the request's
