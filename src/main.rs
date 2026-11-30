@@ -3869,9 +3869,9 @@ impl Serving {
     /// On a graceful stop, save every non-empty resident slot once, most recently used first (docs §8). Called
     /// after the accepted requests drain and before the model is dropped. `recency` is the scheduler's last-freed
     /// tick per slot; the single-slot path passes an empty slice and the order is just the slot number.
-    fn checkpoint_on_shutdown(&self, g: &mut GpuModel, recency: &[u64]) {
+    fn checkpoint_on_shutdown(&self, g: &mut GpuModel, recency: &[u64], conversations: &[Option<String>]) {
         let (Some(timeout), Some(archive)) = (self.shutdown_checkpoint, &self.archive) else { return };
-        checkpoint_slots_on_shutdown(archive, g, recency, timeout);
+        checkpoint_slots_on_shutdown(archive, g, recency, conversations, timeout);
     }
 
     /// One serving loop; [`Serving::serve`] drains the background archive commits after it returns.
@@ -4086,15 +4086,16 @@ fn no_yield(_: &mut GpuModel<'_>) -> anyhow::Result<()> { Ok(()) }
 /// `between` runs after each bounded copy when the caller has a scheduler; see [`Sched::yield_between`]. Callers
 /// without a scheduler pass [`no_yield`].
 fn checkpoint_slot(archive: &ArchiveHandle, g: &mut GpuModel, slot: usize, target: usize, reason: &str,
-                   busy: bool) -> anyhow::Result<Option<CheckpointInfo>> {
-    checkpoint_slot_yielding(archive, g, slot, target, reason, busy, false, &mut no_yield)
+                   busy: bool, conversation: Option<&str>) -> anyhow::Result<Option<CheckpointInfo>> {
+    checkpoint_slot_yielding(archive, g, slot, target, reason, busy, false, conversation, &mut no_yield)
 }
 
 /// [`checkpoint_slot`] with `force` (the shutdown checkpoint ignores `--slot-archive-min-delta`) and the optional
 /// scheduler yield. `--slot-archive-min-tokens` is still enforced by the archive's `begin_segmented`.
 #[allow(clippy::too_many_arguments)]
 fn checkpoint_slot_yielding<F>(archive: &ArchiveHandle, g: &mut GpuModel, slot: usize, target: usize, reason: &str,
-                               busy: bool, force: bool, between: &mut F) -> anyhow::Result<Option<CheckpointInfo>>
+                               busy: bool, force: bool, conversation: Option<&str>, between: &mut F)
+    -> anyhow::Result<Option<CheckpointInfo>>
 where F: FnMut(&mut GpuModel<'_>) -> anyhow::Result<()> {
     if busy || slot >= g.slots() { return Ok(None); }
     let tokens = g.slot_tokens(slot).to_vec();
@@ -4112,7 +4113,7 @@ where F: FnMut(&mut GpuModel<'_>) -> anyhow::Result<()> {
         }
         // A continuation that grew less than `min_delta` past the longest archived prefix is not worth a new entry.
         // An exact duplicate is still touched (not rewritten) by the writer, so it bypasses this check.
-        let longest = a.longest_prefix(owner, &tokens, fp).map(|e| e.n_tokens);
+        let longest = a.longest_prefix_conv(owner, conversation, &tokens, fp).map(|e| e.n_tokens);
         (a.config().min_delta, longest)
     };
     if !force && below_min_delta(tokens.len(), longest, min_delta) {
@@ -4151,7 +4152,7 @@ where F: FnMut(&mut GpuModel<'_>) -> anyhow::Result<()> {
             // different KV for a segment already stored under that id, the segment store refuses to overwrite it.
             // Do not lose the checkpoint: fall back to a v1 full snapshot for this entry.
             say!("archive: v2 save for slot {slot} failed ({e:#}); falling back to a v1 snapshot");
-            match checkpoint_slot_v1(archive, g, slot, target, tokens.len(), owner, fp, reason) {
+            match checkpoint_slot_v1(archive, g, slot, target, tokens.len(), owner, fp, reason, conversation) {
                 Ok(Some(info)) => {
                     say!("archive: saved slot {slot} reason={reason} n={} bytes={} ms={:.1} format=1 (fallback)",
                         info.n_saved, info.n_written, info.save_ms);
@@ -4170,18 +4171,18 @@ where F: FnMut(&mut GpuModel<'_>) -> anyhow::Result<()> {
 /// A v1 full-snapshot checkpoint, used if the v2 segmented save fails (for example a segment-id collision after a
 /// nondeterministic KV recomputation). Keeps the checkpoint instead of dropping it; v1 entries are still restorable.
 fn checkpoint_slot_v1(archive: &ArchiveHandle, g: &mut GpuModel, slot: usize, target: usize,
-                      _n_tokens: usize, owner: u64, fingerprint: u64, reason: &str)
+                      _n_tokens: usize, owner: u64, fingerprint: u64, reason: &str, conversation: Option<&str>)
     -> anyhow::Result<Option<CheckpointInfo>> {
     let t = Instant::now();
     let (id, path) = {
         let mut a = match archive.lock() { Ok(a) => a, Err(_) => anyhow::bail!("slot archive lock poisoned") };
-        match a.prepare_save(owner, &g.slot_tokens(slot).to_vec(), fingerprint, reason) {
+        match a.prepare_save_conv(owner, conversation, &g.slot_tokens(slot).to_vec(), fingerprint, reason) {
             Ok(slot_archive::SaveSlot::Existing(e)) => {
                 a.touch(&e.id);
                 if g.current_slot() != target { g.use_slot(target); }
                 return Ok(Some(CheckpointInfo { id: e.id, n_saved: e.n_tokens, n_written: 0, save_ms: 0.0 }));
             }
-            Ok(slot_archive::SaveSlot::New { id, path }) => (id, path),
+            Ok(slot_archive::SaveSlot::New { id, path, .. }) => (id, path),
             Err(e) => { a.note_failure(); return Err(e); }
         }
     };
@@ -4197,7 +4198,7 @@ fn checkpoint_slot_v1(archive: &ArchiveHandle, g: &mut GpuModel, slot: usize, ta
     if g.current_slot() != target { g.use_slot(target); }
     let entry = {
         let mut a = match archive.lock() { Ok(a) => a, Err(_) => anyhow::bail!("slot archive lock poisoned") };
-        match a.commit_save(&id, &path, owner, &tokens, fingerprint, reason) {
+        match a.commit_save_conv(&id, &path, owner, conversation, &tokens, fingerprint, reason) {
             Ok(e) => e,
             Err(e) => {
                 let _ = std::fs::remove_file(&path);
@@ -4213,7 +4214,7 @@ fn checkpoint_slot_v1(archive: &ArchiveHandle, g: &mut GpuModel, slot: usize, ta
 /// with the archive lock held across the GPU copies and the manifest commit. Automatic triggers use
 /// [`checkpoint_slot`] instead.
 fn checkpoint_slot_sync(archive: &ArchiveHandle, g: &mut GpuModel, slot: usize, target: usize, reason: &str,
-                        busy: bool) -> anyhow::Result<Option<CheckpointInfo>> {
+                        busy: bool, conversation: Option<&str>) -> anyhow::Result<Option<CheckpointInfo>> {
     if busy || slot >= g.slots() { return Ok(None); }
     let tokens = g.slot_tokens(slot).to_vec();
     if tokens.is_empty() { return Ok(None); }
@@ -4222,7 +4223,7 @@ fn checkpoint_slot_sync(archive: &ArchiveHandle, g: &mut GpuModel, slot: usize, 
     let fp = g.slot_fingerprint();
     let (min_tokens, min_delta, longest) = {
         let a = match archive.lock() { Ok(a) => a, Err(_) => anyhow::bail!("slot archive lock poisoned") };
-        (a.config().min_tokens, a.config().min_delta, a.longest_prefix(owner, &tokens, fp).map(|e| e.n_tokens))
+        (a.config().min_tokens, a.config().min_delta, a.longest_prefix_conv(owner, conversation, &tokens, fp).map(|e| e.n_tokens))
     };
     if tokens.len() < min_tokens {
         return Ok(None);
@@ -4248,7 +4249,7 @@ fn checkpoint_slot_sync(archive: &ArchiveHandle, g: &mut GpuModel, slot: usize, 
         Err(e) => {
             if let Ok(mut a) = archive.lock() { a.note_failure(); }
             say!("archive: v2 explicit checkpoint for slot {slot} failed ({e:#}); falling back to a v1 snapshot");
-            match checkpoint_slot_v1(archive, g, slot, target, tokens.len(), owner, fp, reason) {
+            match checkpoint_slot_v1(archive, g, slot, target, tokens.len(), owner, fp, reason, conversation) {
                 Ok(Some(info)) => Ok(Some(info)),
                 Ok(None) => Ok(None),
                 Err(fallback) => {
@@ -4280,7 +4281,8 @@ fn shutdown_budget(start: Instant, timeout: Duration) -> Option<Duration> {
 /// work overlaps the GPU copies. The deadline is checked before each slot and the rest are logged and skipped; a slot
 /// already saving finishes. Failures are logged and counted, never fatal. Returns
 /// `(saved, skipped, failed, bytes_written)` for the summary.
-fn checkpoint_slots_on_shutdown(archive: &ArchiveHandle, g: &mut GpuModel, recency: &[u64], timeout: Duration)
+fn checkpoint_slots_on_shutdown(archive: &ArchiveHandle, g: &mut GpuModel, recency: &[u64],
+                                conversations: &[Option<String>], timeout: Duration)
     -> (usize, usize, usize, u64) {
     let start = Instant::now();
     let target = g.current_slot();
@@ -4304,7 +4306,8 @@ fn checkpoint_slots_on_shutdown(archive: &ArchiveHandle, g: &mut GpuModel, recen
         }
         // Forced: a shutdown is the last chance for this conversation, so a small growth since the last entry is
         // still worth saving. `--slot-archive-min-tokens` remains the core's lower bound.
-        match checkpoint_slot_yielding(archive, g, slot, target, "shutdown", false, true, &mut no_yield) {
+        let conversation = conversations.get(slot).and_then(|c| c.as_deref());
+        match checkpoint_slot_yielding(archive, g, slot, target, "shutdown", false, true, conversation, &mut no_yield) {
             Ok(Some(cp)) => { saved += 1; bytes = bytes.saturating_add(cp.n_written); }
             Ok(None) => {
                 say!("archive: shutdown checkpoint: slot {slot} skipped ({n} tokens: below --slot-archive-min-tokens)");
@@ -4322,9 +4325,10 @@ fn checkpoint_slots_on_shutdown(archive: &ArchiveHandle, g: &mut GpuModel, recen
 /// Look an exact archived prefix up, taking a lease that protects it from DELETE and GC. Errors and misses are
 /// logged but never fail the request. The caller must keep the lease until the restore (or until it abandons the
 /// lookup); dropping it early reopens the phase-1 "deleted between lookup and restore" race.
-fn archive_lookup(archive: &ArchiveHandle, owner: u64, ids: &[u32], keep: usize, fingerprint: u64, ctx: usize) -> Option<(ArchiveEntry, Lease)> {
+fn archive_lookup(archive: &ArchiveHandle, owner: u64, conversation: Option<&str>, ids: &[u32], keep: usize,
+                  fingerprint: u64, ctx: usize) -> Option<(ArchiveEntry, Lease)> {
     let mut a = match archive.lock() { Ok(a) => a, Err(_) => return None };
-    match a.lookup_leased(owner, ids, keep, fingerprint, ctx) {
+    match a.lookup_leased_conv(owner, conversation, ids, keep, fingerprint, ctx) {
         Ok(hit) => hit,
         Err(e) => { a.note_failure(); say!("archive: lookup: {e:#}"); None }
     }
@@ -4412,8 +4416,9 @@ where F: FnMut(&mut GpuModel<'_>) -> anyhow::Result<()> {
 /// Single-slot archive policy: restore a matching entry into slot 0 before the prefill, else checkpoint a slot whose
 /// conversation the prompt diverges from. Everything is best-effort: a failure only logs and leaves the normal
 /// prefill path in place (docs/SLOT-ARCHIVE.md §13).
-fn archive_before_single(archive: &ArchiveHandle, g: &mut GpuModel, owner: u64, ids: &[u32], keep: usize) {
-    let hit = archive_lookup(archive, owner, ids, keep, g.slot_fingerprint(), g.ctx());
+fn archive_before_single(archive: &ArchiveHandle, g: &mut GpuModel, owner: u64, ids: &[u32], keep: usize,
+                         conversation: Option<&str>) {
+    let hit = archive_lookup(archive, owner, conversation, ids, keep, g.slot_fingerprint(), g.ctx());
     // The lease lives until the restore finishes (or the block is left without one). It cannot outlive this
     // function, and no queue wait happens while it is held.
     if let Some((hit, lease)) = hit && hit.n_tokens <= keep {
@@ -4424,7 +4429,7 @@ fn archive_before_single(archive: &ArchiveHandle, g: &mut GpuModel, owner: u64, 
             let blocked = g.kv_reclaim_plan(0, hit.n_tokens).iter().any(|&v| v != 0 && !g.slot_tokens(v).is_empty());
             if !blocked {
                 if !g.slot_tokens(0).is_empty()
-                    && let Err(e) = checkpoint_slot(archive, g, 0, 0, "evict", false) {
+                    && let Err(e) = checkpoint_slot(archive, g, 0, 0, "evict", false, conversation) {
                     say!("archive: checkpoint slot 0 before restore: {e:#}");
                 }
                 match archive_restore(archive, g, 0, &hit, lease, &mut no_yield) {
@@ -4438,13 +4443,13 @@ fn archive_before_single(archive: &ArchiveHandle, g: &mut GpuModel, owner: u64, 
     // The prompt diverges from the slot's history (switch or compact): save it before `prefill_cached` resets it.
     let h = g.slot_tokens(0).to_vec();
     if !h.is_empty() && !(keep >= h.len() && ids[..keep].starts_with(&h))
-        && let Err(e) = checkpoint_slot(archive, g, 0, 0, "divergence", false) {
+        && let Err(e) = checkpoint_slot(archive, g, 0, 0, "divergence", false, conversation) {
         say!("archive: checkpoint slot 0 (divergence): {e:#}");
     }
     // The reclaim plan is empty with a single slot outside a unified budget, but keep the trigger in one place.
     for v in g.kv_reclaim_plan(0, ids.len()) {
         if v != 0 && !g.slot_tokens(v).is_empty()
-            && let Err(e) = checkpoint_slot(archive, g, v, 0, "evict", false) {
+            && let Err(e) = checkpoint_slot(archive, g, v, 0, "evict", false, conversation) {
             say!("archive: checkpoint unified victim slot {v}: {e:#}");
         }
     }
@@ -4495,7 +4500,7 @@ enum SlotAction {
 enum Job {
     /// `prefill_cached` in a free slot; answers the logits, the tokens reused, the slot and when the prefill began.
     /// `gone` is set when the client leaves while the chat waits for a slot; the chat is then dropped.
-    Chat { ids: Vec<u32>, sys: usize, keep: usize, owner: u64, gone: std::sync::Arc<std::sync::atomic::AtomicBool>, back: std::sync::mpsc::Sender<anyhow::Result<(Vec<f32>, usize, usize, Instant)>> },
+    Chat { ids: Vec<u32>, sys: usize, keep: usize, owner: u64, conversation: Option<String>, gone: std::sync::Arc<std::sync::atomic::AtomicBool>, back: std::sync::mpsc::Sender<anyhow::Result<(Vec<f32>, usize, usize, Instant)>> },
     /// `prefill_image` in a free slot, answered as `Chat` (no tokens reused).
     Image { p: vision::Prompt, embs: Vec<Vec<Vec<f32>>>, owner: u64, gone: std::sync::Arc<std::sync::atomic::AtomicBool>, back: std::sync::mpsc::Sender<anyhow::Result<(Vec<f32>, usize, usize, Instant)>> },
     /// One decode step in a slot the request holds; answers the greedy next token and the logits if `logits`.
@@ -4530,12 +4535,13 @@ enum Job {
 /// `conn` is the request's connection, watched while the chat waits for a slot; `started` is when the model took
 /// the chat, after that wait. `spec` enables speculative decode for this request's slot (MTP, or K4v with an ngram
 /// `--spec-type`); `row` is the MTP hidden row the next `spec_step` continues from.
-struct Client { tx: std::sync::mpsc::Sender<Job>, slot: Option<usize>, owner: u64, conn: Option<TcpStream>, started: Option<Instant>, spec: bool, row: usize }
+struct Client { tx: std::sync::mpsc::Sender<Job>, slot: Option<usize>, owner: u64, conversation: Option<String>, conn: Option<TcpStream>, started: Option<Instant>, spec: bool, row: usize }
 
 impl Client {
     fn chat(&mut self, ids: &[u32], sys: usize, keep: usize) -> anyhow::Result<(Vec<f32>, usize)> {
         let ids = ids.to_vec();
-        self.submit(|owner, gone, back| Job::Chat { ids, sys, keep, owner, gone, back })
+        let conversation = self.conversation.clone();
+        self.submit(|owner, gone, back| Job::Chat { ids, sys, keep, owner, conversation, gone, back })
     }
     fn chat_image(&mut self, p: &vision::Prompt, embs: &[Vec<Vec<f32>>]) -> anyhow::Result<Vec<f32>> {
         let (p, embs) = (p.clone(), embs.to_vec());
@@ -4668,6 +4674,8 @@ struct Sched {
     tick: u64,
     /// The key that holds each slot (`Client::owner`).
     who: Vec<u64>,
+    /// The conversation that holds each slot (`Client::conversation`); `None` keeps the old token-only matching.
+    conversation: Vec<Option<String>>,
     /// Chat jobs waiting for a free slot, and decode steps waiting for a forward (since the first came).
     chats: std::collections::VecDeque<Job>,
     steps: Vec<(usize, u32, bool, std::sync::mpsc::Sender<anyhow::Result<(u32, Vec<f32>)>>)>,
@@ -4919,7 +4927,8 @@ impl Sched {
                             g.set_active(&self.active());
                             let target = g.current_slot();
                             let busy = self.held.get(slot).copied().unwrap_or(false) || self.prefill.get(slot).copied().unwrap_or(false);
-                            let r = checkpoint_slot_sync(archive, g, slot, target, "checkpoint", busy);
+                            let conversation = self.conversation.get(slot).and_then(|c| c.as_deref());
+                            let r = checkpoint_slot_sync(archive, g, slot, target, "checkpoint", busy, conversation);
                             self.pinned[slot] = pin;
                             g.set_active(&self.active());
                             match r? {
@@ -5035,13 +5044,14 @@ impl Serving {
         // `--spec-type`. The model thread owns the per-slot drafters and MTP head; each `Client` asks for
         // `Job::SpecStep` with the hidden row its last step returned.
         let spec = wants_parallel_spec(e.parallel, &e.spec_type, e.mtp());
-        // The scheduler's last-used order, kept after the scope for the shutdown checkpoint.
+        // The scheduler's last-used order and per-slot conversations, kept after the scope for the shutdown checkpoint.
         let mut recency = Vec::new();
+        let mut conversations = Vec::new();
         std::thread::scope(|sc| {
             // Owned here, so that a panic drops the queued jobs' reply channels and the request threads end (the
             // scope then joins them and the panic goes on).
             let (jobs, mut s) = (jobs, Sched { held: vec![false; n], prefill: vec![false; n], freed: vec![0; n], who: vec![0; n],
-                pinned: vec![false; n], archive: self.archive.clone(), ..Default::default() });
+                conversation: vec![None; n], pinned: vec![false; n], archive: self.archive.clone(), ..Default::default() });
             let mut open = true;
             loop {
                 while open && wake.is_none() && next.lock().unwrap().is_none() {
@@ -5055,7 +5065,7 @@ impl Serving {
                                 (tx.clone(), &**tok, *tpl, jinja.clone(), jinja_source.clone(), name.clone(), path.clone(), &next, &live, &last);
                             sc.spawn(move || {
                                 let chat = self.wants_model(&q);
-                                let mut l = Loaded { r: Runner::Slot(Client { tx, slot: None, owner: 0, conn: None, started: None, spec, row: 0 }), tok, tpl, jinja, jinja_source, name, path };
+                                let mut l = Loaded { r: Runner::Slot(Client { tx, slot: None, owner: 0, conversation: None, conn: None, started: None, spec, row: 0 }), tok, tpl, jinja, jinja_source, name, path };
                                 let mut nx = None;
                                 // A panic still gives back the counts below, so the model thread can switch models.
                                 let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handle(c, q, Some(&mut l), e, self, i, &mut nx)))
@@ -5097,24 +5107,27 @@ impl Serving {
                 while adm.len() < lim && !matches!(adm.first(), Some((_, Job::Image { .. }))) {
                     let Some(j) = s.next_chat() else { break };
                     if !adm.is_empty() && !(fits(&s.chats[j]) && fits(&adm[0].1)) { break; }
-                    let Job::Chat { ids, keep, owner, .. } = &s.chats[j] else { break };
+                    let Job::Chat { ids, keep, owner, conversation, .. } = &s.chats[j] else { break };
                     // Copy the scalars so the borrow of `s.chats` ends before the archive copy hooks need `&mut s`.
-                    let (owner, keep) = (*owner, *keep);
+                    let (owner, keep, conversation) = (*owner, *keep, conversation.clone());
                     let free = |i: usize| !s.held[i] && !adm.iter().any(|(x, _)| *x == i);
                     // The free slot whose saved state the prompt extends the furthest, else the least recently used.
+                    // A saved prefix is only reusable by the conversation that put it there (both `None` is the old
+                    // behavior).
                     let Some(mut sl) = (0..n).filter(|&i| free(i)).max_by_key(|&i| {
                         let (sv, o) = g.slot_saved(i);
-                        (if o == owner && ids[..keep].starts_with(sv) { sv.len() } else { 0 }, std::cmp::Reverse(s.freed[i]))
+                        (if s.conversation[i].as_deref() == conversation.as_deref() && o == owner && ids[..keep].starts_with(sv) { sv.len() } else { 0 }, std::cmp::Reverse(s.freed[i]))
                     }) else { break };
                     // An archived prefix longer than anything in RAM: restore it into a free slot (empty first,
                     // else LRU). A failed restore falls back to the normal slot and prefill.
                     if let Some(archive) = &self.archive {
                         let (sv, o) = g.slot_saved(sl);
-                        let ram = if o == owner && ids[..keep].starts_with(sv) { sv.len() } else { 0 };
+                        let ram = if s.conversation[sl].as_deref() == conversation.as_deref() && o == owner && ids[..keep].starts_with(sv) { sv.len() } else { 0 };
                         // The lease protects the chosen hit only until this iteration has tried the restore. Every
                         // early exit below (RAM already longer, no free slot, blocked unified growth) leaves the
                         // block with the lease still unused and drops it before admission continues.
-                        if let Some((hit, lease)) = archive_lookup(archive, owner, ids, keep, g.slot_fingerprint(), g.ctx())
+                        if let Some((hit, lease)) = archive_lookup(archive, owner, conversation.as_deref(), ids, keep,
+                            g.slot_fingerprint(), g.ctx())
                             && hit.n_tokens <= keep && hit.n_tokens > ram
                             && let Some(rs) = (0..n).filter(|&i| free(i))
                                 .min_by_key(|&i| (if g.slot_tokens(i).is_empty() { 0u8 } else { 1 }, s.freed[i])) {
@@ -5130,8 +5143,9 @@ impl Serving {
                                 g.set_active(&s.active());
                                 if !g.slot_tokens(rs).is_empty() {
                                     let busy = s.held[rs] || s.prefill[rs];
+                                    let victim = s.conversation[rs].clone();
                                     if let Err(e) = checkpoint_slot_yielding(archive, g, rs, rs, "evict", busy, false,
-                                        &mut |g| s.yield_between(&jobs, g, rs)) {
+                                        victim.as_deref(), &mut |g| s.yield_between(&jobs, g, rs)) {
                                         say!("archive: checkpoint slot {rs} before restore: {e:#}");
                                     }
                                     saved.insert(rs);
@@ -5168,8 +5182,9 @@ impl Serving {
                             let pin = s.pinned[*sl];
                             s.pinned[*sl] = true;
                             g.set_active(&s.active());
+                            let held_conv = s.conversation[*sl].clone();
                             let r = checkpoint_slot_yielding(archive, g, *sl, *sl, "divergence", false, false,
-                                &mut |g| s.yield_between(&jobs, g, *sl));
+                                held_conv.as_deref(), &mut |g| s.yield_between(&jobs, g, *sl));
                             s.pinned[*sl] = pin;
                             g.set_active(&s.active());
                             if let Err(e) = r {
@@ -5181,8 +5196,9 @@ impl Serving {
                                 let pin = s.pinned[v];
                                 s.pinned[v] = true;
                                 g.set_active(&s.active());
+                                let victim = s.conversation[v].clone();
                                 let r = checkpoint_slot_yielding(archive, g, v, *sl, "evict", false, false,
-                                    &mut |g| s.yield_between(&jobs, g, v));
+                                    victim.as_deref(), &mut |g| s.yield_between(&jobs, g, v));
                                 s.pinned[v] = pin;
                                 g.set_active(&s.active());
                                 if let Err(e) = r {
@@ -5237,8 +5253,14 @@ impl Serving {
                     for (sl, _) in &adm { s.prefill[*sl] = false; }
                     g.set_active(&s.active());
                     for ((sl, c), r) in adm.into_iter().zip(res) {
+                        // The slot now holds this conversation's state (an image prompt has no conversation).
+                        let conversation = match &c {
+                            Job::Chat { conversation, .. } => conversation.clone(),
+                            Job::Image { .. } => None,
+                            _ => unreachable!(),
+                        };
                         let (Job::Chat { owner, back, .. } | Job::Image { owner, back, .. }) = c else { unreachable!() };
-                        (s.held[sl], s.who[sl]) = (r.is_ok(), owner);
+                        (s.held[sl], s.who[sl], s.conversation[sl]) = (r.is_ok(), owner, conversation);
                         // A client that left during the prefill takes no slot.
                         if back.send(r.map(|(l, u)| (l, u, sl, started))).is_err() && s.held[sl] {
                             s.held[sl] = false;
@@ -5251,11 +5273,12 @@ impl Serving {
                 if s.ready() || s.spec_pending() { s.run(g); }
             }
             recency = s.freed.clone();
+            conversations = s.conversation.clone();
         });
         let next = match (next.into_inner().unwrap(), wake) { (Some((p, w)), _) => Next::Load(p, w), (None, Some(p)) => Next::Wake(p), (None, None) if idle => Next::Idle, _ => Next::Stop };
         // A graceful stop: all request threads have ended, so checkpoint the resident slots in the scheduler's
         // most-recently-used order before the model is dropped.
-        if matches!(&next, Next::Stop) { self.checkpoint_on_shutdown(g, &recency); }
+        if matches!(&next, Next::Stop) { self.checkpoint_on_shutdown(g, &recency, &conversations); }
         next
     }
 }
@@ -5410,7 +5433,7 @@ fn serve_model(model: &Path, mut engine: Engine, s: &Serving, w: &mut Option<Tcp
     // scheduler's recency order is still available.
     if matches!(&next, Next::Stop) && !matches!(&l.r, Runner::Gpu(g) if g.slots() > 1)
         && let Runner::Gpu(g) = &mut l.r {
-        s.checkpoint_on_shutdown(g, &[]);
+        s.checkpoint_on_shutdown(g, &[], &[]);
     }
     // A failed profile save must not stop the server between two models.
     if let Err(e) = l.r.finish() { say!("{e:#}"); }
@@ -5775,7 +5798,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, mut l: Option<&mu
                             return send(&mut w, "400 Bad Request", json!({"error": {"message": "Invalid slot ID", "type": "invalid_request_error"}}));
                         }
                         let target = g.current_slot();
-                        checkpoint_slot_sync(&archive, g, id, target, "checkpoint", false).and_then(|cp| {
+                        checkpoint_slot_sync(&archive, g, id, target, "checkpoint", false, None).and_then(|cp| {
                             cp.map(|cp| json!({
                                 "id_slot": id,
                                 "id": cp.id,
@@ -5991,6 +6014,8 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, mut l: Option<&mu
                 Ok(q) => q,
                 Err(err) => return send(&mut w, "400 Bad Request", json!({"error": {"message": format!("{err:#}"), "type": "invalid_request_error"}})),
             };
+            // The conversation id travels with this request's slot jobs; without one, slot reuse stays token-only.
+            if let Runner::Slot(c) = r { c.conversation = req.conversation_id.clone(); }
             let key_name = if who.name.is_empty() { "open" } else { who.name.as_str() };
             // The `done:` line of a chat request, and its line in the usage log.
             let log = |last: &serve::Last, experts: &str| {
@@ -6092,7 +6117,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, mut l: Option<&mu
             } else { 0 };
             if let Some(archive) = &s.archive && vision_prompt.is_none()
                 && let Runner::Gpu(g) = &mut *r && g.slots() == 1 {
-                archive_before_single(archive, g, who.id, &ids, chat_keep);
+                archive_before_single(archive, g, who.id, &ids, chat_keep, req.conversation_id.as_deref());
             }
             let id = format!("chatcmpl-{i}");
             let chunk = |delta: serde_json::Value, finish: Option<&str>| json!({"id": id, "object": "chat.completion.chunk", "created": created, "model": name,

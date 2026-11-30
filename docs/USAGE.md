@@ -301,6 +301,9 @@ other MCP clients use, and pass it with `--mcp <file>` (or `STRATA_MCP`; the def
   (Pi, and others that look for the Anthropic or llama.cpp server words) start their compaction on it.
 - `GET /props` answers like llama-server's (`default_generation_settings.n_ctx`, `n_ctx_train`, `model_alias`,
   `total_slots`), for clients with a llama.cpp provider that read the context size there.
+- A request may set a top-level string `conversation_id` (or `conversation`) to scope prompt-cache and archive reuse
+  to that conversation, as in llama.cpp's session isolation; see [Conversation archive](#conversation-archive).
+  Leaving it out keeps the usual token-prefix matching.
 - `temperature`, `top_k`, `top_p`, `min_p` and `seed` are honored; decoding is greedy when they are left out.
   `min_p` (0 to 1, `--min-p`, default 0 = off) drops the tokens whose probability is below `min_p` times the
   best token's, as in llama.cpp.
@@ -460,7 +463,14 @@ is reused for a prompt that does not extend its history, before `--kv-unified` r
 automatic restore overwrites a free slot's conversation, the server checkpoints its state to `DIR`. A later
 request whose prompt starts with an archived history restores that state into a free slot and prefills only the
 new suffix. The client keeps sending the full message list and sees the usual
-`usage.prompt_tokens_details.cached_tokens`; there is no conversation id and no client change.
+`usage.prompt_tokens_details.cached_tokens`. No client change is required: without a conversation id everything
+matches by tokens exactly as before.
+
+A chat request may add a top-level string field `conversation_id` (`conversation` is accepted as an alias). Like a
+llama.cpp session id, it scopes archive restore/save and `--parallel` RAM slot reuse to that conversation: an entry
+or a slot's saved prefix is reused only by the conversation that created it, even when two clients share a long
+system prompt. Entries record the id and use it in their generated id; entries saved without one stay valid and
+match only requests that also omit the field. Omitting `conversation_id` keeps the old behavior byte-for-byte.
 
 The match is exact on token ids, within the same model/KV/YaRN/split fingerprint and the same API-key owner. It is
 not a text-similarity or message-hash cache. The archive is off by default and must be a different directory from
@@ -554,6 +564,9 @@ curl -s -X POST -H 'Content-Type: application/json' -d '{}' \
     http://127.0.0.1:8080/slots/archive/gc
 ```
 
+- **Conversation.** `conversation_id` scopes entries and slots like a session id: lookups, restores, checkpoints and
+  `--parallel` RAM slot reuse only match the same id. Requests that omit it match only unscoped entries and keep the
+  old prefix-only behavior; old entries without an id stay valid.
 - **Owner.** An entry is matched only by a request with the same API-key owner, and a checkpoint records the
   conversation's owner, not the owner of the request that caused an eviction. Without `--api-keys` every request
   has owner 0, so the archive is shared by all clients. With keys, `GET /slots/archive`, `DELETE`,
@@ -600,7 +613,9 @@ Without `--slot-archive-dir`, the archive routes answer `501` and the server beh
   `--preserve-thinking false` (or `chat_template_kwargs.preserve_thinking` in a request) follows the template.
 - A request with another history (an agent's side request for a title or a summary) parks the conversation's state in
   host memory (`--cache-ram`, 4096 MB by default), and the next request that continues it takes it back.
-- With customer keys, each key reuses only its own cached conversations; see [HOSTING.md](HOSTING.md).
+- With customer keys, each key reuses only its own cached conversations; see [HOSTING.md](HOSTING.md). A
+  `conversation_id` on the request narrows slot reuse and archive hits further to that conversation; without it,
+  reuse is by token prefix alone.
 - `serve --slot-save-path DIR` turns on llama-server's slot endpoints (admin key only, main engine on the GPU):
   `POST /slots/0?action=save` with `{"filename": "a.bin"}` writes slot 0's cached prompt to `DIR/a.bin`
   (`n_saved`, `n_written`, `timings.save_ms`), `?action=restore` with the same body reads it back (`n_restored`,

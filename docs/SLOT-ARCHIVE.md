@@ -10,7 +10,8 @@ with content-addressed KV segments; leases, TTL, per-key quota and pin/unpin are
 readable. The remaining phase-2 work (asynchronous v2 save/restore, shutdown checkpoint, manifest journal) is
 listed below and analysed in [SLOT-ARCHIVE-PHASE2.md](SLOT-ARCHIVE-PHASE2.md). The phase-1 decisions still hold:
 
-- restore is automatic, by **exact token-prefix match** (no conversation id, no client change);
+- restore is automatic, by **exact token-prefix match**, optionally scoped by a request's `conversation_id`; without
+  that field no client change is needed;
 - checkpoint triggers are **before a slot is freed** and **before a prompt diverges from the slot history**
   (which covers switching conversation and compacting);
 - a checkpoint on server shutdown is **not** in phase 1; it is a phase-2 follow-up (see §9.6).
@@ -144,10 +145,20 @@ layout. They are not a function of a conversation id, a session cookie or a chat
 2. No client change is needed. OpenAI and Anthropic clients keep sending the full message list; the server
    tokenizes it and looks for the longest saved prefix.
 
+**Optional conversation scoping.** A chat request may set a top-level `conversation_id` string (`conversation` is
+accepted as an alias). It acts like llama.cpp's session id: archive lookups, checkpoints and saves only match entries
+recorded for the **same** conversation, and a `--parallel` slot's saved prefix is only reusable by the conversation
+that put it there. The id is stored with the manifest entry (and folded into the entry id), not compared as text
+against the messages. Omitting the field keeps the old behavior exactly: `None` matches unscoped entries only, and
+legacy unscoped entries stay valid, so token-prefix matching between requests that send no id is unchanged. Clients
+that share a long system prompt can opt into separate conversations to keep their hot KV apart; requests that name
+the same id get session-style isolation from other conversations without changing the token stream.
+
 The match is **exact on token ids**, never on text similarity, embeddings or message hashes:
 
 - the entry must be from the same model/KV/YaRN/split fingerprint;
 - the entry must belong to the same owner (API key id) unless the server has no keys at all;
+- the entry's conversation must equal the request's `conversation_id` (an absent id matches only unscoped entries);
 - the entry's token list must equal the request's first `n` tokens;
 - the entry's `n` must not exceed the request's `keep` or the current `--ctx`.
 
@@ -847,8 +858,9 @@ Still open:
    rollback points. The admin pin route is implemented.
 4. **Chosen: rewritten JSON manifest.** It is still a full rewrite, now alongside `segments.json`; an append-only
    journal or SQLite at 10k+ entries remains open.
-5. Still open: is a conversation id worth adding as an optional hint, even though matching is by tokens? It could
-   improve listing and deletion UX, but is not needed for correctness.
+5. **Chosen: an optional `conversation_id` on the chat request.** It scopes archive entries and slot reuse like a
+   session id (useful for listing/deletion UX and for keeping shared-prefix clients apart), but it is not required:
+   token-prefix matching stays the default when the field is omitted.
 6. **Chosen: no shutdown checkpoint.** `--slot-archive-on-shutdown` does not exist; it remains recommended for the
    overnight workflow when added.
 7. **Chosen: skip image/M-RoPE archive.** The explicit save path already handles image slots; archive support
@@ -866,7 +878,9 @@ Still open:
 - The archive never exceeds `--slot-archive-gb` (within one entry and the 1 GiB reserve); LRU and lineage pruning
   are tested.
 - A missing/corrupt/foreign/owner-mismatched entry falls back to a normal prefill and the request succeeds.
-- A checkpoint records the conversation owner, even when triggered by another key.
+- A checkpoint records the conversation owner, even when triggered by another key. A request's `conversation_id`
+  scopes lookup, restore, RAM slot reuse and checkpoints to that conversation; without it the old prefix-only
+  behavior holds and legacy unscoped entries remain usable.
 - `GET /slots/archive` and `DELETE` work; customer keys get `403`; metrics expose bytes, entries, pinned bytes,
   hits, misses, restores, evictions, expiries and failures.
 - Restart keeps the manifest and entries usable; a missing or corrupt v1-only manifest is rebuilt from the `.slot`
