@@ -97,7 +97,7 @@ pub struct SegmentRef {
 /// [`ArchiveEntry::state_file`] plus an ordered list of content-addressed KV segments in
 /// [`ArchiveEntry::segments`]; `file` points at the same state file so a v1-only reader still has a path, but it is
 /// not a `STRATASLOT` file and must only be restored with [`Archive::restore_segmented`].
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ArchiveEntry {
     /// Stable content identity; also the dedupe key.
     pub id: String,
@@ -113,6 +113,10 @@ pub struct ArchiveEntry {
     pub n_tokens: usize,
     /// Conversation owner (API key id), not the owner of the request that triggered the checkpoint.
     pub owner: u64,
+    /// Optional conversation id. `None` is the legacy/unscoped bucket: it only matches lookups that also pass
+    /// `None`, so two conversations sharing an API key cannot reuse each other's archived history.
+    #[serde(default)]
+    pub conversation: Option<String>,
     /// Stable model/KV/YaRN/split fingerprint from `GpuModel::slot_fingerprint`.
     pub fingerprint: u64,
     /// 64-bit hash of the full token history; a candidate filter, never the final proof.
@@ -153,12 +157,23 @@ pub struct GcReport {
     pub freed_bytes: u64,
 }
 
-/// Result of [`Archive::prepare_save`].
+/// Result of [`Archive::prepare_save`] / [`Archive::prepare_save_conv`].
 pub enum SaveSlot {
     /// An entry with the same content already exists; touch it and skip the GPU copy.
     Existing(ArchiveEntry),
-    /// A new entry: write it to `path`, then call [`Archive::commit_save`] with `id`.
-    New { id: String, path: PathBuf },
+    /// A new entry: write it to `path`, then call [`Archive::commit_save_conv`] with `id`, `path` and the
+    /// returned `conversation` (pass `None` to [`Archive::commit_save`] instead).
+    New { id: String, path: PathBuf, conversation: Option<String> },
+}
+
+impl SaveSlot {
+    /// The conversation this save belongs to, for both new and reusable slots.
+    pub fn conversation(&self) -> Option<&str> {
+        match self {
+            SaveSlot::Existing(entry) => entry.conversation.as_deref(),
+            SaveSlot::New { conversation, .. } => conversation.as_deref(),
+        }
+    }
 }
 
 /// The archive: directory, manifest, prefix index and budget.
@@ -873,9 +888,23 @@ impl Archive {
         out
     }
 
-    /// Reserve an entry id and a final path. Returns [`SaveSlot::Existing`] when the same content is already
-    /// archived (the caller should only [`Archive::touch`] it).
+    /// Reserve an entry id and a final path for an unscoped (legacy) save. Equivalent to
+    /// [`Archive::prepare_save_conv`] with `conversation = None`.
     pub fn prepare_save(&mut self, owner: u64, tokens: &[u32], fingerprint: u64, reason: &str) -> Result<SaveSlot> {
+        self.prepare_save_conv(owner, None, tokens, fingerprint, reason)
+    }
+
+    /// Reserve an entry id and a final path, scoped to `conversation`. Returns [`SaveSlot::Existing`] only when
+    /// the same content is already archived *for that same conversation*: entries of two conversations sharing
+    /// `owner` never dedupe into each other, because the conversation hash is part of the generated id.
+    pub fn prepare_save_conv(
+        &mut self,
+        owner: u64,
+        conversation: Option<&str>,
+        tokens: &[u32],
+        fingerprint: u64,
+        reason: &str,
+    ) -> Result<SaveSlot> {
         let _ = reason;
         if tokens.len() < self.cfg.min_tokens {
             bail!(
@@ -885,9 +914,9 @@ impl Archive {
             );
         }
 
-        let id = entry_id(fingerprint, owner, tokens);
+        let id = entry_id_conv(fingerprint, owner, tokens, conversation);
         if let Some(entry) = self.entries.get_mut(&id) {
-            if entry.file.exists() {
+            if conversation_matches(entry, conversation) && entry.file.exists() {
                 // Dedupe: the same content is already on disk. Update the in-memory LRU position; `touch`
                 // (or the next manifest write) persists it.
                 let used = now_ms();
@@ -897,8 +926,8 @@ impl Archive {
                     anyhow::anyhow!("slot archive entry disappeared while preparing a save")
                 });
             }
-            // A stale row whose file disappeared: forget it (releasing v2 segment references) and let the caller
-            // write a new file.
+            // A stale row whose file disappeared (or a row with a mismatched conversation): forget it,
+            // releasing v2 segment references, and let the caller write a new file.
             let stale = entry.clone();
             self.entries.remove(&id);
             let ids: Vec<String> = stale.segments.into_iter().map(|segment| segment.id).collect();
@@ -911,7 +940,7 @@ impl Archive {
         let shard_dir = self.cfg.dir.join(shard);
         ensure_dir(&shard_dir)?;
         let path = shard_dir.join(format!("{id}.slot"));
-        Ok(SaveSlot::New { id, path })
+        Ok(SaveSlot::New { id, path, conversation: conversation.map(str::to_string) })
     }
 
     /// Register the file written at `path`, enforce the budget/lineage policy, and persist the manifest.
@@ -920,6 +949,21 @@ impl Archive {
     /// is 1. Ancestors are only removed by [`Archive::gc`] (or by the budget-pressure branch below), so a
     /// divergence entry and its continuation can coexist while the archive has room.
     pub fn commit_save(&mut self, id: &str, path: &Path, owner: u64, tokens: &[u32], fingerprint: u64, reason: &str) -> Result<ArchiveEntry> {
+        self.commit_save_conv(id, path, owner, None, tokens, fingerprint, reason)
+    }
+
+    /// Conversation-scoped version of [`Archive::commit_save`]. `conversation` must be the same value passed to
+    /// [`Archive::prepare_save_conv`]: it is validated against the generated id and recorded in the manifest row.
+    pub fn commit_save_conv(
+        &mut self,
+        id: &str,
+        path: &Path,
+        owner: u64,
+        conversation: Option<&str>,
+        tokens: &[u32],
+        fingerprint: u64,
+        reason: &str,
+    ) -> Result<ArchiveEntry> {
         if !path.starts_with(&self.cfg.dir) {
             bail!(
                 "slot archive: refusing to register {} outside the archive directory {}",
@@ -962,7 +1006,7 @@ impl Archive {
         }
 
         let prefix_hash = prefix_hash(tokens);
-        let expected = id_for(fingerprint, owner, tokens.len(), prefix_hash);
+        let expected = id_for_conv(fingerprint, owner, tokens.len(), prefix_hash, conversation);
         if id != expected {
             bail!("slot archive: entry id {id} does not match its content ({expected})");
         }
@@ -973,9 +1017,10 @@ impl Archive {
             return Err(err);
         }
 
-        // Lineage is computed after budget enforcement, so it never points at an entry evicted above.
+        // Lineage is computed after budget enforcement, so it never points at an entry evicted above. It is
+        // scoped to the same conversation: an entry of another agent sharing this owner is not our ancestor.
         let parent = self
-            .longest_prefix(owner, tokens, fingerprint)
+            .longest_prefix_conv(owner, conversation, tokens, fingerprint)
             .filter(|e| e.n_tokens < tokens.len() && e.id != id)
             .map(|e| e.id);
 
@@ -992,6 +1037,7 @@ impl Archive {
             bytes,
             n_tokens: tokens.len(),
             owner,
+            conversation: conversation.map(str::to_string),
             fingerprint,
             prefix_hash,
             created_ms,
@@ -1413,6 +1459,8 @@ impl Archive {
             bytes,
             n_tokens: save.tokens.len(),
             owner: save.owner,
+            // Segmented saves are currently unscoped; they only answer unscoped (`None`) lookups.
+            conversation: None,
             fingerprint: save.fingerprint,
             prefix_hash: save.prefix_hash,
             created_ms: now,
@@ -1769,7 +1817,21 @@ impl Archive {
     ///
     /// A miss increments the same counter as [`Archive::lookup`].
     pub fn lookup_leased(&mut self, owner: u64, tokens: &[u32], keep: usize, fingerprint: u64, ctx: usize) -> Result<Option<(ArchiveEntry, Lease)>> {
-        let Some(entry) = self.lookup_match(owner, tokens, keep, fingerprint, ctx)? else {
+        self.lookup_leased_conv(owner, None, tokens, keep, fingerprint, ctx)
+    }
+
+    /// Conversation-scoped version of [`Archive::lookup_leased`]. Only entries whose manifest conversation is
+    /// exactly `conversation` (including `None` matching only unscoped entries) can be returned.
+    pub fn lookup_leased_conv(
+        &mut self,
+        owner: u64,
+        conversation: Option<&str>,
+        tokens: &[u32],
+        keep: usize,
+        fingerprint: u64,
+        ctx: usize,
+    ) -> Result<Option<(ArchiveEntry, Lease)>> {
+        let Some(entry) = self.lookup_match_conv(owner, conversation, tokens, keep, fingerprint, ctx)? else {
             self.stats.misses += 1;
             return Ok(None);
         };
@@ -1803,14 +1865,33 @@ impl Archive {
         Lease { id: id.to_string(), leases: Arc::clone(&self.leases) }
     }
 
-    /// The shared body of [`Archive::lookup`] and [`Archive::lookup_leased`]: exact prefix match and LRU
-    /// touch, without hit/miss accounting.
+    /// The shared body of [`Archive::lookup`] and [`Archive::lookup_leased`]: unscoped exact prefix match and
+    /// LRU touch, without hit/miss accounting.
     fn lookup_match(&mut self, owner: u64, tokens: &[u32], keep: usize, fingerprint: u64, ctx: usize) -> Result<Option<ArchiveEntry>> {
+        self.lookup_match_conv(owner, None, tokens, keep, fingerprint, ctx)
+    }
+
+    /// The shared body of the conversation-scoped lookups. `Some(id)` only matches entries with the same
+    /// `Some(id)`; `None` only matches entries with no conversation.
+    fn lookup_match_conv(
+        &mut self,
+        owner: u64,
+        conversation: Option<&str>,
+        tokens: &[u32],
+        keep: usize,
+        fingerprint: u64,
+        ctx: usize,
+    ) -> Result<Option<ArchiveEntry>> {
         let n_max = keep.min(ctx).min(tokens.len());
         let mut candidates: Vec<(usize, String)> = self
             .entries
             .values()
-            .filter(|e| e.owner == owner && e.fingerprint == fingerprint && e.n_tokens <= n_max)
+            .filter(|e| {
+                e.owner == owner
+                    && e.fingerprint == fingerprint
+                    && e.n_tokens <= n_max
+                    && conversation_matches(e, conversation)
+            })
             .map(|e| (e.n_tokens, e.id.clone()))
             .collect();
         candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
@@ -1849,15 +1930,31 @@ impl Archive {
         Ok(None)
     }
 
-    /// Longest existing entry whose history is a hash-prefix of `tokens` (same owner/fingerprint). Hash only:
+    /// Longest unscoped entry whose history is a hash-prefix of `tokens` (same owner/fingerprint). Hash only:
     /// used for the `min-delta` heuristic, never to authorize a restore.
     pub fn longest_prefix(&self, owner: u64, tokens: &[u32], fingerprint: u64) -> Option<ArchiveEntry> {
+        self.longest_prefix_conv(owner, None, tokens, fingerprint)
+    }
+
+    /// Conversation-scoped version of [`Archive::longest_prefix`], also used for `commit_save_conv` lineage.
+    pub fn longest_prefix_conv(
+        &self,
+        owner: u64,
+        conversation: Option<&str>,
+        tokens: &[u32],
+        fingerprint: u64,
+    ) -> Option<ArchiveEntry> {
         let mut hashes: BTreeMap<usize, u64> = BTreeMap::new();
         let mut best: Option<&ArchiveEntry> = None;
         for entry in self
             .entries
             .values()
-            .filter(|e| e.owner == owner && e.fingerprint == fingerprint && e.n_tokens <= tokens.len())
+            .filter(|e| {
+                e.owner == owner
+                    && e.fingerprint == fingerprint
+                    && e.n_tokens <= tokens.len()
+                    && conversation_matches(e, conversation)
+            })
         {
             let hash = *hashes
                 .entry(entry.n_tokens)
@@ -2139,6 +2236,7 @@ impl Archive {
             bytes: e.bytes,
             n_tokens: e.n_tokens,
             owner: e.owner,
+            conversation: e.conversation.clone(),
             fingerprint: format!("{:016x}", e.fingerprint),
             prefix_hash: format!("{:016x}", e.prefix_hash),
             created_ms: e.created_ms,
@@ -3129,8 +3227,52 @@ pub fn segment_id(fingerprint: u64, parent: Option<&str>, tokens: &[u32]) -> Str
     slot_segments::segment_id(fingerprint, parent, tokens)
 }
 
+#[cfg(test)]
 fn entry_id(fingerprint: u64, owner: u64, tokens: &[u32]) -> String {
-    id_for(fingerprint, owner, tokens.len(), prefix_hash(tokens))
+    entry_id_conv(fingerprint, owner, tokens, None)
+}
+
+fn entry_id_conv(fingerprint: u64, owner: u64, tokens: &[u32], conversation: Option<&str>) -> String {
+    id_for_conv(fingerprint, owner, tokens.len(), prefix_hash(tokens), conversation)
+}
+
+/// True when `entry` belongs to `conversation`. `None` is its own bucket: it matches only unscoped entries,
+/// never a conversation-scoped entry with the same owner and token history.
+fn conversation_matches(entry: &ArchiveEntry, conversation: Option<&str>) -> bool {
+    match conversation {
+        Some(id) => entry.conversation.as_deref() == Some(id),
+        None => entry.conversation.is_none(),
+    }
+}
+
+/// Stable short hash of a conversation id: FNV-1a over the UTF-8 bytes, mixed with the length. Like
+/// `prefix_hash`, it is process- and Rust-version-independent, so ids written by an earlier run still validate.
+fn conversation_hash(conversation: &str) -> u64 {
+    const OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const PRIME: u64 = 0x0000_0100_0000_01b3;
+    let mut hash = OFFSET ^ (conversation.len() as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    for byte in conversation.as_bytes() {
+        hash ^= *byte as u64;
+        hash = hash.wrapping_mul(PRIME);
+    }
+    hash
+}
+
+/// The stable id of an entry, optionally scoped to a conversation. Unscoped ids keep the legacy v1 shape so
+/// old manifests and `commit_save` keep working; scoped ids append `-<conversation hash>`, so two
+/// conversations with identical owner/fingerprint/tokens cannot collide on the same entry id.
+pub(crate) fn id_for_conv(
+    fingerprint: u64,
+    owner: u64,
+    n_tokens: usize,
+    prefix_hash: u64,
+    conversation: Option<&str>,
+) -> String {
+    let id = id_for(fingerprint, owner, n_tokens, prefix_hash);
+    match conversation {
+        Some(conversation) => format!("{id}-{:016x}", conversation_hash(conversation)),
+        None => id,
+    }
 }
 
 // ---------------------------------------------------------------------------------------------------------
@@ -3156,6 +3298,9 @@ struct ManifestEntry {
     bytes: u64,
     n_tokens: usize,
     owner: u64,
+    /// Absent in a v1 manifest: those rows are unscoped (`None`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    conversation: Option<String>,
     fingerprint: String,
     prefix_hash: String,
     created_ms: u64,
@@ -3187,6 +3332,7 @@ fn archive_entry_from_manifest(dir: &Path, row: ManifestEntry) -> Result<Archive
         bytes: row.bytes,
         n_tokens: row.n_tokens,
         owner: row.owner,
+        conversation: row.conversation,
         fingerprint: parse_hex(&row.fingerprint, "fingerprint")?,
         prefix_hash: parse_hex(&row.prefix_hash, "prefix_hash")?,
         created_ms: row.created_ms,
@@ -3490,6 +3636,8 @@ fn rebuild_manifest(dir: &Path, segments: &SegmentStore) -> Result<BTreeMap<Stri
                     bytes: meta.len(),
                     n_tokens: tokens.len(),
                     owner: header.owner,
+                    // The slot file carries no conversation id; a rebuild is necessarily unscoped.
+                    conversation: None,
                     fingerprint: header.fingerprint,
                     prefix_hash: prefix_hash(&tokens),
                     created_ms: used,
@@ -3543,6 +3691,8 @@ fn rebuild_manifest(dir: &Path, segments: &SegmentStore) -> Result<BTreeMap<Stri
                 bytes: meta.len(),
                 n_tokens: tokens.len(),
                 owner: header.owner,
+                // The state file carries no conversation id; a rebuild is necessarily unscoped.
+                conversation: None,
                 fingerprint: header.fingerprint,
                 prefix_hash: prefix_hash(&tokens),
                 created_ms: used,
@@ -3789,10 +3939,27 @@ mod tests {
     fn save(archive: &mut Archive, owner: u64, tokens: &[u32]) -> ArchiveEntry {
         match archive.prepare_save(owner, tokens, FP, "test").unwrap() {
             SaveSlot::Existing(entry) => entry,
-            SaveSlot::New { id, path } => {
+            SaveSlot::New { id, path, .. } => {
                 write_slot(&path, owner, FP, tokens);
                 archive
                     .commit_save(&id, &path, owner, tokens, FP, "test")
+                    .unwrap()
+            }
+        }
+    }
+
+    fn save_conv(
+        archive: &mut Archive,
+        owner: u64,
+        conversation: Option<&str>,
+        tokens: &[u32],
+    ) -> ArchiveEntry {
+        match archive.prepare_save_conv(owner, conversation, tokens, FP, "test").unwrap() {
+            SaveSlot::Existing(entry) => entry,
+            SaveSlot::New { id, path, .. } => {
+                write_slot(&path, owner, FP, tokens);
+                archive
+                    .commit_save_conv(&id, &path, owner, conversation, tokens, FP, "test")
                     .unwrap()
             }
         }
@@ -3946,7 +4113,7 @@ mod tests {
 
         let tokens: Vec<u32> = (1..=5).collect();
         match archive.prepare_save(1, &tokens, FP, "test").unwrap() {
-            SaveSlot::New { id, path } => {
+            SaveSlot::New { id, path, .. } => {
                 let shard = &id[..2];
                 assert_eq!(path, dir.join(shard).join(format!("{id}.slot")));
                 assert!(path.parent().unwrap().is_dir());
@@ -4062,6 +4229,155 @@ mod tests {
     }
 
     #[test]
+    fn conversation_ids_isolate_same_owner_and_tokens() {
+        let tmp = TempDir::new("conv-isolation");
+        let dir = tmp.path();
+        let mut archive = Archive::open(config(dir)).unwrap();
+        let tokens: Vec<u32> = (1..=12).collect();
+
+        // Two agents with the same owner and the same history: distinct ids, per-conversation lineage.
+        let a_short = save_conv(&mut archive, 7, Some("agent-a"), &tokens[..6]);
+        let a_long = save_conv(&mut archive, 7, Some("agent-a"), &tokens);
+        assert_eq!(a_long.parent.as_deref(), Some(a_short.id.as_str()));
+        let b_long = save_conv(&mut archive, 7, Some("agent-b"), &tokens);
+        assert!(b_long.parent.is_none(), "agent-b must not inherit agent-a's lineage");
+        assert_ne!(a_long.id, b_long.id, "entry ids must not collide across conversations");
+        assert_eq!(archive.stats().entries, 3);
+
+        // Saving the same history again only dedupes inside the same conversation.
+        assert!(matches!(
+            archive.prepare_save_conv(7, Some("agent-a"), &tokens, FP, "again"),
+            Ok(SaveSlot::Existing(entry)) if entry.id == a_long.id
+        ));
+        assert!(matches!(
+            archive.prepare_save_conv(7, Some("agent-c"), &tokens, FP, "again"),
+            Ok(SaveSlot::New { .. })
+        ));
+
+        // Exact lookups and their leases only see the requested conversation.
+        let (hit, _lease) = archive
+            .lookup_leased_conv(7, Some("agent-a"), &tokens, 12, FP, 100)
+            .unwrap()
+            .unwrap();
+        assert_eq!(hit.id, a_long.id);
+        let (hit, _lease) = archive
+            .lookup_leased_conv(7, Some("agent-b"), &tokens, 12, FP, 100)
+            .unwrap()
+            .unwrap();
+        assert_eq!(hit.id, b_long.id);
+        assert!(archive.lookup_leased_conv(7, Some("agent-c"), &tokens, 12, FP, 100).unwrap().is_none());
+        assert!(archive.lookup_leased_conv(7, None, &tokens, 12, FP, 100).unwrap().is_none());
+
+        // The min-delta heuristic is isolated in the same way.
+        assert_eq!(archive.longest_prefix_conv(7, Some("agent-a"), &tokens, FP).unwrap().id, a_long.id);
+        assert_eq!(archive.longest_prefix_conv(7, Some("agent-b"), &tokens, FP).unwrap().id, b_long.id);
+        assert!(archive.longest_prefix_conv(7, Some("agent-c"), &tokens, FP).is_none());
+
+        // A commit whose conversation disagrees with the reserved id is refused.
+        let other: Vec<u32> = (30..=40).collect();
+        let (id, path) = match archive.prepare_save_conv(7, Some("agent-a"), &other, FP, "test").unwrap() {
+            SaveSlot::New { id, path, .. } => (id, path),
+            SaveSlot::Existing(_) => panic!("expected New"),
+        };
+        write_slot(&path, 7, FP, &other);
+        assert!(archive
+            .commit_save_conv(&id, &path, 7, Some("agent-b"), &other, FP, "test")
+            .is_err());
+        let _ = fs::remove_file(&path);
+
+        // Both conversations survive a manifest round trip, with their scopes intact.
+        drop(archive);
+        let archive = Archive::open(config(dir)).unwrap();
+        let entries = archive.list(None, 0);
+        assert_eq!(entries.len(), 3, "{entries:?}");
+        for entry in &entries {
+            let expected = if entry.id == b_long.id { "agent-b" } else { "agent-a" };
+            assert_eq!(entry.conversation.as_deref(), Some(expected), "{entry:?}");
+        }
+    }
+
+    #[test]
+    fn none_conversation_matches_only_none_entries() {
+        let tmp = TempDir::new("conv-none");
+        let dir = tmp.path();
+        let mut archive = Archive::open(config(dir)).unwrap();
+        let tokens: Vec<u32> = (1..=10).collect();
+        let unscoped = save(&mut archive, 7, &tokens);
+        let scoped = save_conv(&mut archive, 7, Some("thread-1"), &tokens);
+        assert!(unscoped.conversation.is_none());
+        assert_eq!(scoped.conversation.as_deref(), Some("thread-1"));
+
+        let (hit, _lease) = archive
+            .lookup_leased_conv(7, None, &tokens, 10, FP, 100)
+            .unwrap()
+            .unwrap();
+        assert_eq!(hit.id, unscoped.id);
+        assert_eq!(archive.longest_prefix_conv(7, None, &tokens, FP).unwrap().id, unscoped.id);
+        let (hit, _lease) = archive
+            .lookup_leased_conv(7, Some("thread-1"), &tokens, 10, FP, 100)
+            .unwrap()
+            .unwrap();
+        assert_eq!(hit.id, scoped.id);
+
+        // Old v1 manifest rows have no conversation field and deserialize as `None`.
+        let json = manifest_json(dir);
+        let rows = json["entries"].as_array().unwrap();
+        let unscoped_row = rows.iter().find(|row| row["id"] == unscoped.id).unwrap();
+        assert!(unscoped_row.get("conversation").is_none());
+        let scoped_row = rows.iter().find(|row| row["id"] == scoped.id).unwrap();
+        assert_eq!(scoped_row["conversation"].as_str(), Some("thread-1"));
+        drop(archive);
+
+        let mut archive = Archive::open(config(dir)).unwrap();
+        let entries = archive.list(None, 0);
+        assert_eq!(entries.iter().find(|e| e.id == unscoped.id).unwrap().conversation, None);
+        assert_eq!(
+            entries.iter().find(|e| e.id == scoped.id).unwrap().conversation.as_deref(),
+            Some("thread-1")
+        );
+        assert_eq!(archive.lookup(7, &tokens, 10, FP, 100).unwrap().unwrap().id, unscoped.id);
+        assert_eq!(archive.longest_prefix(7, &tokens, FP).unwrap().id, unscoped.id);
+    }
+
+    #[test]
+    fn legacy_methods_still_ignore_conversation_scoped_entries() {
+        let tmp = TempDir::new("conv-legacy");
+        let dir = tmp.path();
+        let mut archive = Archive::open(config(dir)).unwrap();
+        let tokens: Vec<u32> = (1..=9).collect();
+        let legacy = save(&mut archive, 3, &tokens);
+        let scoped = save_conv(&mut archive, 3, Some("other"), &tokens);
+        assert_ne!(legacy.id, scoped.id);
+
+        // prepare_save / commit_save keep the original id scheme and dedupe only the unscoped entry.
+        assert!(matches!(
+            archive.prepare_save(3, &tokens, FP, "again"),
+            Ok(SaveSlot::Existing(entry)) if entry.id == legacy.id
+        ));
+        let fresh: Vec<u32> = (20..=29).collect();
+        let (id, path) = match archive.prepare_save(3, &fresh, FP, "legacy").unwrap() {
+            SaveSlot::New { id, path, .. } => (id, path),
+            SaveSlot::Existing(_) => panic!("expected New"),
+        };
+        assert_eq!(id, id_for(FP, 3, fresh.len(), prefix_hash(&fresh)));
+        write_slot(&path, 3, FP, &fresh);
+        let committed = archive.commit_save(&id, &path, 3, &fresh, FP, "legacy").unwrap();
+        assert!(committed.conversation.is_none());
+
+        // The legacy lookups never see the conversation-scoped entry.
+        assert_eq!(archive.lookup(3, &tokens, 9, FP, 100).unwrap().unwrap().id, legacy.id);
+        let (hit, _lease) = archive.lookup_leased(3, &tokens, 9, FP, 100).unwrap().unwrap();
+        assert_eq!(hit.id, legacy.id);
+        assert_eq!(archive.longest_prefix(3, &tokens, FP).unwrap().id, legacy.id);
+        // The scoped API still sees its own entry.
+        let (hit, _lease) = archive
+            .lookup_leased_conv(3, Some("other"), &tokens, 9, FP, 100)
+            .unwrap()
+            .unwrap();
+        assert_eq!(hit.id, scoped.id);
+    }
+
+    #[test]
     fn list_is_newest_used_first_with_limit() {
         let tmp = TempDir::new("list");
         let dir = tmp.path();
@@ -4115,7 +4431,7 @@ mod tests {
         let mut archive = Archive::open(cfg).unwrap();
         let tokens: Vec<u32> = (1..=10).collect();
         let (id, path) = match archive.prepare_save(1, &tokens, FP, "test").unwrap() {
-            SaveSlot::New { id, path } => (id, path),
+            SaveSlot::New { id, path, .. } => (id, path),
             SaveSlot::Existing(_) => panic!("expected New"),
         };
         write_slot(&path, 1, FP, &tokens);
@@ -4530,7 +4846,7 @@ mod tests {
         archive.set_policy(0, size - 1, 0);
         let tokens: Vec<u32> = (61..=70).collect();
         let (id, path) = match archive.prepare_save(9, &tokens, FP, "test").unwrap() {
-            SaveSlot::New { id, path } => (id, path),
+            SaveSlot::New { id, path, .. } => (id, path),
             SaveSlot::Existing(_) => panic!("expected New"),
         };
         write_slot(&path, 9, FP, &tokens);
@@ -4568,7 +4884,7 @@ mod tests {
         archive.set_policy(0, size * 2, 0);
         let tokens: Vec<u32> = (81..=90).collect();
         let (id, path) = match archive.prepare_save(1, &tokens, FP, "test").unwrap() {
-            SaveSlot::New { id, path } => (id, path),
+            SaveSlot::New { id, path, .. } => (id, path),
             SaveSlot::Existing(_) => panic!("expected New"),
         };
         write_slot(&path, 1, FP, &tokens);
@@ -4728,6 +5044,7 @@ mod tests {
             bytes: state_bytes.saturating_add(new_bytes),
             n_tokens: tokens.len(),
             owner,
+            conversation: None,
             fingerprint: FP,
             prefix_hash: prefix,
             created_ms: now,
@@ -5075,6 +5392,7 @@ mod tests {
             bytes,
             n_tokens: tokens.len(),
             owner,
+            conversation: None,
             fingerprint: FP,
             prefix_hash: prefix_hash(tokens),
             created_ms: now,
