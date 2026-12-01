@@ -269,6 +269,7 @@ impl GpuModel<'_> {
     /// continues, and return its length.
     pub(super) fn cache_begin(&mut self, tokens: &[u32], keep: usize) -> anyhow::Result<usize> {
         // A text prompt: positions are KV rows again (after an image prompt they were offset).
+        let shifted = self.rope_offset != 0;
         self.rope_offset = 0;
         let (hit, own) = (self.saved_ids.len(), self.owner);
         let stashed = self.sys.as_ref().filter(|_| self.sys_owner == own).map_or(0, |s| if tokens[..keep].starts_with(&s.3) { s.3.len() } else { 0 });
@@ -277,6 +278,15 @@ impl GpuModel<'_> {
         let best = self.parked.iter().enumerate().filter(|(_, p)| p.owner == own && tokens[..keep].starts_with(&p.ids))
             .max_by_key(|(_, p)| p.ids.len()).map(|(i, p)| (i, p.ids.len()))
             .filter(|&(_, n)| n > stashed && !(extends && n <= hit));
+        // The live sequence (the prompt plus the reply it generated) is the longest state the slot still holds, and
+        // it is already at its end: a prompt that continues it needs no rewind, so keep it. llama.cpp's slot cache
+        // reuses the generated reply the same way. An image prompt's rows carry RoPE offsets a text prompt cannot
+        // reuse; `pos` must be the end of `history`.
+        let live = if !shifted && self.pos == self.history.len() && self.history.len() <= keep
+            && tokens[..keep].starts_with(&self.history) { self.history.len() } else { 0 };
+        if live > hit && live >= stashed && best.map_or(true, |(_, n)| n <= live) {
+            return Ok(live);
+        }
         let reused = if let Some((i, n)) = best {
             self.unpark(i)?;
             n
@@ -1020,6 +1030,9 @@ impl GpuModel<'_> {
             df.pend_ctx = 0;
         }
         self.pos += toks.len();
+        // The prompt tokens this chunk covers. A batched step (`rows`) carries one slot per row: `batch_rows`
+        // appends each row to its own slot's history instead (the current slot's would collect every row).
+        if rows.is_none() { self.history.extend_from_slice(toks); }
         let Some(nx) = self.next.as_deref_mut() else { return Ok(()) };
         (nx.rope_offset, nx.pf_mrope) = (self.rope_offset, self.pf_mrope.clone());
         let xs = self.gpu.get::<f32>(&self.pf.as_ref().unwrap().slab, 0, toks.len() * d)?;
@@ -1131,6 +1144,8 @@ impl GpuModel<'_> {
         let mut q = Some(&mut *self);
         while let Some(p) = q {
             for &(s, ..) in rows { *p.slot_pos_mut(s) += 1; }
+            // Every row's token belongs to that row's slot (a prefill chunk or a batched decode step).
+            for &(s, tok, _) in rows { p.slot_ids_mut(s).push(tok); }
             p.row_tokens += t;
             p.after_experts(t, p.row_tokens)?;
             q = p.next.as_deref_mut();

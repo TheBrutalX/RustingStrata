@@ -1700,15 +1700,6 @@ impl<'a> GpuModel<'a> {
         }
     }
 
-    /// Set every part's current-slot history to `tokens` (a restored prefix).
-    fn history_set_all(&mut self, tokens: &[u32]) {
-        let mut p = Some(&mut *self);
-        while let Some(q) = p {
-            q.history = tokens.to_vec();
-            p = q.next.as_deref_mut();
-        }
-    }
-
     /// Whether an MTP draft head is loaded (in any part: a layer split keeps it on the tail). The batched
     /// `step_rows`/`step_batch` paths do not support it, so the scheduler must use the serial `step`/`spec_step` path
     /// when this is true.
@@ -2559,6 +2550,9 @@ impl<'a> GpuModel<'a> {
             }
         }
         self.pos = self.saved_pos;
+        // The token history follows the state: a restore rewinds the sequence too. Callers that install a whole
+        // sequence set `saved_pos` and `history` together first, so this truncates nothing there.
+        self.history.truncate(self.saved_pos);
         if let Some((r, sr)) = &self.ple_ring { g.dtod(sr, 0, r, 0, r.len())?; }
         if let Some(q) = &self.qsa { g.dtod(&q.saved, 0, &q.ring, 0, q.ring.len())?; }
         self.ple_prev = self.saved_ple_prev;

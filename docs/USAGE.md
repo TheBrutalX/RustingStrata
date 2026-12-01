@@ -324,7 +324,8 @@ other MCP clients use, and pass it with `--mcp <file>` (or `STRATA_MCP`; the def
   `total_slots`), for clients with a llama.cpp provider that read the context size there.
 - A request may set a top-level string `conversation_id` (or `conversation`) to scope prompt-cache and archive reuse
   to that conversation, as in llama.cpp's session isolation; see [Conversation archive](#conversation-archive).
-  Leaving it out keeps the usual token-prefix matching.
+  Leaving it out keeps the usual token-prefix matching. A slot's live sequence includes the reply it generated, so
+  a follow-up that sends the history back reuses the whole previous turn and prefills only the new message.
 - `temperature`, `top_k`, `top_p`, `min_p` and `seed` are honored; decoding is greedy when they are left out.
   `min_p` (0 to 1, `--min-p`, default 0 = off) drops the tokens whose probability is below `min_p` times the
   best token's, as in llama.cpp.

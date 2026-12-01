@@ -102,9 +102,11 @@ layer, which removes the 65-80 ms stalls at the chunk boundaries.
   went from 120.2 to 155.1 tok/s with `--mtp 2`, 162.7 with
   `ngram-map-k4v`, and 176.5 with both, with identical greedy output. Measure your own mix. With several cards
   (`--device 0,1`), the slots work over the split layers too (see [Several GPUs](#several-gpus)).
-- **Conversation cache.** Each slot keeps the state of its last conversation, and a request that continues a
-  conversation goes to the slot that holds it. Other conversations are parked in host memory (`--cache-ram`) as
-  without `--parallel`. Keys still only reuse their own conversations.
+- **Conversation cache.** Each slot keeps the state of its last conversation, including the reply it generated, so
+  a follow-up that sends the history back reuses the whole previous turn and prefills only the new message (as
+  llama.cpp's slot cache does). A request that continues a conversation goes to the slot that holds it. Other
+  conversations are parked in host memory (`--cache-ram`) as without `--parallel`. Keys still only reuse their own
+  conversations.
 - **Same answers.** A request decodes the same tokens as it would alone on the same server. Greedy output can still
   change at near-ties from one run to the next, because the expert placement adapts to the routing it sees (as
   with `--parallel 1`).

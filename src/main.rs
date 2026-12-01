@@ -4522,7 +4522,11 @@ fn archive_before_single(archive: &ArchiveHandle, g: &mut GpuModel, owner: u64, 
     // function, and no queue wait happens while it is held.
     if let Some((hit, lease)) = hit && hit.n_tokens <= keep {
         let (sv, o) = g.slot_saved(0);
-        let ram = if o == owner && ids[..keep].starts_with(sv) { sv.len() } else { 0 };
+        let saved = if o == owner && ids[..keep].starts_with(sv) { sv.len() } else { 0 };
+        // The live sequence (prompt + reply) may be longer than the saved boundary and needs no restore at all.
+        let live = g.slot_tokens(0);
+        let live = if !g.slot_shifted(0) && live.len() <= keep && ids[..keep].starts_with(live) { live.len() } else { 0 };
+        let ram = saved.max(live);
         if hit.n_tokens > ram {
             // Automatic restore never evicts a non-empty slot (under a unified budget).
             let blocked = g.kv_reclaim_plan(0, hit.n_tokens).iter().any(|&v| v != 0 && !g.slot_tokens(v).is_empty());
@@ -5215,13 +5219,25 @@ impl Serving {
                     // behavior).
                     let Some(mut sl) = (0..n).filter(|&i| free(i)).max_by_key(|&i| {
                         let (sv, o) = g.slot_saved(i);
-                        (if s.conversation[i].as_deref() == conversation.as_deref() && o == owner && ids[..keep].starts_with(sv) { sv.len() } else { 0 }, std::cmp::Reverse(s.freed[i]))
+                        let own_conv = s.conversation[i].as_deref() == conversation.as_deref();
+                        let saved = if own_conv && o == owner && ids[..keep].starts_with(sv) { sv.len() } else { 0 };
+                        // The live sequence (prompt + reply) can be longer than the saved boundary; reusing it keeps
+                        // the slot's reply instead of prefilling it again (llama.cpp's slot cache does the same).
+                        let live = g.slot_tokens(i);
+                        let live = if own_conv && s.who[i] == owner && !g.slot_shifted(i)
+                            && live.len() <= keep && ids[..keep].starts_with(live) { live.len() } else { 0 };
+                        (saved.max(live), std::cmp::Reverse(s.freed[i]))
                     }) else { break };
                     // An archived prefix longer than anything in RAM: restore it into a free slot (empty first,
                     // else LRU). A failed restore falls back to the normal slot and prefill.
                     if let Some(archive) = &self.archive {
                         let (sv, o) = g.slot_saved(sl);
-                        let ram = if s.conversation[sl].as_deref() == conversation.as_deref() && o == owner && ids[..keep].starts_with(sv) { sv.len() } else { 0 };
+                        let own_conv = s.conversation[sl].as_deref() == conversation.as_deref();
+                        let saved_n = if own_conv && o == owner && ids[..keep].starts_with(sv) { sv.len() } else { 0 };
+                        let live = g.slot_tokens(sl);
+                        let live = if own_conv && s.who[sl] == owner && !g.slot_shifted(sl)
+                            && live.len() <= keep && ids[..keep].starts_with(live) { live.len() } else { 0 };
+                        let ram = saved_n.max(live);
                         // The lease protects the chosen hit only until this iteration has tried the restore. Every
                         // early exit below (RAM already longer, no free slot, blocked unified growth) leaves the
                         // block with the lease still unused and drops it before admission continues.
