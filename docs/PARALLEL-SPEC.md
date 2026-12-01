@@ -203,7 +203,32 @@ Measured on the same V100/Ornith repeated-text prompt, 96 greedy tokens:
 
 All replies were byte-identical to the no-spec run. Three concurrent MTP requests with `parallel 3` all returned
 200; the per-slot state survived the switch. The speculative slot is processed serially (phase 1): batched decode
-pauses for the verify, so aggregate throughput under many simultaneous streams still needs a dedicated benchmark.
+pauses for the verify, so a slot's own rate falls when several decode at once, but aggregate throughput must stay at
+the single-slot rate instead of collapsing.
+
+### Per-slot draft rows and batched-prefill seeding (issue #26)
+
+Two gaps made concurrent chats collapse to roughly half the single-slot aggregate throughput:
+
+- `prefill_slots_run` (the batched prefill used when two or more prompts are admitted together) did not call
+  `NgramDrafter::begin` for the slots, so their ngram drafters stayed empty and the hybrid path fell back to MTP only.
+- the MTP draft pass read its input hidden rows through `row_ptr(...)`, i.e. from the shared `x` buffer. Under
+  `--parallel` the next slot's verify overwrites `x` (and batched prefill leaves only the last job's row there), so a
+  slot drafted from another sequence's hidden states, acceptance collapsed and `adapt_skip` bypassed the head.
+
+Both are fixed: each slot's prompt seeds its own ngram drafter, and rows `0..=n` of a slot's last forward are kept in
+its `MtpSlotState` (after a spec verify, a plain step, single prefill or each batched-prefill chunk) and used for the
+next draft pass. Measured on the V100 with the 27B Orca, 150 greedy tokens, fresh prompts:
+
+| run | aggregate | per request |
+|---|---:|---:|
+| 1 request | 37.6 tok/s | 37.6 tok/s |
+| 2 requests | 37.3 tok/s | 18.7 tok/s |
+| 3 requests | 36.1 tok/s | 12.0 tok/s |
+
+Before the fix the 2- and 3-request runs aggregated 19-20 tok/s. Greedy replies stayed byte-identical to the
+single-request run.
+
 
 ## 12. Acceptance
 

@@ -433,6 +433,12 @@ struct MtpSlotState {
     /// Accepted drafts of the last `spec_step` whose draft head entries (from the main model's hidden rows 0..) are
     /// still to be written; the next `spec_step` writes them in its first draft pass.
     pend: Vec<u32>,
+    /// Rows `0..nrows` of the main model's hidden state (`x`, or `eagle.cur_g`) from this slot's last forward. The
+    /// next draft pass reads them here: under `--parallel` another slot's forward overwrites the shared `x`, so
+    /// drafting from `x` would pair this slot's drafts with another sequence's hidden states.
+    rows: Buf,
+    /// How many rows of `rows` are valid; `0` means no row was kept (use the shared buffer).
+    nrows: usize,
     /// 12-step rolling window of draft acceptance bits (LSB = latest step), used for adaptive speculative depth.
     adapt_window: u16,
     /// Remaining 1-token bypass steps before probing EAGLE3/MTP again on partially-resident MoE runs.
@@ -445,7 +451,8 @@ struct MtpSlotState {
 impl MtpSlotState {
     fn new(gpu: &dyn Backend, width: usize, use_short: bool) -> anyhow::Result<Self> {
         Ok(Self {
-            saved_x: gpu.zeros::<f32>(width)?, pos: 0, pend: Vec::new(), adapt_window: 0x0FFF, adapt_skip: 0,
+            saved_x: gpu.zeros::<f32>(width)?, pos: 0, pend: Vec::new(),
+            rows: gpu.zeros::<f32>(TMAX * width)?, nrows: 0, adapt_window: 0x0FFF, adapt_skip: 0,
             short_oob: std::cell::Cell::new(0), use_short: std::cell::Cell::new(use_short),
         })
     }
@@ -454,6 +461,7 @@ impl MtpSlotState {
     fn clear(&mut self, use_short: bool) {
         self.pos = 0;
         self.pend.clear();
+        self.nrows = 0;
         self.adapt_window = 0x0FFF;
         self.adapt_skip = 0;
         self.short_oob.set(0);
@@ -473,6 +481,10 @@ struct MtpHead {
     /// Accepted drafts of the last `spec_step` whose draft head entries (from the main model's hidden rows 0..) are
     /// still to be written; the next `spec_step` writes them in its first draft pass.
     pend: Vec<u32>,
+    /// See `MtpSlotState::rows`: the current slot's copy.
+    rows: Buf,
+    /// See `MtpSlotState::nrows`.
+    nrows: usize,
     /// 12-step rolling window of draft acceptance bits (LSB = latest step), used for adaptive speculative depth.
     adapt_window: u16,
     /// Remaining 1-token bypass steps before probing EAGLE3/MTP again on partially-resident MoE runs.
@@ -497,6 +509,8 @@ impl MtpHead {
         std::mem::swap(&mut self.saved_x, &mut q.saved_x);
         std::mem::swap(&mut self.pos, &mut q.pos);
         std::mem::swap(&mut self.pend, &mut q.pend);
+        std::mem::swap(&mut self.rows, &mut q.rows);
+        std::mem::swap(&mut self.nrows, &mut q.nrows);
         std::mem::swap(&mut self.adapt_window, &mut q.adapt_window);
         std::mem::swap(&mut self.adapt_skip, &mut q.adapt_skip);
         std::mem::swap(&mut self.short_oob, &mut q.short_oob);
@@ -1191,6 +1205,7 @@ impl<'a> GpuModel<'a> {
                     eagle: Some(eg),
                     saved_x: gpu.zeros::<f32>(c.n_embd)?,
                     pend: vec![],
+                    rows: gpu.zeros::<f32>(TMAX * c.n_embd)?, nrows: 0,
                     adapt_window: 0x0FFF,
                     adapt_skip: 0,
                     short: None,
@@ -1219,6 +1234,7 @@ impl<'a> GpuModel<'a> {
                     eagle: None,
                     saved_x: gpu.zeros::<f32>(hcn * c.n_embd)?,
                     pend: vec![],
+                    rows: gpu.zeros::<f32>(TMAX * hcn * c.n_embd)?, nrows: 0,
                     adapt_window: 0x0FFF,
                     adapt_skip: 0,
                     short,
@@ -1426,7 +1442,7 @@ impl<'a> GpuModel<'a> {
         self.saved_ple_prev = [-1, -1];
         self.sys = None;
         if let Some(h) = self.mtp.as_mut() {
-            h.pos = 0; h.pend.clear(); h.adapt_window = 0x0FFF; h.adapt_skip = 0;
+            h.pos = 0; h.pend.clear(); h.nrows = 0; h.adapt_window = 0x0FFF; h.adapt_skip = 0;
             h.short_oob.set(0); h.use_short.set(h.short.is_some());
         }
         if let Some(df) = self.dflash.as_mut() {
@@ -1770,7 +1786,7 @@ impl<'a> GpuModel<'a> {
         if let Some(h) = self.mtp.as_mut() {
             let has = h.short.is_some();
             if i == h.cur {
-                h.pos = 0; h.pend.clear(); h.adapt_window = 0x0FFF; h.adapt_skip = 0;
+                h.pos = 0; h.pend.clear(); h.nrows = 0; h.adapt_window = 0x0FFF; h.adapt_skip = 0;
                 h.short_oob.set(0); h.use_short.set(has);
             } else if let Some(st) = h.slots.get_mut(i) {
                 st.clear(has);
@@ -2023,12 +2039,15 @@ impl<'a> GpuModel<'a> {
             crate::say!("step_prof pos={}: embed_htod={:.1}us pass_submit={:.1}us gpu_wait_dtoh={:.1}us after_experts={:.1}us total={:.1}us",
                 self.pos, (t1 - t0).as_secs_f64() * 1e6, (t2 - t1).as_secs_f64() * 1e6, (t3 - t2).as_secs_f64() * 1e6, (t4 - t3).as_secs_f64() * 1e6, (t4 - t0).as_secs_f64() * 1e6);
         }
+        if self.tail().mtp.is_some() { self.stash_draft_rows(0)?; }
         Ok(logits)
     }
 
     /// `step` that returns the greedy next token (argmax of the logits, first on ties) instead of the logits.
     pub fn step_greedy(&mut self, token: u32) -> anyhow::Result<u32> {
-        Ok(self.verify_greedy(&[token], |_| 0)?.1)
+        let next = self.verify_greedy(&[token], |_| 0)?.1;
+        if self.tail().mtp.is_some() { self.stash_draft_rows(0)?; }
+        Ok(next)
     }
 
     /// Run up to `TMAX` tokens at positions pos.. in one forward (each weight read once); returns logits per token.
@@ -2557,6 +2576,8 @@ impl<'a> GpuModel<'a> {
             df.pend_ctx = 0;
         }
         if let Some(n) = self.next.as_mut() { n.restore_state()?; }
+        // `saved_x` just went back to row 0 of `x`; keep it as this slot's draft row too.
+        if self.mtp.is_some() { self.stash_draft_rows(0)?; }
         Ok(())
     }
 
@@ -3291,11 +3312,14 @@ impl<'a> GpuModel<'a> {
         first.push(t);
         let nf = first.len();
         let hp = h.pos + nf - 1;
+        // Under `--parallel` the shared `x` may hold another slot's rows: use this slot's copy when it covers the
+        // rows this draft pass reads (`pend` came back whole, so they start at row 0).
+        let (stored, saved) = (h.nrows >= nf && row + 1 == nf, h.rows.addr());
         let hits12 = (h.adapt_window & 0x0FFF).count_ones();
         let hits6 = (h.adapt_window & 0x3F).count_ones();
         if partial_moe && h.adapt_skip > 0 {
             h.adapt_skip -= 1;
-            let hid = self.row_ptr(row + 1 - nf);
+            let hid = if stored { saved } else { self.row_ptr(row + 1 - nf) };
             self.mtp_run(&first, hid, false)?;
             self.tail_mut().mtp.as_mut().unwrap().pos = hp + 1;
             let next = if smp.temp <= 0.0 {
@@ -3308,7 +3332,7 @@ impl<'a> GpuModel<'a> {
         let is_eagle = h.eagle.is_some();
         let k_eff = if partial_moe && k > 1 && hits12 < if is_eagle { 7 } else { 11 } { 1 } else { k };
         let mut toks = vec![t];
-        let mut hid = self.row_ptr(row + 1 - nf);
+        let mut hid = if stored { saved } else { self.row_ptr(row + 1 - nf) };
         for i in 0..k_eff {
             let d = if i == 0 { self.mtp_run(&first, hid, true)? } else { self.mtp_run(&toks[i..=i], hid, true)? };
             hid = self.tail().mtp.as_ref().unwrap().x.addr() + 4 * ((if i == 0 { nf } else { 1 } - 1) * self.row_width()) as u64;
@@ -3337,6 +3361,7 @@ impl<'a> GpuModel<'a> {
             h.adapt_skip = if is_eagle { 2 } else { 3 };
         }
         toks.truncate(n + 1);
+        self.stash_draft_rows(n)?;
         Ok((toks, next, n))
     }
 
@@ -3426,7 +3451,9 @@ impl<'a> GpuModel<'a> {
         first.push(t);
         let nf = first.len();
         let hp = h.pos + nf - 1;
-        let hid = self.row_ptr(row + 1 - nf);
+        // This slot's own rows, not the shared `x` another slot may have overwritten (`--parallel`).
+        let (stored, saved) = (h.nrows >= nf && row + 1 == nf, h.rows.addr());
+        let hid = if stored { saved } else { self.row_ptr(row + 1 - nf) };
         self.mtp_run(&first, hid, false)?;
 
         let m = draft.len();
@@ -3455,6 +3482,7 @@ impl<'a> GpuModel<'a> {
             h.adapt_skip = 0;
         }
         toks.truncate(n + 1);
+        self.stash_draft_rows(n)?;
         if let Some(ng) = self.ngram.as_mut() { ng.accept(&toks); }
         Ok((toks, next, n))
     }
@@ -3540,6 +3568,20 @@ impl<'a> GpuModel<'a> {
         let t = self.tail();
         let base = t.mtp.as_ref().and_then(|h| h.eagle.as_ref()).map_or_else(|| t.x.addr(), |e| e.cur_g.addr());
         base + 4 * (row * self.row_width()) as u64
+    }
+
+    /// Keep rows `0..=n` of the current slot's hidden state (`x`, or `eagle.cur_g`) for its next draft pass. The
+    /// `--parallel` scheduler interleaves slots on the shared `x` buffer, so the next step must read a copy that
+    /// no other slot's forward overwrites.
+    fn stash_draft_rows(&mut self, n: usize) -> anyhow::Result<()> {
+        let n = n.min(TMAX - 1);
+        let d = self.row_width();
+        let t = self.tail_mut();
+        let Some(h) = t.mtp.as_mut() else { return Ok(()) };
+        let src = h.eagle.as_ref().map_or(&t.x, |e| &e.cur_g);
+        t.gpu.dtod(src, 0, &h.rows, 0, 4 * (n + 1) * d)?;
+        h.nrows = n + 1;
+        Ok(())
     }
 
     /// Floats per hidden row: n_embd, or the whole stack with hyper-connections.
@@ -4517,7 +4559,8 @@ mod tests {
         use super::MtpSlotState;
         use crate::backend::Buf;
         let state = |pos, pend: &[u32], window, skip, oob, short| MtpSlotState {
-            saved_x: Buf::new(0, 0, ()), pos, pend: pend.to_vec(), adapt_window: window, adapt_skip: skip,
+            saved_x: Buf::new(0, 0, ()), pos, pend: pend.to_vec(), rows: Buf::new(0, 0, ()), nrows: 0,
+            adapt_window: window, adapt_skip: skip,
             short_oob: std::cell::Cell::new(oob), use_short: std::cell::Cell::new(short),
         };
         let mut a = state(7, &[1, 2], 0x0003, 2, 5, false);

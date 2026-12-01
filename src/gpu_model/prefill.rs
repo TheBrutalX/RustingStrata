@@ -257,6 +257,9 @@ impl GpuModel<'_> {
             }
         }
         let logits = self.prefill_with(&tokens[keep..], between)?;
+        // The chunked prefill leaves the last token's hidden row in row 0 of `x`; keep it for the first draft pass
+        // (another slot's forward overwrites `x` under `--parallel`).
+        if self.tail().mtp.is_some() { self.stash_draft_rows(0)?; }
         self.ext_draft_sync_prompt(tokens)?;
         if let Some(ng) = self.ngram.as_mut() { ng.begin(tokens); }
         Ok((logits, reused))
@@ -293,6 +296,21 @@ impl GpuModel<'_> {
         // brings its own KV, which may have been computed in other chunks.
         if best.is_some() || stashed == 0 && self.sys.as_ref().is_some_and(|s| reused < s.3.len()) { self.sys = None; }
         Ok(reused)
+    }
+
+    /// Keep row `row` of the tail prefill slab, the last prompt token of `slot` in the chunk that just ran, as the
+    /// slot's first MTP draft row: the shared slab and `x` are overwritten by the next chunk or another slot.
+    fn stash_prefill_row(&mut self, slot: usize, row: usize) -> anyhow::Result<()> {
+        let d = self.row_width();
+        let t = self.tail_mut();
+        let Some(pf) = t.pf.as_ref() else { return Ok(()) };
+        let Some(h) = t.mtp.as_mut() else { return Ok(()) };
+        let (dst, n) = if slot == h.cur { (&mut h.rows, &mut h.nrows) }
+            else if let Some(q) = h.slots.get_mut(slot) { (&mut q.rows, &mut q.nrows) }
+            else { return Ok(()) };
+        t.gpu.dtod(&pf.slab, 4 * row * d, dst, 0, 4 * d)?;
+        *n = 1;
+        Ok(())
     }
 
     /// `prefill_cached` for several slots in shared forwards (models with `batch_cap`): `jobs` holds (slot, owner,
@@ -345,6 +363,11 @@ impl GpuModel<'_> {
                 if !first { between(self)?; }
                 first = false;
                 out.extend(self.batch_rows(ch, false)?);
+                // Each slot's last prompt row stays in the tail slab only until the next `batch_rows` overwrites it:
+                // keep it for the slot's first MTP draft pass (`--parallel` interleaves the slots).
+                for (r, &(sl, _, last)) in ch.iter().enumerate() {
+                    if last { self.stash_prefill_row(sl, r)?; }
+                }
             }
             if rows.is_empty() || p == 2 { continue; }
             for &(sl, owner, tokens, sys, keep) in jobs {
@@ -358,6 +381,13 @@ impl GpuModel<'_> {
                     (self.saved_ids, self.saved_owner) = (tokens[..keep].to_vec(), owner);
                 }
             }
+        }
+        // Seed each slot's ngram drafter with its prompt, as `prefill_cached_with` does for a lone request. Without
+        // this the batched path (two or more prompts admitted together) leaves every drafter empty, so the hybrid
+        // speculative path falls back to MTP only.
+        for &(sl, _, tokens, _, _) in jobs {
+            self.use_slot(sl);
+            if let Some(ng) = self.ngram.as_mut() { ng.begin(tokens); }
         }
         Ok(out.into_iter().zip(reused).map(|((_, l), n)| (l, n)).collect())
     }
