@@ -178,6 +178,10 @@ struct Engine {
     /// or not this flag is on. Tool calls in replies are still parsed from `<tool_call>` XML.
     #[arg(long)]
     jinja: bool,
+    /// Read the Jinja chat template from this file instead of the GGUF's `tokenizer.chat_template` (llama.cpp's
+    /// `--chat-template-file`). Implies `--jinja`; `serve` also serves it from `/apply-template`.
+    #[arg(long, value_name = "PATH")]
+    chat_template_file: Option<PathBuf>,
     /// Cap tokens inside `<think>` in `chat` and `serve`, then inject `</think>\n\n` so the model answers immediately (0 = unlimited). A request's `thinking_budget` overrides it.
     #[arg(long, default_value_t = 0)]
     thinking_budget: usize,
@@ -3792,14 +3796,27 @@ fn template(g: &Gguf) -> Template {
     t
 }
 
-/// The raw GGUF template (kept so `/apply-template` works even without `--jinja`) and its compiled renderer when
-/// `--jinja` is on. A template minijinja cannot compile is a load error only with the flag: the built-in path stays
-/// usable by default.
+/// The raw template (kept so `/apply-template` works even without `--jinja`) and its compiled renderer when `--jinja`
+/// is on. `--chat-template-file` replaces the GGUF's `tokenizer.chat_template` and implies `--jinja`. A template
+/// minijinja cannot compile is a load error only with the flag: the built-in path stays usable by default.
 fn jinja_for(g: &Gguf, e: &Engine) -> anyhow::Result<(Option<Arc<JinjaTemplate>>, Option<Arc<String>>)> {
-    let source = g.meta.get("tokenizer.chat_template").and_then(|v| v.as_str()).map(str::to_owned);
-    let compiled = if e.jinja {
+    let file = match &e.chat_template_file {
+        Some(p) => Some(std::fs::read_to_string(p).with_context(|| format!("--chat-template-file {}", p.display()))?),
+        None => None,
+    };
+    let from_file = file.is_some();
+    let source = file.or_else(|| g.meta.get("tokenizer.chat_template").and_then(|v| v.as_str()).map(str::to_owned));
+    let compiled = if e.jinja || from_file {
         match &source {
-            Some(s) => { say!("jinja template: on"); Some(Arc::new(JinjaTemplate::new(s).context("GGUF tokenizer.chat_template")?)) }
+            Some(s) => {
+                match (&e.chat_template_file, from_file) {
+                    (Some(p), true) => say!("jinja template: on (file {})", p.display()),
+                    _ => say!("jinja template: on"),
+                }
+                Some(Arc::new(JinjaTemplate::new(s).with_context(|| if from_file {
+                    format!("--chat-template-file {}", e.chat_template_file.as_ref().map_or_else(String::new, |p| p.display().to_string()))
+                } else { "GGUF tokenizer.chat_template".into() })?))
+            }
             None => { say!("jinja template: no tokenizer.chat_template in the GGUF; using the built-in renderer"); None }
         }
     } else { None };

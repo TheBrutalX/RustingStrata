@@ -243,6 +243,9 @@ other MCP clients use, and pass it with `--mcp <file>` (or `STRATA_MCP`; the def
   in replies are parsed from `<tool_call>` XML on both paths. Prefix reuse works with the flag too: the reusable
   system and history prefixes are the shared prefixes of renders with and without the generation prompt, so
   `usage.prompt_tokens_details.cached_tokens` keeps working.
+- `--chat-template-file PATH` (`chat` and `serve`) reads the Jinja template from a file instead of the GGUF's
+  `tokenizer.chat_template`, like llama.cpp's `--chat-template-file`. It implies `--jinja`, and `serve` serves that
+  template from `/apply-template` too; use it for a model whose GGUF embeds an outdated or unwanted template.
 - `--short N` prompts shorter than `N` tokens skip the batched prefill and go token by token (default: from
   `rustingstrata calibrate`, else 32).
 - `--allowed-hosts ai-server.lan` (or `STRATA_ALLOWED_HOSTS`) allows a LAN name when `serve` is bound to `0.0.0.0`.
