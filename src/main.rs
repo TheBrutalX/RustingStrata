@@ -857,20 +857,30 @@ fn cpu_topology_groups(dir: &std::path::Path) -> usize {
     groups.len()
 }
 
-/// Decode and encode every `--image` with the projector at `mmproj`.
+/// Decode and encode every `--image` with the projector at `mmproj`. The last call's encodings are kept by source:
+/// a chat client sends its images again with every turn.
 fn load_images(mmproj: &Path, images: &[String]) -> anyhow::Result<ImageInput> {
-    let projector = VisionProjector::open(mmproj)?;
-    let mut grids = Vec::with_capacity(images.len());
-    let mut embeddings = Vec::with_capacity(images.len());
+    use std::hash::{Hash, Hasher};
+    type Encoded = (u64, (usize, usize), Vec<Vec<f32>>);
+    static LAST: std::sync::Mutex<Vec<Encoded>> = std::sync::Mutex::new(Vec::new());
+    let mut last = std::mem::take(&mut *LAST.lock().unwrap_or_else(|e| e.into_inner()));
+    let mut projector = None;
+    let mut kept = Vec::with_capacity(images.len());
     for src in images {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (mmproj, src).hash(&mut h);
+        let key = h.finish();
+        if let Some(i) = last.iter().position(|e| e.0 == key) { kept.push(last.swap_remove(i)); continue; }
+        let projector = match &mut projector { Some(p) => p, None => projector.insert(VisionProjector::open(mmproj)?) };
         let img = vision::load_image(src)?;
         let t0 = Instant::now();
-        let (feats, nx, ny) = vision::encode_image(&projector, &img)?;
+        let (feats, nx, ny) = vision::encode_image(projector, &img)?;
         say!("image: {nx}x{ny} tokens encoded in {:.1} s", t0.elapsed().as_secs_f64());
-        grids.push((nx, ny));
-        embeddings.push(feats);
+        kept.push((key, (nx, ny), feats));
     }
-    Ok(ImageInput { grids, embeddings })
+    let input = ImageInput { grids: kept.iter().map(|e| e.1).collect(), embeddings: kept.iter().map(|e| e.2.clone()).collect() };
+    *LAST.lock().unwrap_or_else(|e| e.into_inner()) = kept;
+    Ok(input)
 }
 
 /// Expand `<image>` placeholders into the projector's vision tokens and assign M-RoPE positions.
@@ -2046,7 +2056,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 let p = m.1.canonicalize().unwrap_or_else(|_| m.1.clone());
                 if !models.iter().any(|x| x.1 == p) { models.push(m); }
             }
-            let mut args = interface_args(&mut std::io::stdin().lock(), models)?;
+            let mut args = interface_args(&mut std::io::stdin().lock(), models, rusting_strata::cuda::device_uuids().len())?;
             if let Ok(p) = std::path::Path::new(&args[2]).canonicalize() {
                 let keep: Vec<_> = std::iter::once(&p).chain(old.iter().filter(|&o| *o != p)).take(10).map(|p| p.to_string_lossy()).collect();
                 let _ = std::fs::create_dir_all(hist.parent().unwrap()).and_then(|_| std::fs::write(&hist, keep.join("\n") + "\n"));
@@ -3639,9 +3649,10 @@ fn decode(r: &mut Runner, tok: &Tokenizer, mtp: bool, smp: &mut Sampler, mut log
 }
 
 /// The answers `interface` asks for, as the arguments of the command to run: the model (a number from `models`, or
-/// the last row and then a path to a file or to a folder to list), the mode, GPU or CPU, the context length and, for a server, the
-/// address. An empty answer takes the default in brackets.
-fn interface_args(input: &mut impl BufRead, mut models: Vec<(String, PathBuf, u64)>) -> anyhow::Result<Vec<String>> {
+/// the last row and then a path to a file or to a folder to list), the mode, GPU or CPU, which GPUs (every one of the
+/// `gpus` found by default), the context length and, for a server, the address. An empty answer takes the default in
+/// brackets.
+fn interface_args(input: &mut impl BufRead, mut models: Vec<(String, PathBuf, u64)>, gpus: usize) -> anyhow::Result<Vec<String>> {
     let on = term::out();
     let mut ask = |q: &str, default: &str| -> anyhow::Result<String> {
         if default.is_empty() { print!("{q}: "); } else { print!("{q} {}: ", term::paint(on, "2", &format!("[{default}]"))); }
@@ -3685,6 +3696,13 @@ fn interface_args(input: &mut impl BufRead, mut models: Vec<(String, PathBuf, u6
 
     head("Settings");
     let gpu = !ask("run on the GPU (y/n)", "y")?.to_lowercase().starts_with('n');
+    // Several GPUs split the layers (issue #153).
+    let all = (0..gpus.max(1)).map(|d| d.to_string()).collect::<Vec<_>>().join(",");
+    let devices = if !gpu { String::new() } else { loop {
+        let a = ask("GPUs to use, by number (such as 0,1)", &all)?.replace(' ', "");
+        if a.split(',').all(|d| d.parse::<usize>().is_ok()) { break a; }
+        println!("GPU numbers separated by commas, such as 0,1");
+    } };
     let ctx = loop {
         let a = ask("context length in tokens", "default")?;
         if a == "default" || a.parse::<usize>().is_ok_and(|n| n > 0) { break a; }
@@ -3694,6 +3712,7 @@ fn interface_args(input: &mut impl BufRead, mut models: Vec<(String, PathBuf, u6
 
     let mut args: Vec<String> = vec![["chat", "serve", "serve", "bench"][mode - 1].into(), "--model".into(), model.to_string_lossy().into()];
     if gpu { args.push("--gpu".into()); }
+    if !devices.is_empty() && devices != "0" { args.extend(["--device".into(), devices]); }
     if ctx != "default" { args.extend(["--ctx".into(), ctx]); }
     if !addr.is_empty() { args.extend(["--addr".into(), addr]); }
     if mode == 2 { args.push("--open".into()); }
@@ -6375,12 +6394,18 @@ mod interface_tests {
         let models = vec![("a.gguf".to_string(), "/m/a.gguf".into(), 1), ("b.gguf".to_string(), "/m/b.gguf".into(), 2)];
         // Model 9 does not exist, row 3 asks for a path and /no/such is not one, and mode 7 does not exist: each is
         // asked again. Then model 2, API server, GPU, 8192, default address.
-        let args = super::interface_args(&mut &b"9\n3\n/no/such\n2\n7\n3\n\nmany\n8192\n\n"[..], models.clone()).unwrap();
+        // GPUs "x" are asked again; the default takes the one GPU.
+        let args = super::interface_args(&mut &b"9\n3\n/no/such\n2\n7\n3\n\nx\n\nmany\n8192\n\n"[..], models.clone(), 1).unwrap();
         assert_eq!(args, ["serve", "--model", "/m/b.gguf", "--gpu", "--ctx", "8192", "--addr", "127.0.0.1:8080"]);
+        // Two GPUs: both by default, or the one asked for.
+        let args = super::interface_args(&mut &b"1\n4\n\n\n\n"[..], models.clone(), 2).unwrap();
+        assert_eq!(args, ["bench", "--model", "/m/a.gguf", "--gpu", "--device", "0,1"]);
+        let args = super::interface_args(&mut &b"1\n4\n\n1\n\n"[..], models.clone(), 2).unwrap();
+        assert_eq!(args, ["bench", "--model", "/m/a.gguf", "--gpu", "--device", "1"]);
         // Every default, on the CPU: chat with the first model.
-        let args = super::interface_args(&mut &b"\n\nn\n\n"[..], models.clone()).unwrap();
+        let args = super::interface_args(&mut &b"\n\nn\n\n"[..], models.clone(), 2).unwrap();
         assert_eq!(args, ["chat", "--model", "/m/a.gguf"]);
-        assert!(super::interface_args(&mut &b"1\n"[..], models).is_err(), "the input ended before the last answer");
+        assert!(super::interface_args(&mut &b"1\n"[..], models, 1).is_err(), "the input ended before the last answer");
     }
 }
 
