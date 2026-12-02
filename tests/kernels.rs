@@ -446,6 +446,87 @@ fn gemm_matches_reference_for_every_type() {
     }
 }
 
+/// GPU test (ignored by default): the cuBLASLt prefill path dequantizes IQ4_XS/Q5_K to f16 and runs the GEMM through
+/// cuBLASLt. Compare it with per-row dot products of the f16-rounded weights and inputs. Run on the Orca model with
+/// `STRATA_MODEL=<orca> STRATA_PREFILL_CUBLAS=1 cargo test --test kernels cublas_prefill -- --ignored --nocapture`.
+#[test]
+#[ignore = "GPU: cuBLASLt prefill GEMM; run manually with STRATA_MODEL"]
+fn cublas_prefill_gemm_matches_reference() {
+    let Some(p) = common::model_path() else { return };
+    // The default is sm_70 only; force the path on so the test is meaningful on any CUDA arch.
+    unsafe { std::env::set_var("STRATA_PREFILL_CUBLAS", "1") };
+    let gpu_own = match rusting_strata::cuda::Gpu::new(0) {
+        Ok(g) => g,
+        Err(e) => { eprintln!("SKIP: cuda: {e:#}"); return; }
+    };
+    let gpu: &dyn Backend = &gpu_own;
+    let g = Gguf::open(&p).unwrap();
+    let w = Weights::new(&g).unwrap();
+    let mut seen = std::collections::BTreeSet::new();
+    // 64 output rows and 96 positions: enough for the cuBLASLt path (>= 64 positions), small enough for a CPU reference.
+    let (rows_cap, nd) = (64usize, 96usize);
+    for (name, info) in &g.tensors {
+        let Ok(ty) = GgmlType::from_u32(info.ty) else { continue };
+        if !matches!(ty, GgmlType::IQ4XS | GgmlType::Q5K) || info.dims.len() < 2 || info.dims[0] % 256 != 0
+            || !seen.insert(ty.name()) { continue; }
+        let t = w.get(name).unwrap();
+        let rows = t.rows.min(rows_cap);
+        let b = gpu.alloc(t.data.len()).unwrap();
+        gpu.htod(t.data, &b, 0).unwrap();
+        let dt = GpuTensor::new(t.ty, rows, t.cols, b);
+        // Dequantizer alone: every f16 value against the CPU row.
+        let wb = gpu.zeros::<u16>(rows * t.cols).unwrap();
+        gpu_own.test_dequant_h(t.ty, dt.ptr, rows, t.cols, wb.addr()).unwrap();
+        let wh = down::<u16>(gpu, &wb);
+        let dq = gpu.zeros::<f32>(rows * t.cols).unwrap();
+        gpu.dequant(&dt, rows, dq.addr()).unwrap();
+        let df = down::<f32>(gpu, &dq);
+        let mut wr = vec![0f32; t.cols];
+        let mut dmax = 0f32;
+        for r in 0..rows {
+            t.row(r, &mut wr);
+            for (c, &v) in wr.iter().enumerate() {
+                let got = half::f16::from_bits(wh[r * t.cols + c]).to_f32();
+                dmax = dmax.max((got - f16r(v)).abs());
+            }
+        }
+        // The trusted f32 dequantizer for the same rows: isolates a dequant_h bug from the CPU row reader.
+        let mut gmax = 0f32;
+        for (g, f) in wh.iter().zip(&df) {
+            gmax = gmax.max((half::f16::from_bits(*g).to_f32() - *f).abs());
+        }
+        eprintln!("{:8} {name}: dequant_h vs cpu max diff {dmax:.3e}, vs gpu f32 {gmax:.3e}", ty.name());
+        // f16 rounding of the same f32 dequant values; no accumulation, so the only difference can be the rounding.
+        assert!(dmax <= 1e-5, "{} dequant_h ({name}): max diff {dmax}", ty.name());
+        assert!(dmax <= 1e-5, "{} dequant_h ({name}): max diff {dmax}", ty.name());
+        let x = xs(nd * t.cols);
+        let dx = up(gpu, &x);
+        let dy = gpu.zeros::<f32>(nd * rows).unwrap();
+        gpu.gemm_dense(&dt, nd, dx.addr(), t.cols, dy.addr(), rows, 0).unwrap();
+        let got = down::<f32>(gpu, &dy);
+        let mut want = vec![0f32; nd * rows];
+        for r in 0..rows {
+            t.row(r, &mut wr);
+            let wr16: Vec<f32> = wr.iter().map(|&v| f16r(v)).collect();
+            for i in 0..nd {
+                let xv = &x[i * t.cols..][..t.cols];
+                want[i * rows + r] = wr16.iter().zip(xv).map(|(a, b)| *a * f16r(*b)).sum();
+            }
+        }
+        let e = rel_l2(&got, &want);
+        let nf = got.iter().filter(|v| !v.is_finite()).count();
+        let (gm, wm) = (got.iter().filter(|v| v.is_finite()).fold(0f32, |m, v| m.max(v.abs())),
+                        want.iter().fold(0f32, |m, v| m.max(v.abs())));
+        eprintln!("{:8} {name}: cuBLASLt prefill gemm rel err {e:.2e} (nonfinite {nf}, max got {gm:.3e}, want {wm:.3e})", ty.name());
+        if nf > 0 || !e.is_finite() {
+            eprintln!("  got[0..8] {:?}\n  want[0..8] {:?}", &got[..8], &want[..8]);
+        }
+        // f16 inputs, f32 accumulation in a different order than the CPU reference: a few ulps of the f16 operands.
+        assert!(e <= 2e-4, "{} cuBLASLt gemm ({name}): rel err {e}", ty.name());
+    }
+    assert!(seen.len() >= 2, "expected both IQ4_XS and Q5_K in the model, saw {seen:?}");
+}
+
 /// The small-batch GEMM (a `BATCHED` `gemm_dense` of at most 64 rows of x, the decode of a batch) against per-row dot products of the
 /// first 300 rows, and against the tile-list GEMM, for every type, with partial warps and position groups.
 #[test]

@@ -13,15 +13,17 @@ use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 mod nvrtc;
+mod cublas;
 
 pub(crate) const QTYPES: [GgmlType; 30] = {
     use GgmlType::*;
     [F32, BF16, F8E4M3, Q8_0, Q2K, Q3K, Q4K, Q5K, Q6K, IQ1S, IQ1M, IQ2XXS, IQ2XS, IQ2S, IQ3XXS, IQ3S, IQ4XS, IQ4NL, Q2_0, TQ1_0, PTQ1_0, TQ2_0, TQ2T, TQK6, TQK7, Q4_1, Q5_1, Q4_0, Q5_0, NVFP4]
 };
-pub(crate) const KERNELS: [&str; 86] = [
+pub(crate) const KERNELS: [&str; 89] = [
     "ds_rope", "rope_freq", "rope_cs", "qsa_pool", "qsa_score", "qsa_select", "rms_norm", "quant_xq", "argmax_part", "argmax_rows", "l2_norm", "rope_neox", "rms_norm_rope", "add", "swiglu", "swiglu_clamp", "situ", "situ_q", "softcap", "swiglu_q", "ssm_gates", "conv_silu", "deltanet_seq", "norm_gate",
     "kv_store", "kv_store_turbo", "attn_merge", "ha_post", "ha_wait", "router_topk", "moe_combine", "moe_route", "conv_seq", "conv_state",
     "moe_combine_seq", "moe_prefetch", "attn_prefill_64", "attn_prefill_128", "attn_prefill_256", "quant_q8", "gemm_splitk_sum", "x_to_f16",
+    "dequant_h_iq4_xs", "dequant_h_q5_k", "gemm_swiglu_apply",
     "hc_silu", "hc_mix", "hc_write", "ple_gate", "ple_conv", "dflash2_conv", "hadamard",
     "ink_mix", "ink_ctrl_gate", "ink_ctrl_out", "ink_ctrl_gate_b", "ink_ctrl_out_b", "ink_conv", "ink_conv_batch", "ink_clip", "ink_attn", "ink_attn_128", "ink_attn_128_q4", "ink_attn_merge",
     "ink_attn_prefill_32", "ink_attn_prefill_64", "ink_attn_prefill_128", "ink_attn_prefill_128_old", "ink_attn_prefill_128_kp", "ink_attn_prefill_128_kp16", "ink_attn_prefill_sh_32", "ink_attn_prefill_sh_64", "ink_attn_prefill_sh_128", "ink_ffn_sum", "ink_ffn_sum_mb", "ink_slots", "ink_route", "attn_sel", "mla_attn", "mla_attn_tc", "mla_combine", "idx_score", "idx_score_dec", "vit_attn", "vit_norm", "vit_bias", "vit_rope", "vit_attn_tc_80", "vit_attn_tc_128",
@@ -128,6 +130,24 @@ pub struct Gpu {
     cs: std::sync::OnceLock<CudaSlice<f32>>,
     /// `mla_attn`'s split partials, grow-only (not for a graph capture: a grown buffer frees the old one).
     mla_part: std::sync::Mutex<Option<Buf>>,
+    /// cuBLASLt f16 prefill path for IQ4_XS/Q5_K, `None` when off, unsupported or the library is missing.
+    cb: Option<CublasPrefill>,
+}
+
+/// Scratch and algorithm cache of the cuBLASLt prefill path (`STRATA_PREFILL_CUBLAS`). Allocated on first use and
+/// grown, never shrunk: one weight tile (the largest is 17408 x 5120 f16, 178 MB) and the f16 copy of x are reused by
+/// every matrix of a chunk.
+#[derive(Default)]
+struct CublasPrefill {
+    w: std::sync::Mutex<Option<CudaSlice<u16>>>,
+    /// The f16 x copy and what it holds ([x, x_stride, nd, cols]).
+    x: std::sync::Mutex<(Option<CudaSlice<u16>>, Option<[u64; 4]>)>,
+    /// The f32 GEMM result for act = 1 (y = silu(gate) * result).
+    res: std::sync::Mutex<Option<CudaSlice<f32>>>,
+    /// cuBLASLt workspace (`cublas::WORKSPACE_BYTES`).
+    ws: std::sync::OnceLock<CudaSlice<u8>>,
+    /// The algorithm the heuristic picked per (m, n, k, ld of C).
+    algos: std::sync::Mutex<HashMap<[u64; 4], crate::cuda::cublas::Algo>>,
 }
 
 const RING: usize = 64 << 20;
@@ -238,6 +258,20 @@ pub(crate) const FA_BK: usize = 32;
 /// Prefill GEMM K tile in halves (default, candidate C3 overrides it with `STRATA_GEMM_BK=32`). `GEMM_BM` lives in
 /// `backend.rs` because the prefill tile-list builder shares it with Vulkan.
 pub(crate) const GEMM_BK: usize = 64;
+/// Positions below which the cuBLASLt prefill path (a whole-matrix dequant plus a GEMM) is not worth its weight read.
+const CUBLAS_MIN_ROWS: usize = 64;
+
+/// `STRATA_PREFILL_CUBLAS`: unset/`auto` uses the cuBLASLt f16 prefill GEMM on sm_70, where the fused m8n8k4 path is
+/// the bottleneck; newer arches keep their int8/f16 kernels unless the variable forces the path on. `0` disables it
+/// everywhere (the fused kernel is always the fallback when the library, arch or shape is unsupported).
+fn cublas_prefill_enabled(cc: (i32, i32)) -> bool {
+    match std::env::var("STRATA_PREFILL_CUBLAS").ok().as_deref() {
+        None | Some("auto") => cc == (7, 0),
+        Some("0") | Some("off") | Some("false") | Some("no") => false,
+        Some(_) => true,
+    }
+}
+
 /// Row padding of the attention shared-memory tiles (`PQ = HD + 8`, `FA_BK + 8` in `attn_prefill_t`).
 const ATTN_SMEM_PAD: usize = 8;
 
@@ -659,6 +693,20 @@ impl Gpu {
         let fma_path = if (maj, min) >= (7, 5) { mma_fma } else { gemm_fma };  // the branch actually compiled
         crate::say!("{}", device_log(device, &name, arch, (maj, min), fma_path));
         let stream = ctx.new_stream()?;
+        // cuBLASLt loads by name (CUDA 12 and 13) and is used only for the dense prefill GEMM in gemm_raw. Create the
+        // handle now, once the context exists: a missing library (or one without the symbols) is simply the fused path.
+        let cb = if cublas_prefill_enabled((maj, min)) {
+            if cublas::present() {
+                crate::say!("cuda device {device}: cuBLASLt f16 prefill GEMM enabled ({})",
+                    cublas::loaded_name().unwrap_or_else(|| "libcublasLt".to_string()));
+                Some(CublasPrefill::default())
+            } else {
+                if std::env::var_os("STRATA_PREFILL_CUBLAS").is_some() {
+                    crate::say!("cuda device {device}: STRATA_PREFILL_CUBLAS requested but no cuBLASLt library loads; using the fused prefill GEMM");
+                }
+                None
+            }
+        } else { None };
         let src = device_source(kv_k_mode, kv_v_mode, !gemm_fma && (maj, min) < (7, 5), mma_fma);
         let module = ctx.load_module(ptx(&src, arch, (maj, min))?).context("load cubin")?;
         let i8_gemm = int8_gemm_arch((maj, min));
@@ -704,7 +752,7 @@ impl Gpu {
         let ring = std::sync::Mutex::new((unsafe { ctx.alloc_pinned::<u8>(RING)? }, 0, VecDeque::new()));
         let done = ctx.new_event(None)?;
         let sms = ctx.attribute(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)? as usize;
-        Ok(Gpu { ctx, side: stream.fork()?, stream, nb: AtomicUsize::new(usize::MAX), fns, i8_gemm, dp4a_gemm, q8, gd: Default::default(), sk: Default::default(), xh: Default::default(), xk: Default::default(), skc: Default::default(), sms, kv_mode: if kv_k_mode == kv_v_mode { kv_k_mode } else { 10 }, kv_k_mode, kv_v_mode, flags: InkFlags::from_env(), int8_mma, turing, max_smem: max_optin, am, graphs: Default::default(), ring, done, lag: Default::default(), fr: Default::default(), cs: Default::default(), mla_part: Default::default() })
+        Ok(Gpu { ctx, side: stream.fork()?, stream, nb: AtomicUsize::new(usize::MAX), fns, i8_gemm, dp4a_gemm, q8, gd: Default::default(), sk: Default::default(), xh: Default::default(), xk: Default::default(), skc: Default::default(), sms, kv_mode: if kv_k_mode == kv_v_mode { kv_k_mode } else { 10 }, kv_k_mode, kv_v_mode, flags: InkFlags::from_env(), int8_mma, turing, max_smem: max_optin, am, graphs: Default::default(), ring, done, lag: Default::default(), fr: Default::default(), cs: Default::default(), mla_part: Default::default(), cb })
     }
 
     fn f(&self, name: &str) -> &CudaFunction { &self.fns[name] }
@@ -801,6 +849,21 @@ impl Gpu {
         let n0 = self.nb.load(Relaxed);
         let odd = n0 < BESIDE && n0 % 2 == 1;
         let pin = || if n0 < BESIDE { self.nb.store(n0, Relaxed) };
+        // cuBLASLt f16 prefill: dequantize IQ4_XS/Q5_K into an f16 scratch matrix, then one tensor-core GEMM.
+        // Dense prefill calls only (no tile list, no gathered x, outside `batch`); the fused kernels below remain the
+        // fallback for everything else and for any failure of the library call.
+        if let Some(cb) = &self.cb {
+            // Not inside `batch`/`beside` (the multi-launch op must stay on one stream) and not while a graph is being
+            // captured (the scratches allocate on first use; a captured graph would replay the GEMM with its pointers
+            // fixed, which the growing buffers cannot promise).
+            let capturing = self.stream.capture_status().is_ok_and(|s| s != sys::CUstreamCaptureStatus::CU_STREAM_CAPTURE_STATUS_NONE);
+            if tiles == 0 && xrow == 0 && !batched && n0 == usize::MAX && !capturing && nd >= CUBLAS_MIN_ROWS
+                && matches!(ty, GgmlType::IQ4XS | GgmlType::Q5K) && cols % 256 == 0
+                && self.cublas_prefill(cb, ty, wd, rows, cols, x, x_stride, nd, y, y_stride, act, w_scale, same)?
+            {
+                return Ok(());
+            }
+        }
         let mut q8 = self.q8.lock().unwrap();
         let key = Some([x, x_stride as u64, n_x as u64, cols as u64]);
         let reuse = same && q8.1 == key;
@@ -911,6 +974,88 @@ impl Gpu {
                 tiles, wd, nd as i32, xq, xrow, y, y_stride as i32, rows as i32, (cols / 64) as i32, act, w_scale);
         }
         Ok(())
+    }
+
+    /// Test hook for `tests/kernels.rs::cublas_prefill_gemm_matches_reference`: run the cuBLASLt weight dequantizer
+    /// into `out` (f16) without a GEMM. Not used by the engine.
+    #[doc(hidden)]
+    pub fn test_dequant_h(&self, ty: GgmlType, wd: u64, rows: usize, cols: usize, out: u64) -> anyhow::Result<()> {
+        let kn = match ty { GgmlType::IQ4XS => "dequant_h_iq4_xs", GgmlType::Q5K => "dequant_h_q5_k", _ => bail!("unsupported") };
+        launch!(self, kn, cfg((rows as u32, 1), 256, 0), wd, out, cols as i32);
+        Ok(())
+    }
+
+    /// One dense prefill GEMM through cuBLASLt: dequantize the IQ4_XS/Q5_K matrix to f16 in `cb.w`, convert x to f16
+    /// once (cached across `SAME_X`), and run `y = W x^T` with f32 accumulation. `act` is already masked to 0/1/2.
+    /// Returns `false` when the call cannot run, so the caller takes the fused kernel.
+    #[allow(clippy::too_many_arguments)]
+    fn cublas_prefill(&self, cb: &CublasPrefill, ty: GgmlType, wd: u64, rows: usize, cols: usize, x: u64, x_stride: usize,
+                      nd: usize, y: u64, y_stride: usize, act: i32, w_scale: f32, same: bool) -> anyhow::Result<bool> {
+        if nd == 0 || rows == 0 || cols == 0 || rows > i32::MAX as usize { return Ok(false); }
+        let Some(need) = rows.checked_mul(cols) else { return Ok(false) };
+        if nd.checked_mul(cols).is_none() || nd.checked_mul(rows).is_none() { return Ok(false); }
+        self.ctx.bind_to_thread().map_err(|e| anyhow::anyhow!("cuBLASLt: bind CUDA context: {e}"))?;
+
+        // x as f16, reused while SAME_X promises the rows did not change.
+        let xh = {
+            let key = Some([x, x_stride as u64, nd as u64, cols as u64]);
+            let mut slot = cb.x.lock().unwrap();
+            let reuse = same && slot.1 == key;
+            if !reuse {
+                if slot.0.as_ref().is_none_or(|b| b.len() < nd * cols) {
+                    slot.0 = Some(self.stream.alloc_zeros::<u16>(nd * cols)?);
+                }
+                let p = self.ptr(slot.0.as_ref().unwrap());
+                launch!(self, "x_to_f16", Self::grid(nd * cols / 4), x, x_stride as i32, nd as i32, cols as i32, p);
+                slot.1 = key;
+            }
+            self.ptr(slot.0.as_ref().unwrap())
+        };
+
+        // Weights as f16. `deq8` is the fused kernels' dequantizer; alpha carries the tensor's w_scale.
+        let wf = {
+            let mut slot = cb.w.lock().unwrap();
+            if slot.as_ref().is_none_or(|b| b.len() < need) {
+                slot.replace(self.stream.alloc_zeros::<u16>(need)?);
+            }
+            let p = self.ptr(slot.as_ref().unwrap());
+            let kn = match ty { GgmlType::IQ4XS => "dequant_h_iq4_xs", GgmlType::Q5K => "dequant_h_q5_k", _ => return Ok(false) };
+            launch!(self, kn, cfg((rows as u32, 1), 256, 0), wd, p, cols as i32);
+            p
+        };
+
+        // act = 1 needs y (the gate) until the result is known, so the GEMM goes to the scratch result instead.
+        // act = 0 and 2 write y directly (beta = 1 adds the old value for act = 2).
+        let res = if act == 1 {
+            let need = nd * rows;
+            let mut slot = cb.res.lock().unwrap();
+            if slot.as_ref().is_none_or(|b| b.len() < need) {
+                slot.replace(self.stream.alloc_zeros::<f32>(need)?);
+            }
+            Some(self.ptr(slot.as_ref().unwrap()))
+        } else { None };
+        let (dst, ld_c) = res.map_or((y, y_stride), |p| (p, rows));
+        if cb.ws.get().is_none() {
+            let _ = cb.ws.set(self.stream.alloc_zeros::<u8>(cublas::WORKSPACE_BYTES)?);
+        }
+        let ws = self.ptr(cb.ws.get().unwrap()) as *mut std::ffi::c_void;
+        let beta = if act == 2 { 1.0f32 } else { 0.0f32 };
+        let stream = self.stream.cu_stream() as *mut std::ffi::c_void;
+        let mut algos = cb.algos.lock().unwrap();
+        if let Err(e) = cublas::matmul(stream, rows, nd, cols, ld_c, wf, xh, dst, dst, w_scale, beta,
+                                       &mut algos, ws, cublas::WORKSPACE_BYTES) {
+            // A stale algorithm or an unsupported shape: let the fused kernel produce the result. Drop the cache so
+            // the next call searches again, and report the first failure once.
+            algos.clear();
+            static WARN: std::sync::Once = std::sync::Once::new();
+            WARN.call_once(|| crate::say!("cuBLASLt prefill GEMM {rows}x{nd}x{cols} failed ({e}); using the fused kernel"));
+            return Ok(false);
+        }
+        drop(algos);
+        if let Some(r) = res {
+            launch!(self, "gemm_swiglu_apply", Self::grid(nd * rows), y, r, y_stride as i32, rows as i32, nd as i32);
+        }
+        Ok(true)
     }
 
     /// Quantize `x` for the int8 GEMM, unless the cache already holds the same rows; `None` when `ty` or `cols`
@@ -1120,6 +1265,7 @@ impl Backend for Gpu {
             fr: Default::default(),
             cs: Default::default(),
             mla_part: Default::default(),
+            cb: None,
         }))
     }
     /// The type policy gated on this device: `gemm_raw` takes the f16 `gemm_*` path where the arch has no int8
@@ -2115,12 +2261,12 @@ mod tests {
     }
 
     /// M1-T5, CPU-only: the loaded name list drops `gemmi_*`/`gemmis_*` only on a device where kernels.cu compiles
-    /// them out. 467 names today (sm_80), 395 on sm_70.
+    /// them out. 470 names today (sm_80), 398 on sm_70.
     #[test]
     fn kernel_names() {
         let (sm70, sm80) = (super::kernel_names(false), super::kernel_names(true));
-        assert_eq!(sm80.len(), 467);
-        assert_eq!(sm70.len(), 395);
+        assert_eq!(sm80.len(), 470);
+        assert_eq!(sm70.len(), 398);
         assert!(sm70.iter().all(|n| !n.starts_with("gemmi") && !n.starts_with("gemmd")),
             "sm_70 must not load the int8 prefill GEMM: {:?}",
             sm70.iter().filter(|n| n.starts_with("gemmi")).collect::<Vec<_>>());
@@ -2131,7 +2277,7 @@ mod tests {
     #[test]
     fn kernel_names_tu11x_dp4a() {
         let tu11x = super::kernel_names_with(false, true);
-        assert_eq!(tu11x.len(), 443);
+        assert_eq!(tu11x.len(), 446);
         assert!(tu11x.contains(&"gemmi_q4_k".to_string()));
         assert!(tu11x.contains(&"gemmis_q8_0".to_string()));
         assert!(tu11x.iter().all(|n| !n.starts_with("gemmd")),
