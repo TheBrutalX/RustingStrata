@@ -318,6 +318,12 @@ other MCP clients use, and pass it with `--mcp <file>` (or `STRATA_MCP`; the def
   request run alone. An image request (`--mmproj`) takes a slot too: its prompt runs a token at a time between the
   other slots' steps, and its reply decodes beside the batched forward, one token a step. With `--gpu` the image encoder runs on the GPU too
   (`STRATA_VISION_CPU=1` keeps it on the CPU; see docs/VISION.md).
+- `STRATA_PREFILL_CUBLAS=1` (CUDA, opt-in) runs the dense prefill GEMM of IQ4_XS/Q5_K weights as a whole-matrix
+  dequantization to f16 followed by a cuBLASLt f16 GEMM, instead of the fused m8n8k4 kernel. On a V100 the measured
+  prompt processing is about 1.6-1.9x faster (27B IQ4_XS: 478 to 764 tok/s at 512 tokens, 424 to 707 at 49k). It is
+  off by default because the accumulation order can change near-tie greedy tokens. `STRATA_PREFILL_CUBLAS_SCRATCH_MB`
+  caps each scratch buffer (default 256 MiB, 0 = no cap); a missing library or an over-cap matrix falls back to the
+  fused kernel. `STRATA_PREFILL_CUBLAS=0` disables it.
 - A prompt longer than the context gets `400` with the message `prompt is too long: N tokens, the limit is M (the
   request exceeds the available context size; raise --ctx)`. Agents that compact a conversation when it overflows
   (Pi, and others that look for the Anthropic or llama.cpp server words) start their compaction on it.

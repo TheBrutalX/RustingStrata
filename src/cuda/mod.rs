@@ -269,12 +269,12 @@ pub(crate) const GEMM_BK: usize = 64;
 /// Positions below which the cuBLASLt prefill path (a whole-matrix dequant plus a GEMM) is not worth its weight read.
 const CUBLAS_MIN_ROWS: usize = 64;
 
-/// `STRATA_PREFILL_CUBLAS`: unset/`auto` uses the cuBLASLt f16 prefill GEMM on sm_70, where the fused m8n8k4 path is
-/// the bottleneck; newer arches keep their int8/f16 kernels unless the variable forces the path on. `0` disables it
-/// everywhere (the fused kernel is always the fallback when the library, arch or shape is unsupported).
-fn cublas_prefill_enabled(cc: (i32, i32)) -> bool {
+/// `STRATA_PREFILL_CUBLAS`: unset/`auto` keeps the fused m8n8k4 prefill GEMM everywhere. `1` (or any other value)
+/// enables the cuBLASLt f16 prefill GEMM for the dense IQ4_XS/Q5_K matrix multiplies (sm_70 and newer arches);
+/// `0` disables it. The fused kernel is always the fallback when the library, arch or shape is unsupported.
+fn cublas_prefill_enabled(_cc: (i32, i32)) -> bool {
     match std::env::var("STRATA_PREFILL_CUBLAS").ok().as_deref() {
-        None | Some("auto") => cc == (7, 0),
+        None | Some("auto") => false,
         Some("0") | Some("off") | Some("false") | Some("no") => false,
         Some(_) => true,
     }
