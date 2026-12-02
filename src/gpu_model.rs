@@ -76,12 +76,16 @@ enum Mixer {
         qkv: GpuTensor, gate: GpuTensor, beta: GpuTensor, alpha: GpuTensor, dt_bias: GpuTensor, a: GpuTensor,
         /// Conv and DeltaNet states per slot (`use_slot`).
         conv_w: GpuTensor, norm: GpuTensor, out: GpuTensor, conv: Vec<Buf>, s: Vec<Buf>,
-        /// Conv and DeltaNet checkpointed snapshots (`sc`, `ss`) + saved verify inputs (`y_s`, `b_s`, `g_s`) for strided rollback.
-        snap: Option<(Buf, Buf, Buf, Buf, Buf)>,
+        /// Conv and DeltaNet checkpointed snapshots (`sc`, `ss`) + saved verify inputs (`y`, `b`, `g`) for strided
+        /// rollback, one set per slot so a slot's last verify survives another slot's verify (`--parallel`).
+        snap: Option<Vec<Snap>>,
     },
     /// `kc`, `vc`: the KV cache per slot.
     Attn { q: GpuTensor, k: GpuTensor, v: GpuTensor, qn: GpuTensor, kn: GpuTensor, o: GpuTensor, kc: Vec<Buf>, vc: Vec<Buf>, qsa: Option<Qsa>, sink: Option<GpuTensor> },
 }
+
+/// One slot's DeltaNet rollback scratch (`Mixer::Delta::snap`).
+struct Snap { sc: Buf, ss: Buf, y: Buf, b: Buf, g: Buf }
 
 /// QSA indexer of an attention layer (qwen4exp, see `Model::qsa`): projections and norms, the pooled keys (128 floats
 /// per block of 4 positions) and this layer's 32 rows of `QsaBufs::ring`.
@@ -524,7 +528,8 @@ impl MtpHead {
 
 /// What a slot keeps while another slot is current (`use_slot`): the `GpuModel` fields of the same names.
 #[derive(Default)]
-struct Seq { pos: usize, rope: i32, saved: Vec<(Buf, Buf)>, saved_pos: usize, saved_ids: Vec<u32>, history: Vec<u32>, saved_owner: u64, sys: Option<Stash>, sys_owner: u64 }
+struct Seq { pos: usize, rope: i32, saved: Vec<(Buf, Buf)>, saved_pos: usize, saved_ids: Vec<u32>, history: Vec<u32>, saved_owner: u64, sys: Option<Stash>, sys_owner: u64,
+             snap_start: usize, snap_nt: usize }
 
 /// See `GpuModel::sys`.
 type Stash = (Vec<Vec<u8>>, usize, [i64; 2], Vec<u32>);
@@ -601,9 +606,8 @@ pub struct GpuModel<'a> {
     pub prompt_cache_path: Option<std::path::PathBuf>,
     ctx: usize,
     pub pos: usize,
-    /// The last `verify` batch of `snap_slot`: its start position and token count, for a tail rewind with its
-    /// DeltaNet snapshots. `snap_slot` is `usize::MAX` when a step or prefill ran since (snapshots no longer match).
-    snap_slot: usize,
+    /// The last `verify` batch of the current slot: its start position and token count, for a tail rewind with the
+    /// slot's DeltaNet snapshots. `snap_nt` is 0 when a step or prefill ran since (the snapshots no longer match).
     snap_start: usize,
     snap_nt: usize,
     pub cache: Option<ExpertCache>,
@@ -988,13 +992,13 @@ impl<'a> GpuModel<'a> {
                     s: (0..ns).map(|_| gpu.zeros::<f32>(nv * c.ssm_dv() * dk)).collect::<anyhow::Result<_>>()?,
                     snap: if nsnap > 0 {
                         let stride = gpu.delta_snap_stride().max(1);
-                        Some((
-                            gpu.zeros::<f32>(nsnap * (c.ssm_conv - 1) * channels)?,
-                            gpu.zeros::<f32>(nsnap.div_ceil(stride) * c.ssm_d_inner * dk)?,
-                            gpu.zeros::<f32>(TMAX * channels)?,
-                            gpu.zeros::<f32>(TMAX * nv)?,
-                            gpu.zeros::<f32>(TMAX * nv)?,
-                        ))
+                        Some((0..ns).map(|_| Ok::<_, anyhow::Error>(Snap {
+                            sc: gpu.zeros::<f32>(nsnap * (c.ssm_conv - 1) * channels)?,
+                            ss: gpu.zeros::<f32>(nsnap.div_ceil(stride) * c.ssm_d_inner * dk)?,
+                            y: gpu.zeros::<f32>(TMAX * channels)?,
+                            b: gpu.zeros::<f32>(TMAX * nv)?,
+                            g: gpu.zeros::<f32>(TMAX * nv)?,
+                        })).collect::<anyhow::Result<Vec<_>>>()?)
                     } else { None },
                 }
             } else {
@@ -1434,7 +1438,7 @@ impl<'a> GpuModel<'a> {
         let keep_decode_set = std::env::var_os("STRATA_RESET_COUNTS").is_some();
         let _ = &mut ext_draft;
         crate::weights::trim_working_set();
-        Ok(GpuModel { m, gpu, layers, output_norm, output_hc, output, ple_ring, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, x, worker, logits, amax, ids, slots, step_buf, rope_buf, rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, snap_slot: usize::MAX, snap_start: 0, snap_nt: 0, saved, saved_pos: 0, saved_ids: vec![], history: vec![], sys: None, parked: vec![], owner: 0, saved_owner: 0, sys_owner: 0, cache_ram: 0, cache, adapt_every, adapt_swaps, keep_decode_set, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, cpu_time: Duration::ZERO, resumed: Default::default(), lora_applied: Default::default(), drafts: (0, 0), split_time: Default::default(), k, nsnap, short: 32, pf, prompt_cache_path: None, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), mhc_ones, graph_tag: 0, ngram: None, ngrams: (0..ns).map(|_| None).collect(), ngram_cur: 0, first: range.start, next: None,
+        Ok(GpuModel { m, gpu, layers, output_norm, output_hc, output, ple_ring, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, x, worker, logits, amax, ids, slots, step_buf, rope_buf, rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, snap_start: 0, snap_nt: 0, saved, saved_pos: 0, saved_ids: vec![], history: vec![], sys: None, parked: vec![], owner: 0, saved_owner: 0, sys_owner: 0, cache_ram: 0, cache, adapt_every, adapt_swaps, keep_decode_set, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, cpu_time: Duration::ZERO, resumed: Default::default(), lora_applied: Default::default(), drafts: (0, 0), split_time: Default::default(), k, nsnap, short: 32, pf, prompt_cache_path: None, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), mhc_ones, graph_tag: 0, ngram: None, ngrams: (0..ns).map(|_| None).collect(), ngram_cur: 0, first: range.start, next: None,
                       cur: 0, seqs, kv_cap: if grow { vec![kv0; ns] } else { vec![] }, kv0, kv_budget: if unified { ctx } else { 0 }, active: vec![false; ns], rows: vec![], row_tokens: 0, cpu_frac: 0.5, kv_stage })
     }
 
@@ -1442,7 +1446,7 @@ impl<'a> GpuModel<'a> {
     pub fn reset(&mut self) -> anyhow::Result<()> {
         self.saved_ids.clear();
         self.history.clear();
-        self.snap_slot = usize::MAX;
+        self.snap_nt = 0;
         self.saved_pos = 0;
         self.saved_owner = 0;
         self.saved_ple_prev = [-1, -1];
@@ -1647,6 +1651,8 @@ impl<'a> GpuModel<'a> {
         std::mem::swap(&mut self.saved_owner, &mut q.saved_owner);
         std::mem::swap(&mut self.sys, &mut q.sys);
         std::mem::swap(&mut self.sys_owner, &mut q.sys_owner);
+        std::mem::swap(&mut self.snap_start, &mut q.snap_start);
+        std::mem::swap(&mut self.snap_nt, &mut q.snap_nt);
         self.seqs[self.cur] = q;
         self.cur = s;
     }
@@ -1679,10 +1685,12 @@ impl<'a> GpuModel<'a> {
         let common = (0..target).take_while(|&i| tokens[i] == live[i]).count();
         if common == live.len() || self.live_rewind_safe() { return common; }
         // Recurrent/ring models: only the last verify's DeltaNet snapshots can drop tokens, and only inside that
-        // batch (`rollback` keeps 1..=nsnap tokens from `snap_start`).
-        if self.snap_slot != s { return 0; }
-        match common.checked_sub(self.snap_start) {
-            Some(keep) if (1..=self.nsnap).contains(&keep) => common,
+        // batch (`rollback` keeps 1..=nsnap tokens from `snap_start`). The snapshots are per slot now.
+        let (snap_start, snap_nt) = if s == self.cur { (self.snap_start, self.snap_nt) }
+            else { (self.seqs[s].snap_start, self.seqs[s].snap_nt) };
+        if snap_nt == 0 { return 0; }
+        match common.checked_sub(snap_start) {
+            Some(keep) if (1..=self.nsnap).contains(&keep) && keep <= snap_nt => common,
             _ => 0,
         }
     }
@@ -1834,7 +1842,7 @@ impl<'a> GpuModel<'a> {
     /// Forget what a slot's KV prefix was, before its cache is reclaimed for another slot. The token history, the
     /// DeltaNet snapshots and the system-prompt stash all describe rows that are about to be zeroed.
     fn drop_slot_cache(&mut self, i: usize) {
-        if self.snap_slot == i { self.snap_slot = usize::MAX; }
+        if i == self.cur { self.snap_nt = 0; } else if let Some(q) = self.seqs.get_mut(i) { q.snap_nt = 0; }
         // The slot's history goes with its KV rows, so its drafter (whose tables are keyed by those positions)
         // must go too: no slot may keep a drafter for a history it no longer has.
         if i == self.ngram_cur {
@@ -2080,7 +2088,7 @@ impl<'a> GpuModel<'a> {
         self.kv_need(self.cur, self.pos + 1)?;
         self.dflash_commit_ctx()?;
         // A plain step does not write DeltaNet snapshots: the last verify's are no longer a valid rewind point.
-        self.snap_slot = usize::MAX;
+        self.snap_nt = 0;
         let prof = std::env::var_os("STRATA_VK_PROF").is_some();
         let t0 = prof.then(std::time::Instant::now);
         let seq = self.begin_seq();
@@ -2129,7 +2137,7 @@ impl<'a> GpuModel<'a> {
     fn verify_greedy(&mut self, tokens: &[u32], keep: impl FnOnce(&[u32]) -> usize) -> anyhow::Result<(usize, u32)> {
         self.dflash_commit_ctx()?;
         let (nt, nvoc) = (tokens.len(), self.m.cfg.n_vocab);
-        (self.snap_slot, self.snap_start, self.snap_nt) = (self.cur, self.pos, nt);
+        (self.snap_start, self.snap_nt) = (self.pos, nt);
         let prof = std::env::var_os("STRATA_VK_PROF").is_some();
         let t0 = prof.then(std::time::Instant::now);
         let seq = self.begin_seq();
@@ -2165,7 +2173,7 @@ impl<'a> GpuModel<'a> {
     fn verify_run(&mut self, tokens: &[u32]) -> anyhow::Result<()> {
         let nt = tokens.len();
         // This batch's DeltaNet snapshots can rewind a tail that the client's tokenization lost (see `slot_live_match`).
-        (self.snap_slot, self.snap_start, self.snap_nt) = (self.cur, self.pos, nt);
+        (self.snap_start, self.snap_nt) = (self.pos, nt);
         if !(1..=self.tmax()).contains(&nt) { bail!("verify: {nt} tokens (1 to {})", self.tmax()); }
         if self.pos + nt > self.ctx { bail!("context full ({} tokens; raise --ctx)", self.ctx); }
         self.kv_need(self.cur, self.pos + nt)?;
@@ -2546,12 +2554,13 @@ impl<'a> GpuModel<'a> {
             let mut do_rollback = || -> anyhow::Result<()> {
                 g.batch(&mut || {
                     for l in &self.layers {
-                        if let Mixer::Delta { conv, s, snap: Some((sc, ss, ..)), .. } = &l.mixer {
+                        if let Mixer::Delta { conv, s, snap: Some(v), .. } = &l.mixer {
+                            let b = &v[self.cur];
                             let (conv, s) = (&conv[self.cur], &s[self.cur]);
                             // Conv snapshots are kept for every verify position; DeltaNet state snapshots are strided every `stride`.
                             let (nc, ns) = (conv.len(), s.len());
-                            g.dtod(sc, (keep - 1) * nc, conv, 0, nc)?;
-                            g.dtod(ss, cp_slot * ns, s, 0, ns)?;
+                            g.dtod(&b.sc, (keep - 1) * nc, conv, 0, nc)?;
+                            g.dtod(&b.ss, cp_slot * ns, s, 0, ns)?;
                         }
                     }
                     Ok(())
@@ -2560,10 +2569,11 @@ impl<'a> GpuModel<'a> {
                     let t0 = cp_tok + 1;
                     g.batch(&mut || {
                         for l in &self.layers {
-                            if let Mixer::Delta { s, dt_bias, a, snap: Some((_, _, y_s, b_s, g_s)), .. } = &l.mixer {
+                            if let Mixer::Delta { s, dt_bias, a, snap: Some(v), .. } = &l.mixer {
+                                let b = &v[self.cur];
                                 g.deltanet(
-                                    y_s.addr() + 4 * (t0 * channels) as u64, s[self.cur].addr(),
-                                    b_s.addr() + 4 * (t0 * nv) as u64, g_s.addr() + 4 * (t0 * nv) as u64,
+                                    b.y.addr() + 4 * (t0 * channels) as u64, s[self.cur].addr(),
+                                    b.b.addr() + 4 * (t0 * nv) as u64, b.g.addr() + 4 * (t0 * nv) as u64,
                                     dt_bias.ptr, a.ptr, 0,
                                     nk, nv, c.k_interleave, dk, dv, scale, rem, channels, 0, 0,
                                 )?;
@@ -3893,8 +3903,9 @@ impl<'a> GpuModel<'a> {
             match &l.mixer {
                 Mixer::Delta { qkv, gate, beta, alpha, dt_bias, a, conv_w, norm, out, conv, s, snap } => {
                     // Every allocated snapshot, not `self.k` of them: the count is baked into the captured graph.
-                    let (sc, ss, ns, y_sv, b_sv, g_sv) = snap.as_ref().map_or((0, 0, 0, 0, 0, 0), |(c_b, s_b, y_b, b_b, g_b)| {
-                        (c_b.addr(), s_b.addr(), s_b.len() / s[self.cur].len(), y_b.addr(), b_b.addr(), g_b.addr())
+                    let (sc, ss, ns, y_sv, b_sv, g_sv) = snap.as_ref().map_or((0, 0, 0, 0, 0, 0), |v| {
+                        let b = &v[self.cur];
+                        (b.sc.addr(), b.ss.addr(), b.ss.len() / s[self.cur].len(), b.y.addr(), b.b.addr(), b.g.addr())
                     });
                     let rows = !self.rows.is_empty();
                     let save_snap = nt > 1 && !rows && ns > 0;

@@ -229,6 +229,19 @@ next draft pass. Measured on the V100 with the 27B Orca, 150 greedy tokens, fres
 Before the fix the 2- and 3-request runs aggregated 19-20 tok/s. Greedy replies stayed byte-identical to the
 single-request run.
 
+### Per-slot DeltaNet snapshots (tail rewind)
+
+A reply cut by `max_tokens` (`finish_reason: "length"`) can lose its last partial token(s) in the text the client
+sends back: the re-rendered history no longer extends the slot's live sequence, so a full-prefix check would drop the
+whole conversation (`cached_tokens: 0`). `slot_live_match` now finds the common prefix; attention-only models move the
+write cursor back, and DeltaNet models use the snapshots of their last `verify` (`rollback`).
+
+Those snapshots (`Mixer::Delta::snap`, the conv/state checkpoints plus the verify's y/beta/g inputs) are allocated
+**per slot**, so a later verify on another slot no longer replaces the ones a cutoff reply needs. On the 27B Orca
+(64 layers, `nsnap` 2, three slots) the extra sets cost about 0.24 GB of VRAM per slot. A tail that diverges beyond
+the last verify batch, or a slot whose last operation was a plain step, falls back to the previous full-prefix
+behavior.
+
 
 ## 12. Acceptance
 

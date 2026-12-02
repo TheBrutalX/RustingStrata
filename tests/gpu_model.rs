@@ -1132,6 +1132,44 @@ fn cache_reuses_the_common_prefix_of_a_diverged_tail() {
     }
 }
 
+/// A verify on another slot must not overwrite the snapshots slot 0 needs for its tail rewind.
+#[test]
+fn tail_snapshots_are_per_slot() {
+    let _gpu = common::gpu_lock();
+    let Some(p) = common::model_path() else { return };
+    let g = Gguf::open(&p).unwrap();
+    let m = Model::load(&g).unwrap();
+    let tok = Tokenizer::from_gguf(&g).unwrap();
+    let ids = tok.encode(&"The quick brown fox jumps over the lazy dog. ".repeat(40)).unwrap();
+    if ids.len() < 400 { eprintln!("SKIP: {} tokens, need 400", ids.len()); return }
+    for (bk, gpu) in common::backends() {
+        eprintln!("backend {bk}");
+        let mut gm = GpuModel::load_slots_kv_mtp(&m, gpu, 1024, 64, 512 << 20, 2, 2, false).unwrap();
+        gm.adapt_every = 0;
+        gm.owner = 7;
+        gm.use_slot(0);
+        gm.prefill(&ids[..340]).unwrap();
+        gm.verify(&ids[340..342]).unwrap();
+        // Slot 1 verifies too: with one global snapshot set this would replace slot 0's.
+        gm.use_slot(1);
+        gm.prefill(&ids[..200]).unwrap();
+        gm.verify(&ids[200..203]).unwrap();
+        gm.use_slot(0);
+        let other = tok.encode("Zebra quantum xylophone").unwrap();
+        assert_ne!(other[0], ids[341], "{bk}: test prompt collides at 341");
+        let mut second = ids[..341].to_vec();
+        second.extend_from_slice(&other);
+        second.extend_from_slice(&ids[350..390]);
+        if gm.slot_live_match(0, &second, 350) == 0 {
+            eprintln!("{bk}: model cannot rewind its live sequence; skip");
+            continue;
+        }
+        let (_, reused) = gm.prefill_cached(&second, 0, 350).unwrap();
+        assert_eq!(reused, 341, "{bk}: common prefix after another slot verified");
+        assert_eq!(gm.slot_tokens(0), &second[..], "{bk}: history after rewind");
+    }
+}
+
 /// Save a slot, reset, restore it, and continue: the next-token logits are the same as an uninterrupted run.
 #[test]
 fn slot_save_restore_round_trip() {

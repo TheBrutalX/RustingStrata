@@ -470,7 +470,7 @@ impl GpuModel<'_> {
     fn prefill_chunk(&mut self, toks: &[u32], input: Option<(&[f32], &[f32])>, rows: Option<(&[usize], usize)>) -> anyhow::Result<()> {
         self.dflash_commit_ctx()?;
         // A prefill moves the sequence past its last verify: the snapshots no longer describe the current tail.
-        self.snap_slot = usize::MAX;
+        self.snap_nt = 0;
         if let Some((_, first)) = &self.pf_mrope {
             if self.pf_mrope_buf.is_none() { self.pf_mrope_buf = Some(self.gpu.zeros::<i32>(8 * self.pf.as_ref().unwrap().chunk)?); }
             self.gpu.put(first, self.pf_mrope_buf.as_ref().unwrap(), 0)?;
@@ -1111,6 +1111,10 @@ impl GpuModel<'_> {
     /// every row; else only for the rows that ask for logits (a prompt's last row), in row order.
     fn batch_rows(&mut self, rows: &[(usize, u32, bool)], all: bool) -> anyhow::Result<Vec<(u32, Vec<f32>)>> {
         let t = rows.len();
+        // A batched forward advances every row's slot past its last verify: their snapshots no longer match.
+        for &(s, ..) in rows {
+            if s == self.cur { self.snap_nt = 0; } else if let Some(q) = self.seqs.get_mut(s) { q.snap_nt = 0; }
+        }
         // ponytail: the attention-only branch below has no dense rotation; no such file exists yet (Bonsai has GDN).
         anyhow::ensure!(!self.bt.as_ref().is_some_and(|b| b.dense) || !self.m.cfg.hadamard.as_ref().is_some_and(|r| r.dense), "step_batch: dense Hadamard needs recurrent layers");
         let pos: Vec<usize> = rows.iter().enumerate().map(|(r, &(s, ..))| self.slot_pos(s) + rows[..r].iter().filter(|x| x.0 == s).count()).collect();
