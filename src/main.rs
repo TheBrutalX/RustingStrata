@@ -290,6 +290,9 @@ struct Hosting {
     /// other request still needs the key. [default: none, no CORS headers]
     #[arg(long, value_delimiter = ',', value_name = "ORIGIN")]
     cors_origin: Vec<String>,
+    /// No chat page at `/`: it answers `404` like any unknown path (only the API is served).
+    #[arg(long)]
+    no_webui: bool,
     /// Most reply tokens a request may ask for (and the default when it asks for none) [default: what the context
     /// leaves].
     #[arg(long)]
@@ -2312,6 +2315,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             };
             let api_key = api_key.or_else(|| std::env::var("STRATA_API_KEY").ok());
             anyhow::ensure!(api_key.as_ref().is_none_or(|k| !k.is_empty()), "empty API key");
+            let no_webui = host.no_webui;
             let mut allowed_hosts = host.allowed_hosts.clone();
             if allowed_hosts.is_empty() && let Ok(v) = std::env::var("STRATA_ALLOWED_HOSTS") {
                 allowed_hosts.extend(v.split(',').map(str::trim).filter(|h| !h.is_empty()).map(str::to_owned));
@@ -2478,7 +2482,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                             say!("request {i}: {e:#}");
                             return reply(json!({"error": {"message": format!("{e:#}"), "type": "invalid_request_error"}}), "400 Bad Request");
                         }
-                        Ok(r) if r.method == "GET" && r.path == "/" && (k.read().unwrap().any() || serve::host_ok(&r.host, &a, &allowed)) => {
+                        Ok(r) if r.method == "GET" && r.path == "/" && !no_webui && (k.read().unwrap().any() || serve::host_ok(&r.host, &a, &allowed)) => {
                             let _ = write!(&c, "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nX-Frame-Options: DENY\r\nContent-Security-Policy: frame-ancestors 'none'\r\nContent-Length: {}\r\nConnection: close\r\n{cors}\r\n{PAGE}", PAGE.len(), cors = serve::cors(&c));
                             oc.fetch_sub(1, Relaxed);
                             return;
@@ -6105,21 +6109,27 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, mut l: Option<&mu
         ("POST", "/v1/messages/count_tokens") => {
             let Some(l) = l else { return send(&mut w, "503 Service Unavailable", json!({"error": {"message": "no model loaded", "type": "server_error"}})) };
             if anthropic_refused(&mut w, &l.r) { return Ok(()); }
-            match serve::messages_body(&body).and_then(|b| serve::chat_request(&b)) {
-                Ok(req) => {
-                    let think = req.think.unwrap_or(e.think_default);
-                    let preserve = req.preserve_thinking.unwrap_or(e.preserve_thinking);
-                    let (prompt, _, _) = render_chat(l.tpl, l.jinja.as_deref(), &req, think, preserve)?;
-                    let images: Vec<String> = req.messages.iter().flat_map(|m| m.images.iter().cloned()).collect();
-                    let n = if images.is_empty() { l.tok.encode(&prompt)?.len() } else {
-                        let mmproj = e.mmproj_for(&l.path);
-                        let mmproj = mmproj.as_deref().context("image input needs --mmproj")?;
-                        let input = load_images(mmproj, &images)?;
-                        build_image_prompt(l.tok, &input, &images, &prompt)?.ids.len()
-                    };
-                    send(&mut w, "200 OK", json!({"input_tokens": n}))
+            // An image the server cannot use (no projector, a URL that is not an image) gets a 400 like a malformed body.
+            let n = serve::messages_body(&body).and_then(|b| serve::chat_request(&b)).and_then(|req| {
+                let think = req.think.unwrap_or(e.think_default);
+                let preserve = req.preserve_thinking.unwrap_or(e.preserve_thinking);
+                let (prompt, _, _) = render_chat(l.tpl, l.jinja.as_deref(), &req, think, preserve)?;
+                let images: Vec<String> = req.messages.iter().flat_map(|m| m.images.iter().cloned()).collect();
+                Ok(if images.is_empty() { l.tok.encode(&prompt)?.len() } else {
+                    let mmproj = e.mmproj_for(&l.path);
+                    let mmproj = mmproj.as_deref().context("image input needs --mmproj")?;
+                    let input = load_images(mmproj, &images)?;
+                    build_image_prompt(l.tok, &input, &images, &prompt)?.ids.len()
+                })
+            });
+            match n {
+                Ok(n) => send(&mut w, "200 OK", json!({"input_tokens": n})),
+                Err(err) => {
+                    let sent = send(&mut w, "400 Bad Request", json!({"error": {"message": format!("{err:#}"), "type": "invalid_request_error"}}));
+                    // Encoding an image can run on the GPU: a lost device still ends the server, as in the serve loop.
+                    serve::exit_if_gpu_dead(&err);
+                    sent
                 }
-                Err(err) => send(&mut w, "400 Bad Request", json!({"error": {"message": format!("{err:#}"), "type": "invalid_request_error"}})),
             }
         }
         // The Anthropic Messages API (Claude Code) is translated to a chat request, and the reply back.
@@ -6189,16 +6199,28 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, mut l: Option<&mu
             // from renders of the GGUF template; without it this is the same rendering as before.
             let (prompt, system, render_history) = render_chat(tpl, jinja, &req, req.think.unwrap_or(e.think_default), preserve)?;
             let images: Vec<String> = req.messages.iter().flat_map(|m| m.images.iter().cloned()).collect();
-            let image_input = if images.is_empty() { None } else {
-                let mmproj = e.mmproj_for(&l.path);
-                let mmproj = mmproj.as_deref().context("image input needs --mmproj")?;
-                Some(load_images(mmproj, &images)?)
+            // An image the server cannot use (no projector, a URL that is not an image) gets a 400, not a dropped connection.
+            let (image_input, vision_prompt, ids) = match (|| -> anyhow::Result<_> {
+                let image_input = if images.is_empty() { None } else {
+                    let mmproj = e.mmproj_for(&l.path);
+                    let mmproj = mmproj.as_deref().context("image input needs --mmproj")?;
+                    Some(load_images(mmproj, &images)?)
+                };
+                let vision_prompt = match &image_input {
+                    Some(input) => Some(build_image_prompt(tok, input, &images, &prompt)?),
+                    None => None,
+                };
+                let ids = match &vision_prompt { Some(p) => p.ids.clone(), None => tok.encode(&prompt)? };
+                Ok((image_input, vision_prompt, ids))
+            })() {
+                Ok(x) => x,
+                Err(err) => {
+                    let sent = send(&mut w, "400 Bad Request", json!({"error": {"message": format!("{err:#}"), "type": "invalid_request_error"}}));
+                    // Encoding an image can run on the GPU: a lost device still ends the server, as in the serve loop.
+                    serve::exit_if_gpu_dead(&err);
+                    return sent;
+                }
             };
-            let vision_prompt = match &image_input {
-                Some(input) => Some(build_image_prompt(tok, input, &images, &prompt)?),
-                None => None,
-            };
-            let ids = match &vision_prompt { Some(p) => p.ids.clone(), None => tok.encode(&prompt)? };
             // One line per chat request, and one when it finishes (see `log` above).
             say!("request: {method} {p} key={key_name} model={name} prompt={} tok stream={} tools={}",
                 ids.len(), req.stream, req.tools.len());
