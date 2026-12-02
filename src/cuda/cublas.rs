@@ -10,7 +10,7 @@ use libloading::Library;
 use std::collections::HashMap;
 use std::ffi::{c_int, c_void};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 /// `cublasStatus_t`, `cublasComputeType_t`, `cudaDataType_t`, `cublasOperation_t` and the attribute enums are all
 /// 32-bit C enums.
@@ -88,11 +88,15 @@ struct Lt {
     pref_set_attr: PrefSetAttr,
     get_heuristic: GetHeuristic,
     matmul: Matmul,
+    /// Serialises every cublasLt call on the process-wide handle. cuBLASLt handles are not thread safe; the model may
+    /// be driven from more than one thread, and the call itself only launches work (the stream orders the kernels).
+    call_lock: Mutex<()>,
+    /// The candidate that loaded (canonicalised when the path exists), for the startup log.
+    path: PathBuf,
     _lib: Library,
 }
 
-// The handle and the function pointers are used from whichever thread runs the model; the caller serialises calls
-// (one CUDA stream, no concurrent launches), which is what cuBLASLt requires of a handle.
+// The handle and function pointers are raw; `call_lock` makes concurrent use safe, so the loader may be shared.
 unsafe impl Send for Lt {}
 unsafe impl Sync for Lt {}
 
@@ -104,24 +108,28 @@ pub fn candidates() -> Vec<PathBuf> {
 
 fn names(windows: bool, forced: Option<PathBuf>, roots: Vec<PathBuf>) -> Vec<PathBuf> {
     if let Some(p) = forced { return vec![p]; }
-    let mut v: Vec<PathBuf> = cudarc::get_lib_name_candidates("cublasLt").into_iter().map(Into::into).collect();
+    // Absolute toolkit paths first: they name the library that actually loads (so the startup log is useful) and keep
+    // the cuBLASLt version next to the NVRTC that compiled the kernels. The bare names cover runtime-only installs
+    // whose library is only on the loader path.
+    let mut v: Vec<PathBuf> = Vec::new();
     if windows {
-        // The CUDA 12/13 runtime DLLs carry the major; the build's own name is in cudarc's list already.
+        // The CUDA 12/13 runtime DLLs carry the major; the build's own name is in cudarc's list below.
         const DLLS: [&str; 3] = ["cublasLt64_13.dll", "cublasLt64_12.dll", "cublasLt64_11.dll"];
-        v.extend(DLLS.map(PathBuf::from));
         for root in &roots {
             for dir in ["bin", "bin/x64"] { for dll in DLLS { v.push(root.join(dir).join(dll)); } }
         }
+        v.extend(DLLS.map(PathBuf::from));
     } else {
         // `libcublasLt.so` is the -dev symlink; runtime-only installs have the versioned name.
         const SOS: [&str; 4] = ["libcublasLt.so", "libcublasLt.so.13", "libcublasLt.so.12", "libcublasLt.so.11"];
-        v.extend(SOS.iter().map(PathBuf::from));
         for root in &roots {
             for dir in ["lib64", "lib", "targets/x86_64-linux/lib", "targets/sbsa-linux/lib"] {
                 for so in SOS { v.push(root.join(dir).join(so)); }
             }
         }
+        v.extend(SOS.iter().map(PathBuf::from));
     }
+    v.extend(cudarc::get_lib_name_candidates("cublasLt").into_iter().map(Into::into));
     v.dedup();
     v
 }
@@ -147,6 +155,8 @@ fn open(path: &Path) -> Option<Lt> {
             pref_set_attr: *lib.get(b"cublasLtMatmulPreferenceSetAttribute\0").ok()?,
             get_heuristic: *lib.get(b"cublasLtMatmulAlgoGetHeuristic\0").ok()?,
             matmul: *lib.get(b"cublasLtMatmul\0").ok()?,
+            call_lock: Mutex::new(()),
+            path: path.canonicalize().unwrap_or_else(|_| path.to_path_buf()),
             _lib: lib,
         })
     }
@@ -160,13 +170,9 @@ fn lib() -> Option<&'static Lt> {
 /// Whether a cuBLASLt library loads and exports the symbols used here.
 pub fn present() -> bool { lib().is_some() }
 
-/// Human-readable path of the library that loaded, for the startup log.
+/// Human-readable path of the library that actually loaded, for the startup log.
 pub fn loaded_name() -> Option<String> {
-    // `Library` does not expose its path, so report the first candidate that opens (the same order `lib()` uses).
-    // Only called once, for a log line.
-    let _ = lib()?;
-    candidates().into_iter().find(|p| p.is_file()).map(|p| p.display().to_string())
-        .or_else(|| Some("libcublasLt".to_string()))
+    lib().map(|l| l.path.display().to_string())
 }
 
 fn check(s: Status, what: &str) -> Result<(), String> {
@@ -194,6 +200,10 @@ pub fn matmul(
 ) -> Result<(), String> {
     let lt = lib().ok_or_else(|| "no cuBLASLt library".to_string())?;
     if m == 0 || n == 0 || k == 0 { return Ok(()); }
+    // One handle for the process: cuBLASLt does not promise thread safety, so every call (including the heuristic
+    // search and the descriptor lifetime) runs under this lock. cublasLtMatmul returns after the launch, so the lock
+    // is not held across GPU work.
+    let _call = lt.call_lock.lock().unwrap_or_else(|e| e.into_inner());
     let (m64, n64, k64, ld64) = (m as u64, n as u64, k as u64, ld_c as u64);
     let key = [m64, n64, k64, ld64];
     unsafe {

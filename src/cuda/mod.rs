@@ -8,7 +8,7 @@ use crate::backend::{BATCHED, Backend, Buf, SAME_X};
 use cudarc::driver::{CudaContext, CudaEvent, CudaFunction, CudaGraph, CudaSlice, CudaStream, DevicePtr, PinnedHostSlice, LaunchConfig, PushKernelArg, result, sys};
 use cudarc::nvrtc::Ptx;
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
@@ -148,6 +148,14 @@ struct CublasPrefill {
     ws: std::sync::OnceLock<CudaSlice<u8>>,
     /// The algorithm the heuristic picked per (m, n, k, ld of C).
     algos: std::sync::Mutex<HashMap<[u64; 4], crate::cuda::cublas::Algo>>,
+    /// Largest bytes one scratch buffer may take (`STRATA_PREFILL_CUBLAS_SCRATCH_MB`, default 256 MiB).
+    cap: usize,
+    /// Whether the allocated scratch sizes were logged.
+    logged: AtomicBool,
+}
+
+impl CublasPrefill {
+    fn new() -> Self { Self { cap: cublas_scratch_cap(), ..Default::default() } }
 }
 
 const RING: usize = 64 << 20;
@@ -271,6 +279,24 @@ fn cublas_prefill_enabled(cc: (i32, i32)) -> bool {
         Some(_) => true,
     }
 }
+
+/// `STRATA_PREFILL_CUBLAS_SCRATCH_MB`: the largest one of the three cuBLASLt scratch buffers (weight f16, x f16 and
+/// the act = 1 result) may be. Unset defaults to 256 MiB; an explicit `0` means no cap. The total is at most three caps
+/// plus the fixed workspace, which keeps a vocab-sized matrix from reserving gigabytes; the path falls back to the
+/// fused kernel when a needed buffer is larger.
+fn cublas_scratch_cap() -> usize {
+    cublas_scratch_cap_from(std::env::var("STRATA_PREFILL_CUBLAS_SCRATCH_MB").ok().as_deref())
+}
+
+fn cublas_scratch_cap_from(v: Option<&str>) -> usize {
+    match v.and_then(|s| s.trim().parse::<usize>().ok()) {
+        None => 256 << 20,
+        Some(0) => usize::MAX,
+        Some(mb) => mb.saturating_mul(1 << 20),
+    }
+}
+
+fn cublas_scratch_fits(bytes: usize, cap: usize) -> bool { bytes <= cap }
 
 /// Row padding of the attention shared-memory tiles (`PQ = HD + 8`, `FA_BK + 8` in `attn_prefill_t`).
 const ATTN_SMEM_PAD: usize = 8;
@@ -697,9 +723,11 @@ impl Gpu {
         // handle now, once the context exists: a missing library (or one without the symbols) is simply the fused path.
         let cb = if cublas_prefill_enabled((maj, min)) {
             if cublas::present() {
-                crate::say!("cuda device {device}: cuBLASLt f16 prefill GEMM enabled ({})",
+                let cap = cublas_scratch_cap();
+                let cap_s = if cap == usize::MAX { "unlimited".to_string() } else { format!("{} MiB", cap >> 20) };
+                crate::say!("cuda device {device}: cuBLASLt f16 prefill GEMM enabled ({}, scratch cap {cap_s})",
                     cublas::loaded_name().unwrap_or_else(|| "libcublasLt".to_string()));
-                Some(CublasPrefill::default())
+                Some(CublasPrefill::new())
             } else {
                 if std::env::var_os("STRATA_PREFILL_CUBLAS").is_some() {
                     crate::say!("cuda device {device}: STRATA_PREFILL_CUBLAS requested but no cuBLASLt library loads; using the fused prefill GEMM");
@@ -834,6 +862,14 @@ impl Gpu {
     fn gemm_raw(&self, ty: GgmlType, rows: usize, cols: usize, tiles: u64, n_tiles: usize, wd: u64, nd: usize, x: u64, x_stride: usize, n_x: usize, xrow: u64, y: u64, y_stride: usize, act: i32, w_scale: f32) -> anyhow::Result<()> {
         // Partial super-blocks (Q2_0's 640 columns, BF16's 320) are fine: K steps are 64 deep.
         if cols % 64 != 0 { bail!("{} matrix with {cols} columns: GEMM needs a multiple of 64", ty.name()); }
+        let (same, batched, act) = (act & SAME_X != 0, act & BATCHED != 0, act & 3);
+        // Without SAME_X x may hold new rows. Invalidate every cached f16 x copy before any dispatch or early return:
+        // a SAME_X producer that does not take the cuBLAS path (another type, a tile list, a batch) still changes what
+        // a later IQ4_XS/Q5_K SAME_X consumer must read.
+        if !same {
+            *self.xk.lock().unwrap() = None;
+            if let Some(cb) = &self.cb { cb.x.lock().unwrap().1 = None; }
+        }
         if n_tiles == 0 { return Ok(()); }
         let grid = (rows.div_ceil(64) as u32, n_tiles as u32);
         // A dense GEMM of few blocks (hc_*_inject: 4 rows, 8 blocks) runs as gemms_*/gemmis_*, 32 positions a block
@@ -841,7 +877,6 @@ impl Gpu {
         // So does one of at most 32 positions (batched decode): the same blocks, a quarter of the positions in each.
         let sm = tiles == 0 && (grid.0 * grid.1 < 112 || nd <= 32);
         let grid = if sm { (grid.0, nd.div_ceil(32) as u32) } else { grid };
-        let (same, batched, act) = (act & SAME_X != 0, act & BATCHED != 0, act & 3);
         // Inside `batch` each launch takes the next stream (`st`). An op of several launches (split K and its sum,
         // x_to_f16 and gemmm) must keep them all on its first launch's stream, with that stream's scratch slot: else
         // the second launch runs on the other stream, beside the first (the batched DeltaNet GEMMs gave other bits
@@ -855,9 +890,10 @@ impl Gpu {
         if let Some(cb) = &self.cb {
             // Not inside `batch`/`beside` (the multi-launch op must stay on one stream) and not while a graph is being
             // captured (the scratches allocate on first use; a captured graph would replay the GEMM with its pointers
-            // fixed, which the growing buffers cannot promise).
-            let capturing = self.stream.capture_status().is_ok_and(|s| s != sys::CUstreamCaptureStatus::CU_STREAM_CAPTURE_STATUS_NONE);
-            if tiles == 0 && xrow == 0 && !batched && n0 == usize::MAX && !capturing && nd >= CUBLAS_MIN_ROWS
+            // fixed, which the growing buffers cannot promise). An unreadable capture state is treated as capturing.
+            let capture_ok = matches!(self.stream.capture_status(),
+                Ok(sys::CUstreamCaptureStatus::CU_STREAM_CAPTURE_STATUS_NONE));
+            if tiles == 0 && xrow == 0 && !batched && n0 == usize::MAX && capture_ok && nd >= CUBLAS_MIN_ROWS
                 && matches!(ty, GgmlType::IQ4XS | GgmlType::Q5K) && cols % 256 == 0
                 && self.cublas_prefill(cb, ty, wd, rows, cols, x, x_stride, nd, y, y_stride, act, w_scale, same)?
             {
@@ -867,9 +903,6 @@ impl Gpu {
         let mut q8 = self.q8.lock().unwrap();
         let key = Some([x, x_stride as u64, n_x as u64, cols as u64]);
         let reuse = same && q8.1 == key;
-        // Without SAME_X x may hold new rows: the f16 copy of an earlier gemmm_* must not serve a later SAME_X GEMM
-        // (an int8 or tile-list GEMM converts nothing, so its x would match the old key).
-        if !same { *self.xk.lock().unwrap() = None; }
         // The int8 path loads q8 rows 16 bytes at a time: their stride (cols * 11 / 8) is aligned only for cols % 128 == 0.
         // A gemm inside a batch cannot quantize x (the quantize and the gemm would land on different streams): when
         // the cached q8 rows are not x's (or, without SAME_X, may not be), use the f16 kernel. Volta and Turing have no int8 tensor-core mma: there the
@@ -987,23 +1020,40 @@ impl Gpu {
 
     /// One dense prefill GEMM through cuBLASLt: dequantize the IQ4_XS/Q5_K matrix to f16 in `cb.w`, convert x to f16
     /// once (cached across `SAME_X`), and run `y = W x^T` with f32 accumulation. `act` is already masked to 0/1/2.
-    /// Returns `false` when the call cannot run, so the caller takes the fused kernel.
+    /// Returns `false` when the call cannot run (too large for the scratch cap, allocation failure, unsupported
+    /// shape), so the caller takes the fused kernel instead of aborting the request.
     #[allow(clippy::too_many_arguments)]
     fn cublas_prefill(&self, cb: &CublasPrefill, ty: GgmlType, wd: u64, rows: usize, cols: usize, x: u64, x_stride: usize,
                       nd: usize, y: u64, y_stride: usize, act: i32, w_scale: f32, same: bool) -> anyhow::Result<bool> {
         if nd == 0 || rows == 0 || cols == 0 || rows > i32::MAX as usize { return Ok(false); }
-        let Some(need) = rows.checked_mul(cols) else { return Ok(false) };
+        let Some(w_need) = rows.checked_mul(cols) else { return Ok(false) };
         if nd.checked_mul(cols).is_none() || nd.checked_mul(rows).is_none() { return Ok(false); }
-        self.ctx.bind_to_thread().map_err(|e| anyhow::anyhow!("cuBLASLt: bind CUDA context: {e}"))?;
+        // Bounded scratches: one cap each for the f16 weight, the f16 x and the act = 1 result. A vocab-sized weight
+        // (>= 1.5 GB as f16) or a very large chunk falls back to the fused kernel rather than reserving it.
+        let x_need = nd * cols;
+        let r_need = if act == 1 { nd * rows } else { 0 };
+        if !cublas_scratch_fits(w_need.saturating_mul(2), cb.cap) || !cublas_scratch_fits(x_need.saturating_mul(2), cb.cap)
+            || !cublas_scratch_fits(r_need.saturating_mul(4), cb.cap) {
+            return Ok(false);
+        }
+        // A failed scratch allocation must not abort the request: report once, then use the fused kernel.
+        static FALLBACK_WARN: std::sync::Once = std::sync::Once::new();
+        let fallback = |what: &str, e: &dyn std::fmt::Display| {
+            FALLBACK_WARN.call_once(|| crate::say!("cuBLASLt prefill {what} failed ({e}); using the fused prefill GEMM"));
+        };
+        if let Err(e) = self.ctx.bind_to_thread() { fallback("context bind", &e); return Ok(false); }
 
-        // x as f16, reused while SAME_X promises the rows did not change.
+        // x as f16, reused while SAME_X promises the rows did not change (gemm_raw invalidates the key otherwise).
         let xh = {
             let key = Some([x, x_stride as u64, nd as u64, cols as u64]);
             let mut slot = cb.x.lock().unwrap();
             let reuse = same && slot.1 == key;
             if !reuse {
-                if slot.0.as_ref().is_none_or(|b| b.len() < nd * cols) {
-                    slot.0 = Some(self.stream.alloc_zeros::<u16>(nd * cols)?);
+                if slot.0.as_ref().is_none_or(|b| b.len() < x_need) {
+                    match self.stream.alloc_zeros::<u16>(x_need) {
+                        Ok(b) => slot.0 = Some(b),
+                        Err(e) => { drop(slot); fallback("x scratch allocation", &e); return Ok(false); }
+                    }
                 }
                 let p = self.ptr(slot.0.as_ref().unwrap());
                 launch!(self, "x_to_f16", Self::grid(nd * cols / 4), x, x_stride as i32, nd as i32, cols as i32, p);
@@ -1015,8 +1065,11 @@ impl Gpu {
         // Weights as f16. `deq8` is the fused kernels' dequantizer; alpha carries the tensor's w_scale.
         let wf = {
             let mut slot = cb.w.lock().unwrap();
-            if slot.as_ref().is_none_or(|b| b.len() < need) {
-                slot.replace(self.stream.alloc_zeros::<u16>(need)?);
+            if slot.as_ref().is_none_or(|b| b.len() < w_need) {
+                match self.stream.alloc_zeros::<u16>(w_need) {
+                    Ok(b) => slot.replace(b),
+                    Err(e) => { drop(slot); fallback("weight scratch allocation", &e); return Ok(false); }
+                };
             }
             let p = self.ptr(slot.as_ref().unwrap());
             let kn = match ty { GgmlType::IQ4XS => "dequant_h_iq4_xs", GgmlType::Q5K => "dequant_h_q5_k", _ => return Ok(false) };
@@ -1027,16 +1080,21 @@ impl Gpu {
         // act = 1 needs y (the gate) until the result is known, so the GEMM goes to the scratch result instead.
         // act = 0 and 2 write y directly (beta = 1 adds the old value for act = 2).
         let res = if act == 1 {
-            let need = nd * rows;
             let mut slot = cb.res.lock().unwrap();
-            if slot.as_ref().is_none_or(|b| b.len() < need) {
-                slot.replace(self.stream.alloc_zeros::<f32>(need)?);
+            if slot.as_ref().is_none_or(|b| b.len() < r_need) {
+                match self.stream.alloc_zeros::<f32>(r_need) {
+                    Ok(b) => slot.replace(b),
+                    Err(e) => { drop(slot); fallback("result scratch allocation", &e); return Ok(false); }
+                };
             }
             Some(self.ptr(slot.as_ref().unwrap()))
         } else { None };
         let (dst, ld_c) = res.map_or((y, y_stride), |p| (p, rows));
         if cb.ws.get().is_none() {
-            let _ = cb.ws.set(self.stream.alloc_zeros::<u8>(cublas::WORKSPACE_BYTES)?);
+            match self.stream.alloc_zeros::<u8>(cublas::WORKSPACE_BYTES) {
+                Ok(b) => { let _ = cb.ws.set(b); }
+                Err(e) => { fallback("workspace allocation", &e); return Ok(false); }
+            }
         }
         let ws = self.ptr(cb.ws.get().unwrap()) as *mut std::ffi::c_void;
         let beta = if act == 2 { 1.0f32 } else { 0.0f32 };
@@ -1052,6 +1110,11 @@ impl Gpu {
             return Ok(false);
         }
         drop(algos);
+        if !cb.logged.swap(true, Relaxed) {
+            let mb = |b: usize| b as f64 / 1048576.0;
+            crate::say!("cuBLASLt prefill scratch: weight {:.0} MB, x {:.0} MB, result {:.0} MB, workspace {:.0} MB",
+                mb(w_need.saturating_mul(2)), mb(x_need.saturating_mul(2)), mb(r_need.saturating_mul(4)), mb(cublas::WORKSPACE_BYTES));
+        }
         if let Some(r) = res {
             launch!(self, "gemm_swiglu_apply", Self::grid(nd * rows), y, r, y_stride as i32, rows as i32, nd as i32);
         }
@@ -2258,6 +2321,19 @@ mod tests {
         assert!(super::int8_gemm_arch((8, 0)));
         assert!(super::int8_gemm_arch((8, 6)));
         assert!(super::int8_gemm_arch((9, 0)));
+    }
+
+    /// The cuBLASLt scratch cap: default 256 MiB, explicit 0 unlimited, and the sizes that matter (the largest Orca
+    /// weight passes, a vocab-sized one does not).
+    #[test]
+    fn cublas_scratch_caps() {
+        assert_eq!(super::cublas_scratch_cap_from(None), 256 << 20);
+        assert_eq!(super::cublas_scratch_cap_from(Some("0")), usize::MAX);
+        assert_eq!(super::cublas_scratch_cap_from(Some("512")), 512 << 20);
+        assert_eq!(super::cublas_scratch_cap_from(Some("nonsense")), 256 << 20);
+        assert!(super::cublas_scratch_fits(17408 * 5120 * 2, 256 << 20));
+        assert!(!super::cublas_scratch_fits(151936 * 5120 * 2, 256 << 20));
+        assert!(super::cublas_scratch_fits(usize::MAX, usize::MAX));
     }
 
     /// M1-T5, CPU-only: the loaded name list drops `gemmi_*`/`gemmis_*` only on a device where kernels.cu compiles
