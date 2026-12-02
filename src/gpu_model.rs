@@ -601,6 +601,11 @@ pub struct GpuModel<'a> {
     pub prompt_cache_path: Option<std::path::PathBuf>,
     ctx: usize,
     pub pos: usize,
+    /// The last `verify` batch of `snap_slot`: its start position and token count, for a tail rewind with its
+    /// DeltaNet snapshots. `snap_slot` is `usize::MAX` when a step or prefill ran since (snapshots no longer match).
+    snap_slot: usize,
+    snap_start: usize,
+    snap_nt: usize,
     pub cache: Option<ExpertCache>,
     /// Swap experts every this many tokens (0 = fixed placement).
     pub adapt_every: usize,
@@ -1429,7 +1434,7 @@ impl<'a> GpuModel<'a> {
         let keep_decode_set = std::env::var_os("STRATA_RESET_COUNTS").is_some();
         let _ = &mut ext_draft;
         crate::weights::trim_working_set();
-        Ok(GpuModel { m, gpu, layers, output_norm, output_hc, output, ple_ring, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, x, worker, logits, amax, ids, slots, step_buf, rope_buf, rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, saved, saved_pos: 0, saved_ids: vec![], history: vec![], sys: None, parked: vec![], owner: 0, saved_owner: 0, sys_owner: 0, cache_ram: 0, cache, adapt_every, adapt_swaps, keep_decode_set, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, cpu_time: Duration::ZERO, resumed: Default::default(), lora_applied: Default::default(), drafts: (0, 0), split_time: Default::default(), k, nsnap, short: 32, pf, prompt_cache_path: None, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), mhc_ones, graph_tag: 0, ngram: None, ngrams: (0..ns).map(|_| None).collect(), ngram_cur: 0, first: range.start, next: None,
+        Ok(GpuModel { m, gpu, layers, output_norm, output_hc, output, ple_ring, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, x, worker, logits, amax, ids, slots, step_buf, rope_buf, rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, snap_slot: usize::MAX, snap_start: 0, snap_nt: 0, saved, saved_pos: 0, saved_ids: vec![], history: vec![], sys: None, parked: vec![], owner: 0, saved_owner: 0, sys_owner: 0, cache_ram: 0, cache, adapt_every, adapt_swaps, keep_decode_set, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, cpu_time: Duration::ZERO, resumed: Default::default(), lora_applied: Default::default(), drafts: (0, 0), split_time: Default::default(), k, nsnap, short: 32, pf, prompt_cache_path: None, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), mhc_ones, graph_tag: 0, ngram: None, ngrams: (0..ns).map(|_| None).collect(), ngram_cur: 0, first: range.start, next: None,
                       cur: 0, seqs, kv_cap: if grow { vec![kv0; ns] } else { vec![] }, kv0, kv_budget: if unified { ctx } else { 0 }, active: vec![false; ns], rows: vec![], row_tokens: 0, cpu_frac: 0.5, kv_stage })
     }
 
@@ -1437,6 +1442,7 @@ impl<'a> GpuModel<'a> {
     pub fn reset(&mut self) -> anyhow::Result<()> {
         self.saved_ids.clear();
         self.history.clear();
+        self.snap_slot = usize::MAX;
         self.saved_pos = 0;
         self.saved_owner = 0;
         self.saved_ple_prev = [-1, -1];
@@ -1649,6 +1655,68 @@ impl<'a> GpuModel<'a> {
     /// `step_batch` do not take it.
     pub fn slot_shifted(&self, s: usize) -> bool { if s == self.cur { self.rope_offset != 0 } else { self.seqs[s].rope != 0 } }
 
+    /// Whether the live sequence can be cut back to a shorter prefix: no recurrent layers and no auxiliary ring or
+    /// draft state that exists only at the end of the sequence (all parts must qualify).
+    fn live_rewind_safe(&self) -> bool {
+        let mut p = Some(self);
+        while let Some(q) = p {
+            if q.has_delta() || q.ple_ring.is_some() || q.qsa.is_some() || q.dflash.is_some() || q.ext_draft.is_some() {
+                return false;
+            }
+            p = q.next.as_deref();
+        }
+        true
+    }
+
+    /// Longest prefix of slot `s`'s live sequence that `tokens[..keep]` continues. When the live sequence is longer
+    /// and the model can rewind, the caller may cut it back to this length before prefilling the rest; otherwise only
+    /// a full live prefix is reusable. `0` when nothing can be reused (empty slot, image prompt, or a divergence the
+    /// model cannot rewind from).
+    pub fn slot_live_match(&self, s: usize, tokens: &[u32], keep: usize) -> usize {
+        let live = self.slot_tokens(s);
+        if live.is_empty() || self.slot_shifted(s) || self.slot_pos(s) != live.len() { return 0; }
+        let target = live.len().min(keep);
+        let common = (0..target).take_while(|&i| tokens[i] == live[i]).count();
+        if common == live.len() || self.live_rewind_safe() { return common; }
+        // Recurrent/ring models: only the last verify's DeltaNet snapshots can drop tokens, and only inside that
+        // batch (`rollback` keeps 1..=nsnap tokens from `snap_start`).
+        if self.snap_slot != s { return 0; }
+        match common.checked_sub(self.snap_start) {
+            Some(keep) if (1..=self.nsnap).contains(&keep) => common,
+            _ => 0,
+        }
+    }
+
+    /// Cut the current sequence back to `n` tokens. KV rows past `n` are overwritten by the next prefill; the draft
+    /// head is moved behind the new end. Only for `live_rewind_safe` models (the caller checks).
+    fn rewind_live(&mut self, n: usize) {
+        let mut p = Some(&mut *self);
+        while let Some(q) = p {
+            q.pos = n;
+            q.history.truncate(n);
+            if let Some(h) = q.mtp.as_mut() {
+                h.pos = n.saturating_sub(1);
+                h.pend.clear();
+                h.nrows = 0;
+            }
+            p = q.next.as_deref_mut();
+        }
+    }
+
+    /// Move every part's draft head behind a sequence that was cut back to `n` tokens (a rollback path that does not
+    /// go through `rewind_live`).
+    fn reset_draft_head(&mut self, n: usize) {
+        let mut p = Some(&mut *self);
+        while let Some(q) = p {
+            if let Some(h) = q.mtp.as_mut() {
+                h.pos = n.saturating_sub(1);
+                h.pend.clear();
+                h.nrows = 0;
+            }
+            p = q.next.as_deref_mut();
+        }
+    }
+
     /// The tokens behind slot `s`'s saved state and their owner (see `prefill_cached`).
     pub fn slot_saved(&self, s: usize) -> (&[u32], u64) {
         if s == self.cur { (&self.saved_ids, self.saved_owner) } else { (&self.seqs[s].saved_ids, self.seqs[s].saved_owner) }
@@ -1766,6 +1834,7 @@ impl<'a> GpuModel<'a> {
     /// Forget what a slot's KV prefix was, before its cache is reclaimed for another slot. The token history, the
     /// DeltaNet snapshots and the system-prompt stash all describe rows that are about to be zeroed.
     fn drop_slot_cache(&mut self, i: usize) {
+        if self.snap_slot == i { self.snap_slot = usize::MAX; }
         // The slot's history goes with its KV rows, so its drafter (whose tables are keyed by those positions)
         // must go too: no slot may keep a drafter for a history it no longer has.
         if i == self.ngram_cur {
@@ -2010,6 +2079,8 @@ impl<'a> GpuModel<'a> {
         if self.pos >= self.ctx { bail!("context full ({} tokens; raise --ctx)", self.ctx); }
         self.kv_need(self.cur, self.pos + 1)?;
         self.dflash_commit_ctx()?;
+        // A plain step does not write DeltaNet snapshots: the last verify's are no longer a valid rewind point.
+        self.snap_slot = usize::MAX;
         let prof = std::env::var_os("STRATA_VK_PROF").is_some();
         let t0 = prof.then(std::time::Instant::now);
         let seq = self.begin_seq();
@@ -2058,6 +2129,7 @@ impl<'a> GpuModel<'a> {
     fn verify_greedy(&mut self, tokens: &[u32], keep: impl FnOnce(&[u32]) -> usize) -> anyhow::Result<(usize, u32)> {
         self.dflash_commit_ctx()?;
         let (nt, nvoc) = (tokens.len(), self.m.cfg.n_vocab);
+        (self.snap_slot, self.snap_start, self.snap_nt) = (self.cur, self.pos, nt);
         let prof = std::env::var_os("STRATA_VK_PROF").is_some();
         let t0 = prof.then(std::time::Instant::now);
         let seq = self.begin_seq();
@@ -2092,6 +2164,8 @@ impl<'a> GpuModel<'a> {
     /// Enqueue the forward of `verify` (no logits copy).
     fn verify_run(&mut self, tokens: &[u32]) -> anyhow::Result<()> {
         let nt = tokens.len();
+        // This batch's DeltaNet snapshots can rewind a tail that the client's tokenization lost (see `slot_live_match`).
+        (self.snap_slot, self.snap_start, self.snap_nt) = (self.cur, self.pos, nt);
         if !(1..=self.tmax()).contains(&nt) { bail!("verify: {nt} tokens (1 to {})", self.tmax()); }
         if self.pos + nt > self.ctx { bail!("context full ({} tokens; raise --ctx)", self.ctx); }
         self.kv_need(self.cur, self.pos + nt)?;

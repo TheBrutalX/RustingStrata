@@ -1086,8 +1086,48 @@ fn unified_cache_reuses_the_saved_prefix() {
         let mut second = first.to_vec();
         second.extend_from_slice(&ids[320..340]);
         let (_, reused) = gm.prefill_cached(&second, 0, 320).unwrap();
-        assert_eq!(reused, 300, "{bk}: reused prefix");
+        // The live sequence is the whole previous prompt (320 tokens), longer than the saved boundary (300): the
+        // cache reuses it without a rewind, as llama.cpp's slot cache does.
+        assert_eq!(reused, 320, "{bk}: reused prefix");
         assert_eq!(gm.slot_tokens(0), &second[..], "{bk}: second history");
+        gm.reset().unwrap();
+    }
+}
+
+/// A prompt that continues only a prefix of the slot's live sequence (the client lost the reply's last token, e.g.
+/// a reply cut mid-token by `max_tokens`) reuses the common prefix: the write cursor moves back when the model can
+/// rewind.
+#[test]
+fn cache_reuses_the_common_prefix_of_a_diverged_tail() {
+    let _gpu = common::gpu_lock();
+    let Some(p) = common::model_path() else { return };
+    let g = Gguf::open(&p).unwrap();
+    let m = Model::load(&g).unwrap();
+    let tok = Tokenizer::from_gguf(&g).unwrap();
+    let ids = tok.encode(&"The quick brown fox jumps over the lazy dog. ".repeat(40)).unwrap();
+    if ids.len() < 360 { eprintln!("SKIP: {} tokens, need 360", ids.len()); return }
+    for (bk, gpu) in common::backends() {
+        eprintln!("backend {bk}");
+        let mut gm = GpuModel::load(&m, gpu, 1024, 64, 512 << 20, 2).unwrap();
+        gm.adapt_every = 0;
+        gm.owner = 7;
+        gm.prefill(&ids[..340]).unwrap();
+        // A final two-token verify writes the DeltaNet snapshots a tail rewind uses; the live sequence is 342.
+        gm.verify(&ids[340..342]).unwrap();
+        // The next request shares 341 tokens, then diverges (a distinct token, not the periodic test text); its
+        // history boundary (`keep`) is 350.
+        let other = tok.encode("Zebra quantum xylophone").unwrap();
+        assert_ne!(other[0], ids[341], "{bk}: test prompt collides at 341");
+        let mut second = ids[..341].to_vec();
+        second.extend_from_slice(&other);
+        second.extend_from_slice(&ids[350..390]);
+        if gm.slot_live_match(0, &second, 350) == 0 {
+            eprintln!("{bk}: model cannot rewind its live sequence; skip");
+            continue;
+        }
+        let (_, reused) = gm.prefill_cached(&second, 0, 350).unwrap();
+        assert_eq!(reused, 341, "{bk}: common prefix");
+        assert_eq!(gm.slot_tokens(0), &second[..], "{bk}: history after rewind");
         gm.reset().unwrap();
     }
 }

@@ -8,6 +8,7 @@ use crate::backend::{BATCHED, Backend, Buf, GEMM_BM, SAME_X};
 use crate::expert_cache::MATS;
 use crate::model::Model;
 use crate::weights::Prefetch;
+use rayon::prelude::*;
 
 /// Experts staged per group when a layer routes to experts outside the cache. Staging holds three groups.
 const STAGE: usize = 16;
@@ -242,7 +243,7 @@ impl GpuModel<'_> {
         anyhow::ensure!(sys <= keep && keep < tokens.len(), "prefill_cached: sys {sys}, keep {keep} of {} tokens", tokens.len());
         self.reset_shortlist();
         self.note_short_tokens(tokens);
-        let reused = self.cache_begin(tokens, keep)?;
+        let reused = if self.kv_budget > 0 { self.cache_begin_unified(tokens, keep)? } else { self.cache_begin(tokens, keep)? };
         if sys > reused {
             self.prefill_with(&tokens[reused..sys], between)?;
             self.stash(&tokens[..sys])?;
@@ -268,8 +269,12 @@ impl GpuModel<'_> {
     /// The start of `prefill_cached`: return to the longest state (saved, stashed or parked) that `tokens[..keep]`
     /// continues, and return its length.
     pub(super) fn cache_begin(&mut self, tokens: &[u32], keep: usize) -> anyhow::Result<usize> {
+        // The live sequence (the prompt plus the reply it generated) is the longest state the slot still holds.
+        // Reuse it, cutting it back to the common prefix when the client's history is shorter or diverges at the
+        // tail (a reply cut mid-token, an edited message). llama.cpp's slot cache reuses the common prefix the same
+        // way; an image prompt's rows (shifted RoPE) are never reused for a text prompt.
+        let live = self.reuse_live(tokens, keep)?;
         // A text prompt: positions are KV rows again (after an image prompt they were offset).
-        let shifted = self.rope_offset != 0;
         self.rope_offset = 0;
         let (hit, own) = (self.saved_ids.len(), self.owner);
         let stashed = self.sys.as_ref().filter(|_| self.sys_owner == own).map_or(0, |s| if tokens[..keep].starts_with(&s.3) { s.3.len() } else { 0 });
@@ -278,13 +283,7 @@ impl GpuModel<'_> {
         let best = self.parked.iter().enumerate().filter(|(_, p)| p.owner == own && tokens[..keep].starts_with(&p.ids))
             .max_by_key(|(_, p)| p.ids.len()).map(|(i, p)| (i, p.ids.len()))
             .filter(|&(_, n)| n > stashed && !(extends && n <= hit));
-        // The live sequence (the prompt plus the reply it generated) is the longest state the slot still holds, and
-        // it is already at its end: a prompt that continues it needs no rewind, so keep it. llama.cpp's slot cache
-        // reuses the generated reply the same way. An image prompt's rows carry RoPE offsets a text prompt cannot
-        // reuse; `pos` must be the end of `history`.
-        let live = if !shifted && self.pos == self.history.len() && self.history.len() <= keep
-            && tokens[..keep].starts_with(&self.history) { self.history.len() } else { 0 };
-        if live > hit && live >= stashed && best.map_or(true, |(_, n)| n <= live) {
+        if live > 0 && live >= stashed && best.map_or(true, |(_, n)| n <= live) && (live > hit || !extends) {
             return Ok(live);
         }
         let reused = if let Some((i, n)) = best {
@@ -306,6 +305,44 @@ impl GpuModel<'_> {
         // brings its own KV, which may have been computed in other chunks.
         if best.is_some() || stashed == 0 && self.sys.as_ref().is_some_and(|s| reused < s.3.len()) { self.sys = None; }
         Ok(reused)
+    }
+
+    /// `cache_begin` for `--kv-unified`: reuse only an intact saved prefix (or the live sequence), never park or stash
+    /// a multi-GB KV in host RAM. A diverging prompt resets the slot; the archive policy has already checkpointed it
+    /// before admission when one is configured.
+    fn cache_begin_unified(&mut self, tokens: &[u32], keep: usize) -> anyhow::Result<usize> {
+        let shifted = self.rope_offset != 0;
+        let live = self.reuse_live(tokens, keep)?;
+        self.rope_offset = 0;
+        let hit = self.saved_ids.len();
+        let extends = !shifted && hit > 0 && hit <= keep && hit <= self.kv_rows() && self.saved_pos == hit
+            && self.saved_owner == self.owner && tokens[..keep].starts_with(&self.saved_ids);
+        // A checkpoint may have marked the full live sequence as saved even when the client's history no longer
+        // extends it; then the shorter rewound live prefix is still the best state to continue from.
+        if live > 0 && (live > hit || !extends) { return Ok(live); }
+        if extends {
+            self.restore_state()?;
+            Ok(hit)
+        } else {
+            self.reset()?;
+            Ok(0)
+        }
+    }
+
+    /// The longest reusable prefix of the current slot's live sequence (see `GpuModel::slot_live_match`). When it is
+    /// shorter than the live sequence, cut the sequence back first: the KV rows past it are overwritten by the prefill.
+    fn reuse_live(&mut self, tokens: &[u32], keep: usize) -> anyhow::Result<usize> {
+        let common = self.slot_live_match(self.cur, tokens, keep);
+        if common == 0 || common >= self.history.len() { return Ok(common); }
+        if self.live_rewind_safe() {
+            self.rewind_live(common);
+        } else {
+            // The last verify's DeltaNet snapshots restore the state at `snap_start` and replay up to `common`.
+            let keep_n = common - self.snap_start;
+            self.rollback(self.snap_start, keep_n)?;
+            self.reset_draft_head(common);
+        }
+        Ok(common)
     }
 
     /// Keep row `row` of the tail prefill slab, the last prompt token of `slot` in the chunk that just ran, as the
@@ -349,7 +386,7 @@ impl GpuModel<'_> {
             self.use_slot(sl);
             self.kv_need(sl, tokens.len())?;
             self.owner = owner;
-            let n = self.cache_begin(tokens, keep)?;
+            let n = if self.kv_budget > 0 { self.cache_begin_unified(tokens, keep)? } else { self.cache_begin(tokens, keep)? };
             if dense {
                 if sys > n { self.pos = sys; self.stash(&tokens[..sys])?; }
                 if keep > n.max(sys) {
@@ -432,6 +469,8 @@ impl GpuModel<'_> {
     /// through `Batch::kvt`; the hidden rows are left in the slab, and no position moves.
     fn prefill_chunk(&mut self, toks: &[u32], input: Option<(&[f32], &[f32])>, rows: Option<(&[usize], usize)>) -> anyhow::Result<()> {
         self.dflash_commit_ctx()?;
+        // A prefill moves the sequence past its last verify: the snapshots no longer describe the current tail.
+        self.snap_slot = usize::MAX;
         if let Some((_, first)) = &self.pf_mrope {
             if self.pf_mrope_buf.is_none() { self.pf_mrope_buf = Some(self.gpu.zeros::<i32>(8 * self.pf.as_ref().unwrap().chunk)?); }
             self.gpu.put(first, self.pf_mrope_buf.as_ref().unwrap(), 0)?;
@@ -444,7 +483,28 @@ impl GpuModel<'_> {
             None => {
                 let hcn = self.m.cfg.hc_n.max(1);
                 let pe = if self.ple_ring.is_some() { toks.iter().flat_map(|&tk| self.m.ple_embed(&mut self.ple_prev, tk)).collect() } else { vec![] };
-                owned = (toks.iter().flat_map(|&tk| self.m.embed(tk).repeat(hcn)).collect(), pe);
+                let ne = self.m.cfg.n_embd;
+                let mut emb = vec![0f32; toks.len() * hcn * ne];
+                // The token rows dequantize independently: spread them over the rayon pool when the model has no
+                // hyper-connection stack, PLE input or dense Hadamard rotation (that one is applied by `embed`).
+                // The rows are written in token order, so the output is bit-identical to the serial path.
+                let dense = self.m.cfg.hadamard.as_ref().is_some_and(|r| r.dense);
+                if hcn == 1 && pe.is_empty() && !dense {
+                    let w = self.m.w.get("token_embd.weight")?;
+                    let nv = self.m.cfg.n_vocab;
+                    emb.par_chunks_mut(ne).zip(toks.par_iter()).for_each(|(dst, &tk)| {
+                        w.row((tk as usize).min(nv.saturating_sub(1)), dst);
+                    });
+                } else {
+                    for (i, &tk) in toks.iter().enumerate() {
+                        let e = self.m.embed(tk);
+                        for r in 0..hcn {
+                            let o = (i * hcn + r) * ne;
+                            emb[o..o + ne].copy_from_slice(&e);
+                        }
+                    }
+                }
+                owned = (emb, pe);
                 (&owned.0, &owned.1)
             }
         };

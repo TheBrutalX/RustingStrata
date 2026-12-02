@@ -4524,9 +4524,11 @@ fn archive_before_single(archive: &ArchiveHandle, g: &mut GpuModel, owner: u64, 
         let (sv, o) = g.slot_saved(0);
         let saved = if o == owner && ids[..keep].starts_with(sv) { sv.len() } else { 0 };
         // The live sequence (prompt + reply) may be longer than the saved boundary and needs no restore at all.
-        let live = g.slot_tokens(0);
-        let live = if !g.slot_shifted(0) && live.len() <= keep && ids[..keep].starts_with(live) { live.len() } else { 0 };
-        let ram = saved.max(live);
+        // A same-length archive entry adds nothing: the slot already holds that many tokens (tail rewind included).
+        let live = g.slot_live_match(0, ids, keep);
+        let full = g.slot_tokens(0).len();
+        let usable_full = !g.slot_shifted(0) && g.slot_pos(0) == full;
+        let ram = saved.max(if usable_full { full } else { live });
         if hit.n_tokens > ram {
             // Automatic restore never evicts a non-empty slot (under a unified budget).
             let blocked = g.kv_reclaim_plan(0, hit.n_tokens).iter().any(|&v| v != 0 && !g.slot_tokens(v).is_empty());
@@ -5223,9 +5225,7 @@ impl Serving {
                         let saved = if own_conv && o == owner && ids[..keep].starts_with(sv) { sv.len() } else { 0 };
                         // The live sequence (prompt + reply) can be longer than the saved boundary; reusing it keeps
                         // the slot's reply instead of prefilling it again (llama.cpp's slot cache does the same).
-                        let live = g.slot_tokens(i);
-                        let live = if own_conv && s.who[i] == owner && !g.slot_shifted(i)
-                            && live.len() <= keep && ids[..keep].starts_with(live) { live.len() } else { 0 };
+                        let live = if own_conv && s.who[i] == owner { g.slot_live_match(i, ids, keep) } else { 0 };
                         (saved.max(live), std::cmp::Reverse(s.freed[i]))
                     }) else { break };
                     // An archived prefix longer than anything in RAM: restore it into a free slot (empty first,
@@ -5234,10 +5234,12 @@ impl Serving {
                         let (sv, o) = g.slot_saved(sl);
                         let own_conv = s.conversation[sl].as_deref() == conversation.as_deref();
                         let saved_n = if own_conv && o == owner && ids[..keep].starts_with(sv) { sv.len() } else { 0 };
-                        let live = g.slot_tokens(sl);
-                        let live = if own_conv && s.who[sl] == owner && !g.slot_shifted(sl)
-                            && live.len() <= keep && ids[..keep].starts_with(live) { live.len() } else { 0 };
-                        let ram = saved_n.max(live);
+                        let live = if own_conv && s.who[sl] == owner { g.slot_live_match(sl, ids, keep) } else { 0 };
+                        // An archive entry is worth a restore only if it is longer than what the slot already holds
+                        // for this conversation; the same-length live state may still be reusable after a tail rewind.
+                        let full = g.slot_tokens(sl).len();
+                        let usable_full = own_conv && s.who[sl] == owner && !g.slot_shifted(sl) && g.slot_pos(sl) == full;
+                        let ram = saved_n.max(if usable_full { full } else { live });
                         // The lease protects the chosen hit only until this iteration has tried the restore. Every
                         // early exit below (RAM already longer, no free slot, blocked unified growth) leaves the
                         // block with the lease still unused and drops it before admission continues.
