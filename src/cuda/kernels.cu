@@ -998,6 +998,33 @@ __device__ __forceinline__ void gemv_row_qn(const u8* __restrict__ w, const sign
     }
 QTYPES(DEF_DEQUANT)
 
+// IQ4_XS / Q5_K weights as f16 for the cuBLASLt prefill GEMM (Gpu::cublas_prefill). Same QI::get the fused tensor-core
+// path uses, so the values are bit-identical to gemm_q's; only the layout is different (a tight f16 [rows, cols]).
+#define DEF_DEQUANT_H(T, NAME, SBB)                                                                               \
+    extern "C" __global__ void dequant_h_##NAME(const u8* w, u16* out, int cols) {                                \
+        const u8* r = w + (size_t)blockIdx.x * ROWB(cols, SBB);                                                  \
+        for (int s = threadIdx.x; s < cols / 8; s += blockDim.x) {                                               \
+            float v[8];                                                                                          \
+            deq8<T>(r + (size_t)(s >> 5) * SBB, s & 31, v);                                                      \
+            u32 w0 = (u32)f2h(v[0]) | ((u32)f2h(v[1]) << 16);                                                    \
+            u32 w1 = (u32)f2h(v[2]) | ((u32)f2h(v[3]) << 16);                                                    \
+            u32 w2 = (u32)f2h(v[4]) | ((u32)f2h(v[5]) << 16);                                                    \
+            u32 w3 = (u32)f2h(v[6]) | ((u32)f2h(v[7]) << 16);                                                    \
+            *(uint4*)(out + (size_t)blockIdx.x * cols + s * 8) = make_uint4(w0, w1, w2, w3);                     \
+        }                                                                                                        \
+    }
+DEF_DEQUANT_H(23, iq4_xs, 136)
+DEF_DEQUANT_H(13, q5_k, 176)
+
+// act = 1 of gemm_q: y = silu(y) * r, where r is the tight [tokens, rows] GEMM result and y may have padding rows.
+extern "C" __global__ void gemm_swiglu_apply(float* y, const float* r, int y_stride, int rows, int nd) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= nd * rows) return;
+    int t = i / rows, c = i - t * rows;
+    float* p = y + (size_t)t * y_stride + c;
+    *p = silu(*p) * r[i];
+}
+
 // Float types and the trellis types (their codebook is float) read x directly.
 #define DEF_FGEMV(T, NAME, SBB) DEF_FGEMV_(T, NAME, SBB, false) DEF_FGEMV_(T, NAME##_p, SBB, true)
 // The trellis types (is_tq) load the shared codebook, then each warp takes rpw rows (tq_rows; Gpu::gemv_cfg).

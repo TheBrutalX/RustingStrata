@@ -30,7 +30,7 @@ pub fn candidates() -> Vec<PathBuf> {
 /// Toolkit folders to look in after the bare names: `CUDA_PATH` (set by the Windows installer), and on Linux also
 /// `CUDA_HOME`, the folder above the `nvcc` on `PATH`, `/usr/local/cuda*`, `/opt/cuda*` and `~/cuda*`. A toolkit
 /// unpacked in the home folder is not on the loader path, so a bare name never finds it (issue 41).
-fn toolkit_roots() -> Vec<PathBuf> {
+pub(crate) fn toolkit_roots() -> Vec<PathBuf> {
     let mut v: Vec<PathBuf> = ["CUDA_PATH", "CUDA_HOME"].iter().filter_map(|k| std::env::var_os(k)).map(Into::into).collect();
     if cfg!(windows) { v.truncate(1); return v; }
     if let Some(p) = std::env::var_os("PATH") {
