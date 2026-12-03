@@ -426,6 +426,117 @@ fn prefill_cached_reuses_history() {
     }
 }
 
+/// A live or saved prefix is reused only by the owner *and* the conversation that installed it. Same owner with
+/// another conversation id, and another owner with the same prefix, must prefill from zero; omitting the id keeps the
+/// legacy same-owner token-prefix reuse. The logits always match a fresh prefill.
+#[test]
+fn prefill_cached_scopes_owner_and_conversation() {
+    let _gpu = common::gpu_lock();
+    let Some(p) = common::model_path() else { return };
+    let g = Gguf::open(&p).unwrap();
+    let m = Model::load(&g).unwrap();
+    let tok = Tokenizer::from_gguf(&g).unwrap();
+    for (bk, gpu) in common::backends() {
+        eprintln!("backend {bk}");
+        let mut gm = GpuModel::load(&m, gpu, 512, 128, 512 << 20, 0).unwrap();
+        gm.adapt_every = 0;
+        // Host memory for replaced states: a foreign scope must not take a parked state back either.
+        gm.cache_ram = 512 << 20;
+        let enc = |s: &str| tok.encode(s).unwrap();
+        let h1 = enc("<|im_start|>user\nTell me about rivers, the ways they carve valleys over thousands of years, and why towns grow on their banks.<|im_end|>\n");
+        // A continuation whose text does not start with the assistant header: the next prompt shares only `h1` with the
+        // first one, so the expected reuse is exactly that prefix.
+        let h2 = [h1.clone(), enc("Rivers move water and sediment downhill.<|im_end|>\n<|im_start|>user\nAnd lakes?<|im_end|>\n")].concat();
+        let tail = enc("<|im_start|>assistant\n");
+        let p1 = [&h1[..], &tail].concat();
+        let p2 = [&h2[..], &tail].concat();
+        // Same prefill split as the calls below (keep, then the assistant header): recurrent models round differently
+        // when the split moves, so compare like with like.
+        let fresh_cached = |gm: &mut GpuModel, prompt: &[u32], keep: usize| {
+            gm.reset().unwrap();
+            gm.owner = 99;
+            gm.conversation = Some("fresh".into());
+            gm.prefill_cached(prompt, 0, keep).unwrap().0
+        };
+        let want1 = fresh_cached(&mut gm, &p1, h1.len());
+        let want2_full = fresh_cached(&mut gm, &p2, h2.len());
+        gm.reset().unwrap();
+        let want2 = {
+            let mut logits = vec![];
+            for part in [&h1[..], &h2[h1.len()..], &tail[..]] { logits = gm.prefill(part).unwrap(); }
+            logits
+        };
+
+        gm.owner = 1;
+        gm.conversation = Some("a".into());
+        let (got, r) = gm.prefill_cached(&p1, 0, h1.len()).unwrap();
+        assert_eq!((r, &got), (0, &want1), "{bk}: first scope");
+        assert_eq!(gm.slot_live_scope(0).conversation.as_deref(), Some("a"), "{bk}: live scope a");
+        assert_eq!(gm.slot_saved_scope(0).conversation.as_deref(), Some("a"), "{bk}: saved scope a");
+
+        // Same owner, another conversation: the shared prefix must not be reused.
+        gm.conversation = Some("b".into());
+        let (got, r) = gm.prefill_cached(&p1, 0, h1.len()).unwrap();
+        assert_eq!((r, &got), (0, &want1), "{bk}: another conversation reused the live prefix");
+        assert_eq!(gm.slot_live_scope(0).conversation.as_deref(), Some("b"), "{bk}: live scope b");
+
+        // The first conversation continues: its parked state comes back.
+        gm.conversation = Some("a".into());
+        let (got, r) = gm.prefill_cached(&p2, 0, h2.len()).unwrap();
+        assert_eq!((r, &got), (h1.len(), &want2), "{bk}: conversation a continuation");
+
+        // Another owner with the same token prefix, even without a conversation id.
+        gm.owner = 2;
+        gm.conversation = None;
+        let (got, r) = gm.prefill_cached(&p2, 0, h2.len()).unwrap();
+        assert_eq!((r, &got), (0, &want2_full), "{bk}: another owner reused the live prefix");
+
+        // Legacy: same owner, no conversation id anywhere, still reuses by token prefix.
+        gm.owner = 1;
+        gm.conversation = None;
+        let (got, r) = gm.prefill_cached(&p1, 0, h1.len()).unwrap();
+        assert_eq!((r, &got), (0, &want1), "{bk}: legacy first request");
+        let (got, r) = gm.prefill_cached(&p2, 0, h2.len()).unwrap();
+        assert_eq!((r, &got), (h1.len(), &want2), "{bk}: legacy no-conversation reuse");
+        assert_eq!(gm.slot_live_scope(0), &rusting_strata::gpu_model::Scope { owner: 1, conversation: None }, "{bk}: legacy scope");
+    }
+}
+
+/// The batched `prefill_slots` path enforces the same owner/conversation scope as `prefill_cached`; a zero-scoring
+/// slot may be chosen for the new request but its installed state is not reused.
+#[test]
+fn prefill_slots_scopes_owner_and_conversation() {
+    let _gpu = common::gpu_lock();
+    let Some(p) = common::model_path() else { return };
+    let g = Gguf::open(&p).unwrap();
+    let m = Model::load(&g).unwrap();
+    let tok = Tokenizer::from_gguf(&g).unwrap();
+    for (bk, gpu) in common::backends() {
+        eprintln!("backend {bk}");
+        let mut gm = GpuModel::load_slots(&m, gpu, 512, 128, 512 << 20, 6).unwrap();
+        if gm.batch_cap() == 0 { eprintln!("prefill_slots_scopes_owner_and_conversation {bk}: no batched prefill for this model, skipped"); continue; }
+        gm.adapt_every = 0;
+        gm.cache_ram = 512 << 20;
+        let enc = |s: &str| tok.encode(s).unwrap();
+        let h1 = enc("<|im_start|>user\nTell me about rivers, the ways they carve valleys over thousands of years, and why towns grow on their banks.<|im_end|>\n");
+        let h2 = [h1.clone(), enc("Rivers move water and sediment downhill.<|im_end|>\n<|im_start|>user\nAnd lakes?<|im_end|>\n")].concat();
+        let tail = enc("<|im_start|>assistant\n");
+        let p1 = [&h1[..], &tail].concat();
+        let p2 = [&h2[..], &tail].concat();
+        let mut run = |gm: &mut GpuModel, owner: u64, conversation: Option<&str>, prompt: &[u32], keep: usize| -> usize {
+            let jobs: Vec<(usize, u64, Option<&str>, &[u32], usize, usize)> = vec![(0, owner, conversation, prompt, 0, keep)];
+            gm.prefill_slots(&jobs, &mut |_| Ok(())).unwrap().remove(0).1
+        };
+
+        assert_eq!(run(&mut gm, 1, Some("a"), &p1, h1.len()), 0, "{bk}: first scope");
+        assert_eq!(run(&mut gm, 1, Some("b"), &p1, h1.len()), 0, "{bk}: another conversation reused the live prefix");
+        assert_eq!(run(&mut gm, 1, Some("a"), &p2, h2.len()), h1.len(), "{bk}: conversation a continuation");
+        assert_eq!(run(&mut gm, 2, None, &p2, h2.len()), 0, "{bk}: another owner reused the live prefix");
+        assert_eq!(run(&mut gm, 1, None, &p1, h1.len()), 0, "{bk}: legacy first request");
+        assert_eq!(run(&mut gm, 1, None, &p2, h2.len()), h1.len(), "{bk}: legacy no-conversation reuse");
+    }
+}
+
 /// qwen4exp (hyper-connections, PLE) on the GPU against the CPU reference: token by token, then the same prompt as one
 /// batched forward after `reset`, then as a chunked prefill (last logits only).
 #[test]
@@ -934,7 +1045,7 @@ fn split_batch_matches_one_part() {
             for shared in [false, true] {
                 for s in 0..prompts.len() { gm.use_slot(s); gm.reset().unwrap(); }
                 if shared {
-                    let jobs: Vec<_> = prompts.iter().enumerate().map(|(s, ids)| (s, 0u64, &ids[..], 0, ids.len() - 1)).collect();
+                    let jobs: Vec<_> = prompts.iter().enumerate().map(|(s, ids)| (s, 0u64, None, &ids[..], 0, ids.len() - 1)).collect();
                     out.extend(gm.prefill_slots(&jobs, &mut |_| Ok(())).unwrap().into_iter().map(|(l, _)| (0, l)));
                 } else {
                     for (s, ids) in prompts.iter().enumerate() { gm.use_slot(s); out.push((0, gm.prefill(ids).unwrap())); }
@@ -983,8 +1094,8 @@ fn prefill_slots_matches_single() {
     // Slot 1 holds the first 3 tokens of prompt 2 as its saved state.
     gm.use_slot(1);
     gm.prefill_cached(&prompts[2][..4], 0, 3).unwrap();
-    let jobs: Vec<(usize, u64, &[u32], usize, usize)> = prompts.iter().enumerate()
-        .map(|(i, ids)| ([3, 0, 1, 5][i], 0, &ids[..], if i == 0 { 2 } else { 0 }, ids.len() - 1)).collect();
+    let jobs: Vec<(usize, u64, Option<&str>, &[u32], usize, usize)> = prompts.iter().enumerate()
+        .map(|(i, ids)| ([3, 0, 1, 5][i], 0, None, &ids[..], if i == 0 { 2 } else { 0 }, ids.len() - 1)).collect();
     let mut calls = 0;
     let got = gm.prefill_slots(&jobs, &mut |_| { calls += 1; Ok(()) }).unwrap();
     assert!(calls > 0, "one forward took every row");
@@ -1764,7 +1875,7 @@ fn slot_segmented_round_trip() {
             let mut f = std::io::BufReader::new(std::fs::File::open(&recurrent).unwrap());
             gm.restore_recurrent_from(0, &mut f).unwrap();
         }
-        gm.finish_segmented_restore(0, &ids, owner, 0).unwrap();
+        gm.finish_segmented_restore(0, &ids, owner, None, 0).unwrap();
         assert_eq!(gm.slot_tokens(0), &ids[..], "{bk}: segmented history");
         assert_eq!(gm.slot_owner(0), owner, "{bk}: segmented owner");
         assert_eq!(gm.slot_pos(0), ids.len(), "{bk}: segmented position");
@@ -2238,7 +2349,7 @@ fn slot_resumable_segmented_io_round_trip() {
             gm.restore_recurrent_from_with(1, &mut cur, &mut between).unwrap();
         }
         assert!(recurrent_restore_turns > 0, "{bk}: resumable recurrent restore never yielded");
-        gm.finish_segmented_restore(1, &ids, 0, 0).unwrap();
+        gm.finish_segmented_restore(1, &ids, 0, None, 0).unwrap();
         gm.use_slot(1);
         assert_eq!(gm.slot_tokens(1), &ids[..], "{bk}: resumable segmented history");
         let got_next = gm.step(99).unwrap();
@@ -2324,7 +2435,7 @@ fn slot_archive_async_segmented_restore_matches_sync() {
                 g.use_slot(0);
                 Ok(())
             };
-            gm.restore_segmented_from(1, &ids, owner, 0, &mut source, &mut between).unwrap();
+            gm.restore_segmented_from(1, &ids, owner, None, 0, &mut source, &mut between).unwrap();
         }
         handle.join().unwrap();
         assert!(install_turns > 0, "{bk}: async segmented restore never yielded");
@@ -2420,7 +2531,7 @@ fn slot_archive_async_segmented_restore_corrupt_segment_resets_slot() {
         gm.use_slot(0);
         let mut between = |_: &mut GpuModel| -> anyhow::Result<()> { Ok(()) };
         let err = gm
-            .restore_segmented_from(1, &ids, owner, 0, &mut source, &mut between)
+            .restore_segmented_from(1, &ids, owner, None, 0, &mut source, &mut between)
             .unwrap_err();
         eprintln!("{bk}: corrupt async restore rejected: {err:#}");
         assert!(

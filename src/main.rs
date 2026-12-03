@@ -4540,7 +4540,7 @@ where F: FnMut(&mut GpuModel<'_>) -> anyhow::Result<()> {
                 }
             };
             let restored = g.restore_segmented_from(
-                slot, &plan.tokens, plan.owner, plan.rope_offset, &mut source, between);
+                slot, &plan.tokens, plan.owner, entry.conversation.as_deref(), plan.rope_offset, &mut source, between);
             // Drop the source before joining: on an early error it may still be holding the bounded channel and the
             // reader would otherwise wait for room to send the rest of the plan.
             drop(source);
@@ -4592,20 +4592,21 @@ fn archive_before_single(archive: &ArchiveHandle, g: &mut GpuModel, owner: u64, 
     // The lease lives until the restore finishes (or the block is left without one). It cannot outlive this
     // function, and no queue wait happens while it is held.
     if let Some((hit, lease)) = hit && hit.n_tokens <= keep {
-        let (sv, o) = g.slot_saved(0);
-        let saved = if o == owner && ids[..keep].starts_with(sv) { sv.len() } else { 0 };
+        let (sv, _) = g.slot_saved(0);
+        let saved = if g.slot_saved_scope(0).matches(owner, conversation) && ids[..keep].starts_with(sv) { sv.len() } else { 0 };
         // The live sequence (prompt + reply) may be longer than the saved boundary and needs no restore at all.
         // A same-length archive entry adds nothing: the slot already holds that many tokens (tail rewind included).
-        let live = g.slot_live_match(0, ids, keep);
+        let live = if g.slot_live_scope(0).matches(owner, conversation) { g.slot_live_match(0, ids, keep) } else { 0 };
         let full = g.slot_tokens(0).len();
-        let usable_full = !g.slot_shifted(0) && g.slot_pos(0) == full;
+        let usable_full = g.slot_live_scope(0).matches(owner, conversation) && !g.slot_shifted(0) && g.slot_pos(0) == full;
         let ram = saved.max(if usable_full { full } else { live });
         if hit.n_tokens > ram {
             // Automatic restore never evicts a non-empty slot (under a unified budget).
             let blocked = g.kv_reclaim_plan(0, hit.n_tokens).iter().any(|&v| v != 0 && !g.slot_tokens(v).is_empty());
             if !blocked {
+                let slot_conv = g.slot_conversation(0).map(str::to_string);
                 if !g.slot_tokens(0).is_empty()
-                    && let Err(e) = checkpoint_slot(archive, g, 0, 0, "evict", false, conversation) {
+                    && let Err(e) = checkpoint_slot(archive, g, 0, 0, "evict", false, slot_conv.as_deref()) {
                     say!("archive: checkpoint slot 0 before restore: {e:#}");
                 }
                 match archive_restore(archive, g, 0, &hit, lease, &mut no_yield) {
@@ -4618,15 +4619,19 @@ fn archive_before_single(archive: &ArchiveHandle, g: &mut GpuModel, owner: u64, 
     }
     // The prompt diverges from the slot's history (switch or compact): save it before `prefill_cached` resets it.
     let h = g.slot_tokens(0).to_vec();
-    if !h.is_empty() && !(keep >= h.len() && ids[..keep].starts_with(&h))
-        && let Err(e) = checkpoint_slot(archive, g, 0, 0, "divergence", false, conversation) {
-        say!("archive: checkpoint slot 0 (divergence): {e:#}");
+    if !h.is_empty() && !(keep >= h.len() && ids[..keep].starts_with(&h)) {
+        let slot_conv = g.slot_conversation(0).map(str::to_string);
+        if let Err(e) = checkpoint_slot(archive, g, 0, 0, "divergence", false, slot_conv.as_deref()) {
+            say!("archive: checkpoint slot 0 (divergence): {e:#}");
+        }
     }
     // The reclaim plan is empty with a single slot outside a unified budget, but keep the trigger in one place.
     for v in g.kv_reclaim_plan(0, ids.len()) {
-        if v != 0 && !g.slot_tokens(v).is_empty()
-            && let Err(e) = checkpoint_slot(archive, g, v, 0, "evict", false, conversation) {
-            say!("archive: checkpoint unified victim slot {v}: {e:#}");
+        if v != 0 && !g.slot_tokens(v).is_empty() {
+            let slot_conv = g.slot_conversation(v).map(str::to_string);
+            if let Err(e) = checkpoint_slot(archive, g, v, 0, "evict", false, slot_conv.as_deref()) {
+                say!("archive: checkpoint unified victim slot {v}: {e:#}");
+            }
         }
     }
 }
@@ -5073,6 +5078,9 @@ impl Sched {
                             match g.restore_slot_file(slot, &path, force) {
                                 Ok(bytes) => {
                                     let n = g.slot_tokens(slot).len();
+                                    // A v1 file carries only its owner: the restored state is unscoped.
+                                    self.who[slot] = g.slot_owner(slot);
+                                    self.conversation[slot] = g.slot_conversation(slot).map(str::to_string);
                                     Ok(json!({
                                         "id_slot": slot,
                                         "filename": path.file_name().and_then(|s| s.to_str()).unwrap_or_default(),
@@ -5091,6 +5099,8 @@ impl Sched {
                         SlotAction::Erase { slot } => {
                             let n = g.erase_slot(slot)?;
                             self.pinned[slot] = false;
+                            self.who[slot] = 0;
+                            self.conversation[slot] = None;
                             g.set_active(&self.active());
                             Ok(json!({"id_slot": slot, "n_erased": n}))
                         }
@@ -5103,8 +5113,8 @@ impl Sched {
                             g.set_active(&self.active());
                             let target = g.current_slot();
                             let busy = self.held.get(slot).copied().unwrap_or(false) || self.prefill.get(slot).copied().unwrap_or(false);
-                            let conversation = self.conversation.get(slot).and_then(|c| c.as_deref());
-                            let r = checkpoint_slot_sync(archive, g, slot, target, "checkpoint", busy, conversation);
+                            let conversation = g.slot_conversation(slot).map(str::to_string);
+                            let r = checkpoint_slot_sync(archive, g, slot, target, "checkpoint", busy, conversation.as_deref());
                             self.pinned[slot] = pin;
                             g.set_active(&self.active());
                             match r? {
@@ -5291,25 +5301,27 @@ impl Serving {
                     // A saved prefix is only reusable by the conversation that put it there (both `None` is the old
                     // behavior).
                     let Some(mut sl) = (0..n).filter(|&i| free(i)).max_by_key(|&i| {
-                        let (sv, o) = g.slot_saved(i);
-                        let own_conv = s.conversation[i].as_deref() == conversation.as_deref();
-                        let saved = if own_conv && o == owner && ids[..keep].starts_with(sv) { sv.len() } else { 0 };
+                        let (sv, _) = g.slot_saved(i);
+                        let own = |scope: &rusting_strata::gpu_model::Scope| scope.matches(owner, conversation.as_deref());
+                        let saved = if own(g.slot_saved_scope(i)) && ids[..keep].starts_with(sv) { sv.len() } else { 0 };
                         // The live sequence (prompt + reply) can be longer than the saved boundary; reusing it keeps
                         // the slot's reply instead of prefilling it again (llama.cpp's slot cache does the same).
-                        let live = if own_conv && s.who[i] == owner { g.slot_live_match(i, ids, keep) } else { 0 };
+                        // A zero score still selects a free slot to reset for this request, but `cache_begin` will
+                        // refuse to reuse any installed state, so it cannot be admitted for a foreign scope.
+                        let live = if own(g.slot_live_scope(i)) { g.slot_live_match(i, ids, keep) } else { 0 };
                         (saved.max(live), std::cmp::Reverse(s.freed[i]))
                     }) else { break };
                     // An archived prefix longer than anything in RAM: restore it into a free slot (empty first,
                     // else LRU). A failed restore falls back to the normal slot and prefill.
                     if let Some(archive) = &self.archive {
-                        let (sv, o) = g.slot_saved(sl);
-                        let own_conv = s.conversation[sl].as_deref() == conversation.as_deref();
-                        let saved_n = if own_conv && o == owner && ids[..keep].starts_with(sv) { sv.len() } else { 0 };
-                        let live = if own_conv && s.who[sl] == owner { g.slot_live_match(sl, ids, keep) } else { 0 };
+                        let (sv, _) = g.slot_saved(sl);
+                        let own = |scope: &rusting_strata::gpu_model::Scope| scope.matches(owner, conversation.as_deref());
+                        let saved_n = if own(g.slot_saved_scope(sl)) && ids[..keep].starts_with(sv) { sv.len() } else { 0 };
+                        let live = if own(g.slot_live_scope(sl)) { g.slot_live_match(sl, ids, keep) } else { 0 };
                         // An archive entry is worth a restore only if it is longer than what the slot already holds
                         // for this conversation; the same-length live state may still be reusable after a tail rewind.
                         let full = g.slot_tokens(sl).len();
-                        let usable_full = own_conv && s.who[sl] == owner && !g.slot_shifted(sl) && g.slot_pos(sl) == full;
+                        let usable_full = own(g.slot_live_scope(sl)) && !g.slot_shifted(sl) && g.slot_pos(sl) == full;
                         let ram = saved_n.max(if usable_full { full } else { live });
                         // The lease protects the chosen hit only until this iteration has tried the restore. Every
                         // early exit below (RAM already longer, no free slot, blocked unified growth) leaves the
@@ -5331,7 +5343,7 @@ impl Serving {
                                 g.set_active(&s.active());
                                 if !g.slot_tokens(rs).is_empty() {
                                     let busy = s.held[rs] || s.prefill[rs];
-                                    let victim = s.conversation[rs].clone();
+                                    let victim = g.slot_conversation(rs).map(str::to_string);
                                     if let Err(e) = checkpoint_slot_yielding(archive, g, rs, rs, "evict", busy, false,
                                         victim.as_deref(), &mut |g| s.yield_between(&jobs, g, rs)) {
                                         say!("archive: checkpoint slot {rs} before restore: {e:#}");
@@ -5370,7 +5382,7 @@ impl Serving {
                             let pin = s.pinned[*sl];
                             s.pinned[*sl] = true;
                             g.set_active(&s.active());
-                            let held_conv = s.conversation[*sl].clone();
+                            let held_conv = g.slot_conversation(*sl).map(str::to_string);
                             let r = checkpoint_slot_yielding(archive, g, *sl, *sl, "divergence", false, false,
                                 held_conv.as_deref(), &mut |g| s.yield_between(&jobs, g, *sl));
                             s.pinned[*sl] = pin;
@@ -5384,7 +5396,7 @@ impl Serving {
                                 let pin = s.pinned[v];
                                 s.pinned[v] = true;
                                 g.set_active(&s.active());
-                                let victim = s.conversation[v].clone();
+                                let victim = g.slot_conversation(v).map(str::to_string);
                                 let r = checkpoint_slot_yielding(archive, g, v, *sl, "evict", false, false,
                                     victim.as_deref(), &mut |g| s.yield_between(&jobs, g, v));
                                 s.pinned[v] = pin;
@@ -5415,8 +5427,8 @@ impl Serving {
                         };
                         if adm.len() > 1 {
                             let list: Vec<_> = adm.iter().map(|(sl, c)| {
-                                let Job::Chat { ids, sys, keep, owner, .. } = c else { unreachable!() };
-                                (*sl, *owner, &ids[..], *sys, *keep)
+                                let Job::Chat { ids, sys, keep, owner, conversation, .. } = c else { unreachable!() };
+                                (*sl, *owner, conversation.as_deref(), &ids[..], *sys, *keep)
                             }).collect();
                             match g.prefill_slots(&list, &mut between) {
                                 Ok(v) => v.into_iter().map(Ok).collect(),
@@ -5424,14 +5436,16 @@ impl Serving {
                             }
                         } else {
                             match &adm[0] {
-                                (sl, Job::Chat { ids, sys, keep, owner, .. }) => {
+                                (sl, Job::Chat { ids, sys, keep, owner, conversation, .. }) => {
                                     g.use_slot(*sl);
                                     g.owner = *owner;
+                                    g.conversation = conversation.clone();
                                     vec![g.prefill_cached_with(ids, *sys, *keep, &mut between)]
                                 }
                                 (sl, Job::Image { p, embs, hashes, keep, owner, .. }) => {
                                     g.use_slot(*sl);
                                     g.owner = *owner;
+                                    g.conversation = None;
                                     vec![g.prefill_image_with(p, embs, hashes, *keep, &mut between)]
                                 }
                                 _ => unreachable!(),
@@ -6217,8 +6231,13 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, mut l: Option<&mu
                 Ok(q) => q,
                 Err(err) => return send(&mut w, "400 Bad Request", json!({"error": {"message": format!("{err:#}"), "type": "invalid_request_error"}})),
             };
-            // The conversation id travels with this request's slot jobs; without one, slot reuse stays token-only.
-            if let Runner::Slot(c) = r { c.conversation = req.conversation_id.clone(); }
+            // The conversation id travels with this request's slot jobs; without one, slot reuse stays token-only
+            // within the same owner.
+            match r {
+                Runner::Gpu(g) => g.conversation = req.conversation_id.clone(),
+                Runner::Slot(c) => c.conversation = req.conversation_id.clone(),
+                _ => {}
+            }
             let key_name = if who.name.is_empty() { "open" } else { who.name.as_str() };
             // The `done:` line of a chat request, and its line in the usage log.
             let log = |last: &serve::Last, experts: &str| {

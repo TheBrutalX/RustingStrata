@@ -1786,7 +1786,7 @@ impl Archive {
                 consumed
             );
         }
-        g.finish_segmented_restore(slot, &tokens, entry.owner, header.rope_offset)?;
+        g.finish_segmented_restore(slot, &tokens, entry.owner, entry.conversation.as_deref(), header.rope_offset)?;
         Ok(tokens.len())
     }
 

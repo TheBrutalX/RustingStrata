@@ -106,7 +106,7 @@ layer, which removes the 65-80 ms stalls at the chunk boundaries.
   a follow-up that sends the history back reuses the whole previous turn and prefills only the new message (as
   llama.cpp's slot cache does). A request that continues a conversation goes to the slot that holds it. Other
   conversations are parked in host memory (`--cache-ram`) as without `--parallel`. Keys still only reuse their own
-  conversations.
+  conversations, and an optional `conversation_id` narrows reuse to that conversation within the key.
 - **Same answers.** A request decodes the same tokens as it would alone on the same server. Greedy output can still
   change at near-ties from one run to the next, because the expert placement adapts to the routing it sees (as
   with `--parallel 1`).
@@ -209,10 +209,11 @@ Clients send the key as `Authorization: Bearer <key>` (OpenAI; `Bearer` as writt
 
 **Privacy between keys.** RustingStrata keeps recent conversation states in GPU and host memory (`--cache-ram`) so that a
 request that continues a conversation prefills only the new part. Each key only reuses states that its own requests
-made, so one customer cannot tell from `cached_tokens` or from the response time what another customer sent. All
-requests under one key count as one user: if a customer serves many end users through one key, the customer's end
-users can learn this about each other. RustingStrata does not write prompts or replies to disk; the usage log holds only
-counts and times.
+made, so one customer cannot tell from `cached_tokens` or from the response time what another customer sent. Within
+one key, an optional `conversation_id` isolates those cache hits between conversations; without it, reuse remains by
+token prefix. All requests under one key count as one user: if a customer serves many end users through one key, the
+customer's end users can learn this about each other. RustingStrata does not write prompts or replies to disk; the
+usage log holds only counts and times.
 
 ## Reverse proxy and TLS
 

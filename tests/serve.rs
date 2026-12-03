@@ -586,6 +586,89 @@ fn serve_slot_save_restore() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// RAM cache reuse is scoped by API-key owner and `conversation_id`, in the single-slot path (`--parallel 1`) and the
+/// scheduler path (`--parallel 2`): another key or another conversation sharing the same prompt reports no cached
+/// tokens, while the same scope and the legacy no-conversation case still do. Model- and GPU-gated like
+/// `serve_slot_save_restore`.
+#[test]
+fn serve_cache_scope_by_owner_and_conversation() {
+    let Some(model) = std::env::var_os("STRATA_MODEL").filter(|p| std::path::Path::new(p).exists()) else {
+        eprintln!("SKIP: no STRATA_MODEL"); return
+    };
+    if !std::env::var("STRATA_TEST_BACKENDS").is_ok_and(|v| v.split(',').any(|b| b.trim().eq_ignore_ascii_case("cuda"))) {
+        eprintln!("SKIP: STRATA_TEST_BACKENDS does not select cuda");
+        return
+    }
+    let _gpu = GPU.lock().unwrap_or_else(|e| e.into_inner());
+    use std::io::{Read, Write};
+    let dir = std::env::temp_dir().join(format!("strata-cache-scope-test-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("keys.txt"), "acme acme-0123456789abcdef\n").unwrap();
+    let (root, acme) = ("root-0123456789abcdef", "acme-0123456789abcdef");
+    for parallel in ["1", "2"] {
+        let addr = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().to_string();
+        let mut p = std::process::Command::new(env!("CARGO_BIN_EXE_rustingstrata"))
+            .args(["serve", "--model"]).arg(&model)
+            .args(["--gpu", "--backend", "cuda", "--ctx", "1024", "--parallel", parallel, "--fixed-experts", "--cache-ram", "0",
+                   "--addr", &addr, "--api-key", root, "--api-keys"]).arg(dir.join("keys.txt"))
+            .spawn().unwrap();
+        let post = |path: &str, body: &str, key: &str| -> String {
+            let mut c = std::net::TcpStream::connect(&addr).unwrap();
+            write!(c, "POST {path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {key}\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+            let mut s = String::new();
+            c.read_to_string(&mut s).unwrap();
+            s
+        };
+        let json = |r: &str| -> serde_json::Value { serde_json::from_str(r.split_once("\r\n\r\n").map_or("", |x| x.1)).unwrap_or_default() };
+        let result = (|| -> Result<(), String> {
+            let mut up = false;
+            for _ in 0..3000 {
+                if let Ok(mut c) = std::net::TcpStream::connect(&addr) {
+                    let _ = write!(c, "GET /health HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
+                    let mut s = String::new();
+                    let _ = c.read_to_string(&mut s);
+                    if s.starts_with("HTTP/1.1 200") { up = true; break; }
+                }
+                if p.try_wait().unwrap().is_some() { return Err("server exited before it loaded the model".into()) }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            if !up { return Err("server did not become healthy within 300 s".into()) }
+            let prompt = format!("Here is a list of numbers: {}. Reply with one word.", (0..120).map(|i| i.to_string()).collect::<Vec<_>>().join(", "));
+            let chat = |key: &str, conversation: Option<&str>| -> serde_json::Value {
+                let mut body = serde_json::json!({"messages": [{"role": "user", "content": &prompt}], "max_tokens": 4, "temperature": 0});
+                if let Some(c) = conversation { body["conversation_id"] = serde_json::Value::String(c.into()); }
+                json(&post("/v1/chat/completions", &body.to_string(), key))
+            };
+            let cached = |v: &serde_json::Value| v["usage"]["prompt_tokens_details"]["cached_tokens"].as_u64().unwrap_or(0);
+            let first = chat(acme, None);
+            let n = first["usage"]["prompt_tokens"].as_u64().ok_or(format!("first chat: {first}"))?;
+            if cached(&first) != 0 { return Err(format!("first request reported cached tokens: {first}")) }
+            let before_fix = chat(acme, Some("a"));
+            if cached(&before_fix) != 0 {
+                return Err(format!("another conversation reused owner {acme}'s live prefix: {before_fix}"))
+            }
+            let a = chat(acme, Some("a"));
+            if cached(&a) == 0 || cached(&a) + 16 < n { return Err(format!("conversation a did not reuse its own prefix: {a} of {n}")) }
+            let b = chat(acme, Some("b"));
+            if cached(&b) != 0 { return Err(format!("conversation b reused a's prefix: {b}")) }
+            let other = chat(root, None);
+            if cached(&other) != 0 { return Err(format!("another key reused the prefix: {other}")) }
+            // Legacy: no conversation id, same key as the first request, reuses by token prefix.
+            let legacy_miss = chat(acme, None);
+            if cached(&legacy_miss) != 0 { return Err(format!("legacy request reused another conversation's prefix: {legacy_miss}")) }
+            let legacy = chat(acme, None);
+            if cached(&legacy) == 0 || cached(&legacy) + 16 < n { return Err(format!("legacy no-conversation reuse: {legacy} of {n}")) }
+            Ok(())
+        })();
+        #[cfg(unix)]
+        let _ = std::process::Command::new("kill").args(["-TERM", &p.id().to_string()]).status();
+        let _ = p.kill();
+        let _ = p.wait();
+        if let Err(e) = result { let _ = std::fs::remove_dir_all(&dir); panic!("--parallel {parallel}: {e}") }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// `POST /slots/{id}` with an out-of-range ID is a 400 `Invalid slot ID`, writes no file and leaves the server
 /// running, for one slot (`Runner::Gpu` on the serving thread) and two (`Runner::Slot` -> `controls`). Before the
 /// direct handler validated the ID, its `slot_tokens` read indexed `self.seqs` out of bounds and panicked the

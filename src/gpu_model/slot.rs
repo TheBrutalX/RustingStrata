@@ -8,7 +8,7 @@
 //! move the disk I/O to a writer/reader thread through a bounded channel. The model thread still performs every
 //! GPU→host and host→GPU copy; only `write`/`fsync`/`rename` (save) and `read` (restore) leave it.
 
-use super::{Buf, GpuModel};
+use super::{Buf, GpuModel, Scope};
 use crate::slot_file::{self, SlotHeader};
 use anyhow::{bail, ensure, Context, Result};
 use std::fs::{File, OpenOptions};
@@ -829,11 +829,11 @@ impl GpuModel<'_> {
                     return Err(anyhow::Error::new(e).context(format!("finishing {}", path.display())));
                 }
                 // All bytes are in the channel; the snapshot can no longer change.
-                let owner = self.owner;
+                let scope = Scope { owner: self.owner, conversation: self.live_scope.conversation.clone() };
                 let mut q = Some(&mut *self);
                 while let Some(p) = q {
                     p.saved_ids = tokens.clone();
-                    p.saved_owner = owner;
+                    p.saved_scope = scope.clone();
                     q = p.next.as_deref_mut();
                 }
                 Ok(save)
@@ -862,11 +862,11 @@ impl GpuModel<'_> {
         };
         std::fs::rename(&tmp, path).with_context(|| format!("renaming {} to {}", tmp.display(), path.display()))?;
         // The slot is now reusable at the full history, not only at the prompt prefix.
-        let owner = self.owner;
+        let scope = Scope { owner: self.owner, conversation: self.live_scope.conversation.clone() };
         let mut q = Some(&mut *self);
         while let Some(p) = q {
             p.saved_ids = tokens.clone();
-            p.saved_owner = owner;
+            p.saved_scope = scope.clone();
             q = p.next.as_deref_mut();
         }
         Ok(n)
@@ -1045,7 +1045,8 @@ impl GpuModel<'_> {
                 p.saved_pos = n;
                 p.saved_ids = tokens.clone();
                 p.history = tokens.clone();
-                p.saved_owner = header.owner;
+                p.saved_scope = Scope::new(header.owner, None);
+                p.live_scope = Scope::new(header.owner, None);
                 p.rope_offset = header.rope_offset;
             }
             let payload = inp.count();
@@ -1660,6 +1661,7 @@ impl GpuModel<'_> {
         slot: usize,
         tokens: &[u32],
         owner: u64,
+        conversation: Option<&str>,
         rope_offset: i32,
     ) -> Result<()> {
         ensure!(slot < self.slots(), "slot {slot} of {}", self.slots());
@@ -1673,7 +1675,7 @@ impl GpuModel<'_> {
         let prev = self.current_slot();
         self.use_slot(slot);
         let guard = SlotGuard { model: self, prev };
-        guard.model.finish_segmented(slot, tokens, owner, rope_offset)
+        guard.model.finish_segmented(slot, tokens, owner, conversation, rope_offset)
     }
 
     fn finish_segmented(
@@ -1681,6 +1683,7 @@ impl GpuModel<'_> {
         slot: usize,
         tokens: &[u32],
         owner: u64,
+        conversation: Option<&str>,
         rope_offset: i32,
     ) -> Result<()> {
         // Reject a state that was never installed rather than letting `restore_state` find an empty snapshot.
@@ -1698,11 +1701,13 @@ impl GpuModel<'_> {
         }
 
         let mut q = Some(&mut *self);
+        let scope = Scope::new(owner, conversation);
         while let Some(p) = q {
             p.saved_pos = tokens.len();
             p.saved_ids = tokens.to_vec();
             p.history = tokens.to_vec();
-            p.saved_owner = owner;
+            p.saved_scope = scope.clone();
+            p.live_scope = scope.clone();
             p.rope_offset = rope_offset;
             q = p.next.as_deref_mut();
         }
@@ -1725,6 +1730,7 @@ impl GpuModel<'_> {
         slot: usize,
         tokens: &[u32],
         owner: u64,
+        conversation: Option<&str>,
         rope_offset: i32,
         source: &mut S,
         between: &mut F,
@@ -1748,6 +1754,7 @@ impl GpuModel<'_> {
             slot,
             tokens,
             owner,
+            conversation,
             rope_offset,
             source,
             between,
@@ -1766,6 +1773,7 @@ impl GpuModel<'_> {
         slot: usize,
         tokens: &[u32],
         owner: u64,
+        conversation: Option<&str>,
         rope_offset: i32,
         source: &mut S,
         between: &mut F,
@@ -1815,7 +1823,7 @@ impl GpuModel<'_> {
             state.len()
         );
         self.use_slot(slot);
-        self.finish_segmented_restore(slot, tokens, owner, rope_offset)
+        self.finish_segmented_restore(slot, tokens, owner, conversation, rope_offset)
     }
 
     /// Allocate the per-part saved buffers if they were not allocated yet, without touching the saved marker.
@@ -1840,7 +1848,9 @@ impl GpuModel<'_> {
         while let Some(p) = q {
             p.saved.clear();
             p.saved_pos = 0;
-            p.saved_owner = 0;
+            p.saved_scope = Scope::default();
+            p.live_scope = Scope::default();
+            p.sys_scope = Scope::default();
             p.saved_ple_prev = [-1, -1];
             q = p.next.as_deref_mut();
         }
@@ -1893,7 +1903,8 @@ impl GpuModel<'_> {
             p.saved_pos = tokens.len();
             p.saved_ids = tokens.to_vec();
             p.history = tokens.to_vec();
-            p.saved_owner = owner;
+            // The marker describes the live state at `tokens`: keep its conversation id, the v1 file format has none.
+            p.saved_scope = Scope { owner, conversation: p.live_scope.conversation.clone() };
             q = p.next.as_deref_mut();
         }
         self.use_slot(prev);
