@@ -4485,8 +4485,13 @@ fn checkpoint_slots_on_shutdown(archive: &ArchiveHandle, g: &mut GpuModel, recen
         }
         // Forced: a shutdown is the last chance for this conversation, so a small growth since the last entry is
         // still worth saving. `--slot-archive-min-tokens` remains the core's lower bound.
-        let conversation = conversations.get(slot).and_then(|c| c.as_deref());
-        match checkpoint_slot_yielding(archive, g, slot, target, "shutdown", false, true, conversation, &mut no_yield) {
+        // The scheduler passes its recorded scopes; the single-slot path passes no list, so fall back to the slot's
+        // own recorded scope (#32 accessor). Own the String here: the checkpoint call below borrows `g` mutably.
+        let conversation = match conversations.get(slot) {
+            Some(c) => c.clone(),
+            None => g.slot_conversation(slot).map(str::to_string),
+        };
+        match checkpoint_slot_yielding(archive, g, slot, target, "shutdown", false, true, conversation.as_deref(), &mut no_yield) {
             Ok(Some(cp)) => { saved += 1; bytes = bytes.saturating_add(cp.n_written); }
             Ok(None) => {
                 say!("archive: shutdown checkpoint: slot {slot} skipped ({n} tokens: below --slot-archive-min-tokens)");
@@ -7674,6 +7679,96 @@ mod checkpoint_scope_tests {
             let e = entries.iter().find(|e| e.id == *id).unwrap();
             assert_eq!(e.conversation.as_deref(), Some(scope));
         }
+        drop(rebuilt);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The single-slot graceful stop passes no scheduler scope list, so the shutdown checkpoint must fall back to
+    /// the slot's recorded conversation (#32 accessor). Otherwise a scoped request misses its own checkpoint after
+    /// restart. GPU-gated like [`checkpoint_paths_persist_conversation_scope`].
+    #[test]
+    fn shutdown_checkpoint_uses_the_recorded_conversation_scope() {
+        let (Some(path), Some(backends)) = (
+            std::env::var("STRATA_MODEL").ok().map(PathBuf::from).filter(|p| p.exists()),
+            std::env::var("STRATA_TEST_BACKENDS").ok(),
+        ) else {
+            eprintln!("SKIP: shutdown checkpoint scope needs STRATA_MODEL and STRATA_TEST_BACKENDS");
+            return;
+        };
+        let backend_name = backends
+            .split(',')
+            .map(str::trim)
+            .find(|s| !s.is_empty())
+            .unwrap_or("cuda")
+            .to_string();
+        let gpu = match backend::open(Some(&backend_name), 0) {
+            Ok(g) => g,
+            Err(e) => {
+                eprintln!("SKIP: backend {backend_name} could not open: {e:#}");
+                return;
+            }
+        };
+        let gguf = match Gguf::open(&path) {
+            Ok(g) => g,
+            Err(e) => {
+                eprintln!("SKIP: could not open {}: {e:#}", path.display());
+                return;
+            }
+        };
+        let m = Model::load(&gguf).unwrap();
+        let tok = Tokenizer::from_gguf(&gguf).unwrap();
+        let ids = tok.encode(&"Shutdown scope regression prompt. ".repeat(40)).unwrap();
+        assert!(ids.len() > 100, "prompt fixture is too short");
+
+        let dir = std::env::temp_dir().join(format!("strata-shutdown-scope-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = ArchiveConfig {
+            dir: dir.clone(),
+            budget_bytes: 64 << 30,
+            min_tokens: 1,
+            min_delta: 0,
+            versions: 1,
+        };
+        let archive: ArchiveHandle = Arc::new(std::sync::Mutex::new(Archive::open(config.clone()).unwrap()));
+        let mut g = GpuModel::load_slots(&m, gpu, 4096, 256, 512 << 20, 2).unwrap();
+        g.adapt_every = 0;
+
+        // Record the scope on the slot the way a real scoped request does, then stop with no scheduler list.
+        g.conversation = Some("A".to_string());
+        g.use_slot(0);
+        g.prefill_cached(&ids, 0, ids.len() - 1).unwrap();
+        assert_eq!(g.slot_conversation(0), Some("A"), "fixture did not record the slot scope");
+        let (saved, skipped, failed, _) =
+            checkpoint_slots_on_shutdown(&archive, &mut g, &[], &[], Duration::from_secs(30));
+        assert_eq!((saved, skipped, failed), (1, 0, 0), "shutdown checkpoint did not save the populated slot");
+
+        let shutdown_id = {
+            let a = archive.lock().unwrap();
+            let entries = a.list(None, 0);
+            assert_eq!(entries.len(), 1, "{entries:?}");
+            let e = &entries[0];
+            assert_eq!(
+                e.conversation.as_deref(), Some("A"),
+                "single-slot shutdown checkpoint lost the recorded scope"
+            );
+            assert_eq!(e.format, 2);
+            assert_eq!(
+                e.id,
+                slot_archive::id_for_conv(
+                    e.fingerprint, e.owner, ids.len(), slot_archive::prefix_hash(&ids), Some("A"),
+                )
+            );
+            e.id.clone()
+        };
+        drop(archive);
+        // A rebuild after manifest loss must recover the scope from the state header.
+        std::fs::remove_file(dir.join(slot_archive::MANIFEST)).unwrap();
+        let rebuilt = Archive::open(config).unwrap();
+        let entries = rebuilt.list(None, 0);
+        assert_eq!(entries.len(), 1, "{entries:?}");
+        assert_eq!(entries[0].id, shutdown_id);
+        assert_eq!(entries[0].conversation.as_deref(), Some("A"));
         drop(rebuilt);
         let _ = std::fs::remove_dir_all(&dir);
     }
