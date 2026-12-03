@@ -1558,7 +1558,7 @@ fn checkpoint_keeps_the_prompt_snapshot() {
     let m = Model::load(&g).unwrap();
     let tok = Tokenizer::from_gguf(&g).unwrap();
     let ids = tok.encode(&"The quick brown fox jumps over the lazy dog. ".repeat(40)).unwrap();
-    if ids.len() < 400 { eprintln!("SKIP: {} tokens, need 400", ids.len()); return }
+    assert!(ids.len() >= 340, "the test prompt produced {} tokens, need 340", ids.len());
     let other = tok.encode("Zebra quantum xylophone").unwrap();
     assert_ne!(other[0], ids[300], "the test prompt collides at 300");
 
@@ -1597,7 +1597,7 @@ fn checkpoint_stream_is_the_live_state() {
     let m = Model::load(&g).unwrap();
     let tok = Tokenizer::from_gguf(&g).unwrap();
     let ids = tok.encode(&"The quick brown fox jumps over the lazy dog. ".repeat(40)).unwrap();
-    if ids.len() < 400 { eprintln!("SKIP: {} tokens, need 400", ids.len()); return }
+    assert!(ids.len() >= 340, "the test prompt produced {} tokens, need 340", ids.len());
     let tail = tok.encode("Zebra quantum xylophone").unwrap();
 
     for bk in ["cuda", "vulkan"] {
@@ -1605,7 +1605,6 @@ fn checkpoint_stream_is_the_live_state() {
         eprintln!("{bk}");
         let mut gm = GpuModel::load_slots(&m, gpu, 1024, 64, 512 << 20, 2).unwrap();
         gm.adapt_every = 0;
-        gm.owner = 7;
         gm.use_slot(0);
         gm.prefill(&ids[..340]).unwrap();
         let mut live = ids[..340].to_vec();
