@@ -254,6 +254,38 @@ fn spec_matches_greedy(m: &Model, tok: &Tokenizer) {
     }
 }
 
+/// Issue #58: a real `GpuModel::spec_step` carries the sampler's reasoning-boundary tracker through its
+/// accept/pick loop. Every accepted token and the sampled-ahead token must feed it before the next pick, so a
+/// boundary crossed inside the batch is visible to the very next candidate. Gated on a model with an MTP head.
+#[test]
+fn spec_step_feeds_the_reasoning_boundary() {
+    let _gpu = common::gpu_lock();
+    let p = std::path::PathBuf::from(std::env::var("STRATA_MODEL").unwrap_or_else(|_|
+        "/mnt/models/gbuzhf/Ornith-1.5-35B-A3B-Huihui-Sangreal-MTP-ICE-GGUF/Ornith-1.5-35B-A3B-Huihui-Sangreal-MTP-19G-ICEv2.gguf".into()));
+    if !p.exists() { eprintln!("SKIP: no model at {}", p.display()); return; }
+    let g = Gguf::open(&p).unwrap();
+    let m = Model::load(&g).unwrap();
+    if m.cfg.n_nextn == 0 { eprintln!("SKIP: model has no MTP head"); return; }
+    let tok = Tokenizer::from_gguf(&g).unwrap();
+    let (_, gpu) = common::backends().into_iter().next().expect("no GPU backend available");
+    let mut gm = GpuModel::load(&m, gpu, 512, 16, 512 << 20, 2).unwrap();
+    gm.adapt_every = 0;
+    let ids = tok.encode("A short question about rivers. ").unwrap();
+    let logits = gm.prefill(&ids).unwrap();
+    let mut s = ops::Sampler {
+        temp: 0.6, rng: 7, presence: 1.0, in_think: true,
+        boundary: Some(ops::ThinkBoundary::new(true).with_texts(tok.token_texts())),
+        ..ops::Sampler::greedy()
+    };
+    let t = ops::argmax(&logits) as u32;
+    let before = s.boundary.as_ref().unwrap().fed;
+    let (toks, next, row) = gm.spec_step(t, 0, &mut s).unwrap();
+    let b = s.boundary.as_ref().unwrap();
+    assert_eq!(b.fed - before, toks.len(), "spec_step did not feed every accepted/ahead token");
+    assert_eq!(s.in_think, b.in_think, "sampler phase diverged from the boundary tracker");
+    let _ = (next, row);
+}
+
 /// Hybrid speculative decoding (`hybrid_spec_step`, combining N-gram bursts and MTP/EAGLE3 drafting)
 /// matches plain greedy token sequences bit-for-bit across both N-gram hits and MTP fallbacks.
 #[test]

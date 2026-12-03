@@ -50,6 +50,8 @@ pub struct Tokenizer {
     spm: bool,
     bytes: std::sync::OnceLock<Vec<Vec<u8>>>,
     gbytes: std::sync::OnceLock<std::sync::Arc<Vec<Vec<u8>>>>,
+    /// Decoded text of every single token, for the sampler's per-token reasoning-boundary tracker (#58).
+    texts: std::sync::OnceLock<std::sync::Arc<Vec<String>>>,
 }
 
 /// The BOS id when the GGUF asks for one at the start of a prompt.
@@ -131,7 +133,7 @@ impl Tokenizer {
                 if let Some(id) = inner.token_to_id(t) && !eos.contains(&id) { eos.push(id); }
             }
         }
-        Ok(Tokenizer { inner, eos, bos: add_bos(g), special, spm: false, bytes: Default::default(), gbytes: Default::default() })
+        Ok(Tokenizer { inner, eos, bos: add_bos(g), special, spm: false, bytes: Default::default(), gbytes: Default::default(), texts: Default::default() })
     }
 
     /// Gemma 4: SPM-style BPE. Spaces become U+2581, merges run over each newline-free run of raw UTF-8, unknown bytes fall back to <0xXX>.
@@ -165,7 +167,7 @@ impl Tokenizer {
         for t in ["<turn|>", "<eos>"] {
             if let Some(id) = inner.token_to_id(t) && !eos.contains(&id) { eos.push(id); }
         }
-        Ok(Tokenizer { inner, eos, bos: add_bos(g), special, spm: true, bytes: Default::default(), gbytes: Default::default() })
+        Ok(Tokenizer { inner, eos, bos: add_bos(g), special, spm: true, bytes: Default::default(), gbytes: Default::default(), texts: Default::default() })
     }
 
     pub fn token_id(&self, t: &str) -> Option<u32> { self.inner.token_to_id(t) }
@@ -219,6 +221,20 @@ impl Tokenizer {
     pub fn eos_ids(&self) -> Vec<u32> { self.eos.clone() }
 
     pub fn vocab_size(&self) -> usize { self.inner.get_vocab_size(true) }
+
+    /// Single-token decoded texts, built once per model. A token that decodes to an incomplete UTF-8 sequence has an
+    /// empty entry, matching `decode`'s guard against feeding a piece ending in a replacement character. The table is
+    /// shared with the sampler (also across the `--parallel` spec-step job) so a boundary can be tracked per token.
+    pub fn token_texts(&self) -> std::sync::Arc<Vec<String>> {
+        self.texts.get_or_init(|| {
+            let mut v = Vec::with_capacity(self.vocab_size());
+            for id in 0..self.vocab_size() as u32 {
+                let s = self.decode(&[id]).unwrap_or_default();
+                v.push(if s.ends_with('\u{fffd}') { String::new() } else { s });
+            }
+            std::sync::Arc::new(v)
+        }).clone()
+    }
 }
 
 #[cfg(test)]

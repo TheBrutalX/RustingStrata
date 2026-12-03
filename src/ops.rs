@@ -113,6 +113,65 @@ pub fn argmax(x: &[f32]) -> usize {
 
 const NON_FINITE: &str = "the forward pass produced NaN or infinite logits";
 
+/// Incremental tracker for the natural `<think>` / `</think>` markers in a reply. It is independent of any thinking
+/// budget: a budget only forces a close, it never gates boundary tracking. The tail keeps the last 64 bytes so a
+/// marker split across emitted pieces (or tokens) is still recognised.
+#[derive(Clone, Debug)]
+pub struct ThinkBoundary {
+    /// True while the reply is inside a thinking block.
+    pub in_think: bool,
+    /// Set at the first close (natural or forced); marker scanning then stops, as before this fix.
+    pub saw_close: bool,
+    /// The last (up to) 64 bytes of accepted text.
+    pub tail: String,
+    /// Token id to decoded text, so `Sampler::note` can feed the tracker one accepted token at a time.
+    texts: Option<std::sync::Arc<Vec<String>>>,
+    /// Number of tokens whose text has been fed. `decode` uses it to catch up tokens the sampler did not note
+    /// (greedy speculative steps accept drafts without calling it).
+    pub fed: usize,
+}
+
+impl ThinkBoundary {
+    /// Start from the prompt's state: a prompt ending in `<think>` opens the block for the reply.
+    pub fn new(in_think: bool) -> Self {
+        ThinkBoundary { in_think, saw_close: false, tail: String::new(), texts: None, fed: 0 }
+    }
+
+    /// Install a token-id text table so `note` can track boundaries per accepted token.
+    pub fn with_texts(mut self, texts: std::sync::Arc<Vec<String>>) -> Self {
+        self.texts = Some(texts);
+        self
+    }
+
+    /// Feed one piece of decoded text. Only natural markers are handled; no budget, no forced close.
+    /// Returns whether `in_think` changed.
+    pub fn feed(&mut self, s: &str) -> bool {
+        if self.saw_close || s.is_empty() || s.ends_with('\u{fffd}') { return false; }
+        self.tail.push_str(s);
+        while self.tail.len() > 64 {
+            let cut = self.tail.char_indices().nth(1).map_or(self.tail.len(), |(i, _)| i);
+            self.tail.drain(..cut);
+        }
+        let before = self.in_think;
+        if !self.in_think && self.tail.contains("<think>") { self.in_think = true; }
+        if self.in_think && self.tail.contains("</think>") { self.in_think = false; self.saw_close = true; }
+        before != self.in_think
+    }
+
+    /// Feed the text of one accepted token (when a table is installed) and count it.
+    pub fn observe(&mut self, t: usize) -> bool {
+        self.fed += 1;
+        let table = self.texts.clone();
+        table.is_some_and(|table| table.get(t).is_some_and(|s| self.feed(s)))
+    }
+
+    /// The forced-close path emitted its own close text; stop tracking like a natural close.
+    pub fn forced_close(&mut self) {
+        self.in_think = false;
+        self.saw_close = true;
+    }
+}
+
 /// Token choice after the logits: greedy when `temp` is 0, else softmax(logits / temp) cut to the `top_k` most likely
 /// tokens (0 = no cut), then to the smallest set whose probability reaches `top_p`, then to the tokens whose
 /// probability before the temperature is at least `min_p` times the best one's (llama.cpp's order and min-p).
@@ -151,6 +210,9 @@ pub struct Sampler {
     pub in_tool: bool,
     /// True while the reply is inside a `<think>` block: reasoning tokens are not penalised.
     pub in_think: bool,
+    /// When present, natural reasoning boundaries are tracked per accepted token so a boundary crossed inside a
+    /// speculative batch is visible to the very next `accept`/`pick` (issue #58).
+    pub boundary: Option<ThinkBoundary>,
     /// The request's `logit_bias` and grammar, applied after the penalties.
     pub limit: Option<crate::grammar::Constraint>,
 }
@@ -163,7 +225,7 @@ impl Sampler {
     pub fn greedy() -> Self {
         Sampler { temp: 0.0, top_k: 0, top_p: 1.0, min_p: 0.0, rng: 1, presence: 0.0, frequency: 0.0, repeat: 1.0, last_n: 64,
             dry_mult: 0.0, dry_base: 1.75, dry_allowed: 2, dry_breakers: Default::default(), tool_tags: None,
-            hist: Vec::new(), in_tool: false, in_think: false, limit: None }
+            hist: Vec::new(), in_tool: false, in_think: false, boundary: None, limit: None }
     }
 
     /// The logits with the repeat, presence, frequency and DRY penalties applied, or None when there is nothing to change.
@@ -220,7 +282,15 @@ impl Sampler {
 
     /// Records a token the reply now has (done by `pick` and `accept` for the tokens they return).
     pub fn note(&mut self, t: usize) {
-        if self.in_think { return; }
+        // Feed the natural-boundary tracker before recording: a token that closes a block changes the state for the
+        // *next* pick, including when the pick happens inside a speculative accept loop. History still uses the
+        // phase before this token, so opening tokens are recorded and closing (structural) tokens are not, as before.
+        let in_think_before = self.in_think;
+        if let Some(b) = &mut self.boundary {
+            b.observe(t);
+            self.in_think = b.in_think;
+        }
+        if in_think_before { return; }
         if let Some(c) = &mut self.limit { c.accept(t as u32); }
         if let Some((open, close)) = self.tool_tags {
             if t == open { self.in_tool = true; return; }
