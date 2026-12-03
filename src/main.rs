@@ -128,7 +128,7 @@ struct Engine {
     /// --penalty-last-n of the reply. Needs --temp > 0.
     #[arg(long, default_value_t = 1.0, value_parser = range(0.0, 5.0, true))]
     repeat_penalty: f32,
-    /// How many of the reply's last tokens --repeat-penalty looks at (0 = off, -1 = the whole reply).
+    /// How many of the reply's last tokens the repeat, presence and frequency penalties look at (0 = off, -1 = the whole reply).
     #[arg(long, default_value_t = 64, allow_negative_numbers = true)]
     penalty_last_n: i32,
     /// DRY multiplier (0 = off; 0.8 is the usual value): penalizes a token that would repeat a sequence the reply
@@ -143,6 +143,10 @@ struct Engine {
     /// Random seed for sampling [default: from the clock].
     #[arg(long)]
     seed: Option<u64>,
+    /// `serve`: ignore the sampling fields of requests (temperature, top_k, top_p, min_p, the penalties, DRY), so the
+    /// flags above hold for clients that send their own and cannot be told not to.
+    #[arg(long)]
+    force_sampling: bool,
     /// CPU threads for expert work [default: calibrated, else physical cores on the GPU, else all logical cores].
     #[arg(long)]
     threads: Option<usize>,
@@ -562,9 +566,10 @@ impl Engine {
         Ok(())
     }
 
-    /// The per-device `--vram-margin` (MB) a model of its own forward gets: Some for Inkling 2, None for the others.
+    /// The per-device `--vram-margin` (MB) a model of its own forward gets: Some for Inkling 2 and GigaChat 4, None for the others.
     fn own_margin(&self, g: &Gguf) -> anyhow::Result<Option<Vec<usize>>> {
-        let ink = g.get("general.architecture").ok().and_then(|v| v.as_str()).is_some_and(rusting_strata::inkling2::is_arch);
+        let ink = g.get("general.architecture").ok().and_then(|v| v.as_str())
+            .is_some_and(|a| rusting_strata::inkling2::is_arch(a) || a == rusting_strata::gigachat4::ARCH);
         Ok(ink.then(|| vram_margins(&self.vram_margin, &self.device)).transpose()?)
     }
 
@@ -2272,7 +2277,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                     }
                 };
                 let think_cap = Some((prompt.trim_end().ends_with("<think>"), engine.thinking_budget));
-                (smp.seen.clear(), smp.hist.clear());  // the penalties count this reply only, not the earlier turns
+                smp.hist.clear();  // the penalties count this reply only, not the earlier turns
                 // The reasoning is dim on a terminal; it starts in the prompt when the template opens the block itself.
                 let dim = term::out();
                 if dim && think_cap.is_some_and(|c| c.0) { print!("\x1b[2m"); }
@@ -5590,7 +5595,7 @@ fn serve_model(model: &Path, mut engine: Engine, s: &Serving, w: &mut Option<Tcp
     s.stats.lock().unwrap().ctx_train = g.meta.get(&format!("{arch}.context_length")).and_then(|v| v.as_u64());
     let tok = Tokenizer::from_gguf(&g)?;
     // Declared before the model, so it is dropped after it. `--vram-margin` reaches the `dev` budget only for
-    // Inkling 2: its pool and graphs need the room, the other architectures keep the fraction's budget.
+    // Inkling 2 and GigaChat 4 (their K/V and graphs need the room); the others keep the fraction's budget.
     let margin_mb = engine.own_margin(&g)?;
     let _own = rusting_strata::config::OWN_ARCHS.contains(&arch).then(|| OwnState::new(margin_mb.as_deref()));
     let (aux_g, m);
@@ -6237,6 +6242,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, mut l: Option<&mu
                 Ok(q) => q,
                 Err(err) => return send(&mut w, "400 Bad Request", json!({"error": {"message": format!("{err:#}"), "type": "invalid_request_error"}})),
             };
+            if e.force_sampling { req.drop_sampling(); }
             // The conversation id travels with this request's slot jobs; without one, slot reuse stays token-only
             // within the same owner.
             match r {
