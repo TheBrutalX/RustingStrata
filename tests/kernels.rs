@@ -567,6 +567,104 @@ fn cublas_prefill_gemm_matches_reference() {
     assert!(seen.len() >= 2, "expected both IQ4_XS and Q5_K in the model, saw {seen:?}");
 }
 
+/// Regression for #34: a `!same` dense GEMM must invalidate all three cached x representations before it returns,
+/// including the cuBLASLt early return that bypasses the q8 mutex. The q8 key is primed for X1, X2 is written into
+/// the same x buffer, and a `!same` GEMM must leave `q8.1 == None`. `STRATA_PREFILL_CUBLAS=1` must dispatch to
+/// cuBLASLt; `0`/unset must take the fused fallback with zero dispatches. Run on Orca:
+/// `STRATA_MODEL=<orca> STRATA_PREFILL_CUBLAS=1 cargo test --test kernels q8_cache_invalidation -- --ignored --nocapture`
+/// `STRATA_MODEL=<orca> STRATA_PREFILL_CUBLAS=0 cargo test --test kernels q8_cache_invalidation -- --ignored --nocapture`
+#[test]
+#[ignore = "GPU: q8 activation cache invalidation; run manually with STRATA_MODEL"]
+fn q8_cache_invalidation_before_cublas_dispatch() {
+    let Some(p) = common::model_path() else { return };
+    let gpu_own = match rusting_strata::cuda::Gpu::new(0) {
+        Ok(g) => g,
+        Err(e) => { eprintln!("SKIP: cuda: {e:#}"); return; }
+    };
+    let gpu: &dyn Backend = &gpu_own;
+    let cublas = std::env::var("STRATA_PREFILL_CUBLAS").ok();
+    let cublas_on = cublas.as_deref().is_some_and(|v| {
+        !matches!(v, "0" | "off" | "false" | "no" | "auto")
+    });
+    eprintln!("STRATA_PREFILL_CUBLAS={cublas:?}, device {}", gpu.device());
+    fn xs2(n: usize) -> Vec<f32> { (0..n).map(|i| ((i as f32 * 0.6180339887).fract() - 0.5) * 2.0).collect() }
+    let g = Gguf::open(&p).unwrap();
+    let w = Weights::new(&g).unwrap();
+    let mut seen = std::collections::BTreeSet::new();
+    // Same shape as the cuBLAS reference test: >= CUBLAS_MIN_ROWS (64) positions, small enough for a CPU reference.
+    let (rows_cap, nd) = (64usize, 96usize);
+    for (name, info) in &g.tensors {
+        let Ok(ty) = GgmlType::from_u32(info.ty) else { continue };
+        if !matches!(ty, GgmlType::IQ4XS | GgmlType::Q5K) || info.dims.len() < 2 || info.dims[0] % 256 != 0
+            || !seen.insert(ty.name()) { continue; }
+        let t = w.get(name).unwrap();
+        let rows = t.rows.min(rows_cap);
+        let b = gpu.alloc(t.data.len()).unwrap();
+        gpu.htod(t.data, &b, 0).unwrap();
+        let dt = GpuTensor::new(t.ty, rows, t.cols, b);
+        let x1 = xs(nd * t.cols);
+        let x2 = xs2(nd * t.cols);
+        let xbuf = up(gpu, &x1);
+        // X1 and X2 live at the same address, so their cache keys are identical: invalidating the key is the check.
+        let primed = [xbuf.addr(), t.cols as u64, nd as u64, t.cols as u64];
+        let int8 = gpu.int8_gemm(ty) && t.cols % 128 == 0;
+        for direction in ["prequant-to-cublas", "mmq-to-cublas"] {
+            gpu_own.test_set_q8_key(None);
+            if direction == "mmq-to-cublas" && int8 {
+                let y1 = gpu.zeros::<f32>(nd * rows).unwrap();
+                gpu.gemm_dense(&dt, nd, xbuf.addr(), t.cols, y1.addr(), rows, SAME_X).unwrap();
+                eprintln!("{:8} {name} {direction}: primed q8 key with a real SAME_X MMQ GEMM", ty.name());
+            } else if int8 {
+                gpu.prequant_gemm_x(&dt, nd, xbuf.addr(), t.cols).unwrap();
+                eprintln!("{:8} {name} {direction}: primed q8 key with prequant_gemm_x", ty.name());
+            } else {
+                eprintln!("{:8} {name} {direction}: primed q8 key via test hook (no int8 MMQ on this device)", ty.name());
+            }
+            // Deterministic priming even where q8_x is unavailable (sm_70): metadata only, no quantized data.
+            gpu_own.test_set_q8_key(Some(primed));
+            assert_eq!(gpu_own.test_cache_keys().2, Some(primed), "{name}: q8 key was not primed");
+
+            // X2 in the same buffer, then a !same GEMM: the transition whose early return hid the stale q8 key.
+            gpu.put(&x2, &xbuf, 0).unwrap();
+            let before = gpu_own.test_cublas_dispatches();
+            let y = gpu.zeros::<f32>(nd * rows).unwrap();
+            gpu.gemm_dense(&dt, nd, xbuf.addr(), t.cols, y.addr(), rows, 0).unwrap();
+            let dispatched = gpu_own.test_cublas_dispatches() - before;
+            eprintln!("{:8} {name} {direction}: cuBLAS dispatches {dispatched}", ty.name());
+            if cublas_on {
+                assert!(dispatched > 0, "{name} {direction}: expected a cuBLASLt dispatch, got {dispatched}");
+            } else {
+                assert_eq!(dispatched, 0, "{name} {direction}: unexpected cuBLASLt dispatch with STRATA_PREFILL_CUBLAS=0");
+            }
+
+            let keys = gpu_own.test_cache_keys();
+            eprintln!("{:8} {name} {direction}: xk {:?}, cb.x.1 {:?}, q8.1 {:?}", ty.name(), keys.0, keys.1, keys.2);
+            assert_eq!(keys.2, None, "{name} {direction}: q8.1 still holds the stale X1 key after a !same GEMM (#34)");
+
+            if int8 {
+                // SAME_X consumer after the transition: it must quantize X2 afresh, not reuse X1's representation.
+                let ym = gpu.zeros::<f32>(nd * rows).unwrap();
+                gpu.gemm_dense(&dt, nd, xbuf.addr(), t.cols, ym.addr(), rows, SAME_X).unwrap();
+                let mut wr = vec![0f32; t.cols];
+                let want: Vec<f32> = (0..nd * rows).map(|k| {
+                    let (i, r) = (k / rows, k % rows);
+                    t.row(r, &mut wr);
+                    let seen = as_seen(t.ty, &x2[i * t.cols..][..t.cols]);
+                    wr.iter().zip(&seen).map(|(a, b)| a * b).sum()
+                }).collect();
+                let got = down::<f32>(gpu, &ym);
+                let e = rel_l2(&got, &want);
+                let nf = got.iter().filter(|v| !v.is_finite()).count();
+                eprintln!("{:8} {name} {direction}: SAME_X output rel err {e:.2e} (nonfinite {nf})", ty.name());
+                assert!(nf == 0 && e <= 1e-4, "{name} {direction}: rel err {e}, {nf} nonfinite");
+            } else {
+                eprintln!("SKIP: no int8 MMQ on {} ({name}, {direction}): output parity unavailable; cache-key and dispatch assertions passed", gpu.device());
+            }
+        }
+    }
+    assert!(seen.len() >= 2, "expected both IQ4_XS and Q5_K in the model, saw {seen:?}");
+}
+
 /// The small-batch GEMM (a `BATCHED` `gemm_dense` of at most 64 rows of x, the decode of a batch) against per-row dot products of the
 /// first 300 rows, and against the tile-list GEMM, for every type, with partial warps and position groups.
 #[test]

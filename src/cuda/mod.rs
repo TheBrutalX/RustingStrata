@@ -152,6 +152,8 @@ struct CublasPrefill {
     cap: usize,
     /// Whether the allocated scratch sizes were logged.
     logged: AtomicBool,
+    /// Successful cuBLASLt GEMMs (test-only observability; a fused fallback does not count).
+    dispatches: AtomicUsize,
 }
 
 impl CublasPrefill {
@@ -1018,6 +1020,31 @@ impl Gpu {
         Ok(())
     }
 
+    /// Test hooks for `tests/kernels.rs::q8_cache_invalidation_before_cublas_dispatch`: the three cached x keys
+    /// (`xk`, the cuBLASLt f16 `cb.x.1`, and the int8 `q8.1`) and the number of successful cuBLASLt GEMMs. Read only;
+    /// not used by the engine.
+    #[doc(hidden)]
+    pub fn test_cache_keys(&self) -> (Option<[u64; 5]>, Option<[u64; 4]>, Option<[u64; 4]>) {
+        let xk = *self.xk.lock().unwrap();
+        let cb_x = self.cb.as_ref().and_then(|cb| cb.x.lock().unwrap().1);
+        let q8 = self.q8.lock().unwrap().1;
+        (xk, cb_x, q8)
+    }
+
+    /// Test hook: successful cuBLASLt prefill GEMMs since this `Gpu` was created.
+    #[doc(hidden)]
+    pub fn test_cublas_dispatches(&self) -> usize {
+        self.cb.as_ref().map_or(0, |cb| cb.dispatches.load(Relaxed))
+    }
+
+    /// Test hook: set the int8 cache *key* without writing quantized data. Lets the invalidation regression prime a
+    /// stale key on hardware without int8 MMQ (sm_70), where the real `q8_x` path is not available. Not used by the
+    /// engine.
+    #[doc(hidden)]
+    pub fn test_set_q8_key(&self, key: Option<[u64; 4]>) {
+        self.q8.lock().unwrap().1 = key;
+    }
+
     /// One dense prefill GEMM through cuBLASLt: dequantize the IQ4_XS/Q5_K matrix to f16 in `cb.w`, convert x to f16
     /// once (cached across `SAME_X`), and run `y = W x^T` with f32 accumulation. `act` is already masked to 0/1/2.
     /// Returns `false` when the call cannot run (too large for the scratch cap, allocation failure, unsupported
@@ -1118,6 +1145,7 @@ impl Gpu {
         if let Some(r) = res {
             launch!(self, "gemm_swiglu_apply", Self::grid(nd * rows), y, r, y_stride as i32, rows as i32, nd as i32);
         }
+        cb.dispatches.fetch_add(1, Relaxed);
         Ok(true)
     }
 
