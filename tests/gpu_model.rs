@@ -450,6 +450,10 @@ fn prefill_cached_scopes_owner_and_conversation() {
         let tail = enc("<|im_start|>assistant\n");
         let p1 = [&h1[..], &tail].concat();
         let p2 = [&h2[..], &tail].concat();
+        // A continuation that includes the whole installed live history: `p1` plus one token, with `keep` at the end
+        // of `p1`. This is the only shape that exercises `reuse_live` on a model whose recurrent snapshots cannot
+        // rewind a diverging tail.
+        let pi = [&p1[..], &[42u32]].concat();
         // Same prefill split as the calls below (keep, then the assistant header): recurrent models round differently
         // when the split moves, so compare like with like.
         let fresh_cached = |gm: &mut GpuModel, prompt: &[u32], keep: usize| {
@@ -466,6 +470,34 @@ fn prefill_cached_scopes_owner_and_conversation() {
             for part in [&h1[..], &h2[h1.len()..], &tail[..]] { logits = gm.prefill(part).unwrap(); }
             logits
         };
+        let want_pi = fresh_cached(&mut gm, &pi, p1.len());
+
+        // Full-live continuation probes, before any parking: the live sequence is exactly `p1`, so a prompt that
+        // extends all of it takes the live path and must still respect the owner and conversation.
+        gm.cache_ram = 0;
+        let install = |gm: &mut GpuModel, owner: u64, conversation: Option<&str>| {
+            gm.reset().unwrap();
+            gm.owner = owner;
+            gm.conversation = conversation.map(str::to_string);
+            assert_eq!(gm.prefill_cached(&p1, 0, h1.len()).unwrap().1, 0, "{bk}: install p1");
+        };
+        install(&mut gm, 1, Some("a"));
+        let (got, r) = gm.prefill_cached(&pi, 0, p1.len()).unwrap();
+        assert_eq!((r, &got), (p1.len(), &want_pi), "{bk}: same-scope full live continuation");
+        install(&mut gm, 1, Some("a"));
+        gm.owner = 2;
+        gm.conversation = None;
+        let (_, r) = gm.prefill_cached(&pi, 0, p1.len()).unwrap();
+        assert_eq!(r, 0, "{bk}: another owner reused the full live prefix");
+        install(&mut gm, 1, Some("a"));
+        gm.conversation = Some("b".into());
+        let (_, r) = gm.prefill_cached(&pi, 0, p1.len()).unwrap();
+        assert_eq!(r, 0, "{bk}: another conversation reused the full live prefix");
+        install(&mut gm, 1, None);
+        let (got, r) = gm.prefill_cached(&pi, 0, p1.len()).unwrap();
+        assert_eq!((r, &got), (p1.len(), &want_pi), "{bk}: legacy full live continuation");
+        gm.cache_ram = 512 << 20;
+        gm.reset().unwrap();
 
         gm.owner = 1;
         gm.conversation = Some("a".into());
@@ -516,17 +548,34 @@ fn prefill_slots_scopes_owner_and_conversation() {
         let mut gm = GpuModel::load_slots(&m, gpu, 512, 128, 512 << 20, 6).unwrap();
         if gm.batch_cap() == 0 { eprintln!("prefill_slots_scopes_owner_and_conversation {bk}: no batched prefill for this model, skipped"); continue; }
         gm.adapt_every = 0;
-        gm.cache_ram = 512 << 20;
         let enc = |s: &str| tok.encode(s).unwrap();
         let h1 = enc("<|im_start|>user\nTell me about rivers, the ways they carve valleys over thousands of years, and why towns grow on their banks.<|im_end|>\n");
         let h2 = [h1.clone(), enc("Rivers move water and sediment downhill.<|im_end|>\n<|im_start|>user\nAnd lakes?<|im_end|>\n")].concat();
         let tail = enc("<|im_start|>assistant\n");
         let p1 = [&h1[..], &tail].concat();
         let p2 = [&h2[..], &tail].concat();
-        let mut run = |gm: &mut GpuModel, owner: u64, conversation: Option<&str>, prompt: &[u32], keep: usize| -> usize {
+        let pi = [&p1[..], &[42u32]].concat();
+        let run = |gm: &mut GpuModel, owner: u64, conversation: Option<&str>, prompt: &[u32], keep: usize| -> usize {
             let jobs: Vec<(usize, u64, Option<&str>, &[u32], usize, usize)> = vec![(0, owner, conversation, prompt, 0, keep)];
             gm.prefill_slots(&jobs, &mut |_| Ok(())).unwrap().remove(0).1
         };
+        let install = |gm: &mut GpuModel, owner: u64, conversation: Option<&str>| -> usize {
+            gm.reset().unwrap();
+            run(gm, owner, conversation, &p1, h1.len())
+        };
+
+        // The full installed live history, before any parking: it exercises the live-reuse guard, not the saved one.
+        assert_eq!(install(&mut gm, 1, Some("a")), 0, "{bk}: install p1");
+        assert_eq!(run(&mut gm, 1, Some("a"), &pi, p1.len()), p1.len(), "{bk}: same-scope full live continuation");
+        assert_eq!(install(&mut gm, 1, Some("a")), 0, "{bk}: reinstall p1");
+        assert_eq!(run(&mut gm, 2, None, &pi, p1.len()), 0, "{bk}: another owner reused the full live prefix");
+        assert_eq!(install(&mut gm, 1, Some("a")), 0, "{bk}: reinstall p1");
+        assert_eq!(run(&mut gm, 1, Some("b"), &pi, p1.len()), 0, "{bk}: another conversation reused the full live prefix");
+        assert_eq!(install(&mut gm, 1, None), 0, "{bk}: install legacy p1");
+        assert_eq!(run(&mut gm, 1, None, &pi, p1.len()), p1.len(), "{bk}: legacy full live continuation");
+
+        gm.cache_ram = 512 << 20;
+        gm.reset().unwrap();
 
         assert_eq!(run(&mut gm, 1, Some("a"), &p1, h1.len()), 0, "{bk}: first scope");
         assert_eq!(run(&mut gm, 1, Some("b"), &p1, h1.len()), 0, "{bk}: another conversation reused the live prefix");
