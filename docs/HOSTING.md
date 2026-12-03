@@ -391,9 +391,11 @@ while the file streams, so every stream pauses for its length. `GET /slots` show
 `n_past`, which helps find the slot worth saving.
 
 **`--kv-unified`.** A restore grows the target slot and reclaims only inactive slots. If the growth would take a
-non-empty slot, the restore answers `409`; `?force=1` lets it erase those idle victims. A restored slot is pinned
-until a request uses it or `action=erase` clears it, so another slot's growth cannot take the restored KV. Use
-`force=1` deliberately: it discards the victims' conversations.
+non-empty slot, the restore answers `409`; `?force=1` lets it erase those idle victims, but only after the
+snapshot's header/footer preflight passes. The preflight bounds the file by `--ctx`, not by the target's current
+per-slot capacity, so a valid snapshot that needs growth is restored normally. A rejected file never evicts
+anyone. A restored slot is pinned until a request uses it or `action=erase` clears it, so another slot's growth
+cannot take the restored KV. Use `force=1` deliberately: it discards the victims' conversations.
 
 **Security and backups.** The files are plaintext: the full token history (prompt, system prompt, tools and
 generated tokens) and the KV/recurrent state. Treat a file as a copy of the conversation: keep the directory `0700`,
