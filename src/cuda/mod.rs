@@ -865,12 +865,16 @@ impl Gpu {
         // Partial super-blocks (Q2_0's 640 columns, BF16's 320) are fine: K steps are 64 deep.
         if cols % 64 != 0 { bail!("{} matrix with {cols} columns: GEMM needs a multiple of 64", ty.name()); }
         let (same, batched, act) = (act & SAME_X != 0, act & BATCHED != 0, act & 3);
-        // Without SAME_X x may hold new rows. Invalidate every cached f16 x copy before any dispatch or early return:
-        // a SAME_X producer that does not take the cuBLAS path (another type, a tile list, a batch) still changes what
-        // a later IQ4_XS/Q5_K SAME_X consumer must read.
+        // Without SAME_X x may hold new rows. Invalidate every cached x representation (f16 xk/cb.x and int8 q8)
+        // before any dispatch or early return: a SAME_X producer that does not take the cuBLAS path (another type,
+        // a tile list, a batch) still changes what a later IQ4_XS/Q5_K SAME_X consumer must read. In particular the
+        // cuBLASLt dispatch below returns before the q8 mutex is taken, so a stale q8 key would survive it and be
+        // accepted by the next SAME_X MMQ consumer. Each guard is temporary and dropped at the end of its statement,
+        // so no lock is held across the early returns or into the q8 lock below.
         if !same {
             *self.xk.lock().unwrap() = None;
             if let Some(cb) = &self.cb { cb.x.lock().unwrap().1 = None; }
+            self.q8.lock().unwrap().1 = None;
         }
         if n_tiles == 0 { return Ok(()); }
         let grid = (rows.div_ceil(64) as u32, n_tiles as u32);
@@ -911,7 +915,6 @@ impl Gpu {
         // kernels are not loaded (`i8_gemm`), so this gate must dominate `STRATA_MMQ`; they take the f16 gemm_*/gemms_*.
         let int8 = ((self.i8_gemm && self.int8_mma) || self.dp4a_gemm) && self.mmq_on(ty) && cols.is_multiple_of(128);
         if !int8 || (!reuse && self.nb.load(Relaxed) < BESIDE) {
-            if !same { q8.1 = None; }
             // A batched decode step of few blocks (an f16-path type such as BF16: k_proj is 16 blocks of 64 rows,
             // ffn_down 40, on 28 SMs) splits its K steps into segments so the weights stream from more blocks at once;
             // gemm_splitk_sum adds the segments in a fixed order. The order differs from one segment's.
@@ -975,8 +978,7 @@ impl Gpu {
             }
             return Ok(());
         }
-        // Only SAME_X promises that x still holds what was quantized: the same address can hold new rows.
-        if !same { q8.1 = None; }
+        // Only SAME_X promises that x still holds what was quantized; !same was cleared at the top of gemm_raw.
         let xq = self.q8_x(&mut q8, ty, cols, n_x, x, x_stride)?.expect("int8 GEMM without a quantized x");
         // A step of a batch of requests: at most 64 rows of x, no tile list.
         if self.i8_gemm && batched && tiles == 0 && xrow == 0 && nd <= 64 {
