@@ -1058,6 +1058,17 @@ fn unified_kv_mtp_grows_and_matches_fresh() {
         gm.prefill(prompt).unwrap();
         let caps = gm.kv_caps().to_vec();
         assert!(caps[0] >= prompt.len(), "{bk}: slot 0 holds {caps:?} after {} tokens", prompt.len());
+        // The capacity the slot advertises must be backed by every slot-capacity buffer, the MTP head included.
+        let rows = gm.kv_slot_rows(0);
+        assert!(!rows.is_empty(), "{bk}: no slot-capacity KV rows");
+        let mut saw_mtp = false;
+        for (is_mtp, k_rows, v_rows) in rows {
+            let what = if is_mtp { "MTP" } else { "main" };
+            assert_eq!(k_rows, caps[0], "{bk}: {what} K rows {k_rows} vs kv_caps {}", caps[0]);
+            assert_eq!(v_rows, caps[0], "{bk}: {what} V rows {v_rows} vs kv_caps {}", caps[0]);
+            saw_mtp |= is_mtp;
+        }
+        assert!(saw_mtp, "{bk}: the MTP head is not in the slot-capacity rows");
         let got = gm.mtp_draft(draft_token, 0).unwrap();
         drop(gm);
         // Same model without the shared budget: every cache (the MTP head's too) was full size from the start, and

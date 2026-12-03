@@ -1818,6 +1818,30 @@ impl<'a> GpuModel<'a> {
     /// Positions each slot's KV currently holds (empty when every slot holds `ctx`).
     pub fn kv_caps(&self) -> &[usize] { &self.kv_cap }
 
+    /// Test/diagnostic accessor: the rows each slot-capacity KV buffer actually holds for slot `s`, as
+    /// `(is_mtp, k_rows, v_rows)`, main attention layers first and the nextn MTP head last. Rows are derived from the
+    /// buffer bytes and the allocation a cache of `kv_caps()[s]` rows should have, so a stale head shows fewer rows
+    /// than the slot advertises. Empty when the slot's KV does not grow on demand. Read-only.
+    pub fn kv_slot_rows(&self, s: usize) -> Vec<(bool, usize, usize)> {
+        let Some(&cap) = self.kv_cap.get(s).filter(|&&n| n > 0) else { return Vec::new() };
+        let kv = self.m.cfg.n_head_kv * self.m.cfg.head_dim;
+        if kv == 0 { return Vec::new(); }
+        let (ek, ev) = (self.gpu.kv_words(cap * kv) * 2, self.gpu.kv_words_v(cap * kv) * 2);
+        let rows = |b: &Buf, expected: usize| if expected == 0 { 0 } else { b.len() * cap / expected };
+        let mut out = Vec::new();
+        for l in &self.layers {
+            if let Mixer::Attn { kc, vc, .. } = &l.mixer {
+                out.push((false, rows(&kc[s], ek), rows(&vc[s], ev)));
+            }
+        }
+        if let Some(h) = self.mtp.as_ref().filter(|h| h.eagle.is_none()) {
+            if let Mixer::Attn { kc, vc, .. } = &h.layer.mixer {
+                out.push((true, rows(&kc[s], ek), rows(&vc[s], ev)));
+            }
+        }
+        out
+    }
+
     /// Whether the slots share one `--ctx` budget (`--kv-unified`).
     pub fn kv_unified(&self) -> bool { self.kv_budget > 0 }
 
