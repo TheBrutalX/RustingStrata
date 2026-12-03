@@ -8,7 +8,7 @@
 //! move the disk I/O to a writer/reader thread through a bounded channel. The model thread still performs every
 //! GPU→host and host→GPU copy; only `write`/`fsync`/`rename` (save) and `read` (restore) leave it.
 
-use super::{Buf, GpuModel, Scope};
+use super::{Buf, GpuModel, Mixer, Scope};
 use crate::slot_file::{self, SlotHeader};
 use anyhow::{bail, ensure, Context, Result};
 use std::fs::{File, OpenOptions};
@@ -28,6 +28,36 @@ const RING: usize = 4;
 /// One bounded GPU↔host copy: part index, buffer, byte offset, byte length. `len` is at most [`CHUNK`].
 type CopyPlan = (usize, Buf, usize, usize);
 
+/// The live recurrent state of one model part, captured into host memory for a checkpoint.
+///
+/// `bufs` is in the file order of [`GpuModel::slot`] / [`GpuModel::slot_file_recurrent_lengths`]: the DeltaNet
+/// conv/scan pairs per layer, then the MTP draft row, the PLE ring and the QSA ring. `ple_prev` is the live PLE
+/// pair of the part (the header/frame field `saved_ple_prev` used to hold after `save_state`).
+struct PartCapture {
+    ple_prev: [i64; 2],
+    bufs: Vec<Vec<u8>>,
+}
+
+impl PartCapture {
+    /// The captured buffer lengths, in file order.
+    fn lengths(&self) -> Vec<u64> { self.bufs.iter().map(|b| b.len() as u64).collect() }
+}
+
+/// The `index`-th live DeltaNet buffer of `p` (conv then scan state, layer by layer), the order and pairing of
+/// [`GpuModel::slot`]. `p.cur` is the slot `capture_recurrent` selected.
+fn delta_buffer<'p>(p: &'p GpuModel<'_>, index: usize) -> Result<&'p Buf> {
+    let mut i = 0usize;
+    for l in &p.layers {
+        if let Mixer::Delta { conv, s, .. } = &l.mixer {
+            for b in [&conv[p.cur], &s[p.cur]] {
+                if i == index { return Ok(b); }
+                i += 1;
+            }
+        }
+    }
+    bail!("recurrent capture: the model has {i} DeltaNet buffers, asked for {index}")
+}
+
 /// Split `len` bytes of `buf` into at most-[`CHUNK`] copy steps, attributed to `part` and starting at `offset`.
 ///
 /// This is the unit the resumable `_with` variants yield on: after every entry of the resulting plan the callback
@@ -45,11 +75,15 @@ fn push_copy_chunks(plan: &mut Vec<CopyPlan>, part: usize, buf: &Buf, offset: us
 /// segmented variants keep their old behaviour by passing this for `between`.
 fn no_yield(_: &mut GpuModel<'_>) -> Result<()> { Ok(()) }
 
-/// One step of a `STRATASLOT` save: a framing write or a bounded GPU→host copy. The frame and its data must stay
-/// interleaved exactly as the v1 format defines (`len`, bytes, `len`, bytes, ...).
+/// One step of a `STRATASLOT` save: a framing write, a bounded GPU→host copy or one captured recurrent buffer. The
+/// frame and its data must stay interleaved exactly as the v1 format defines (`len`, bytes, `len`, bytes, ...).
 enum SlotWriteStep {
     Frame(Vec<u8>),
     Copy(CopyPlan),
+    /// A recurrent buffer already copied to host memory by [`GpuModel::capture_recurrent`].
+    Bytes(Vec<u8>),
+    /// The scheduler turn after a part, where the old writer's per-buffer `write_copies` used to yield.
+    Yield,
 }
 
 /// The recurrent and KV buffers of one model part, as the v1 framing describes them.
@@ -226,8 +260,8 @@ pub trait SegmentSink {
     fn put(&mut self, parent: Option<&str>, tokens: &[u32], payload: &[u8]) -> Result<String>;
     /// Accept the entry's recurrent snapshot payload. `tokens` is the full history, not a segment range.
     fn state(&mut self, tokens: &[u32], payload: &[u8]) -> Result<()>;
-    /// Finish the save. Implementations that own a writer thread must report a commit failure here; the slot is
-    /// only reusable once this returns `Ok`.
+    /// Finish the save. Implementations that own a writer thread must report a commit failure here; the entry is
+    /// only durable once this returns `Ok`. The save never changes the slot's prompt-cache snapshot or its marker.
     fn finish(&mut self) -> Result<()>;
 }
 
@@ -737,18 +771,17 @@ impl GpuModel<'_> {
     /// Write the complete `STRATASLOT` v1 stream (header, token ids, every part's recurrent and KV bytes, footer)
     /// for `slot` to `out`, and return the number of bytes written. No file is created or renamed.
     ///
-    /// This calls `save_state` (the recurrent/DeltaNet snapshot is the one streamed). It does **not** set
-    /// `saved_ids`/`saved_owner`: those are the "reusable at this history" marker and only a caller that owns the
-    /// commit may set them (the file path after the rename, the async path once every byte is captured).
-    /// `save_state` itself clears `saved_ids`, as in the synchronous save.
+    /// The payload is the slot's **live** recurrent state, captured into host memory; `saved`, `saved_pos`,
+    /// `saved_ids` and `saved_scope` (the prompt-cache snapshot and its marker) are left untouched.
     pub fn save_slot_to<W: Write>(&mut self, slot: usize, out: &mut W) -> Result<u64> {
         self.save_slot_to_with(slot, out, &mut no_yield)
     }
 
-    /// Resumable [`Self::save_slot_to`]: `between(self)` runs after every 64 MiB GPU→host chunk, so a scheduler can
-    /// service other slots between copies. The callback must not change `slot`'s state (buffers, history or saved
-    /// marker); the caller marks the target active/saving for the duration so no request can use it. The target slot
-    /// is selected again before each copy because the callback may have switched the current slot.
+    /// Resumable [`Self::save_slot_to`]: `between(self)` runs after every captured recurrent buffer and after every
+    /// 64 MiB KV chunk, so a scheduler can service other slots between copies. The callback must not change
+    /// `slot`'s state (buffers, history or saved marker); the caller marks the target active/saving for the
+    /// duration so no request can use it. The target slot is selected again before each copy because the callback
+    /// may have switched the current slot.
     pub fn save_slot_to_with<W: Write, F: FnMut(&mut GpuModel<'_>) -> Result<()>>(
         &mut self,
         slot: usize,
@@ -795,11 +828,9 @@ impl GpuModel<'_> {
     /// Save `slot` to `path` on a writer thread. The temp file is created (and freed) as in the synchronous path;
     /// the model thread streams the complete format through a bounded ring, then returns.
     ///
-    /// The returned [`AsyncSave`] must be joined to learn whether the `fsync`/`rename` succeeded. On success,
-    /// `saved_ids` and `saved_owner` are set before returning: once every byte has been copied out of the model, the
-    /// snapshot is immutable, so the in-memory saved history is valid even if the file write later fails (the
-    /// failure means no archive entry, not a bad in-memory prefix). If the stream cannot be handed off, they are
-    /// left as `save_state` cleared them and the temp file is removed.
+    /// The returned [`AsyncSave`] must be joined to learn whether the `fsync`/`rename` succeeded. The stream is the
+    /// live state (see [`Self::save_slot_to`]); the save never changes the prompt-cache snapshot or its marker, so a
+    /// failed file write leaves the in-memory state exactly as it was.
     ///
     /// Backpressure: `write` blocks when the writer is more than `RING` chunks behind, so a disk slower than the
     /// GPU→host copies still stalls the model thread (after ~256 MB of staging), and `join` waits for the disk.
@@ -809,8 +840,8 @@ impl GpuModel<'_> {
 
     /// `save_slot_file_async` with an explicit conversation owner. The archive uses `slot_owner` here, not the
     /// owner of the request that triggered the checkpoint: an eviction caused by another key must not re-label the
-    /// state. The owner is put in the header and in `saved_owner`; the caller's request owner is restored on
-    /// success, error and unwind, as in [`Self::save_slot_file_as`].
+    /// state. The owner is put in the header; the caller's request owner is restored on success, error and unwind,
+    /// as in [`Self::save_slot_file_as`].
     pub fn save_slot_file_async_as(&mut self, slot: usize, path: &Path, owner: u64) -> Result<AsyncSave> {
         let prev = std::mem::replace(&mut self.owner, owner);
         let guard = OwnerGuard { model: self, prev };
@@ -827,14 +858,6 @@ impl GpuModel<'_> {
                     drop(out);
                     let _ = save.join();
                     return Err(anyhow::Error::new(e).context(format!("finishing {}", path.display())));
-                }
-                // All bytes are in the channel; the snapshot can no longer change.
-                let scope = Scope { owner: self.owner, conversation: self.live_scope.conversation.clone() };
-                let mut q = Some(&mut *self);
-                while let Some(p) = q {
-                    p.saved_ids = tokens.clone();
-                    p.saved_scope = scope.clone();
-                    q = p.next.as_deref_mut();
                 }
                 Ok(save)
             }
@@ -861,14 +884,7 @@ impl GpuModel<'_> {
             Err(e) => { let _ = std::fs::remove_file(&tmp); return Err(e); }
         };
         std::fs::rename(&tmp, path).with_context(|| format!("renaming {} to {}", tmp.display(), path.display()))?;
-        // The slot is now reusable at the full history, not only at the prompt prefix.
-        let scope = Scope { owner: self.owner, conversation: self.live_scope.conversation.clone() };
-        let mut q = Some(&mut *self);
-        while let Some(p) = q {
-            p.saved_ids = tokens.clone();
-            p.saved_scope = scope.clone();
-            q = p.next.as_deref_mut();
-        }
+        // The prompt-cache snapshot is not the live state: the save leaves `saved_ids`/`saved_scope` alone.
         Ok(n)
     }
 
@@ -958,7 +974,7 @@ impl GpuModel<'_> {
     }
 
     /// The recurrent buffer lengths a save writes for this part. Derived from the live model buffers, not from the
-    /// `saved` snapshot: the preflight runs before `save_state`, and `saved` may not be allocated yet (it is lazy).
+    /// `saved` snapshot: the preflight runs before the capture, and `saved` may not be allocated yet (it is lazy).
     fn slot_file_recurrent_lengths(&self) -> Vec<u64> {
         let mut v = Vec::new();
         for l in &self.layers {
@@ -973,10 +989,79 @@ impl GpuModel<'_> {
         v
     }
 
+    /// Copy the live recurrent state of every part into host memory, for a checkpoint.
+    ///
+    /// The checkpoint writers used to call `save_state`, which copies the live state into `saved` and clears
+    /// `saved_ids`: the very save taken because a prompt diverged overwrote the prompt-cache snapshot, so the next
+    /// request could not reuse the still-valid prefix and re-prefilled the whole prompt (#73). Reading the same live
+    /// buffers into a transient host capture serializes the full live state while leaving `saved`, `saved_pos`,
+    /// `saved_ids`, `saved_scope` and `saved_ple_prev` untouched. A slot that never saved a state does not need
+    /// `saved` allocated either.
+    ///
+    /// Order and lengths are those of [`Self::slot`] / [`Self::slot_file_recurrent_lengths`]. The shared-scratch
+    /// auxiliary buffers (MTP draft row, PLE ring, QSA ring) and the live `ple_prev` belong to the process, not to a
+    /// slot: a forward on another slot during a `between` turn would overwrite them, so phase 1 reads them for every
+    /// part before the first yield. The per-slot DeltaNet buffers are read in phase 2, one `between` per buffer, the
+    /// cadence [`Self::write_copies`] had; the target slot is selected again before each read because the callback
+    /// may have left another slot current.
+    fn capture_recurrent<F: FnMut(&mut GpuModel<'_>) -> Result<()>>(
+        &mut self,
+        slot: usize,
+        between: &mut F,
+    ) -> Result<Vec<PartCapture>> {
+        // DFlash keeps the tail of its draft context pending until the next forward; `save_state` commits it first.
+        self.dflash_commit_ctx()?;
+        let n_parts = self.parts().count();
+
+        // Phase 1: the shared scratch of every part, before any yield.
+        let mut ple_prev = Vec::with_capacity(n_parts);
+        let mut aux: Vec<Vec<Vec<u8>>> = Vec::with_capacity(n_parts);
+        for part in 0..n_parts {
+            let p = self.part_mut(part)?;
+            let mut v = Vec::new();
+            if let Some(h) = &p.mtp {
+                let src = h.eagle.as_ref().map_or(&p.x, |e| &e.cur_g);
+                v.push(p.gpu.get::<u8>(src, 0, h.saved_x.len())?);
+            }
+            if let Some((r, _)) = &p.ple_ring { v.push(p.gpu.get::<u8>(r, 0, r.len())?); }
+            if let Some(q) = &p.qsa { v.push(p.gpu.get::<u8>(&q.ring, 0, q.ring.len())?); }
+            ple_prev.push(p.ple_prev);
+            aux.push(v);
+        }
+
+        // Phase 2: the per-slot DeltaNet pairs, in file order; another slot's forward cannot change them.
+        let mut caps: Vec<PartCapture> = Vec::with_capacity(n_parts);
+        for part in 0..n_parts {
+            let n_delta = {
+                let p = self.part_mut(part)?;
+                p.layers.iter().filter(|l| matches!(l.mixer, Mixer::Delta { .. })).count() * 2
+            };
+            let mut bufs = Vec::with_capacity(n_delta + aux[part].len());
+            for index in 0..n_delta {
+                self.use_slot(slot);
+                let v = {
+                    let p = self.part_mut(part)?;
+                    let b = delta_buffer(&*p, index)?;
+                    p.gpu.get::<u8>(b, 0, b.len())?
+                };
+                bufs.push(v);
+                between(self)?;
+            }
+            self.use_slot(slot);
+            bufs.extend(std::mem::take(&mut aux[part]));
+            caps.push(PartCapture { ple_prev: ple_prev[part], bufs });
+        }
+        debug_assert!(
+            caps.iter().zip(self.parts()).all(|(c, p)| c.lengths() == p.slot_file_recurrent_lengths()),
+            "the recurrent capture and the slot layout drifted"
+        );
+        Ok(caps)
+    }
+
     /// Install a v1 slot stream after [`Self::preflight_slot_stream`] accepted the same framing from a seekable
-    /// copy. The header is read again from the rewound stream; then capacity growth, `save_state`, the copies and
-    /// the footer check run. Only a residual I/O/GPU failure can reach the reset path here: a rejected file never
-    /// gets this far.
+    /// copy. The header is read again from the rewound stream; then capacity growth, the buffer allocation, the
+    /// copies and the footer check run. Only a residual I/O/GPU failure can reach the reset path here: a rejected
+    /// file never gets this far.
     fn install_slot_stream<R: Read, F: FnMut(&mut GpuModel<'_>) -> Result<()>>(
         &mut self,
         slot: usize,
@@ -989,7 +1074,11 @@ impl GpuModel<'_> {
         let n = tokens.len();
         let n_parts = self.parts().count();
         self.prepare_segmented_restore(slot, n, allow_evict)?;
-        self.save_state()?;
+        // The install overwrites `saved` from the file, so only its allocation is needed (not the live-state copy
+        // `save_state` makes, which would also clear the marker). Committing a pending DFlash draft context keeps
+        // the side effect the old call had on the KV rows.
+        self.dflash_commit_ctx()?;
+        self.ensure_saved_buffers()?;
         let r = (|| -> Result<u64> {
             for part in 0..n_parts {
                 // The v1 format interleaves each length with its bytes: PLE pair, n_slot, then
@@ -1092,13 +1181,14 @@ impl GpuModel<'_> {
         Ok((tokens, header))
     }
 
-    /// The framing and buffer copies of a save: `save_state`, header, every part, footer.
+    /// The framing and buffer copies of a save: capture the live recurrent state, header, every part, footer.
     fn write_slot_stream<W: Write>(&mut self, tokens: &[u32], header: &SlotHeader, out: &mut W) -> Result<u64> {
         let slot = self.current_slot();
         self.write_slot_stream_with(slot, tokens, header, out, &mut no_yield)
     }
 
-    /// [`Self::write_slot_stream`] with resumable copies: `between(self)` runs after every 64 MiB GPU→host chunk.
+    /// [`Self::write_slot_stream`] with resumable copies: `between(self)` runs after every captured recurrent buffer
+    /// and after every 64 MiB KV chunk.
     fn write_slot_stream_with<W: Write, F: FnMut(&mut GpuModel<'_>) -> Result<()>>(
         &mut self,
         slot: usize,
@@ -1107,28 +1197,25 @@ impl GpuModel<'_> {
         out: &mut W,
         between: &mut F,
     ) -> Result<u64> {
-        // Allocate the recurrent copies and make the current recurrent state the saved one.
-        self.save_state()?;
+        // The live recurrent state, captured in host memory without touching the prompt-cache snapshot in `saved`.
+        let mut captured = self.capture_recurrent(slot, between)?;
+        self.use_slot(slot);
 
-        // Capture the framing and the buffer handles once, preserving the v1 interleaving: each buffer's length is
-        // written immediately before its bytes. The clones keep the target slot's device memory alive if the
-        // callback selects another slot; `use_slot(slot)` at each copy makes the model state target it too.
+        // Capture the framing once, preserving the v1 interleaving: each buffer's length is written immediately
+        // before its bytes. The recurrent bytes come from the capture; the KV clones keep the target slot's device
+        // memory alive if the callback selects another slot, and `use_slot(slot)` at each copy targets it again.
         let mut steps = Vec::new();
         let mut part = 0usize;
-        let mut q = Some(&mut *self);
-        while let Some(p) = q {
+        for (cap, p) in captured.iter_mut().zip(self.parts()) {
             let mut head = Vec::new();
-            for v in p.saved_ple_prev { slot_file::write_u64(&mut head, v as u64)?; }
-            let slot_bufs = p.slot();
-            slot_file::write_u32(&mut head, slot_bufs.len() as u32)?;
+            for v in cap.ple_prev { slot_file::write_u64(&mut head, v as u64)?; }
+            slot_file::write_u32(&mut head, cap.bufs.len() as u32)?;
             steps.push(SlotWriteStep::Frame(head));
-            for b in slot_bufs {
+            for b in std::mem::take(&mut cap.bufs) {
                 let mut len = Vec::new();
                 slot_file::write_u64(&mut len, b.len() as u64)?;
                 steps.push(SlotWriteStep::Frame(len));
-                let mut plan = Vec::new();
-                push_copy_chunks(&mut plan, part, b, 0, b.len());
-                steps.extend(plan.into_iter().map(SlotWriteStep::Copy));
+                steps.push(SlotWriteStep::Bytes(b));
             }
             let kv = p.kv_bufs();
             let mut kv_head = Vec::new();
@@ -1144,8 +1231,10 @@ impl GpuModel<'_> {
                 push_copy_chunks(&mut plan, part, b, 0, bytes);
                 steps.extend(plan.into_iter().map(SlotWriteStep::Copy));
             }
+            // Keep a scheduler turn per part: the capture already yields per recurrent buffer, the KV copies per
+            // chunk, and this covers a part that has only the tiny auxiliary buffers.
+            steps.push(SlotWriteStep::Yield);
             part += 1;
-            q = p.next.as_deref_mut();
         }
 
         let mut out = Count::new(out);
@@ -1153,9 +1242,13 @@ impl GpuModel<'_> {
         for step in steps {
             match step {
                 SlotWriteStep::Frame(frame) => out.write_all(&frame)?,
+                SlotWriteStep::Bytes(b) => out.write_all(&b)?,
                 SlotWriteStep::Copy(copy) => self.write_copies(slot, &[copy], &mut out, between)?,
+                SlotWriteStep::Yield => between(self)?,
             }
         }
+        // Leave the target current, as `write_copies` used to after its last chunk.
+        self.use_slot(slot);
         let payload = out.count();
         slot_file::write_footer(&mut out, payload)?;
         out.flush()?;
@@ -1447,17 +1540,18 @@ impl GpuModel<'_> {
     /// Save `slot`'s recurrent/DeltaNet/MTP/PLE/QSA state as an opaque `STRRSEG` v1 payload and return the number
     /// of bytes written.
     ///
-    /// This calls `save_state` (which clears `saved_ids`, as the full-slot save does), writes that snapshot and
-    /// leaves `pos`/`history` and the caller's current slot alone. `saved_owner` is not part of the payload: the
-    /// archive entry stores it and passes it to [`Self::finish_segmented_restore`].
+    /// The payload is the live state, captured into host memory: `saved`, `saved_pos`, `saved_ids` and
+    /// `saved_scope` (the prompt-cache snapshot and its marker) are not touched. `pos`/`history` and the caller's
+    /// current slot are left alone. `saved_owner` is not part of the payload: the archive entry stores it and passes
+    /// it to [`Self::finish_segmented_restore`].
     pub fn save_recurrent_to<W: Write>(&mut self, slot: usize, out: &mut W) -> Result<u64> {
         self.save_recurrent_to_with(slot, out, &mut no_yield)
     }
 
-    /// Resumable [`Self::save_recurrent_to`]: `between(self)` runs after each at-most-64-MiB GPU→host chunk of the
-    /// snapshot (at least once when the snapshot has buffers). The callback must not change `slot`'s saved buffers;
-    /// the caller marks the target active/saving for the duration. The target slot is selected again before each
-    /// copy.
+    /// Resumable [`Self::save_recurrent_to`]: `between(self)` runs after each captured recurrent buffer and once per
+    /// part while the captured bytes are written (at least once when the snapshot has buffers). The callback must
+    /// not change `slot`'s live buffers; the caller marks the target active/saving for the duration. The target slot
+    /// is selected again before each capture because the callback may have left another slot current.
     pub fn save_recurrent_to_with<W: Write, F: FnMut(&mut GpuModel<'_>) -> Result<()>>(
         &mut self,
         slot: usize,
@@ -1480,8 +1574,8 @@ impl GpuModel<'_> {
     /// after every bounded GPU→host copy exactly as the two `_with` methods describe, so a scheduler can service
     /// another slot while the target is being copied.
     ///
-    /// `owner` is the conversation owner stored in the archive entry and in the slot's saved marker, not the
-    /// current request owner. On success the slot is marked reusable at its full history, mirroring
+    /// `owner` is the conversation owner stored in the archive entry, not the current request owner. The save is
+    /// the live state and does not change the slot's prompt-cache snapshot or its marker, exactly like
     /// [`crate::slot_archive::Archive::save_segmented`].
     ///
     /// The caller's current slot is restored when this returns, on error and on unwind: the target slot is selected
@@ -1531,8 +1625,6 @@ impl GpuModel<'_> {
         self.save_recurrent_to_with(slot, &mut state, between)?;
         sink.state(&tokens, &state)?;
         sink.finish()?;
-        // The sink has committed (or a collecting sink has everything); the slot is reusable at this history.
-        self.mark_slot_saved(slot, &tokens, owner);
         Ok(())
     }
 
@@ -1568,32 +1660,33 @@ impl GpuModel<'_> {
         out: &mut W,
         between: &mut F,
     ) -> Result<u64> {
-        // The payload is the `saved` snapshot, not the live state.
-        self.save_state()?;
-        let mut parts: Vec<Vec<u64>> = Vec::new();
-        let mut plan: Vec<CopyPlan> = Vec::new();
-        let mut part = 0usize;
-        let mut q = Some(&mut *self);
-        while let Some(p) = q {
-            let bufs = p.slot();
-            parts.push(bufs.iter().map(|b| b.len() as u64).collect());
-            for b in bufs {
-                push_copy_chunks(&mut plan, part, b, 0, b.len());
-            }
-            part += 1;
-            q = p.next.as_deref_mut();
-        }
+        // The payload is the live state, captured into host memory: `save_state` would overwrite the prompt-cache
+        // snapshot in `saved` and clear its marker (#73).
+        let captured = self.capture_recurrent(slot, between)?;
         let header = RecurrentSegmentHeader {
-            // PLE lives on one part of a split model; the single header field takes that part's pair.
+            // PLE lives on one part of a split model; the single header field takes that part's live pair (what
+            // `save_state` used to put in `saved_ple_prev` for every part).
             ple_prev: self
                 .parts()
-                .find(|p| p.ple_ring.is_some())
-                .map_or(self.saved_ple_prev, |p| p.saved_ple_prev),
-            parts,
+                .zip(&captured)
+                .find(|(p, _)| p.ple_ring.is_some())
+                .map_or(self.ple_prev, |(_, c)| c.ple_prev),
+            parts: captured.iter().map(PartCapture::lengths).collect(),
         };
         let mut out = Count::new(out);
         write_recurrent_segment_header(&mut out, &header)?;
-        self.write_copies(slot, &plan, &mut out, between)?;
+        for c in &captured {
+            for b in &c.bufs {
+                let mut done = 0;
+                while done < b.len() {
+                    let n = (b.len() - done).min(CHUNK);
+                    out.write_all(&b[done..done + n])?;
+                    done += n;
+                }
+            }
+            // The capture yielded after every recurrent buffer; this is the part boundary the old writer had.
+            between(self)?;
+        }
         out.flush()?;
         Ok(out.count())
     }
@@ -1894,24 +1987,6 @@ impl GpuModel<'_> {
     /// The M-RoPE offset of slot `s` (0 for a plain text slot), read without switching slots.
     pub fn slot_rope_offset(&self, s: usize) -> i32 {
         if s == self.cur { self.rope_offset } else { self.seqs[s].rope }
-    }
-
-    /// Mark `slot` reusable at `tokens` for `owner` without installing a snapshot. A v1 synchronous save does this
-    /// after the rename; the segmented save calls it after the state file and the manifest are committed.
-    pub fn mark_slot_saved(&mut self, slot: usize, tokens: &[u32], owner: u64) {
-        if slot >= self.slots() { return; }
-        let prev = self.current_slot();
-        self.use_slot(slot);
-        let mut q = Some(&mut *self);
-        while let Some(p) = q {
-            p.saved_pos = tokens.len();
-            p.saved_ids = tokens.to_vec();
-            p.history = tokens.to_vec();
-            // The marker describes the live state at `tokens`: keep its conversation id, the v1 file format has none.
-            p.saved_scope = Scope { owner, conversation: p.live_scope.conversation.clone() };
-            q = p.next.as_deref_mut();
-        }
-        self.use_slot(prev);
     }
 
     fn slot_empty(&self, s: usize) -> bool {

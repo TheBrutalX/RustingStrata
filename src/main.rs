@@ -4251,7 +4251,7 @@ fn no_yield(_: &mut GpuModel<'_>) -> anyhow::Result<()> { Ok(()) }
 /// thread only performs the GPU→host copies ([`GpuModel::save_segmented_to`]) while a writer thread owns the archive
 /// mutex, the segment/state files and the manifest commit. Joining the writer here blocks the model thread until
 /// that commit finishes (segment disk work still overlaps the copies), but no archive lock is held around a GPU copy.
-/// The slot is marked reusable by the core ([`GpuModel::mark_slot_saved`]) once the sink commits.
+/// The save writes the live state and does not change the slot's prompt-cache snapshot or its marker.
 ///
 /// `between` runs after each bounded copy when the caller has a scheduler; see [`Sched::yield_between`]. Callers
 /// without a scheduler pass [`no_yield`].
