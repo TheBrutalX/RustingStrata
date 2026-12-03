@@ -2338,6 +2338,97 @@ fn slot_archive_segmented_round_trip() {
     let _ = std::fs::remove_dir_all(&base);
 }
 
+/// A v2 checkpoint saved with a conversation scope is isolated on lookup and restores into another slot with
+/// the same next-step logits. Mirrors `slot_archive_segmented_round_trip` with a scope. (GPU integration test.)
+#[test]
+fn slot_archive_scoped_segmented_round_trip() {
+    use rusting_strata::slot_archive::{Archive, ArchiveConfig};
+    let _gpu = common::gpu_lock();
+    let Some(p) = common::model_path() else { return };
+    let g = Gguf::open(&p).unwrap();
+    let m = Model::load(&g).unwrap();
+    let tok = Tokenizer::from_gguf(&g).unwrap();
+    let mut ids = tok
+        .encode(&"The quick brown fox jumps over the lazy dog. ".repeat(400))
+        .unwrap();
+    assert!(ids.len() > 2048, "{} tokens, need more than 2048", ids.len());
+    ids.truncate(3072);
+    let owner = 0x5151_0000_0000_0004u64;
+    let scope = "agent-a";
+    let base = std::env::temp_dir().join(format!("strata-archive-v2-scoped-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    let diff = |a: &[f32], b: &[f32]| a.iter().zip(b).fold(0f32, |x, (p, q)| x.max((p - q).abs()));
+
+    for (bk, gpu) in common::backends() {
+        eprintln!("backend {bk}");
+        let dir = base.join(format!("scoped-{bk}"));
+        let mut archive = Archive::open(ArchiveConfig {
+            dir: dir.clone(),
+            budget_bytes: 64 << 30,
+            min_tokens: 1,
+            min_delta: 0,
+            versions: 1,
+        })
+        .unwrap();
+        let mut gm = GpuModel::load_slots(&m, gpu, 4096, 256, 512 << 20, 2).unwrap();
+        gm.adapt_every = 0;
+        gm.owner = owner;
+        gm.use_slot(0);
+        gm.prefill(&ids).unwrap();
+        assert_eq!(gm.slot_tokens(0), &ids[..], "{bk}: prefill history");
+
+        let entry = archive.save_segmented_conv(&mut gm, 0, owner, Some(scope), "test").unwrap();
+        assert_eq!(entry.format, 2, "{bk}: entry format");
+        assert_eq!(entry.conversation.as_deref(), Some(scope), "{bk}: entry scope");
+        assert_eq!(entry.n_tokens, ids.len(), "{bk}: entry tokens");
+        let want = gm.step(43).unwrap();
+
+        // A scoped lookup finds the entry; a different scope and an unscoped lookup do not.
+        assert_eq!(
+            archive.lookup_leased_conv(owner, Some(scope), &ids, ids.len(), gm.slot_fingerprint(), gm.ctx())
+                .unwrap().unwrap().0.id,
+            entry.id,
+            "{bk}: same-scope lookup"
+        );
+        assert!(archive
+            .lookup_leased_conv(owner, Some("agent-b"), &ids, ids.len(), gm.slot_fingerprint(), gm.ctx())
+            .unwrap()
+            .is_none(), "{bk}: foreign-scope lookup");
+        assert!(archive
+            .lookup_leased_conv(owner, None, &ids, ids.len(), gm.slot_fingerprint(), gm.ctx())
+            .unwrap()
+            .is_none(), "{bk}: unscoped lookup");
+
+        let n = archive.restore_segmented(&mut gm, 1, &entry).unwrap();
+        assert_eq!(n, ids.len(), "{bk}: restored token count");
+        assert_eq!(gm.slot_tokens(1), &ids[..], "{bk}: restored history");
+        gm.use_slot(1);
+        let got = gm.step(43).unwrap();
+        let d = diff(&want, &got);
+        eprintln!("{bk} scoped segmented: argmax {} vs {}, max |dlogit| {d:.3e}", ops::argmax(&want), ops::argmax(&got));
+        assert_eq!(ops::argmax(&want), ops::argmax(&got), "{bk}: scoped next token");
+        assert!(d <= 1e-4, "{bk}: scoped logits differ by {d}");
+
+        // The scope survives a manifest rebuild from the state file.
+        drop(archive);
+        std::fs::remove_file(dir.join(rusting_strata::slot_archive::MANIFEST)).unwrap();
+        let archive = Archive::open(ArchiveConfig {
+            dir,
+            budget_bytes: 64 << 30,
+            min_tokens: 1,
+            min_delta: 0,
+            versions: 1,
+        })
+        .unwrap();
+        let rebuilt = archive.list(None, 0);
+        assert_eq!(rebuilt.len(), 1, "{bk}: rebuild kept the scoped entry");
+        assert_eq!(rebuilt[0].id, entry.id, "{bk}: rebuilt id");
+        assert_eq!(rebuilt[0].conversation.as_deref(), Some(scope), "{bk}: rebuilt scope");
+    }
+    let _ = std::fs::remove_dir_all(&base);
+}
+
 /// Two v2 entries sharing a 1k/2k prefix reuse the same segment ids and refcounts; deleting one entry leaves every
 /// segment the other still needs, and deleting the last entry removes them. (GPU integration test; not run by the
 /// CPU-only pass.)

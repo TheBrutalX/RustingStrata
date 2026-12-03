@@ -4296,7 +4296,11 @@ where F: FnMut(&mut GpuModel<'_>) -> anyhow::Result<()> {
         return Ok(None);
     }
     let exact = longest == Some(tokens.len());
-    let (mut sink, writer) = match slot_archive::start_async_segmented_save(archive.clone(), owner, reason) {
+    // The scope recorded for the slot is authoritative for the state we write; the writer persists it in the
+    // entry id, the manifest row and the STRSTATE header so a scoped request can restore its own checkpoint.
+    let (mut sink, writer) = match slot_archive::start_async_segmented_save_conv(
+        archive.clone(), owner, conversation, reason,
+    ) {
         Ok(x) => x,
         Err(e) => {
             if let Ok(mut a) = archive.lock() { a.note_failure(); }
@@ -4410,7 +4414,7 @@ fn checkpoint_slot_sync(archive: &ArchiveHandle, g: &mut GpuModel, slot: usize, 
     let exact = longest == Some(tokens.len());
     let t = Instant::now();
     let saved = match archive.lock() {
-        Ok(mut a) => a.save_segmented(g, slot, owner, reason),
+        Ok(mut a) => a.save_segmented_conv(g, slot, owner, conversation, reason),
         Err(_) => Err(anyhow::anyhow!("slot archive lock poisoned")),
     };
     if g.current_slot() != target { g.use_slot(target); }
@@ -4481,8 +4485,13 @@ fn checkpoint_slots_on_shutdown(archive: &ArchiveHandle, g: &mut GpuModel, recen
         }
         // Forced: a shutdown is the last chance for this conversation, so a small growth since the last entry is
         // still worth saving. `--slot-archive-min-tokens` remains the core's lower bound.
-        let conversation = conversations.get(slot).and_then(|c| c.as_deref());
-        match checkpoint_slot_yielding(archive, g, slot, target, "shutdown", false, true, conversation, &mut no_yield) {
+        // The scheduler passes its recorded scopes; the single-slot path passes no list, so fall back to the slot's
+        // own recorded scope (#32 accessor). Own the String here: the checkpoint call below borrows `g` mutably.
+        let conversation = match conversations.get(slot) {
+            Some(c) => c.clone(),
+            None => g.slot_conversation(slot).map(str::to_string),
+        };
+        match checkpoint_slot_yielding(archive, g, slot, target, "shutdown", false, true, conversation.as_deref(), &mut no_yield) {
             Ok(Some(cp)) => { saved += 1; bytes = bytes.saturating_add(cp.n_written); }
             Ok(None) => {
                 say!("archive: shutdown checkpoint: slot {slot} skipped ({n} tokens: below --slot-archive-min-tokens)");
@@ -6014,7 +6023,10 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, mut l: Option<&mu
                             return send(&mut w, "400 Bad Request", json!({"error": {"message": "Invalid slot ID", "type": "invalid_request_error"}}));
                         }
                         let target = g.current_slot();
-                        checkpoint_slot_sync(&archive, g, id, target, "checkpoint", false, None).and_then(|cp| {
+                        // Use the slot's recorded scope (#32), not the incoming request's: the state in this slot
+                        // belongs to the conversation that put it there.
+                        let slot_conv = g.slot_conversation(id).map(str::to_string);
+                        checkpoint_slot_sync(&archive, g, id, target, "checkpoint", false, slot_conv.as_deref()).and_then(|cp| {
                             cp.map(|cp| json!({
                                 "id_slot": id,
                                 "id": cp.id,
@@ -7525,5 +7537,239 @@ mod spec_job_tests {
         assert!(check_rollback(13, 10, 4, 4).is_err(), "only three tokens were verified");
         assert!(check_rollback(13, 14, 1, 4).is_err(), "start is past the history");
         assert!(check_rollback(13, usize::MAX, 2, 4).is_err(), "an overflowing start is rejected");
+    }
+}
+
+#[cfg(test)]
+mod checkpoint_scope_tests {
+    use super::*;
+
+    /// Both checkpoint entry points must persist the caller's conversation scope in a v2 entry, so a scoped
+    /// request can restore its own state and a rebuild can recover the scope from the state file. GPU-gated: it
+    /// runs only with `STRATA_MODEL` and `STRATA_TEST_BACKENDS` set, inside a `strata-gpu-lock` window.
+    #[test]
+    fn checkpoint_paths_persist_conversation_scope() {
+        let (Some(path), Some(backends)) = (
+            std::env::var("STRATA_MODEL").ok().map(PathBuf::from).filter(|p| p.exists()),
+            std::env::var("STRATA_TEST_BACKENDS").ok(),
+        ) else {
+            eprintln!("SKIP: checkpoint scope needs STRATA_MODEL and STRATA_TEST_BACKENDS");
+            return;
+        };
+        let backend_name = backends
+            .split(',')
+            .map(str::trim)
+            .find(|s| !s.is_empty())
+            .unwrap_or("cuda")
+            .to_string();
+        let gpu = match backend::open(Some(&backend_name), 0) {
+            Ok(g) => g,
+            Err(e) => {
+                eprintln!("SKIP: backend {backend_name} could not open: {e:#}");
+                return;
+            }
+        };
+        let gguf = match Gguf::open(&path) {
+            Ok(g) => g,
+            Err(e) => {
+                eprintln!("SKIP: could not open {}: {e:#}", path.display());
+                return;
+            }
+        };
+        let m = Model::load(&gguf).unwrap();
+        let tok = Tokenizer::from_gguf(&gguf).unwrap();
+        let ids_a = tok.encode(&"The quick brown fox jumps over the lazy dog. ".repeat(40)).unwrap();
+        let ids_b = tok.encode(&"A completely different conversation about turbines. ".repeat(40)).unwrap();
+        assert!(ids_a.len() > 100 && ids_b.len() > 100, "prompt fixtures are too short");
+
+        let dir = std::env::temp_dir().join(format!("strata-checkpoint-scope-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let archive: ArchiveHandle = Arc::new(std::sync::Mutex::new(
+            Archive::open(ArchiveConfig {
+                dir: dir.clone(),
+                budget_bytes: 64 << 30,
+                min_tokens: 1,
+                min_delta: 0,
+                versions: 1,
+            })
+            .unwrap(),
+        ));
+        let mut g = GpuModel::load_slots(&m, gpu, 4096, 256, 512 << 20, 2).unwrap();
+        g.adapt_every = 0;
+
+        // Automatic checkpoint (checkpoint_slot_yielding) with scope "A".
+        g.conversation = Some("A".to_string());
+        g.use_slot(0);
+        g.prefill(&ids_a).unwrap();
+        let auto = checkpoint_slot_yielding(
+            &archive, &mut g, 0, 0, "auto", false, false, Some("A"), &mut no_yield,
+        )
+        .unwrap()
+        .unwrap();
+
+        // Explicit checkpoint (checkpoint_slot_sync) with scope "B" in the other slot.
+        g.conversation = Some("B".to_string());
+        g.use_slot(1);
+        g.prefill(&ids_b).unwrap();
+        let explicit = checkpoint_slot_sync(&archive, &mut g, 1, 0, "checkpoint", false, Some("B"))
+            .unwrap()
+            .unwrap();
+
+        // Use the owner/fingerprint the entries actually recorded; the test is about scope, not owner plumbing.
+        let owner: u64;
+        let fingerprint: u64;
+        {
+            let a = archive.lock().unwrap();
+            let entries = a.list(None, 0);
+            assert_eq!(entries.len(), 2, "{entries:?}");
+            let ea = entries.iter().find(|e| e.id == auto.id).unwrap();
+            let eb = entries.iter().find(|e| e.id == explicit.id).unwrap();
+            assert_eq!(ea.conversation.as_deref(), Some("A"));
+            assert_eq!(eb.conversation.as_deref(), Some("B"));
+            assert_eq!(ea.format, 2);
+            assert_eq!(eb.format, 2);
+            owner = ea.owner;
+            fingerprint = ea.fingerprint;
+            assert_eq!(eb.owner, owner);
+            assert_eq!(eb.fingerprint, fingerprint);
+            assert_eq!(
+                ea.id,
+                slot_archive::id_for_conv(
+                    fingerprint, owner, ids_a.len(), slot_archive::prefix_hash(&ids_a), Some("A"),
+                )
+            );
+            assert_eq!(
+                eb.id,
+                slot_archive::id_for_conv(
+                    fingerprint, owner, ids_b.len(), slot_archive::prefix_hash(&ids_b), Some("B"),
+                )
+            );
+        }
+        // Both scopes find their own entry; a foreign scope and `None` find neither.
+        {
+            let mut a = archive.lock().unwrap();
+            assert_eq!(
+                a.lookup_leased_conv(owner, Some("A"), &ids_a, ids_a.len(), fingerprint, g.ctx())
+                    .unwrap().unwrap().0.id,
+                auto.id
+            );
+            assert_eq!(
+                a.lookup_leased_conv(owner, Some("B"), &ids_b, ids_b.len(), fingerprint, g.ctx())
+                    .unwrap().unwrap().0.id,
+                explicit.id
+            );
+            assert!(a.lookup_leased_conv(owner, None, &ids_a, ids_a.len(), fingerprint, g.ctx())
+                .unwrap().is_none());
+        }
+        drop(archive);
+        // A rebuild after manifest loss recovers both scopes from the state headers.
+        std::fs::remove_file(dir.join(slot_archive::MANIFEST)).unwrap();
+        let rebuilt = Archive::open(ArchiveConfig {
+            dir: dir.clone(),
+            budget_bytes: 64 << 30,
+            min_tokens: 1,
+            min_delta: 0,
+            versions: 1,
+        })
+        .unwrap();
+        let entries = rebuilt.list(None, 0);
+        assert_eq!(entries.len(), 2, "{entries:?}");
+        for (id, scope) in [(&auto.id, "A"), (&explicit.id, "B")] {
+            let e = entries.iter().find(|e| e.id == *id).unwrap();
+            assert_eq!(e.conversation.as_deref(), Some(scope));
+        }
+        drop(rebuilt);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The single-slot graceful stop passes no scheduler scope list, so the shutdown checkpoint must fall back to
+    /// the slot's recorded conversation (#32 accessor). Otherwise a scoped request misses its own checkpoint after
+    /// restart. GPU-gated like [`checkpoint_paths_persist_conversation_scope`].
+    #[test]
+    fn shutdown_checkpoint_uses_the_recorded_conversation_scope() {
+        let (Some(path), Some(backends)) = (
+            std::env::var("STRATA_MODEL").ok().map(PathBuf::from).filter(|p| p.exists()),
+            std::env::var("STRATA_TEST_BACKENDS").ok(),
+        ) else {
+            eprintln!("SKIP: shutdown checkpoint scope needs STRATA_MODEL and STRATA_TEST_BACKENDS");
+            return;
+        };
+        let backend_name = backends
+            .split(',')
+            .map(str::trim)
+            .find(|s| !s.is_empty())
+            .unwrap_or("cuda")
+            .to_string();
+        let gpu = match backend::open(Some(&backend_name), 0) {
+            Ok(g) => g,
+            Err(e) => {
+                eprintln!("SKIP: backend {backend_name} could not open: {e:#}");
+                return;
+            }
+        };
+        let gguf = match Gguf::open(&path) {
+            Ok(g) => g,
+            Err(e) => {
+                eprintln!("SKIP: could not open {}: {e:#}", path.display());
+                return;
+            }
+        };
+        let m = Model::load(&gguf).unwrap();
+        let tok = Tokenizer::from_gguf(&gguf).unwrap();
+        let ids = tok.encode(&"Shutdown scope regression prompt. ".repeat(40)).unwrap();
+        assert!(ids.len() > 100, "prompt fixture is too short");
+
+        let dir = std::env::temp_dir().join(format!("strata-shutdown-scope-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = ArchiveConfig {
+            dir: dir.clone(),
+            budget_bytes: 64 << 30,
+            min_tokens: 1,
+            min_delta: 0,
+            versions: 1,
+        };
+        let archive: ArchiveHandle = Arc::new(std::sync::Mutex::new(Archive::open(config.clone()).unwrap()));
+        let mut g = GpuModel::load_slots(&m, gpu, 4096, 256, 512 << 20, 2).unwrap();
+        g.adapt_every = 0;
+
+        // Record the scope on the slot the way a real scoped request does, then stop with no scheduler list.
+        g.conversation = Some("A".to_string());
+        g.use_slot(0);
+        g.prefill_cached(&ids, 0, ids.len() - 1).unwrap();
+        assert_eq!(g.slot_conversation(0), Some("A"), "fixture did not record the slot scope");
+        let (saved, skipped, failed, _) =
+            checkpoint_slots_on_shutdown(&archive, &mut g, &[], &[], Duration::from_secs(30));
+        assert_eq!((saved, skipped, failed), (1, 0, 0), "shutdown checkpoint did not save the populated slot");
+
+        let shutdown_id = {
+            let a = archive.lock().unwrap();
+            let entries = a.list(None, 0);
+            assert_eq!(entries.len(), 1, "{entries:?}");
+            let e = &entries[0];
+            assert_eq!(
+                e.conversation.as_deref(), Some("A"),
+                "single-slot shutdown checkpoint lost the recorded scope"
+            );
+            assert_eq!(e.format, 2);
+            assert_eq!(
+                e.id,
+                slot_archive::id_for_conv(
+                    e.fingerprint, e.owner, ids.len(), slot_archive::prefix_hash(&ids), Some("A"),
+                )
+            );
+            e.id.clone()
+        };
+        drop(archive);
+        // A rebuild after manifest loss must recover the scope from the state header.
+        std::fs::remove_file(dir.join(slot_archive::MANIFEST)).unwrap();
+        let rebuilt = Archive::open(config).unwrap();
+        let entries = rebuilt.list(None, 0);
+        assert_eq!(entries.len(), 1, "{entries:?}");
+        assert_eq!(entries[0].id, shutdown_id);
+        assert_eq!(entries[0].conversation.as_deref(), Some("A"));
+        drop(rebuilt);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
