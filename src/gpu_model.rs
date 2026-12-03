@@ -84,6 +84,11 @@ enum Mixer {
     Attn { q: GpuTensor, k: GpuTensor, v: GpuTensor, qn: GpuTensor, kn: GpuTensor, o: GpuTensor, kc: Vec<Buf>, vc: Vec<Buf>, qsa: Option<Qsa>, sink: Option<GpuTensor> },
 }
 
+/// A cache that follows the slot capacity (`kv_cap`) and must be resized with it: an attention layer of `self.layers`,
+/// or the MTP draft head's layer when that is the nextn block. The EAGLE3 head is allocated at `ctx` and never resized.
+#[derive(Clone, Copy)]
+enum KvTarget { Layer(usize), Mtp }
+
 /// One slot's DeltaNet rollback scratch (`Mixer::Delta::snap`).
 struct Snap { sc: Buf, ss: Buf, y: Buf, b: Buf, g: Buf }
 
@@ -678,6 +683,8 @@ pub struct GpuModel<'a> {
     /// Positions each slot's attention KV holds, when the slots' KV grows on demand (`kv_need`); empty when every
     /// KV cache holds `ctx`.
     kv_cap: Vec<usize>,
+    /// A slot whose KV could not be restored after a failed resize: `kv_need` refuses it until `reset` rebuilds it.
+    kv_invalid: Vec<bool>,
     /// Positions a growing slot starts with and shrinks back to (`KV_START` or `KV_MIN`).
     kv0: usize,
     /// Total token budget shared by the slots (`--kv-unified`); 0 when `ctx` is per slot.
@@ -779,6 +786,17 @@ fn copy_rate(gpu: &dyn Backend) -> anyhow::Result<f64> {
         secs = t.elapsed().as_secs_f64();
     }
     Ok(64.0 / secs)
+}
+
+/// Fault injection for the KV resize tests: `STRATA_KV_RESIZE_FAIL` is a comma-separated list of stages (`graph`,
+/// `stage`, `placeholder`, `alloc`, `copy`, `rollback`, `rebuild`). It does nothing unless that variable is set.
+fn kv_resize_failpoint(stage: &str) -> anyhow::Result<()> {
+    if let Ok(v) = std::env::var("STRATA_KV_RESIZE_FAIL") {
+        if v.split(',').any(|s| s.trim() == stage) {
+            anyhow::bail!("injected KV resize failure at {stage}");
+        }
+    }
+    Ok(())
 }
 
 /// Slots a unified growth of `s` to `new` positions would reclaim, in the order it drops them: the inactive slots
@@ -1439,7 +1457,8 @@ impl<'a> GpuModel<'a> {
         let _ = &mut ext_draft;
         crate::weights::trim_working_set();
         Ok(GpuModel { m, gpu, layers, output_norm, output_hc, output, ple_ring, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, x, worker, logits, amax, ids, slots, step_buf, rope_buf, rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, snap_start: 0, snap_nt: 0, saved, saved_pos: 0, saved_ids: vec![], history: vec![], sys: None, parked: vec![], owner: 0, saved_owner: 0, sys_owner: 0, cache_ram: 0, cache, adapt_every, adapt_swaps, keep_decode_set, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, cpu_time: Duration::ZERO, resumed: Default::default(), lora_applied: Default::default(), drafts: (0, 0), split_time: Default::default(), k, nsnap, short: 32, pf, prompt_cache_path: None, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), mhc_ones, graph_tag: 0, ngram: None, ngrams: (0..ns).map(|_| None).collect(), ngram_cur: 0, first: range.start, next: None,
-                      cur: 0, seqs, kv_cap: if grow { vec![kv0; ns] } else { vec![] }, kv0, kv_budget: if unified { ctx } else { 0 }, active: vec![false; ns], rows: vec![], row_tokens: 0, cpu_frac: 0.5, kv_stage })
+                      cur: 0, seqs, kv_cap: if grow { vec![kv0; ns] } else { vec![] },
+                      kv_invalid: if grow { vec![false; ns] } else { vec![] }, kv0, kv_budget: if unified { ctx } else { 0 }, active: vec![false; ns], rows: vec![], row_tokens: 0, cpu_frac: 0.5, kv_stage })
     }
 
     /// Clear KV and recurrent state (and forget the `prefill_cached` prefix, whose KV this zeroes).
@@ -1473,6 +1492,8 @@ impl<'a> GpuModel<'a> {
         self.ext_draft_pend.clear();
         // Only the current slot's drafter: `reset` clears the state of the selected slot (other slots keep theirs).
         if let Some(ng) = self.ngram.as_mut() { ng.reset(); }
+        // A slot poisoned by a failed resize is rebuilt at its base capacity before anything uses its caches.
+        if self.kv_invalid.get(self.cur).copied().unwrap_or(false) { self.kv_rebuild_baseline(self.cur)?; }
         // A slot whose KV grew gives the VRAM back (its new caches are zeroed).
         let shrink = self.kv_cap.get(self.cur).is_some_and(|&n| n > self.kv0);
         if shrink { self.kv_resize(self.cur, self.kv0, false)?; }
@@ -1809,6 +1830,9 @@ impl<'a> GpuModel<'a> {
     /// `upto` and at most `ctx`, keeping its rows. Past `ctx` it leaves the "context full" error to the caller.
     fn kv_need(&mut self, s: usize, upto: usize) -> anyhow::Result<()> {
         if let Some(n) = self.next.as_mut() { n.kv_need(s, upto)?; }
+        if self.kv_invalid.get(s).copied().unwrap_or(false) {
+            anyhow::bail!("slot {s}: KV cache was invalidated by a failed resize; reset the slot and retry");
+        }
         let Some(&cap) = self.kv_cap.get(s) else { return Ok(()) };
         if upto <= cap || upto > self.ctx { return Ok(()) }
         let mut new = if self.kv_budget > 0 {
@@ -1886,8 +1910,9 @@ impl<'a> GpuModel<'a> {
         if !fits(self.kv_used(), self.kv_cap[s]) {
             let victims = reclaim_plan(&self.kv_cap, &self.active, budget, s, new);
             for i in victims {
-                self.drop_slot_cache(i);
+                // Drop the victim's history only after its caches really shrank: a failed shrink keeps the old rows.
                 self.kv_resize(i, 1, false)?;
+                self.drop_slot_cache(i);
                 if fits(self.kv_used(), self.kv_cap[s]) { break; }
             }
         }
@@ -1897,68 +1922,193 @@ impl<'a> GpuModel<'a> {
         self.kv_resize(s, new, true)
     }
 
+    /// The MTP head's KV caches share the slot capacity only for the nextn block. The EAGLE3 head is allocated at
+    /// `ctx` up front, so resizing it like a slot cache would overallocate (and later index it as if it held `kv_cap`).
+    fn mtp_uses_slot_kv(&self) -> bool { self.mtp.as_ref().is_some_and(|h| h.eagle.is_none()) }
+
+    /// The KV caches that follow `kv_cap[s]`: the main attention layers plus the nextn MTP head (when loaded).
+    fn slot_kv_targets(&self) -> Vec<KvTarget> {
+        let mut v: Vec<KvTarget> = self.layers.iter().enumerate()
+            .filter(|(_, l)| matches!(l.mixer, Mixer::Attn { .. }))
+            .map(|(i, _)| KvTarget::Layer(i)).collect();
+        if self.mtp_uses_slot_kv() && self.mtp.as_ref().is_some_and(|h| matches!(h.layer.mixer, Mixer::Attn { .. })) {
+            v.push(KvTarget::Mtp);
+        }
+        v
+    }
+
+    fn kv_pair(&self, t: KvTarget, s: usize) -> (&Buf, &Buf) {
+        let l = match t { KvTarget::Layer(i) => &self.layers[i], KvTarget::Mtp => &self.mtp.as_ref().unwrap().layer };
+        match &l.mixer { Mixer::Attn { kc, vc, .. } => (&kc[s], &vc[s]), _ => unreachable!() }
+    }
+
+    fn kv_pair_mut(&mut self, t: KvTarget, s: usize) -> (&mut Buf, &mut Buf) {
+        let l = match t { KvTarget::Layer(i) => &mut self.layers[i], KvTarget::Mtp => &mut self.mtp.as_mut().unwrap().layer };
+        match &mut l.mixer { Mixer::Attn { kc, vc, .. } => (&mut kc[s], &mut vc[s]), _ => unreachable!() }
+    }
+
+    /// Install a complete set of per-target buffers for slot `s` at once.
+    fn kv_swap_in(&mut self, s: usize, fresh: Vec<(KvTarget, Buf, Buf)>) {
+        for (t, k, v) in fresh {
+            let (kc, vc) = self.kv_pair_mut(t, s);
+            *kc = k;
+            *vc = v;
+        }
+    }
+
+    /// Allocate and fill every target's buffers from host rows, then swap them in together. `staged` holds `cap`
+    /// rows; `rows` of them are copied. A failure before the swap leaves the current buffers untouched.
+    fn kv_install_staged(&mut self, s: usize, cap: usize, rows: usize,
+                         staged: &[(KvTarget, Vec<u8>, Vec<u8>)]) -> anyhow::Result<()> {
+        let g = &*self.gpu;
+        let mut fresh = Vec::with_capacity(staged.len());
+        for (t, khost, vhost) in staged {
+            let (kb, vb) = (khost.len() / cap * rows, vhost.len() / cap * rows);
+            fresh.push((*t, g.alloc(kb)?, g.alloc(vb)?));
+        }
+        let copy = (|| -> anyhow::Result<()> {
+            for ((_, khost, vhost), (_, kn, vn)) in staged.iter().zip(&fresh) {
+                let (kb, vb) = (khost.len() / cap * rows, vhost.len() / cap * rows);
+                g.put(&khost[..kb], kn, 0)?;
+                g.put(&vhost[..vb], vn, 0)?;
+            }
+            Ok(())
+        })();
+        if let Err(e) = copy { let _ = g.sync(); return Err(e); }
+        g.sync()?;
+        self.kv_swap_in(s, fresh);
+        self.kv_cap[s] = rows;
+        Ok(())
+    }
+
+    /// Rebuild slot `s` at its base capacity (`kv0`) with zeroed caches, for a slot whose resize failed after its old
+    /// buffers were freed. Returns the slot to a coherent state; its history is dropped because the rows are new.
+    fn kv_rebuild_baseline(&mut self, s: usize) -> anyhow::Result<()> {
+        kv_resize_failpoint("rebuild")?;
+        let g = &*self.gpu;
+        g.graph_clear()?;
+        let kv = self.m.cfg.n_head_kv * self.m.cfg.head_dim;
+        let (kb, vb) = (g.kv_words(self.kv0 * kv) * 2, g.kv_words_v(self.kv0 * kv) * 2);
+        let mut fresh = Vec::new();
+        for t in self.slot_kv_targets() {
+            fresh.push((t, g.alloc(kb)?, g.alloc(vb)?));
+        }
+        g.sync()?;
+        self.kv_swap_in(s, fresh);
+        self.kv_cap[s] = self.kv0;
+        if let Some(v) = self.kv_invalid.get_mut(s) { *v = false; }
+        self.drop_slot_cache(s);
+        Ok(())
+    }
+
+    /// A staged resize failed after the old buffers were freed. Restore them from `staged`, or rebuild the slot at its
+    /// base capacity, or poison it so `kv_need` refuses it until `reset` repairs it. Never leave a half-installed set.
+    fn kv_resize_failed(&mut self, s: usize, cap: usize, staged: &[(KvTarget, Vec<u8>, Vec<u8>)],
+                        cause: anyhow::Error) -> anyhow::Result<()> {
+        let restore = match kv_resize_failpoint("rollback").and_then(|_| self.kv_install_staged(s, cap, cap, staged)) {
+            Ok(()) => {
+                let _ = self.gpu.graph_clear();
+                return Err(cause.context(format!("unified KV resize failed; kept the previous {cap}-token caches")));
+            }
+            Err(e) => e,
+        };
+        match self.kv_rebuild_baseline(s) {
+            Ok(()) => Err(cause.context("unified KV resize failed; the slot was reset to its base capacity")),
+            Err(base) => {
+                // No allocation succeeds: publish a capacity no buffer claims to hold, refuse the slot and drop the
+                // state (position, history, drafter) that described the lost rows.
+                self.kv_cap[s] = 1;
+                if let Some(v) = self.kv_invalid.get_mut(s) { *v = true; }
+                self.drop_slot_cache(s);
+                let _ = self.gpu.graph_clear();
+                Err(cause.context(format!(
+                    "unified KV resize failed and the caches could not be rebuilt ({restore:#}; {base:#}); slot {s} is invalid until reset")))
+            }
+        }
+    }
+
     /// Give slot `s` attention KV caches of `new` positions (zeroed; `keep`: with the old caches' rows), the MTP
-    /// head's too: it is allocated at the same start size (#150). Either all of them change or, out of VRAM, none.
-    /// The recorded graphs, which hold the old caches' addresses, go.
+    /// head's too when it shares the slot capacity (#150). Either all of them change or, out of VRAM, the previous
+    /// state (or a fresh base capacity) is restored. Recorded graphs hold the old addresses and are cleared first.
     fn kv_resize(&mut self, s: usize, new: usize, keep: bool) -> anyhow::Result<()> {
-        let (g, cap) = (&*self.gpu, self.kv_cap[s]);
+        let cap = self.kv_cap[s];
         // A unified slot growing to 1M would need old + new rows at once. Stage the old rows in host RAM, free
         // them, then allocate the new size and put them back: the card only ever holds the new rows.
         if keep && self.kv_budget > 0 && new > cap && cap > 0 {
-            let mut staged: Vec<(usize, Vec<u8>, Vec<u8>)> = vec![];
-            for (i, l) in self.layers.iter().enumerate() {
-                if let Mixer::Attn { kc, vc, .. } = &l.mixer {
-                    let k = g.get::<u8>(&kc[s], 0, kc[s].len())?;
-                    let v = g.get::<u8>(&vc[s], 0, vc[s].len())?;
-                    staged.push((i, k, v));
+            kv_resize_failpoint("graph")?;
+            // Graphs embed raw addresses: clear them before any buffer is replaced, so a failure below cannot leave
+            // a recorded graph pointing at freed or replaced memory.
+            self.gpu.graph_clear()?;
+            let targets = self.slot_kv_targets();
+            let mut staged: Vec<(KvTarget, Vec<u8>, Vec<u8>)> = Vec::with_capacity(targets.len());
+            for t in targets {
+                let (kc, vc) = self.kv_pair(t, s);
+                staged.push((t, self.gpu.get::<u8>(kc, 0, kc.len())?, self.gpu.get::<u8>(vc, 0, vc.len())?));
+            }
+            kv_resize_failpoint("stage")?;
+            let mut placeholders = Vec::with_capacity(staged.len());
+            for _ in 0..staged.len() { placeholders.push((self.gpu.alloc(1)?, self.gpu.alloc(1)?)); }
+            kv_resize_failpoint("placeholder")?;
+            // Free the old caches before allocating the larger set; an error before this point changed nothing.
+            let mut old = Vec::with_capacity(2 * staged.len());
+            for ((t, _, _), (pk, pv)) in staged.iter().zip(placeholders) {
+                let (kc, vc) = self.kv_pair_mut(*t, s);
+                old.push(std::mem::replace(kc, pk));
+                old.push(std::mem::replace(vc, pv));
+            }
+            drop(old);
+            let install = (|| -> anyhow::Result<Vec<(KvTarget, Buf, Buf)>> {
+                self.gpu.sync()?;
+                // Allocate the whole set first: an allocation failure drops only zeroed buffers, no queued copies.
+                let mut fresh = Vec::with_capacity(staged.len());
+                for (t, khost, vhost) in &staged {
+                    let kn = self.gpu.alloc(khost.len() / cap * new).map_err(|e| anyhow::anyhow!(
+                        "no VRAM for the {new}-token unified KV (lower --ctx or use --kv q8): {e:#}"))?;
+                    let vn = self.gpu.alloc(vhost.len() / cap * new).map_err(|e| anyhow::anyhow!(
+                        "no VRAM for the {new}-token unified KV (lower --ctx or use --kv q8): {e:#}"))?;
+                    fresh.push((*t, kn, vn));
+                    if fresh.len() == 1 { kv_resize_failpoint("alloc")?; }
                 }
-            }
-            for l in &mut self.layers {
-                if let Mixer::Attn { kc, vc, .. } = &mut l.mixer {
-                    let _ = std::mem::replace(&mut kc[s], g.alloc(1)?);
-                    let _ = std::mem::replace(&mut vc[s], g.alloc(1)?);
-                }
-            }
-            g.sync()?;
-            for (i, khost, vhost) in staged {
-                let Mixer::Attn { kc, vc, .. } = &mut self.layers[i].mixer else { unreachable!() };
-                let kn = g.alloc(khost.len() / cap * new).map_err(|e| anyhow::anyhow!(
-                    "no VRAM for the {new}-token unified KV (lower --ctx or use --kv q8): {e:#}"))?;
-                let vn = g.alloc(vhost.len() / cap * new).map_err(|e| anyhow::anyhow!(
-                    "no VRAM for the {new}-token unified KV (lower --ctx or use --kv q8): {e:#}"))?;
-                g.put(&khost, &kn, 0)?;
-                g.put(&vhost, &vn, 0)?;
-                kc[s] = kn;
-                vc[s] = vn;
-            }
+                // Copy into the new buffers; a failure waits for the queued copies before dropping any of them.
+                let copy = (|| -> anyhow::Result<()> {
+                    for (i, ((_, khost, vhost), (_, kn, vn))) in staged.iter().zip(&fresh).enumerate() {
+                        self.gpu.put(khost, kn, 0)?;
+                        self.gpu.put(vhost, vn, 0)?;
+                        if i == 0 { kv_resize_failpoint("copy")?; }
+                    }
+                    Ok(())
+                })();
+                if let Err(e) = copy { let _ = self.gpu.sync(); return Err(e); }
+                self.gpu.sync()?;
+                Ok(fresh)
+            })();
+            let fresh = match install {
+                Ok(f) => f,
+                Err(e) => return self.kv_resize_failed(s, cap, &staged, e),
+            };
+            // Every buffer is allocated and filled: install them all, then publish the new capacity.
+            self.kv_swap_in(s, fresh);
             self.kv_cap[s] = new;
-            g.sync()?;
-            g.graph_clear()?;
             return Ok(());
         }
-        let mut fresh = vec![];
-        for l in self.layers.iter().chain(self.mtp.as_ref().map(|h| &h.layer)) {
-            if let Mixer::Attn { kc, vc, .. } = &l.mixer {
-                for b in [&kc[s], &vc[s]] {
-                    fresh.push(g.alloc(b.len() / cap * new).map_err(|e| anyhow::anyhow!(
-                        "no VRAM to grow a slot's KV cache to {new} positions (lower --parallel or --ctx): {e:#}"))?);
-                }
-            }
+        kv_resize_failpoint("graph")?;
+        self.gpu.graph_clear()?;
+        let targets = self.slot_kv_targets();
+        let mut fresh = Vec::with_capacity(targets.len());
+        for t in targets {
+            let (kc, vc) = self.kv_pair(t, s);
+            let (kn, vn) = (self.gpu.alloc(kc.len() / cap * new).map_err(|e| anyhow::anyhow!(
+                    "no VRAM to grow a slot's KV cache to {new} positions (lower --parallel or --ctx): {e:#}"))?,
+                self.gpu.alloc(vc.len() / cap * new).map_err(|e| anyhow::anyhow!(
+                    "no VRAM to grow a slot's KV cache to {new} positions (lower --parallel or --ctx): {e:#}"))?);
+            if keep { self.gpu.dtod(kc, 0, &kn, 0, kc.len().min(kn.len()))?; }
+            if keep { self.gpu.dtod(vc, 0, &vn, 0, vc.len().min(vn.len()))?; }
+            fresh.push((t, kn, vn));
         }
-        g.sync()?;
-        let mut fresh = fresh.into_iter();
-        for l in self.layers.iter_mut().chain(self.mtp.as_mut().map(|h| &mut h.layer)) {
-            if let Mixer::Attn { kc, vc, .. } = &mut l.mixer {
-                for b in [&mut kc[s], &mut vc[s]] {
-                    let nb = fresh.next().unwrap();
-                    if keep { g.dtod(b, 0, &nb, 0, b.len().min(nb.len()))?; }
-                    *b = nb;
-                }
-            }
-        }
+        self.gpu.sync()?;
+        self.kv_swap_in(s, fresh);
         self.kv_cap[s] = new;
-        g.sync()?;
-        g.graph_clear()
+        Ok(())
     }
 
     /// Positions the current slot's attention KV holds.

@@ -1032,6 +1032,96 @@ fn unified_kv_budget_grows_one_slot() {
     }
 }
 
+/// `--kv-unified` growth must resize the nextn MTP head with the main layers: prefill past the base share writes the
+/// draft head's KV too, and the first draft afterwards must match a model whose caches were full size from the start.
+#[test]
+fn unified_kv_mtp_grows_and_matches_fresh() {
+    let _gpu = common::gpu_lock();
+    // Deterministic expert placement, as in the other MoE tests.
+    unsafe { std::env::set_var("STRATA_FIXED_EXPERTS", "1") }
+    let Some(p) = common::model_path() else { return };
+    let g = Gguf::open(&p).unwrap();
+    let m = Model::load(&g).unwrap();
+    if m.cfg.n_nextn == 0 { eprintln!("SKIP: no nextn layer"); return }
+    let tok = Tokenizer::from_gguf(&g).unwrap();
+    let ids = tok.encode(&"The quick brown fox jumps over the lazy dog. ".repeat(80)).unwrap();
+    if ids.len() < 700 { eprintln!("SKIP: {} tokens, need 700", ids.len()); return }
+    let prompt = &ids[..700];
+    let draft_token = ids[650];
+    for (bk, gpu) in common::backends() {
+        eprintln!("backend {bk}");
+        let mut gm = GpuModel::load_slots_kv_mtp(&m, gpu, 1024, 64, 512 << 20, 2, 2, true).unwrap();
+        gm.adapt_every = 0;
+        gm.use_slot(0);
+        let base = gm.kv_caps()[0];
+        assert!(prompt.len() > base, "{bk}: {} tokens do not cross the {base}-token base share", prompt.len());
+        gm.prefill(prompt).unwrap();
+        let caps = gm.kv_caps().to_vec();
+        assert!(caps[0] >= prompt.len(), "{bk}: slot 0 holds {caps:?} after {} tokens", prompt.len());
+        let got = gm.mtp_draft(draft_token, 0).unwrap();
+        drop(gm);
+        // Same model without the shared budget: every cache (the MTP head's too) was full size from the start, and
+        // growth, if any, goes through the non-staged path.
+        let Some(ref_gpu) = common::backend(bk) else { continue };
+        let mut want = GpuModel::load_slots_kv_mtp(&m, ref_gpu, 1024, 64, 512 << 20, 2, 2, false).unwrap();
+        want.adapt_every = 0;
+        want.use_slot(0);
+        want.prefill(prompt).unwrap();
+        let reference = want.mtp_draft(draft_token, 0).unwrap();
+        let range = reference.iter().fold(f32::MIN, |a, &b| a.max(b)) - reference.iter().fold(f32::MAX, |a, &b| a.min(b));
+        let diff = max_diff(&got, &reference);
+        eprintln!("{bk}: caps {caps:?}, draft argmax {} vs {}, max |dlogit| {diff:.4} (range {range:.2})",
+                  ops::argmax(&got), ops::argmax(&reference));
+        assert_eq!(ops::argmax(&got), ops::argmax(&reference), "{bk}: draft after unified growth");
+        assert!(diff <= 0.05 * range, "{bk}: draft after unified growth differs by {diff} (range {range})");
+    }
+}
+
+/// A failure in the staged unified resize must leave the slot usable: either the old caches are restored or the slot
+/// is reset to its base capacity. The next prefill/draft must not read a half-installed set.
+#[test]
+fn unified_kv_resize_failure_is_coherent() {
+    let _gpu = common::gpu_lock();
+    unsafe { std::env::set_var("STRATA_FIXED_EXPERTS", "1") }
+    let Some(p) = common::model_path() else { return };
+    let g = Gguf::open(&p).unwrap();
+    let m = Model::load(&g).unwrap();
+    if m.cfg.n_nextn == 0 { eprintln!("SKIP: no nextn layer"); return }
+    let tok = Tokenizer::from_gguf(&g).unwrap();
+    let ids = tok.encode(&"The quick brown fox jumps over the lazy dog. ".repeat(80)).unwrap();
+    if ids.len() < 700 { eprintln!("SKIP: {} tokens, need 700", ids.len()); return }
+    // `rollback` and `rebuild` only fail together with an install failure (`alloc`).
+    for stages in ["graph", "stage", "placeholder", "alloc", "copy", "alloc,rollback", "alloc,rollback,rebuild"] {
+        for (bk, gpu) in common::backends() {
+            eprintln!("backend {bk}, failpoint {stages}");
+            let mut gm = GpuModel::load_slots_kv_mtp(&m, gpu, 1024, 64, 512 << 20, 2, 2, true).unwrap();
+            gm.adapt_every = 0;
+            gm.use_slot(0);
+            let base = gm.kv_caps()[0];
+            gm.prefill(&ids[..64]).unwrap();
+            unsafe { std::env::set_var("STRATA_KV_RESIZE_FAIL", stages) };
+            let r = gm.prefill(&ids[64..700]);
+            unsafe { std::env::remove_var("STRATA_KV_RESIZE_FAIL") };
+            assert!(r.is_err(), "{bk}: {stages} did not fail the growth");
+            let caps = gm.kv_caps().to_vec();
+            if stages.ends_with("rebuild") {
+                assert_eq!(caps[0], 1, "{bk}: an unrecoverable slot advertises {caps:?}");
+                assert!(gm.prefill(&ids[..100]).is_err(), "{bk}: an invalid slot accepted a prefill");
+                // `reset` repairs the poisoned slot at the base capacity.
+                gm.reset().unwrap();
+                assert_eq!(gm.kv_caps()[0], base, "{bk}: reset base capacity");
+            } else {
+                assert_eq!(caps[0], base, "{bk}: {stages} left {caps:?}");
+                gm.reset().unwrap();
+            }
+            let logits = gm.prefill(&ids[..100]).unwrap();
+            assert!(logits.iter().all(|x| x.is_finite()), "{bk}: {stages} left non-finite logits");
+            let draft = gm.mtp_draft(ids[100], 0).unwrap();
+            assert!(draft.iter().all(|x| x.is_finite()), "{bk}: {stages} left a non-finite MTP draft");
+        }
+    }
+}
+
 /// The new per-slot token history follows prefill, decode, verify and rollback, and reset clears it.
 #[test]
 fn slot_history_tracks_prefill_step_verify_and_rollback() {
