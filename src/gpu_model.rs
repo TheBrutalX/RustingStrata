@@ -845,6 +845,58 @@ fn reclaim_plan(caps: &[usize], active: &[bool], budget: usize, s: usize, new: u
     victims
 }
 
+/// The single unified-growth decision: the capacity slot `s` will actually hold for `upto` tokens and the exact,
+/// ordered victim list `kv_grow_unified` (or a restore) may reclaim. `kv_need`, the archive preview/checkpoint and the
+/// restore preflight all use this, so the rounded target they report is the one that is applied.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KvPlan {
+    /// Capacity slot `s` holds after the growth (`caps[s]` when nothing grows).
+    pub target: usize,
+    /// Inactive slots whose KV is reclaimed, largest capacity first.
+    pub victims: Vec<usize>,
+}
+
+impl KvPlan {
+    /// A plan that leaves the capacities as they are.
+    fn unchanged(cap: usize) -> Self { Self { target: cap, victims: Vec::new() } }
+}
+
+/// Validate that a unified `ctx` can hold `ns` slots at the minimum capacity. A smaller budget used to be silently
+/// overcommitted (`ns * KV_MIN` positions count against `ctx`), so fail with the exact fix instead.
+fn check_unified_ctx(ns: usize, ctx: usize) -> anyhow::Result<()> {
+    let min = ns.saturating_mul(KV_MIN);
+    anyhow::ensure!(ctx >= min,
+        "--kv-unified: --ctx {ctx} is below the {min}-token minimum for {ns} slots ({KV_MIN} each); \
+         raise --ctx to at least {min} or lower --parallel");
+    Ok(())
+}
+
+/// Plan a unified growth of slot `s` to hold `upto` tokens. The target is rounded up to the 1K chunk and clamped to
+/// `ctx` and to `budget - (slots - 1)`, exactly as `kv_need` grows it; the victims come from that target, not from the
+/// raw `upto`. It errors if `upto` is past the reserved maximum or if the target still does not fit after every
+/// eligible idle slot is at its one-token floor (`budget == 0`: not unified, nothing to plan).
+fn unified_plan(caps: &[usize], active: &[bool], budget: usize, ctx: usize, s: usize, upto: usize)
+    -> anyhow::Result<KvPlan>
+{
+    let Some(&cap) = caps.get(s) else { return Ok(KvPlan::unchanged(0)); };
+    if budget == 0 || upto <= cap || upto > ctx {
+        return Ok(KvPlan::unchanged(cap));
+    }
+    // One token per other slot stays reserved, so the sum of the capacities never exceeds the budget.
+    let max = budget.saturating_sub(caps.len().saturating_sub(1));
+    anyhow::ensure!(upto <= max,
+        "unified KV budget full: a slot can hold {max} tokens with the other slots reserved");
+    let target = upto.next_multiple_of(1024).min(ctx).min(max);
+    let victims = reclaim_plan(caps, active, budget, s, target);
+    let mut after = caps.to_vec();
+    for &v in &victims { after[v] = 1; }
+    let used = after.iter().sum::<usize>();
+    anyhow::ensure!(used - after[s] + target <= budget,
+        "unified KV budget exhausted: slot {s} needs {target} tokens, {used} of {budget} are in use and the idle \
+         slots cannot be reclaimed further");
+    Ok(KvPlan { target, victims })
+}
+
 impl<'a> GpuModel<'a> {
     /// `chunk`: prefill batch in tokens (0 = no batched prefill). `mtp`: load the MTP draft head (needs `nextn`).
     pub fn load(m: &'a Model<'a>, gpu: Box<dyn Backend>, ctx: usize, chunk: usize, vram_margin: usize, k: usize) -> anyhow::Result<GpuModel<'a>> {
@@ -984,6 +1036,9 @@ impl<'a> GpuModel<'a> {
         // A host-RAM KV layer (STRATA_KV_HOST) keeps its `ctx`: growing allocates in VRAM.
         ensure!(!unified || ns > 1, "--kv-unified needs --parallel greater than 1");
         ensure!(!unified || !(0..c.n_layer).any(crate::host_attn::on_host), "--kv-unified does not combine with STRATA_KV_HOST");
+        // The advertised `ctx` is the total budget: every slot needs at least KV_MIN positions, so reject a budget
+        // that cannot cover them instead of silently overcommitting beyond `--ctx`.
+        if unified { check_unified_ctx(ns, ctx)?; }
         let grow = ns > 1 && (unified || !c.is_moe()) && (unified || ctx > KV_START) && !(0..c.n_layer).any(crate::host_attn::on_host);
         let base = if unified { (ctx / ns).max(KV_MIN) } else { ctx };
         let mut kv0 = if unified { base } else if grow { KV_START } else { ctx };
@@ -1010,6 +1065,11 @@ impl<'a> GpuModel<'a> {
                 fit
             }
         } else { ns };
+        if unified {
+            // The invariant the initial budget check above promises to callers: the starting capacities fit `--ctx`.
+            ensure!(kv0.saturating_mul(ns) <= ctx,
+                "--kv-unified: the initial {ns} x {kv0}-token capacities exceed the {ctx}-token budget");
+        }
         let qsa_on = c.idx_top_k > 0 && (0..c.n_layer).any(|il| m.w.layer(il, "indexer.k_proj.weight").is_ok());
         if qsa_on { ensure!(c.idx_head_dim == QSA_D && c.idx_n_head == QSA_H, "QSA indexer: {} heads of {} (the GPU kernels take {QSA_H} of {QSA_D})", c.idx_n_head, c.idx_head_dim); }
         let ring = gpu.zeros::<f32>(if qsa_on { c.n_layer * QSA_RING } else { 1 })?;
@@ -1887,6 +1947,9 @@ impl<'a> GpuModel<'a> {
     /// Positions each slot's KV currently holds (empty when every slot holds `ctx`).
     pub fn kv_caps(&self) -> &[usize] { &self.kv_cap }
 
+    /// Test/diagnostic accessor: which slots a live request holds (the set `kv_need` must never reclaim).
+    pub fn kv_active(&self) -> &[bool] { &self.active }
+
     /// Test/diagnostic accessor: the rows each slot-capacity KV buffer actually holds for slot `s`, as
     /// `(is_mtp, k_rows, v_rows)`, main attention layers first and the nextn MTP head last. Rows are derived from the
     /// buffer bytes and the allocation a cache of `kv_caps()[s]` rows should have, so a stale head shows fewer rows
@@ -1921,27 +1984,24 @@ impl<'a> GpuModel<'a> {
 
     /// Make slot `s`'s attention KV hold `upto` positions, when the slots' KV grows on demand: it doubles, to at least
     /// `upto` and at most `ctx`, keeping its rows. Past `ctx` it leaves the "context full" error to the caller.
-    fn kv_need(&mut self, s: usize, upto: usize) -> anyhow::Result<()> {
+    fn kv_need(&mut self, s: usize, upto: usize) -> anyhow::Result<()> { self.kv_need_plan(s, upto, None) }
+
+    /// `kv_need` with an already computed unified plan (the restore path checks its victims before mutating and then
+    /// applies exactly that plan).
+    fn kv_need_plan(&mut self, s: usize, upto: usize, plan: Option<&KvPlan>) -> anyhow::Result<()> {
         if let Some(n) = self.next.as_mut() { n.kv_need(s, upto)?; }
         if self.kv_invalid.get(s).copied().unwrap_or(false) {
             anyhow::bail!("slot {s}: KV cache was invalidated by a failed resize; reset the slot and retry");
         }
         let Some(&cap) = self.kv_cap.get(s) else { return Ok(()) };
         if upto <= cap || upto > self.ctx { return Ok(()) }
-        let mut new = if self.kv_budget > 0 {
-            // Unified growth is exact: a slot that needs one more token takes one chunk, not twice its share.
-            upto.next_multiple_of(1024).min(self.ctx)
-        } else {
-            upto.max(2 * cap).next_multiple_of(self.kv0).min(self.ctx)
-        };
         if self.kv_budget > 0 {
-            // One token per other slot stays reserved, so the sum of the capacities never exceeds the budget.
-            let max = self.kv_budget.saturating_sub(self.kv_cap.len().saturating_sub(1));
-            anyhow::ensure!(upto <= max, "unified KV budget full: a slot can hold {max} tokens with the other slots reserved");
-            new = new.min(max);
-            crate::say!("unified KV: slot {s} needs {upto} > {cap} (growing to {new})");
-            self.kv_grow_unified(s, new)
+            let plan = match plan { Some(p) => p.clone(), None => self.kv_plan(s, upto)? };
+            if plan.target <= cap { return Ok(()); }
+            crate::say!("unified KV: slot {s} needs {upto} > {cap} (growing to {})", plan.target);
+            self.kv_grow_unified(s, &plan)
         } else {
+            let new = upto.max(2 * cap).next_multiple_of(self.kv0).min(self.ctx);
             self.kv_resize(s, new, true)
         }
     }
@@ -1992,28 +2052,34 @@ impl<'a> GpuModel<'a> {
         }
     }
 
-    /// Slots `kv_grow_unified(s, new)` would reclaim, in the order it drops them. Pure: reads capacities and
-    /// `active`, changes nothing. The archive uses it to checkpoint the victims before their caches are dropped.
-    pub fn kv_reclaim_plan(&self, s: usize, new: usize) -> Vec<usize> {
-        reclaim_plan(&self.kv_cap, &self.active, self.kv_budget, s, new)
+    /// The single unified capacity plan for slot `s` holding `upto` tokens: rounded target and ordered victims. Pure:
+    /// reads capacities and `active`, changes nothing. `kv_need`, the archive preview/checkpoint and the restore
+    /// preflight all use it, so planned and actual victims cannot diverge.
+    pub fn kv_plan(&self, s: usize, upto: usize) -> anyhow::Result<KvPlan> {
+        unified_plan(&self.kv_cap, &self.active, self.kv_budget, self.ctx, s, upto)
     }
 
-    /// Grow slot `s` within the total budget, reclaiming the KV of inactive slots (largest first) down to KV_MIN.
-    fn kv_grow_unified(&mut self, s: usize, new: usize) -> anyhow::Result<()> {
+    /// Grow slot `s` within the total budget, reclaiming exactly the planned inactive slots (largest first) down to
+    /// one token. Feasibility was checked by [`Self::kv_plan`] before this call, so no victim is touched for a growth
+    /// that still cannot fit.
+    fn kv_grow_unified(&mut self, s: usize, plan: &KvPlan) -> anyhow::Result<()> {
         let budget = self.kv_budget;
-        let fits = |used: usize, cap: usize| used - cap + new <= budget;
-        if !fits(self.kv_used(), self.kv_cap[s]) {
-            let victims = reclaim_plan(&self.kv_cap, &self.active, budget, s, new);
-            for i in victims {
-                // Drop the victim's history only after its caches really shrank: a failed shrink keeps the old rows.
-                self.kv_resize(i, 1, false)?;
-                self.drop_slot_cache(i);
-                if fits(self.kv_used(), self.kv_cap[s]) { break; }
-            }
+        let new = plan.target;
+        anyhow::ensure!(new > self.kv_cap[s], "unified KV: slot {s} does not need growth");
+        let fits = |caps: &[usize]| caps.iter().sum::<usize>() - caps[s] + new <= budget;
+        // Recheck the planned end state on the live capacities: the caller may only apply the plan it received.
+        let mut after = self.kv_cap.clone();
+        for &i in &plan.victims { after[i] = 1; }
+        anyhow::ensure!(fits(&after),
+            "unified KV budget exhausted: slot {s} needs {new} tokens, {} of {budget} are in use", self.kv_used());
+        for &i in &plan.victims {
+            // Drop the victim's history only after its caches really shrank: a failed shrink keeps the old rows.
+            self.kv_resize(i, 1, false)?;
+            self.drop_slot_cache(i);
         }
-        anyhow::ensure!(fits(self.kv_used(), self.kv_cap[s]),
-            "unified KV budget exhausted: slot {s} needs {new} tokens, {} of {} are in use", self.kv_used(), self.kv_budget);
-        crate::say!("unified KV: slot {s} grows to {new} tokens ({} of {} in use before the copy)", self.kv_used(), self.kv_budget);
+        anyhow::ensure!(fits(&self.kv_cap),
+            "unified KV budget exhausted: slot {s} needs {new} tokens, {} of {budget} are in use", self.kv_used());
+        crate::say!("unified KV: slot {s} grows to {new} tokens ({} of {budget} in use before the copy)", self.kv_used());
         self.kv_resize(s, new, true)
     }
 
@@ -4690,7 +4756,7 @@ impl<'a> GpuModel<'a> {
 
 #[cfg(test)]
 mod tests {
-    use super::{GpuModel, ngram_at, ngram_present, ngram_set, ngram_swap, reclaim_plan, split_ends, split_shares, tally};
+    use super::{GpuModel, KvPlan, check_unified_ctx, ngram_at, ngram_present, ngram_set, ngram_swap, reclaim_plan, split_ends, split_shares, tally, unified_plan};
     use crate::ngram::{NgramConfig, NgramDrafter, SpecType};
 
     fn ngram_cfg() -> NgramConfig {
@@ -4911,6 +4977,69 @@ mod tests {
     #[test]
     fn reclaim_plan_without_budget_is_empty() {
         assert_eq!(reclaim_plan(&[4, 4], &[false, false], 0, 0, 6), Vec::<usize>::new());
+    }
+
+    /// A unified budget below `slots * KV_MIN` is rejected before allocating anything; equal and above are accepted.
+    #[test]
+    fn unified_ctx_below_equal_above_minimum() {
+        assert!(check_unified_ctx(4, 4 * 256 - 1).is_err());
+        let msg = format!("{:#}", check_unified_ctx(4, 4 * 256 - 1).unwrap_err());
+        assert!(msg.contains("--ctx") && msg.contains("--parallel"), "{msg}");
+        assert!(check_unified_ctx(4, 4 * 256).is_ok());
+        assert!(check_unified_ctx(4, 4 * 256 + 1).is_ok());
+    }
+
+    /// The base share is a floor: `upto` below or equal to it does not grow, and one token above grows to the next
+    /// 1K chunk rather than doubling the slot.
+    #[test]
+    fn unified_plan_below_equal_above_base_share() {
+        let caps = [256, 256, 256, 256];
+        let active = [false; 4];
+        let plan = |upto| unified_plan(&caps, &active, 4096, 4096, 0, upto).unwrap();
+        assert_eq!(plan(255), KvPlan { target: 256, victims: vec![] });
+        assert_eq!(plan(256), KvPlan { target: 256, victims: vec![] });
+        assert_eq!(plan(257), KvPlan { target: 1024, victims: vec![] });
+    }
+
+    /// The 1K rounding boundary is inclusive on the low side; past it the target doubles, and `budget - (slots - 1)`
+    /// clamps it. Victims are computed from that final target, never from the raw count.
+    #[test]
+    fn unified_plan_rounds_at_boundary_and_clamps_to_max() {
+        let caps = [256, 256, 256, 256];
+        let active = [false; 4];
+        assert_eq!(unified_plan(&caps, &active, 4096, 4096, 0, 1024).unwrap(),
+            KvPlan { target: 1024, victims: vec![] });
+        assert_eq!(unified_plan(&caps, &active, 4096, 4096, 0, 1025).unwrap(),
+            KvPlan { target: 2048, victims: vec![] });
+        // 4 x 450 = 1800; max is 1797, so 1025 rounds to 2048 and is clamped to 1797.
+        assert_eq!(unified_plan(&[450, 450, 450, 450], &active, 1800, 1800, 0, 1025).unwrap(),
+            KvPlan { target: 1797, victims: vec![1, 2, 3] });
+    }
+
+    /// The regression for #31: the 4-slot 1024-token layout grows a 300-token prompt to the clamped 1021, which needs
+    /// slots 1, 2 and 3. Planning from the raw 300 names only slot 1, so slot 2/3 would be dropped without a
+    /// checkpoint. This is the plan the archive and `kv_need` must share.
+    #[test]
+    fn unified_plan_uses_the_rounded_target_for_victims() {
+        let caps = [256, 256, 256, 256];
+        let active = [false; 4];
+        assert_eq!(unified_plan(&caps, &active, 1024, 1024, 0, 300).unwrap(),
+            KvPlan { target: 1021, victims: vec![1, 2, 3] });
+        // The raw-count plan is the bug: it names only one victim.
+        assert_eq!(reclaim_plan(&caps, &active, 1024, 0, 300), vec![1]);
+    }
+
+    /// A growth that still does not fit after every eligible idle slot is at its one-token floor is an error, and the
+    /// pure planner does not change its inputs. The caller must return before dropping or resizing a victim.
+    #[test]
+    fn unified_plan_infeasible_is_an_error_without_mutation() {
+        let caps = [2000, 999, 1];
+        let active = [true, false, false];
+        let (caps_before, active_before) = (caps, active);
+        let err = unified_plan(&caps, &active, 3000, 3000, 2, 1000).unwrap_err();
+        assert!(format!("{err:#}").contains("budget exhausted"), "{err:#}");
+        assert_eq!(caps, caps_before);
+        assert_eq!(active, active_before);
     }
 
     /// `MtpSlotState::clear` forgets only that sequence's draft state (the KV caches are per slot too). `MtpHead`

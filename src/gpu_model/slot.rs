@@ -1870,18 +1870,22 @@ impl GpuModel<'_> {
         self.use_slot(slot);
         let cap = self.kv_cap.get(slot).copied().unwrap_or(self.ctx);
         if self.kv_budget > 0 && n > cap {
-            let max = self.kv_budget.saturating_sub(self.kv_cap.len().saturating_sub(1));
-            ensure!(n <= max, "restored state has {n} tokens; with the other slots reserved the budget holds {max}");
-            let new = n.next_multiple_of(1024).min(self.ctx).min(max);
-            let victims = self.restore_victims(slot, new);
-            if !victims.is_empty() && !allow_evict {
-                bail!("restore needs to evict non-empty slot(s) {:?}; pass force=1 to allow it", victims);
+            // One plan decides the rounded target and the victims; an infeasible plan errors before any mutation.
+            let plan = self.kv_plan(slot, n)?;
+            if plan.target > cap {
+                let victims: Vec<usize> = plan.victims.iter().copied()
+                    .filter(|&i| !self.slot_empty(i)).collect();
+                if !victims.is_empty() && !allow_evict {
+                    bail!("restore needs to evict non-empty slot(s) {:?}; pass force=1 to allow it", victims);
+                }
+                // The target is not a victim of its own growth.
+                let mut active = self.active.clone();
+                active.resize(self.kv_cap.len(), false);
+                if slot < active.len() { active[slot] = true; }
+                self.set_active(&active);
+                // Apply exactly the plan the preflight inspected (the other parts grow on the same capacities).
+                return self.kv_need_plan(slot, n, Some(&plan));
             }
-            // The target is not a victim of its own growth.
-            let mut active = self.active.clone();
-            active.resize(self.kv_cap.len(), false);
-            if slot < active.len() { active[slot] = true; }
-            self.set_active(&active);
         }
         self.kv_need(slot, n)?;
         Ok(())
@@ -1908,14 +1912,6 @@ impl GpuModel<'_> {
             q = p.next.as_deref_mut();
         }
         self.use_slot(prev);
-    }
-
-    /// The caps a unified restore of `new` tokens would have to reclaim, only the ones that are not empty.
-    fn restore_victims(&self, slot: usize, new: usize) -> Vec<usize> {
-        super::reclaim_plan(&self.kv_cap, &self.active, self.kv_budget, slot, new)
-            .into_iter()
-            .filter(|&i| !self.slot_empty(i))
-            .collect()
     }
 
     fn slot_empty(&self, s: usize) -> bool {

@@ -4601,8 +4601,9 @@ fn archive_before_single(archive: &ArchiveHandle, g: &mut GpuModel, owner: u64, 
         let usable_full = g.slot_live_scope(0).matches(owner, conversation) && !g.slot_shifted(0) && g.slot_pos(0) == full;
         let ram = saved.max(if usable_full { full } else { live });
         if hit.n_tokens > ram {
-            // Automatic restore never evicts a non-empty slot (under a unified budget).
-            let blocked = g.kv_reclaim_plan(0, hit.n_tokens).iter().any(|&v| v != 0 && !g.slot_tokens(v).is_empty());
+            // Automatic restore never evicts a non-empty slot (under a unified budget). An infeasible plan is blocked too.
+            let blocked = g.kv_plan(0, hit.n_tokens).map_or(true,
+                |p| p.victims.iter().any(|&v| v != 0 && !g.slot_tokens(v).is_empty()));
             if !blocked {
                 let slot_conv = g.slot_conversation(0).map(str::to_string);
                 if !g.slot_tokens(0).is_empty()
@@ -4625,12 +4626,15 @@ fn archive_before_single(archive: &ArchiveHandle, g: &mut GpuModel, owner: u64, 
             say!("archive: checkpoint slot 0 (divergence): {e:#}");
         }
     }
-    // The reclaim plan is empty with a single slot outside a unified budget, but keep the trigger in one place.
-    for v in g.kv_reclaim_plan(0, ids.len()) {
-        if v != 0 && !g.slot_tokens(v).is_empty() {
-            let slot_conv = g.slot_conversation(v).map(str::to_string);
-            if let Err(e) = checkpoint_slot(archive, g, v, 0, "evict", false, slot_conv.as_deref()) {
-                say!("archive: checkpoint unified victim slot {v}: {e:#}");
+    // The reclaim plan is empty with a single slot outside a unified budget, but keep the trigger in one place. An
+    // infeasible plan drops nothing, so there is no victim to checkpoint.
+    if let Ok(plan) = g.kv_plan(0, ids.len()) {
+        for v in plan.victims {
+            if v != 0 && !g.slot_tokens(v).is_empty() {
+                let slot_conv = g.slot_conversation(v).map(str::to_string);
+                if let Err(e) = checkpoint_slot(archive, g, v, 0, "evict", false, slot_conv.as_deref()) {
+                    say!("archive: checkpoint unified victim slot {v}: {e:#}");
+                }
             }
         }
     }
@@ -5333,8 +5337,8 @@ impl Serving {
                                 .min_by_key(|&i| (if g.slot_tokens(i).is_empty() { 0u8 } else { 1 }, s.freed[i])) {
                             // Under a unified KV budget, never evict a non-empty slot for an automatic restore.
                             g.set_active(&s.active());
-                            let blocked = g.kv_reclaim_plan(rs, hit.n_tokens).iter()
-                                .any(|&v| v != rs && !g.slot_tokens(v).is_empty());
+                            let blocked = g.kv_plan(rs, hit.n_tokens).map_or(true,
+                                |p| p.victims.iter().any(|&v| v != rs && !g.slot_tokens(v).is_empty()));
                             if !blocked {
                                 // The target's old conversation is lost by the restore: checkpoint it first. The slot
                                 // is pinned while the copy runs, so decodes of the other slots may proceed but the
@@ -5391,7 +5395,9 @@ impl Serving {
                                 say!("archive: checkpoint slot {sl} (divergence): {e:#}");
                             }
                         }
-                        for v in g.kv_reclaim_plan(*sl, ids.len()) {
+                        // An infeasible plan drops nothing, so its victims (if any) must not be checkpointed.
+                        let victims = g.kv_plan(*sl, ids.len()).map(|p| p.victims).unwrap_or_default();
+                        for v in victims {
                             if v != *sl && !g.slot_tokens(v).is_empty() && saved.insert(v) {
                                 let pin = s.pinned[v];
                                 s.pinned[v] = true;
