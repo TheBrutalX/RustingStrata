@@ -12,7 +12,7 @@ use super::{Buf, GpuModel};
 use crate::slot_file::{self, SlotHeader};
 use anyhow::{bail, ensure, Context, Result};
 use std::fs::{File, OpenOptions};
-use std::io::{self, BufReader, BufWriter, Read, Write};
+use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
@@ -50,6 +50,101 @@ fn no_yield(_: &mut GpuModel<'_>) -> Result<()> { Ok(()) }
 enum SlotWriteStep {
     Frame(Vec<u8>),
     Copy(CopyPlan),
+}
+
+/// The recurrent and KV buffers of one model part, as the v1 framing describes them.
+#[derive(Clone, Debug)]
+struct SlotPartLayout {
+    /// Recurrent/DeltaNet/MTP/PLE/QSA buffer lengths, in file order.
+    recurrent: Vec<u64>,
+    /// KV buffers as `(buffer bytes, row count)`, in file order.
+    kv: Vec<(u64, u64)>,
+}
+
+/// The per-part buffer layout a `STRATASLOT` v1 stream must match.
+#[derive(Clone, Debug)]
+struct SlotFileLayout {
+    parts: Vec<SlotPartLayout>,
+}
+
+/// Seek over a framed payload without allocating it. A seek says nothing about whether the bytes exist; the footer
+/// read that follows fails on a truncated file, so this stays O(frames) instead of O(file).
+fn skip_slot_payload<R: Seek>(inp: &mut R, len: u64) -> Result<()> {
+    if len == 0 { return Ok(()); }
+    let n = i64::try_from(len).context("slot file frame is too large to seek")?;
+    inp.seek(SeekFrom::Current(n)).context("skipping slot file payload")?;
+    Ok(())
+}
+
+/// Validate the complete framing of a v1 slot stream against the model layout, without touching the model.
+///
+/// `inp` must already be positioned after the header/token list (the caller reads them with
+/// [`slot_file::read_header`]). The walker reads every length, seeks over every payload, checks the footer against
+/// the offset at which it starts and requires the stream to end exactly there, so trailing bytes are rejected.
+/// It mirrors the install loop in [`GpuModel::install_slot_stream`].
+fn validate_slot_stream<R: Read + Seek>(
+    inp: &mut R,
+    header: &SlotHeader,
+    n_tokens: usize,
+    layout: &SlotFileLayout,
+) -> Result<()> {
+    ensure!(header.n_tokens as usize == n_tokens, "slot file token count mismatch");
+    ensure!(
+        header.n_parts as usize == layout.parts.len(),
+        "slot file has {} parts, this model has {}",
+        header.n_parts,
+        layout.parts.len()
+    );
+
+    for part in &layout.parts {
+        // The PLE pair is opaque.
+        let _ = slot_file::read_u64(inp)?;
+        let _ = slot_file::read_u64(inp)?;
+
+        let n_slot = slot_file::read_u32(inp)? as usize;
+        ensure!(
+            n_slot == part.recurrent.len(),
+            "slot file has {n_slot} recurrent buffers, this model has {}",
+            part.recurrent.len()
+        );
+        for &expected in &part.recurrent {
+            let len = slot_file::read_u64(inp)?;
+            ensure!(
+                len == expected,
+                "slot file recurrent buffer {len} bytes, this model has {expected}"
+            );
+            skip_slot_payload(inp, len)?;
+        }
+
+        let n_kv = slot_file::read_u32(inp)? as usize;
+        ensure!(
+            n_kv == part.kv.len(),
+            "slot file has {n_kv} KV buffers, this model has {}",
+            part.kv.len()
+        );
+        for &(buffer_bytes, rows) in &part.kv {
+            let row = slot_file::read_u64(inp)?;
+            let expected = buffer_bytes / rows.max(1);
+            ensure!(
+                row == expected,
+                "slot file KV row is {row} bytes, this model has {expected}"
+            );
+            let bytes = row.checked_mul(n_tokens as u64).context("slot file KV size overflow")?;
+            ensure!(bytes <= buffer_bytes, "slot file KV rows do not fit the slot buffer");
+            skip_slot_payload(inp, bytes)?;
+        }
+    }
+
+    let payload = inp.stream_position().context("locating the slot file footer")?;
+    slot_file::read_footer(inp, payload)?;
+    let end = inp.stream_position().context("locating the end of the slot file")?;
+    let file_len = inp.seek(SeekFrom::End(0)).context("measuring the slot file")?;
+    ensure!(
+        end == file_len,
+        "slot file has {} trailing bytes after the footer",
+        file_len.saturating_sub(end)
+    );
+    Ok(())
 }
 
 /// Magic of a segmented K/V payload (`STRKVSEG`), see [`GpuModel::save_kv_segment`].
@@ -665,6 +760,10 @@ impl GpuModel<'_> {
     /// Restore a `STRATASLOT` v1 stream from `inp` into `slot`. Same validation, unified-KV growth, install and
     /// error handling (a partially installed slot is cleared) as [`Self::restore_slot_file`], without opening a
     /// path. `allow_evict` is as in `restore_slot_file`.
+    ///
+    /// `inp` need not be seekable: the stream is staged to a temporary file and the complete framing is validated
+    /// before the target, the unified KV capacity or any other slot is touched. A rejected stream therefore leaves
+    /// every slot exactly as it was. Staging uses a writable temporary directory and O(1) host memory.
     pub fn restore_slot_from<R: Read>(&mut self, slot: usize, inp: &mut R, allow_evict: bool) -> Result<u64> {
         self.restore_slot_from_with(slot, inp, allow_evict, &mut no_yield)
     }
@@ -681,90 +780,12 @@ impl GpuModel<'_> {
         between: &mut F,
     ) -> Result<u64> {
         ensure!(slot < self.slots(), "slot {slot} of {}", self.slots());
-        let mut inp = Count::new(BufReader::with_capacity(8 << 20, inp));
-        let (header, tokens) = slot_file::read_header(&mut inp)?;
-        ensure!(header.fingerprint == self.slot_fingerprint(), "slot file model/config fingerprint mismatch");
-        ensure!(header.n_tokens as usize == tokens.len(), "slot file token count mismatch");
-        ensure!(!tokens.is_empty(), "slot file has no tokens");
-        ensure!(tokens.len() <= self.ctx, "slot file has {} tokens, --ctx is {}", tokens.len(), self.ctx);
-        let n_parts = self.parts().count();
-        ensure!(header.n_parts as usize == n_parts, "slot file has {} parts, this model has {n_parts}", header.n_parts);
-        let n = tokens.len();
-        self.prepare_segmented_restore(slot, n, allow_evict)?;
-        self.save_state()?;
-        let r = (|| -> Result<u64> {
-            for part in 0..n_parts {
-                // The v1 format interleaves each length with its bytes: PLE pair, n_slot, then
-                // (len, bytes) per recurrent buffer, n_kv, then (row, bytes) per KV buffer. Read and install each
-                // buffer immediately; the resumable callback runs between its bounded chunks.
-                self.use_slot(slot);
-                let (ple0, ple1) = {
-                    let p = self.part_mut(part)?;
-                    let _ = p;
-                    (slot_file::read_u64(&mut inp)? as i64, slot_file::read_u64(&mut inp)? as i64)
-                };
-                let n_slot = {
-                    self.use_slot(slot);
-                    let p = self.part_mut(part)?;
-                    let n_slot = slot_file::read_u32(&mut inp)? as usize;
-                    ensure!(n_slot == p.slot().len(), "slot file has {n_slot} recurrent buffers, this model has {}", p.slot().len());
-                    n_slot
-                };
-                for i in 0..n_slot {
-                    self.use_slot(slot);
-                    let (b, len) = {
-                        let p = self.part_mut(part)?;
-                        let b = p.slot()[i];
-                        let len = slot_file::read_u64(&mut inp)? as usize;
-                        ensure!(len == b.len(), "slot file recurrent buffer {len} bytes, this model has {}", b.len());
-                        (Buf::clone(b), len)
-                    };
-                    self.read_copies(slot, &[(part, b, 0, len)], &mut inp, between)?;
-                }
-                let n_kv = {
-                    self.use_slot(slot);
-                    let p = self.part_mut(part)?;
-                    let n_kv = slot_file::read_u32(&mut inp)? as usize;
-                    ensure!(n_kv == p.kv_bufs().len(), "slot file has {n_kv} KV buffers, this model has {}", p.kv_bufs().len());
-                    n_kv
-                };
-                for i in 0..n_kv {
-                    self.use_slot(slot);
-                    let (b, bytes) = {
-                        let p = self.part_mut(part)?;
-                        let (b, rows) = p.kv_bufs()[i];
-                        let row = slot_file::read_u64(&mut inp)? as usize;
-                        ensure!(row == b.len() / rows.max(1), "slot file KV row is {row} bytes, this model has {}", b.len() / rows.max(1));
-                        let bytes = row.checked_mul(n).context("slot file KV size overflow")?;
-                        ensure!(bytes <= b.len(), "slot file KV rows do not fit the slot buffer");
-                        (Buf::clone(b), bytes)
-                    };
-                    self.read_copies(slot, &[(part, b, 0, bytes)], &mut inp, between)?;
-                }
-                self.use_slot(slot);
-                let p = self.part_mut(part)?;
-                p.saved_ple_prev = [ple0, ple1];
-                p.saved_pos = n;
-                p.saved_ids = tokens.clone();
-                p.history = tokens.clone();
-                p.saved_owner = header.owner;
-                p.rope_offset = header.rope_offset;
-            }
-            let payload = inp.count();
-            slot_file::read_footer(&mut inp, payload)?;
-            Ok(inp.count())
-        })();
-        let n_read = match r {
-            Ok(n) => n,
-            Err(e) => {
-                // A partially written slot must not be used: clear it and report the error.
-                self.use_slot(slot);
-                let _ = self.reset();
-                return Err(e);
-            }
-        };
-        self.restore_state()?;
-        Ok(n_read)
+        // A generic reader cannot be rewound after a validation pass, so spool it first: no header, capacity
+        // growth, eviction or buffer copy runs until the complete stream is on disk and has passed the preflight.
+        let (_staged, mut f) = stage_slot_stream(inp)?;
+        self.preflight_slot_stream(&mut f).context("validating the staged slot stream")?;
+        f.seek(SeekFrom::Start(0)).context("rewinding the staged slot stream")?;
+        self.install_slot_stream(slot, &mut f, allow_evict, between)
     }
 
     /// Save `slot` to `path` on a writer thread. The temp file is created (and freed) as in the synchronous path;
@@ -850,21 +871,35 @@ impl GpuModel<'_> {
     /// Restore a slot file into `slot`. `allow_evict`: under `--kv-unified`, allow reclaiming non-empty slots when
     /// the state does not fit; otherwise such a restore is refused. The caller is responsible for pinning `slot`
     /// (it is marked active here while the restore runs).
+    ///
+    /// The complete file is validated before anything changes: the preflight walks the framing, dimensions,
+    /// fingerprint, footer and end-of-file, so a rejected file leaves the target and every other slot untouched.
     pub fn restore_slot_file(&mut self, slot: usize, path: &Path, allow_evict: bool) -> Result<u64> {
         ensure!(slot < self.slots(), "slot {slot} of {}", self.slots());
         let mut f = File::open(path).with_context(|| format!("opening {}", path.display()))?;
-        self.restore_slot_from(slot, &mut f, allow_evict)
+        self.preflight_slot_stream(&mut f)
+            .with_context(|| format!("validating {}", path.display()))?;
+        f.seek(SeekFrom::Start(0))
+            .with_context(|| format!("rewinding {}", path.display()))?;
+        self.install_slot_stream(slot, &mut f, allow_evict, &mut no_yield)
+            .with_context(|| format!("restoring {}", path.display()))
     }
 
     /// Read `path` on a reader thread and install it on the model thread. Same semantics as
-    /// [`Self::restore_slot_file`]; the disk reads are off the model thread but the host→GPU copies are not.
+    /// [`Self::restore_slot_file`]; the disk reads are off the model thread but the host→GPU copies are not. The
+    /// preflight runs on the model thread before the reader is spawned, so a rejected file changes nothing.
     pub fn restore_slot_file_async(&mut self, slot: usize, path: &Path, allow_evict: bool) -> Result<u64> {
         ensure!(slot < self.slots(), "slot {slot} of {}", self.slots());
-        let f = File::open(path).with_context(|| format!("opening {}", path.display()))?;
+        let mut f = File::open(path).with_context(|| format!("opening {}", path.display()))?;
+        self.preflight_slot_stream(&mut f)
+            .with_context(|| format!("validating {}", path.display()))?;
+        f.seek(SeekFrom::Start(0))
+            .with_context(|| format!("rewinding {}", path.display()))?;
         let (tx, rx) = sync_channel::<io::Result<Vec<u8>>>(RING);
         let handle = spawn_reader(f, tx, CHUNK);
         let mut inp = ChannelReader::new(rx);
-        let r = self.restore_slot_from(slot, &mut inp, allow_evict);
+        let r = self.install_slot_stream(slot, &mut inp, allow_evict, &mut no_yield)
+            .with_context(|| format!("restoring {}", path.display()));
         // Stop a reader that is blocked on a full ring before joining it.
         drop(inp);
         match handle.join() {
@@ -873,6 +908,150 @@ impl GpuModel<'_> {
                 Err(e) => Err(e),
                 Ok(_) => Err(anyhow::anyhow!("slot reader thread panicked")),
             },
+        }
+    }
+
+    /// Validate the complete framing of a seekable v1 slot stream without touching the model. Cost is O(frames):
+    /// payloads are sought over, not read. Rejects a wrong fingerprint/count, a bad footer and trailing bytes.
+    fn preflight_slot_stream<R: Read + Seek>(&self, inp: &mut R) -> Result<()> {
+        let mut inp = BufReader::with_capacity(1 << 20, inp);
+        let (header, tokens) = self.read_validated_slot_header(&mut inp)?;
+        let layout = self.slot_file_layout();
+        validate_slot_stream(&mut inp, &header, tokens.len(), &layout)
+    }
+
+    /// Read and validate the header/token list shared by the preflight and the install pass.
+    fn read_validated_slot_header<R: Read>(&self, inp: &mut R) -> Result<(SlotHeader, Vec<u32>)> {
+        let (header, tokens) = slot_file::read_header(inp)?;
+        ensure!(header.fingerprint == self.slot_fingerprint(), "slot file model/config fingerprint mismatch");
+        ensure!(header.n_tokens as usize == tokens.len(), "slot file token count mismatch");
+        ensure!(!tokens.is_empty(), "slot file has no tokens");
+        ensure!(tokens.len() <= self.ctx, "slot file has {} tokens, --ctx is {}", tokens.len(), self.ctx);
+        let n_parts = self.parts().count();
+        ensure!(header.n_parts as usize == n_parts, "slot file has {} parts, this model has {n_parts}", header.n_parts);
+        Ok((header, tokens))
+    }
+
+    /// The v1 framing layout of this model: per part, the recurrent buffer lengths and the KV `(bytes, rows)` pairs.
+    fn slot_file_layout(&self) -> SlotFileLayout {
+        SlotFileLayout {
+            parts: self
+                .parts()
+                .map(|p| SlotPartLayout {
+                    recurrent: p.slot_file_recurrent_lengths(),
+                    kv: p.kv_bufs().iter().map(|&(b, rows)| (b.len() as u64, rows as u64)).collect(),
+                })
+                .collect(),
+        }
+    }
+
+    /// The recurrent buffer lengths a save writes for this part. Derived from the live model buffers, not from the
+    /// `saved` snapshot: the preflight runs before `save_state`, and `saved` may not be allocated yet (it is lazy).
+    fn slot_file_recurrent_lengths(&self) -> Vec<u64> {
+        let mut v = Vec::new();
+        for l in &self.layers {
+            if let super::Mixer::Delta { conv, s, .. } = &l.mixer {
+                v.push(conv[self.cur].len() as u64);
+                v.push(s[self.cur].len() as u64);
+            }
+        }
+        if let Some(h) = &self.mtp { v.push(h.saved_x.len() as u64); }
+        if let Some((_, ring)) = &self.ple_ring { v.push(ring.len() as u64); }
+        if let Some(q) = &self.qsa { v.push(q.saved.len() as u64); }
+        v
+    }
+
+    /// Install a v1 slot stream after [`Self::preflight_slot_stream`] accepted the same framing from a seekable
+    /// copy. The header is read again from the rewound stream; then capacity growth, `save_state`, the copies and
+    /// the footer check run. Only a residual I/O/GPU failure can reach the reset path here: a rejected file never
+    /// gets this far.
+    fn install_slot_stream<R: Read, F: FnMut(&mut GpuModel<'_>) -> Result<()>>(
+        &mut self,
+        slot: usize,
+        inp: &mut R,
+        allow_evict: bool,
+        between: &mut F,
+    ) -> Result<u64> {
+        let mut inp = Count::new(BufReader::with_capacity(8 << 20, inp));
+        let (header, tokens) = self.read_validated_slot_header(&mut inp)?;
+        let n = tokens.len();
+        let n_parts = self.parts().count();
+        self.prepare_segmented_restore(slot, n, allow_evict)?;
+        self.save_state()?;
+        let r = (|| -> Result<u64> {
+            for part in 0..n_parts {
+                // The v1 format interleaves each length with its bytes: PLE pair, n_slot, then
+                // (len, bytes) per recurrent buffer, n_kv, then (row, bytes) per KV buffer. Read and install each
+                // buffer immediately; the resumable callback runs between its bounded chunks.
+                self.use_slot(slot);
+                let (ple0, ple1) = {
+                    let p = self.part_mut(part)?;
+                    let _ = p;
+                    (slot_file::read_u64(&mut inp)? as i64, slot_file::read_u64(&mut inp)? as i64)
+                };
+                let n_slot = {
+                    self.use_slot(slot);
+                    let p = self.part_mut(part)?;
+                    let n_slot = slot_file::read_u32(&mut inp)? as usize;
+                    ensure!(n_slot == p.slot().len(), "slot file has {n_slot} recurrent buffers, this model has {}", p.slot().len());
+                    n_slot
+                };
+                for i in 0..n_slot {
+                    self.use_slot(slot);
+                    let (b, len) = {
+                        let p = self.part_mut(part)?;
+                        let b = p.slot()[i];
+                        let len = slot_file::read_u64(&mut inp)? as usize;
+                        ensure!(len == b.len(), "slot file recurrent buffer {len} bytes, this model has {}", b.len());
+                        (Buf::clone(b), len)
+                    };
+                    self.read_copies(slot, &[(part, b, 0, len)], &mut inp, between)?;
+                }
+                let n_kv = {
+                    self.use_slot(slot);
+                    let p = self.part_mut(part)?;
+                    let n_kv = slot_file::read_u32(&mut inp)? as usize;
+                    ensure!(n_kv == p.kv_bufs().len(), "slot file has {n_kv} KV buffers, this model has {}", p.kv_bufs().len());
+                    n_kv
+                };
+                for i in 0..n_kv {
+                    self.use_slot(slot);
+                    let (b, bytes) = {
+                        let p = self.part_mut(part)?;
+                        let (b, rows) = p.kv_bufs()[i];
+                        let row = slot_file::read_u64(&mut inp)? as usize;
+                        ensure!(row == b.len() / rows.max(1), "slot file KV row is {row} bytes, this model has {}", b.len() / rows.max(1));
+                        let bytes = row.checked_mul(n).context("slot file KV size overflow")?;
+                        ensure!(bytes <= b.len(), "slot file KV rows do not fit the slot buffer");
+                        (Buf::clone(b), bytes)
+                    };
+                    self.read_copies(slot, &[(part, b, 0, bytes)], &mut inp, between)?;
+                }
+                self.use_slot(slot);
+                let p = self.part_mut(part)?;
+                p.saved_ple_prev = [ple0, ple1];
+                p.saved_pos = n;
+                p.saved_ids = tokens.clone();
+                p.history = tokens.clone();
+                p.saved_owner = header.owner;
+                p.rope_offset = header.rope_offset;
+            }
+            let payload = inp.count();
+            slot_file::read_footer(&mut inp, payload)?;
+            let n_read = inp.count();
+            self.use_slot(slot);
+            self.restore_state()?;
+            Ok(n_read)
+        })();
+        match r {
+            Ok(n) => Ok(n),
+            Err(e) => {
+                // A partially written slot must not be used: clear it and report the error. The stream was
+                // preflighted, so this is a residual I/O/GPU failure, not a rejected file.
+                self.use_slot(slot);
+                let _ = self.reset();
+                Err(e)
+            }
         }
     }
 
@@ -1791,6 +1970,47 @@ fn create_tmp(path: &Path) -> Result<(PathBuf, File)> {
     Ok((tmp, f))
 }
 
+/// Removes a temporary staging file when it goes out of scope, on success and on every error path.
+struct TempSlotFile(PathBuf);
+impl Drop for TempSlotFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// Spool a non-seekable slot stream to a temporary file so the complete snapshot can be validated before any
+/// capacity change or buffer copy. The whole stream goes to disk, never to host RAM.
+fn stage_slot_stream<R: Read>(inp: &mut R) -> Result<(TempSlotFile, File)> {
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let path = std::env::temp_dir().join(format!(
+        "strata-slot-restore-{}-{stamp}.tmp",
+        std::process::id()
+    ));
+    let mut opts = OpenOptions::new();
+    opts.read(true).write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts
+        .open(&path)
+        .with_context(|| format!("creating {}", path.display()))?;
+    let guard = TempSlotFile(path);
+    let mut buf = vec![0u8; 8 << 20];
+    loop {
+        let n = inp.read(&mut buf).context("staging the slot stream")?;
+        if n == 0 { break; }
+        f.write_all(&buf[..n]).context("staging the slot stream")?;
+    }
+    f.flush().context("staging the slot stream")?;
+    f.seek(SeekFrom::Start(0)).context("rewinding the staged slot stream")?;
+    Ok((guard, f))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2121,5 +2341,116 @@ mod tests {
         let mut empty = Vec::new();
         push_copy_chunks(&mut empty, 0, &buf, 0, 0);
         assert!(empty.is_empty());
+    }
+
+    // The preflight walker is pure framing, so these tests need no GPU.
+
+    fn synthetic_layout() -> SlotFileLayout {
+        SlotFileLayout {
+            parts: vec![
+                SlotPartLayout { recurrent: vec![8, 4], kv: vec![(30, 3), (9, 3)] },
+                SlotPartLayout { recurrent: vec![2], kv: vec![] },
+            ],
+        }
+    }
+
+    fn synthetic_tokens() -> Vec<u32> { vec![11, 22, 33] }
+
+    /// Build a well-formed v1 stream for `layout`/`tokens`, with every frame and the footer exactly where the
+    /// format says they are.
+    fn synthetic_slot_bytes(layout: &SlotFileLayout, tokens: &[u32]) -> Vec<u8> {
+        let header = SlotHeader {
+            fingerprint: 7,
+            n_tokens: tokens.len() as u64,
+            rope_offset: 0,
+            owner: 0,
+            flags: 0,
+            n_parts: layout.parts.len() as u32,
+        };
+        let mut out = Vec::new();
+        slot_file::write_header(&mut out, &header, tokens).unwrap();
+        for part in &layout.parts {
+            slot_file::write_u64(&mut out, 0).unwrap();
+            slot_file::write_u64(&mut out, 0).unwrap();
+            slot_file::write_u32(&mut out, part.recurrent.len() as u32).unwrap();
+            for &len in &part.recurrent {
+                slot_file::write_u64(&mut out, len).unwrap();
+                out.extend(std::iter::repeat(0xA5).take(len as usize));
+            }
+            slot_file::write_u32(&mut out, part.kv.len() as u32).unwrap();
+            for &(buffer_bytes, rows) in &part.kv {
+                let row = buffer_bytes / rows.max(1);
+                slot_file::write_u64(&mut out, row).unwrap();
+                out.extend(std::iter::repeat(0x5A).take((row * tokens.len() as u64) as usize));
+            }
+        }
+        let payload = out.len() as u64;
+        slot_file::write_footer(&mut out, payload).unwrap();
+        out
+    }
+
+    fn walk(layout: &SlotFileLayout, bytes: &[u8]) -> Result<()> {
+        let mut cur = Cursor::new(bytes);
+        let (header, tokens) = slot_file::read_header(&mut cur)?;
+        validate_slot_stream(&mut cur, &header, tokens.len(), layout)
+    }
+
+    #[test]
+    fn preflight_accepts_a_well_formed_slot_stream() {
+        let layout = synthetic_layout();
+        let bytes = synthetic_slot_bytes(&layout, &synthetic_tokens());
+        walk(&layout, &bytes).unwrap();
+    }
+
+    #[test]
+    fn preflight_rejects_truncated_payload_bad_footer_and_trailing_bytes() {
+        let layout = synthetic_layout();
+        let bytes = synthetic_slot_bytes(&layout, &synthetic_tokens());
+
+        let mut truncated = bytes.clone();
+        truncated.truncate(bytes.len() / 2);
+        let err = walk(&layout, &truncated).unwrap_err();
+        assert!(!err.to_string().is_empty(), "truncated payload was accepted");
+
+        let mut bad_magic = bytes.clone();
+        let footer = bad_magic.len() - 16;
+        bad_magic[footer] ^= 0xff;
+        let err = walk(&layout, &bad_magic).unwrap_err();
+        assert!(format!("{err:#}").contains("footer"), "{err:#}");
+
+        let mut bad_len = bytes.clone();
+        let len = bad_len.len() - 8;
+        bad_len[len..].copy_from_slice(&u64::MAX.to_le_bytes());
+        let err = walk(&layout, &bad_len).unwrap_err();
+        assert!(format!("{err:#}").contains("does not match"), "{err:#}");
+
+        let mut trailing = bytes.clone();
+        trailing.extend_from_slice(b"garbage");
+        let err = walk(&layout, &trailing).unwrap_err();
+        assert!(format!("{err:#}").contains("trailing"), "{err:#}");
+    }
+
+    #[test]
+    fn preflight_rejects_a_layout_mismatch() {
+        let layout = synthetic_layout();
+        let tokens = synthetic_tokens();
+
+        let mut wrong = synthetic_layout();
+        wrong.parts[0].recurrent[0] += 1;
+        let bytes = synthetic_slot_bytes(&wrong, &tokens);
+        let err = walk(&layout, &bytes).unwrap_err();
+        assert!(format!("{err:#}").contains("recurrent buffer"), "{err:#}");
+
+        let mut wrong = synthetic_layout();
+        wrong.parts[0].kv[0].0 += 16;
+        let bytes = synthetic_slot_bytes(&wrong, &tokens);
+        let err = walk(&layout, &bytes).unwrap_err();
+        assert!(format!("{err:#}").contains("KV row"), "{err:#}");
+
+        let mut wrong = synthetic_layout();
+        wrong.parts[1].recurrent.push(3);
+        let bytes = synthetic_slot_bytes(&wrong, &tokens);
+        let err = walk(&layout, &bytes).unwrap_err();
+        assert!(format!("{err:#}").contains("recurrent buffers"), "{err:#}");
     }
 }

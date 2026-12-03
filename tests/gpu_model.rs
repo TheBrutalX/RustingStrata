@@ -1208,6 +1208,156 @@ fn slot_save_restore_round_trip() {
     }
 }
 
+/// A reader that returns `data` up to `fail_at` bytes, then errors: the staged generic restore must leave every slot
+/// untouched when the stream cannot be completed.
+struct FailAfterBytes { data: Vec<u8>, sent: usize, fail_at: usize }
+
+impl std::io::Read for FailAfterBytes {
+    fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
+        if self.sent >= self.fail_at {
+            return Err(std::io::Error::new(std::io::ErrorKind::Other, "injected read failure"));
+        }
+        let n = (self.fail_at - self.sent).min(b.len()).min(self.data.len().saturating_sub(self.sent));
+        if n == 0 { return Ok(0); }
+        b[..n].copy_from_slice(&self.data[self.sent..self.sent + n]);
+        self.sent += n;
+        Ok(n)
+    }
+}
+
+/// A rejected v1 restore (truncated payload, bad footer, trailing bytes, or a non-seekable stream that fails
+/// mid-copy) leaves the target conversation and every other resident slot exactly as they were. (GPU integration
+/// test; not part of the CPU-only pass.)
+#[test]
+fn slot_restore_rejects_bad_file_without_touching_slots() {
+    let _gpu = common::gpu_lock();
+    let Some(p) = common::model_path() else { return };
+    let g = Gguf::open(&p).unwrap();
+    let m = Model::load(&g).unwrap();
+    let tok = Tokenizer::from_gguf(&g).unwrap();
+    let ids = tok.encode(&"The quick brown fox jumps over the lazy dog. ".repeat(40)).unwrap();
+    assert!(ids.len() >= 300, "{} tokens, need 300", ids.len());
+    let base = std::env::temp_dir().join(format!("strata-slot-reject-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+
+    for (bk, gpu) in common::backends() {
+        eprintln!("backend {bk}");
+        let dir = base.join(bk);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut gm = GpuModel::load_slots(&m, gpu, 1024, 64, 512 << 20, 3).unwrap();
+        gm.adapt_every = 0;
+
+        // A valid snapshot to corrupt later.
+        gm.use_slot(2);
+        gm.prefill(&ids[..300]).unwrap();
+        let good = dir.join("good.slot");
+        gm.save_slot_file(2, &good).unwrap();
+        let raw = std::fs::read(&good).unwrap();
+
+        // The target and another slot hold different conversations.
+        gm.use_slot(0);
+        gm.prefill(&tok.encode("The capital of France is").unwrap()).unwrap();
+        gm.use_slot(1);
+        gm.prefill(&tok.encode("Rust is a systems language").unwrap()).unwrap();
+        let target = gm.slot_tokens(0).to_vec();
+        let target_pos = gm.slot_pos(0);
+        let other = gm.slot_tokens(1).to_vec();
+        let other_pos = gm.slot_pos(1);
+        let caps = gm.kv_caps().to_vec();
+
+        let mut truncated = raw.clone();
+        truncated.truncate(raw.len() / 2);
+        let mut bad_footer = raw.clone();
+        let footer = bad_footer.len() - 16;
+        bad_footer[footer] ^= 0xff;
+        let mut trailing = raw.clone();
+        trailing.extend_from_slice(b"garbage");
+
+        for (what, bytes) in [("truncated", truncated), ("bad footer", bad_footer), ("trailing", trailing)] {
+            let path = dir.join(format!("{what}.slot"));
+            std::fs::write(&path, &bytes).unwrap();
+            let err = gm.restore_slot_file(0, &path, false).unwrap_err();
+            eprintln!("{bk} {what}: {err:#}");
+            assert!(format!("{err:#}").contains("slot"), "{bk}: unclear {what} error: {err:#}");
+            assert_eq!(gm.slot_tokens(0), &target[..], "{bk}: {what} changed the target history");
+            assert_eq!(gm.slot_pos(0), target_pos, "{bk}: {what} changed the target position");
+            assert_eq!(gm.slot_tokens(1), &other[..], "{bk}: {what} changed another slot");
+            assert_eq!(gm.slot_pos(1), other_pos, "{bk}: {what} changed another slot's position");
+            assert_eq!(gm.kv_caps(), &caps[..], "{bk}: {what} changed the KV capacity");
+        }
+
+        // A non-seekable stream that fails mid-copy is staged, so the failure happens before any slot changes.
+        let mut failing = FailAfterBytes { data: raw.clone(), sent: 0, fail_at: raw.len() / 2 };
+        let err = gm.restore_slot_from(0, &mut failing, false).unwrap_err();
+        eprintln!("{bk} failed stream: {err:#}");
+        assert!(format!("{err:#}").contains("injected read failure"), "{bk}: {err:#}");
+        assert_eq!(gm.slot_tokens(0), &target[..], "{bk}: failed stream changed the target");
+        assert_eq!(gm.slot_pos(0), target_pos, "{bk}: failed stream changed the target position");
+        assert_eq!(gm.slot_tokens(1), &other[..], "{bk}: failed stream changed another slot");
+        assert_eq!(gm.kv_caps(), &caps[..], "{bk}: failed stream changed the KV capacity");
+    }
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// `force=1` does not evict a non-empty victim for a file the preflight rejects: the target and the victim keep
+/// their conversations and capacities. (GPU integration test; not part of the CPU-only pass.)
+#[test]
+fn slot_restore_force_does_not_evict_for_a_rejected_file() {
+    let _gpu = common::gpu_lock();
+    let Some(p) = common::model_path() else { return };
+    let g = Gguf::open(&p).unwrap();
+    let m = Model::load(&g).unwrap();
+    let tok = Tokenizer::from_gguf(&g).unwrap();
+    let ids = tok.encode(&"The quick brown fox jumps over the lazy dog. ".repeat(400)).unwrap();
+    assert!(ids.len() >= 2500, "{} tokens, need 2500", ids.len());
+    let base = std::env::temp_dir().join(format!("strata-slot-force-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+
+    for (bk, gpu) in common::backends() {
+        eprintln!("backend {bk}");
+        let dir = base.join(bk);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut gm = GpuModel::load_slots_kv(&m, gpu, 3072, 64, 512 << 20, 4, true).unwrap();
+        gm.adapt_every = 0;
+
+        // Build a snapshot that needs almost the whole budget, then reset the producer slot. The other slots
+        // end at one KV row each, so filling the victim later does not have to reclaim the target.
+        gm.use_slot(0);
+        gm.prefill(&ids[..2500]).unwrap();
+        let good = dir.join("good.slot");
+        gm.save_slot_file(0, &good).unwrap();
+        let raw = std::fs::read(&good).unwrap();
+        gm.reset().unwrap();
+
+        // Target and victim hold conversations; restoring the 2500-token file would need to reclaim the victim.
+        gm.use_slot(0);
+        gm.prefill(&tok.encode("The capital of France is").unwrap()).unwrap();
+        gm.use_slot(1);
+        gm.prefill(&tok.encode("Rust is a systems language").unwrap()).unwrap();
+        let target = gm.slot_tokens(0).to_vec();
+        let target_pos = gm.slot_pos(0);
+        let victim = gm.slot_tokens(1).to_vec();
+        let victim_pos = gm.slot_pos(1);
+        let caps = gm.kv_caps().to_vec();
+        assert!(2500 > caps[0], "{bk}: fixture does not force growth (target cap {})", caps[0]);
+        assert!(!gm.kv_reclaim_plan(0, 3069).is_empty(), "{bk}: fixture has no eviction victim");
+
+        let truncated = dir.join("truncated.slot");
+        std::fs::write(&truncated, &raw[..raw.len() / 2]).unwrap();
+        let err = gm.restore_slot_file(0, &truncated, true).unwrap_err();
+        eprintln!("{bk} force + truncated: {err:#}");
+        assert!(format!("{err:#}").contains("slot"), "{bk}: unclear error: {err:#}");
+        assert_eq!(gm.slot_tokens(0), &target[..], "{bk}: force+truncated changed the target");
+        assert_eq!(gm.slot_pos(0), target_pos, "{bk}: force+truncated changed the target position");
+        assert_eq!(gm.slot_tokens(1), &victim[..], "{bk}: force+truncated evicted the victim");
+        assert_eq!(gm.slot_pos(1), victim_pos, "{bk}: force+truncated changed the victim position");
+        assert_eq!(gm.kv_caps(), &caps[..], "{bk}: force+truncated changed the capacities");
+    }
+    let _ = std::fs::remove_dir_all(&base);
+}
+
 /// `save_slot_file_as` writes the explicit conversation owner into the header and the saved state, and leaves the
 /// caller's request owner alone on both success and failure. (GPU integration test; not part of the CPU-only pass.)
 #[test]

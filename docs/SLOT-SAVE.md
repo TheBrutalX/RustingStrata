@@ -147,9 +147,11 @@ exceed the row count. Any mismatch is a format/config error and is rejected befo
 | 8 | magic `STRATEND` |
 | 8 | payload length: bytes from offset 0 to the footer |
 
-A restore checks that the payload length matches the bytes consumed; this catches truncation and trailing
-garbage. A checksum is not required by v1; the framing and the exact buffer lengths are enough to detect
-the common failure modes. A future version can add a checksum without breaking v1 readers.
+A restore checks that the stored payload length matches the byte offset at which the footer starts; that
+catches a truncated payload. The seekable preflight also requires end-of-file immediately after the footer,
+so trailing garbage is rejected. A checksum is not required by v1; the framing and the exact buffer lengths
+are enough to detect the common failure modes. A future version can add a checksum without breaking v1
+readers.
 
 ### Fingerprint
 
@@ -197,9 +199,16 @@ continues the same conversation can reuse the whole prefix, not only the origina
 
 ## 5. Restore algorithm
 
+File restores are two-phase. The **preflight** reads only the framing (header, token list, every per-part
+length, footer) and seeks over payload bytes; it validates the complete file, the fingerprint, the
+dimensions, the footer payload length and that the file ends exactly after the footer. Capacity growth,
+eviction, `save_state` and every in-place copy happen only after it succeeds.
+
 ```
 restore_slot_file(path, allow_evict):
-    read and validate header, tokens, fingerprint
+    open path
+    preflight: header, tokens, fingerprint, dimensions, every frame length, footer, exact EOF
+    seek to 0
     require n_tokens <= ctx
     require the target slot is idle
     if unified and n_tokens > kv_cap[slot]:
@@ -217,12 +226,21 @@ restore_slot_file(path, allow_evict):
     saved_owner = owner
     rope_offset = header.rope_offset
     restore_state()                    # recurrent buffers -> current, pos = n_tokens
-    write footer check
+    footer check
 ```
 
-- The header and all lengths are validated before any GPU write. A read error after the writes start
-  clears the target slot (`reset`/`drop_slot_cache`) and returns `400`; a partially restored slot is never
-  left usable.
+- A file rejected by the preflight — truncated payload, bad header/footer, wrong fingerprint or dimensions,
+  or trailing bytes after the footer — leaves the target slot, the unified capacities and every other slot
+  exactly as they were: nothing was grown, reclaimed or copied. `force=1` never evicts a victim for such a
+  file.
+- A read/GPU error **after** the preflight succeeds is a residual I/O failure (for example the file changed
+  between the two passes). It clears only the target slot (`reset`/`drop_slot_cache`) and returns `400`; a
+  partially restored slot is never left usable.
+- `restore_slot_from` accepts a generic, non-seekable reader. It stages the stream to a temporary file and
+  runs the same preflight on the staged copy before touching model state, so a partial or failing stream
+  cannot publish a restore or destroy resident state. This needs a writable temporary directory and O(1)
+  host memory (the bytes go to disk, not RAM). The async file restore preflights the path before starting
+  its reader thread.
 - Non-unified KV grows normally up to `--ctx`; a too-large file is rejected by `n_tokens > ctx`.
 - Unified KV: see section 7.
 
@@ -289,8 +307,8 @@ Body: `{"filename": "slot1.bin"}`
 - invalid slot id: `400 "Invalid slot ID"`;
 - invalid filename: `400 "Invalid filename: ..."`;
 - save of an empty slot: `400 "slot N has no token history to save"`;
-- wrong fingerprint / truncated file / bad footer / wrong part or buffer length: `400` with a specific
-  message, before the target slot is left usable;
+- wrong fingerprint / truncated file / bad footer / trailing bytes / wrong part or buffer length: `400` with
+  a specific message, leaving the target slot and every other slot unchanged (the preflight runs first);
 - unified restore that would evict a non-empty slot: `409` with a message containing `evict`, unless
   `?force=1`;
 - other I/O and read/write errors: `400` with the OS error (the route maps every error without `evict`
@@ -326,7 +344,8 @@ fingerprint matches.
 3. Otherwise `kv_need` grows exactly as for a prompt. Compute the victims it would reclaim (inactive,
    non-pinned slots sorted by capacity, largest first). If any victim has `pos > 1` or a non-empty
    `history`/`saved_ids`, refuse with `409` unless the request has `force=1`. With `force=1` the victims
-   are erased as part of the growth.
+   are erased as part of the growth, but only after the file preflight has accepted the snapshot; a
+   rejected file never reclaims another slot.
 4. After a successful restore the slot stays pinned until it is used by a request or erased. Pinning
    prevents a later prompt in another slot from reclaiming the restored state while it is idle.
 5. If a pinned slot is somehow reclaimed (should not happen), `drop_slot_cache` clears its state and the
@@ -402,7 +421,8 @@ save/restore/erase call the `GpuModel` methods directly. `GET /slots` reports th
   Treat the directory as sensitive; do not expose it over HTTP.
 - Stored `owner` is the API key id. A restored state is reused only by the same owner; another key's prompt
   will not match `saved_owner` and will reset. The admin can still copy files between slots deliberately.
-- A corrupt restore clears the target slot rather than leaving a half-written state.
+- A preflight-rejected restore changes nothing. A read/GPU error after the preflight clears the target slot
+  rather than leaving a half-written state; other slots are not touched.
 
 ## 10. Tests
 
@@ -416,6 +436,12 @@ save/restore/erase call the `GpuModel` methods directly. `GET /slots` reports th
 - filename matrix: empty, `.`, `..`, `../x`, `/abs`, `a/b`, control characters, >255 bytes, and accepted
   plain names.
 
+### Preflight (`src/gpu_model/slot.rs`, CPU-only)
+
+- a well-formed synthetic stream is accepted;
+- truncated payload, bad footer magic, wrong stored footer length and trailing bytes are rejected;
+- a wrong recurrent length, KV row size or buffer count is rejected before any copy.
+
 ### GPU round-trip
 
 - `slot_save_restore_round_trip`: prefill + generate, save, erase, restore, continue; the continuation's
@@ -423,6 +449,10 @@ save/restore/erase call the `GpuModel` methods directly. `GET /slots` reports th
 - `slot_history_tracks_prefill_step_verify_and_rollback`: the history covers prefill, `step`, `verify`
   and `rollback`, and stays equal to `pos`.
 - `unified_cache_reuses_the_saved_prefix`: under `--kv-unified` a continuation reuses the saved prefix.
+- `slot_restore_rejects_bad_file_without_touching_slots`: a truncated payload, a bad footer, trailing bytes
+  and a non-seekable stream that fails mid-copy leave the target and other resident slots unchanged.
+- `slot_restore_force_does_not_evict_for_a_rejected_file`: `force=1` plus a truncated file does not reclaim
+  a non-empty unified victim.
 - The round-trip covers prompt + generated tokens, KV rows, DeltaNet/MTP/PLE state and `q8` KV.
 
 ### Cross-slot and restart (E2E)
