@@ -586,6 +586,79 @@ fn serve_slot_save_restore() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// `POST /slots/{id}` with an out-of-range ID is a 400 `Invalid slot ID`, writes no file and leaves the server
+/// running, for one slot (`Runner::Gpu` on the serving thread) and two (`Runner::Slot` -> `controls`). Before the
+/// direct handler validated the ID, its `slot_tokens` read indexed `self.seqs` out of bounds and panicked the
+/// serving thread; the test fails with a connection error or a dead server in the `--parallel 1` case. Model- and
+/// GPU-gated like `serve_slot_save_restore`.
+#[test]
+fn serve_slot_actions_reject_invalid_ids() {
+    let Some(model) = std::env::var_os("STRATA_MODEL").filter(|p| std::path::Path::new(p).exists()) else {
+        eprintln!("SKIP: no STRATA_MODEL"); return
+    };
+    if !std::env::var("STRATA_TEST_BACKENDS").is_ok_and(|v| v.split(',').any(|b| b.trim().eq_ignore_ascii_case("cuda"))) {
+        eprintln!("SKIP: STRATA_TEST_BACKENDS does not select cuda");
+        return
+    }
+    let _gpu = GPU.lock().unwrap_or_else(|e| e.into_inner());
+    use std::io::{Read, Write};
+    let dir = std::env::temp_dir().join(format!("strata-slots-bad-id-test-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for parallel in ["1", "2"] {
+        let addr = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().to_string();
+        let mut p = std::process::Command::new(env!("CARGO_BIN_EXE_rustingstrata"))
+            .args(["serve", "--model"]).arg(&model)
+            .args(["--gpu", "--backend", "cuda", "--ctx", "1024", "--parallel", parallel, "--fixed-experts", "--cache-ram", "0", "--addr", &addr, "--slot-save-path"]).arg(&dir)
+            .spawn().unwrap();
+        let post = |path: &str, body: &str| -> String {
+            let Ok(mut c) = std::net::TcpStream::connect(&addr) else { return String::new() };
+            if write!(c, "POST {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len()).is_err() {
+                return String::new()
+            }
+            let mut s = String::new();
+            let _ = c.read_to_string(&mut s);
+            s
+        };
+        let health = |addr: &str| -> bool {
+            let Ok(mut c) = std::net::TcpStream::connect(addr) else { return false };
+            if write!(c, "GET /health HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n").is_err() { return false }
+            let mut s = String::new();
+            let _ = c.read_to_string(&mut s);
+            s.starts_with("HTTP/1.1 200")
+        };
+        let result = (|| -> Result<(), String> {
+            let mut up = false;
+            for _ in 0..3000 {
+                if health(&addr) { up = true; break; }
+                if p.try_wait().unwrap().is_some() { return Err("server exited before it loaded the model".into()) }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            if !up { return Err("server did not become healthy within 300 s".into()) }
+            let slots = parallel.parse::<usize>().unwrap();
+            for id in [slots, slots + 1, 999] {
+                for (action, body) in [("save", r#"{"filename":"bad.bin"}"#), ("restore", r#"{"filename":"bad.bin"}"#), ("erase", "{}")] {
+                    let r = post(&format!("/slots/{id}?action={action}"), body);
+                    if !r.starts_with("HTTP/1.1 400") { return Err(format!("--parallel {parallel}: {action} id {id}: {r:?}")) }
+                    let v: serde_json::Value = serde_json::from_str(r.split_once("\r\n\r\n").map_or("", |x| x.1)).unwrap_or_default();
+                    if v["error"]["type"] != "invalid_request_error" || !v["error"]["message"].as_str().is_some_and(|m| m.contains("Invalid slot ID")) {
+                        return Err(format!("--parallel {parallel}: {action} id {id}: {v}"))
+                    }
+                    if p.try_wait().unwrap().is_some() { return Err(format!("--parallel {parallel}: server exited on {action} id {id}")) }
+                }
+            }
+            if dir.join("bad.bin").exists() { return Err(format!("--parallel {parallel}: an invalid request wrote bad.bin")) }
+            if !health(&addr) { return Err(format!("--parallel {parallel}: /health is not 200 after the invalid requests")) }
+            Ok(())
+        })();
+        #[cfg(unix)]
+        let _ = std::process::Command::new("kill").args(["-TERM", &p.id().to_string()]).status();
+        let _ = p.kill();
+        let _ = p.wait();
+        if let Err(e) = result { let _ = std::fs::remove_dir_all(&dir); panic!("{e}") }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// `serve --parallel 2 --kv q8` answers two concurrent chat requests (end to end through the binary). Model- and
 /// GPU-gated: skipped unless `STRATA_MODEL` names a model and `STRATA_TEST_BACKENDS` asks for cuda (the GPU windows set
 /// both).

@@ -6036,18 +6036,24 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, mut l: Option<&mu
             let t = Instant::now();
             let res = match &mut l.r {
                 Runner::Gpu(g) => {
+                    // Validate before touching the model: `slot_tokens` indexes `self.seqs` and would panic on an
+                    // out-of-range ID, and the request must not change `owner` when it is rejected. Same answer as
+                    // the scheduled path (`controls`), so both serving paths return the same 400.
+                    if id >= g.slots() {
+                        return send(&mut w, "400 Bad Request", json!({"error": {"message": "Invalid slot ID", "type": "invalid_request_error"}}));
+                    }
                     g.owner = who.id;
                     match action {
-                        "save" => {
+                        "save" => g.save_slot_file(id, &file).map(|bytes| {
                             let n = g.slot_tokens(id).len();
-                            g.save_slot_file(id, &file).map(|bytes| json!({
+                            json!({
                                 "id_slot": id,
                                 "filename": file.file_name().and_then(|s| s.to_str()).unwrap_or_default(),
                                 "n_saved": n,
                                 "n_written": bytes,
                                 "timings": {"save_ms": t.elapsed().as_secs_f64() * 1e3},
-                            }))
-                        }
+                            })
+                        }),
                         "restore" => g.restore_slot_file(id, &file, force).map(|bytes| {
                             let n = g.slot_tokens(id).len();
                             json!({
