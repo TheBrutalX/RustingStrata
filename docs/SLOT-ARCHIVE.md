@@ -150,12 +150,13 @@ accepted as an alias). It acts like llama.cpp's session id: archive lookups, che
 recorded for the **same** conversation, and a `--parallel` slot's saved prefix is only reusable by the conversation
 that put it there. The id is stored with the manifest entry (and folded into the entry id), not compared as text
 against the messages. Both v1 `.slot` snapshots and v2 segmented checkpoints persist the scope of the slot that is
-checkpointed: the v2 writer records it in the entry id, the manifest row and the `STRSTATE` header, and scopes the
-lineage parent to the same conversation. Omitting the field keeps the old behavior exactly: `None` matches unscoped
-entries only, and legacy unscoped entries stay valid, so token-prefix matching between requests that send no id is
-unchanged. Clients that share a long system prompt can opt into separate conversations to keep their hot KV apart;
-requests that name the same id get session-style isolation from other conversations without changing the token
-stream. `Some("")` is a distinct scope from no id at all.
+checkpointed: v1 records it in the manifest row and the scoped entry id (the `.slot` file itself carries no
+conversation id), while the v2 writer records it in the entry id, the manifest row and the `STRSTATE` header, and
+scopes the lineage parent to the same conversation. Omitting the field keeps the old behavior exactly: `None`
+matches unscoped entries only, and legacy unscoped entries stay valid, so token-prefix matching between requests
+that send no id is unchanged. Clients that share a long system prompt can opt into separate conversations to keep
+their hot KV apart; requests that name the same id get session-style isolation from other conversations without
+changing the token stream. `Some("")` is a distinct scope from no id at all.
 
 The match is **exact on token ids**, never on text similarity, embeddings or message hashes:
 
@@ -250,9 +251,9 @@ file; a v2 row adds `state_file` and an ordered `segments` array:
   "version": 1,
   "entries": [
     {
-      "id": "a1b2c3d4e5f60718-0000000000000007-1058-9f3c2a1b4d5e6f70",
-      "file": "a1/a1b2c3d4e5f60718-....state",
-      "state_file": "a1/a1b2c3d4e5f60718-....state",
+      "id": "a1b2c3d4e5f60718-0000000000000007-1058-9f3c2a1b4d5e6f70-7b58536a359e2ab1",
+      "file": "a1/a1b2c3d4e5f60718-0000000000000007-1058-9f3c2a1b4d5e6f70-7b58536a359e2ab1.state",
+      "state_file": "a1/a1b2c3d4e5f60718-0000000000000007-1058-9f3c2a1b4d5e6f70-7b58536a359e2ab1.state",
       "segments": [{"id": "0123456789abcdef", "start": 0, "end": 1024}],
       "bytes": 7354321,
       "n_tokens": 1058,
@@ -330,7 +331,7 @@ Fields:
   under budget pressure evicts them before the least-recently-used entries; manual GC has no current-fingerprint
   argument, so it treats them as ordinary LRU candidates.
 - `manifest.json` rewriting is O(entries). At 10k entries it is about 3 MB; structural changes append to
-  `manifest.json` (the journal is compacted on size/record thresholds) and LRU touches are batched. `segments.json`
+  `manifest.log` (the journal is compacted on size/record thresholds) and LRU touches are batched. `segments.json`
   is a second full rewrite. Switching to SQLite remains open.
 
 ## 8. Matching and automatic restore
