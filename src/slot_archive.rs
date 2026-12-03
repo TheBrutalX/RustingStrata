@@ -1563,9 +1563,6 @@ impl Archive {
         }
 
         let entry = self.finish_segmented(&mut save)?;
-        // The slot is reusable at this history, exactly as after a v1 synchronous save (`save_state` cleared the
-        // marker while writing the recurrent payload).
-        g.mark_slot_saved(slot, &tokens, owner);
         Ok(entry)
     }
 

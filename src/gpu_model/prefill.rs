@@ -314,8 +314,8 @@ impl GpuModel<'_> {
     }
 
     /// `cache_begin` for `--kv-unified`: reuse only an intact saved prefix (or the live sequence), never park or stash
-    /// a multi-GB KV in host RAM. A diverging prompt resets the slot; the archive policy has already checkpointed it
-    /// before admission when one is configured.
+    /// a multi-GB KV in host RAM. The archive checkpoint does not touch `saved`, so a prompt that rewrites only the
+    /// tail of the last reply still extends the saved prefix; a divergence before it resets the slot.
     fn cache_begin_unified(&mut self, tokens: &[u32], keep: usize) -> anyhow::Result<usize> {
         let shifted = self.rope_offset != 0;
         let live = self.reuse_live(tokens, keep)?;
@@ -324,8 +324,8 @@ impl GpuModel<'_> {
         let scope = self.request_scope();
         let extends = !shifted && hit > 0 && hit <= keep && hit <= self.kv_rows() && self.saved_pos == hit
             && self.saved_scope == scope && tokens[..keep].starts_with(&self.saved_ids);
-        // A checkpoint may have marked the full live sequence as saved even when the client's history no longer
-        // extends it; then the shorter rewound live prefix is still the best state to continue from.
+        // The live sequence may be longer than the saved prefix (the reply decoded after the prompt boundary): keep
+        // it when it continues the prompt, even if the saved prefix alone would be shorter.
         if live > 0 && (live > hit || !extends) { return Ok(live); }
         if extends {
             self.restore_state()?;
