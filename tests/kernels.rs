@@ -641,11 +641,31 @@ fn q8_cache_invalidation_before_cublas_dispatch() {
             eprintln!("{:8} {name} {direction}: xk {:?}, cb.x.1 {:?}, q8.1 {:?}", ty.name(), keys.0, keys.1, keys.2);
             assert_eq!(keys.2, None, "{name} {direction}: q8.1 still holds the stale X1 key after a !same GEMM (#34)");
 
+            // The producer must compute with X2, both under cuBLASLt (f16 reference) and under the fused fallback
+            // (int8 reference when that path is taken, f16 otherwise). This is also the STRATA_PREFILL_CUBLAS=0
+            // control: zero dispatches, but the fused output is still correct.
+            let mut wr = vec![0f32; t.cols];
+            let want_y: Vec<f32> = (0..nd * rows).map(|k| {
+                let (i, r) = (k / rows, k % rows);
+                t.row(r, &mut wr);
+                let xr = &x2[i * t.cols..][..t.cols];
+                if int8 && dispatched == 0 {
+                    let seen = as_seen(t.ty, xr);
+                    wr.iter().zip(&seen).map(|(a, b)| a * b).sum()
+                } else {
+                    wr.iter().map(|a| f16r(*a)).zip(xr.iter().map(|b| f16r(*b))).map(|(a, b)| a * b).sum()
+                }
+            }).collect();
+            let got_y = down::<f32>(gpu, &y);
+            let ey = rel_l2(&got_y, &want_y);
+            let nfy = got_y.iter().filter(|v| !v.is_finite()).count();
+            eprintln!("{:8} {name} {direction}: !same GEMM output rel err {ey:.2e} (nonfinite {nfy})", ty.name());
+            assert!(nfy == 0 && ey <= 2e-4, "{name} {direction}: !same GEMM rel err {ey}, {nfy} nonfinite");
+
             if int8 {
                 // SAME_X consumer after the transition: it must quantize X2 afresh, not reuse X1's representation.
                 let ym = gpu.zeros::<f32>(nd * rows).unwrap();
                 gpu.gemm_dense(&dt, nd, xbuf.addr(), t.cols, ym.addr(), rows, SAME_X).unwrap();
-                let mut wr = vec![0f32; t.cols];
                 let want: Vec<f32> = (0..nd * rows).map(|k| {
                     let (i, r) = (k / rows, k % rows);
                     t.row(r, &mut wr);
