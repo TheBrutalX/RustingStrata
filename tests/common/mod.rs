@@ -40,6 +40,34 @@ fn selected_backends() -> Option<Vec<String>> {
     (!names.is_empty()).then_some(names)
 }
 
+/// One GPU backend by name, opened on demand. Used by tests that need a second model one at a time instead of keeping
+/// another device alive. `None` when it is filtered out or the machine has no such device.
+pub fn backend(name: &str) -> Option<Box<dyn Backend>> {
+    let sel = selected_backends();
+    if sel.as_ref().is_some_and(|s| !s.iter().any(|n| n == name)) {
+        eprintln!("SKIP: {name} (filtered)");
+        return None;
+    }
+    Some(match name {
+        "cuda" => match rusting_strata::cuda::Gpu::new(0) {
+            Ok(g) => Box::new(g),
+            Err(e) if format!("{e}") == "CUDA init" => { eprintln!("SKIP: cuda: {e:#}"); return None }
+            Err(e) => panic!("{e:#}"),
+        },
+        "vulkan" => match vk_new() {
+            Ok(g) => Box::new(g),
+            Err(e) if format!("{e}") == "Vulkan init" => { eprintln!("SKIP: vulkan: {e:#}"); return None }
+            Err(e) => panic!("{e:#}"),
+        },
+        "hip" => match rusting_strata::hip::Gpu::new(0) {
+            Ok(g) => Box::new(g),
+            Err(e) if e.chain().any(|c| c.to_string() == "HIP init") => { eprintln!("SKIP: hip: {e:#}"); return None }
+            Err(e) => panic!("{e:#}"),
+        },
+        other => { eprintln!("SKIP: {other} (unknown backend)"); return None }
+    })
+}
+
 /// Every GPU backend that opens on this machine, by name. One that fails to open for lack of a device is skipped
 /// with a note; any other error (such as a kernel compile error) fails the test. `STRATA_TEST_BACKENDS` restricts
 /// the set: a backend it does not name is reported as `SKIP: <name> (filtered)` and never opened, so it cannot panic.
