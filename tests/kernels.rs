@@ -590,6 +590,12 @@ fn q8_cache_invalidation_before_cublas_dispatch() {
     fn xs2(n: usize) -> Vec<f32> { (0..n).map(|i| ((i as f32 * 0.6180339887).fract() - 0.5) * 2.0).collect() }
     let g = Gguf::open(&p).unwrap();
     let w = Weights::new(&g).unwrap();
+    // Q6_K is never a cuBLASLt type, so a Q6_K `gemm_dense` reaches q8_x even with STRATA_PREFILL_CUBLAS=1. The q8
+    // key is type-agnostic, so priming/consuming on Q6_K with the cuBLAS producer's x buffer and cols exercises the
+    // real production chain: MMQ primes q8 at X1 -> !same cuBLAS clears it -> MMQ SAME_X consumer quantizes X2 afresh.
+    let mmq_name = g.tensors.iter().find(|(_, info)| {
+        matches!(GgmlType::from_u32(info.ty), Ok(GgmlType::Q6K)) && info.dims.len() >= 2 && info.dims[0] % 128 == 0
+    }).map(|(name, _)| name.clone());
     let mut seen = std::collections::BTreeSet::new();
     // Same shape as the cuBLAS reference test: >= CUBLAS_MIN_ROWS (64) positions, small enough for a CPU reference.
     let (rows_cap, nd) = (64usize, 96usize);
@@ -602,21 +608,41 @@ fn q8_cache_invalidation_before_cublas_dispatch() {
         let b = gpu.alloc(t.data.len()).unwrap();
         gpu.htod(t.data, &b, 0).unwrap();
         let dt = GpuTensor::new(t.ty, rows, t.cols, b);
+        // MMQ-only consumer on the same x buffer and cols: only the first `rows` Q6_K rows are needed.
+        let mmq = mmq_name.as_ref().map(|mn| {
+            let full = w.get(mn.as_str()).unwrap();
+            assert_eq!(full.cols, t.cols, "{mn}: expected {} columns to share the q8 key", t.cols);
+            let short = Tensor { rows, data: &full.data[..full.row_bytes() * rows], ..full };
+            let bm = gpu.alloc(short.data.len()).unwrap();
+            gpu.htod(short.data, &bm, 0).unwrap();
+            (GpuTensor::new(short.ty, rows, short.cols, bm), short)
+        });
         let x1 = xs(nd * t.cols);
         let x2 = xs2(nd * t.cols);
         let xbuf = up(gpu, &x1);
         // X1 and X2 live at the same address, so their cache keys are identical: invalidating the key is the check.
         let primed = [xbuf.addr(), t.cols as u64, nd as u64, t.cols as u64];
-        let int8 = gpu.int8_gemm(ty) && t.cols % 128 == 0;
+        // int8 MMQ on sm_80+ (mma) or sm_75 (dp4a); both the cuBLAS producer types and Q6_K take it there.
+        let int8 = gpu.int8_gemm(ty) && gpu.int8_gemm(GgmlType::Q6K) && t.cols % 128 == 0;
         for direction in ["prequant-to-cublas", "mmq-to-cublas"] {
             gpu_own.test_set_q8_key(None);
-            if direction == "mmq-to-cublas" && int8 {
-                let y1 = gpu.zeros::<f32>(nd * rows).unwrap();
-                gpu.gemm_dense(&dt, nd, xbuf.addr(), t.cols, y1.addr(), rows, SAME_X).unwrap();
-                eprintln!("{:8} {name} {direction}: primed q8 key with a real SAME_X MMQ GEMM", ty.name());
-            } else if int8 {
-                gpu.prequant_gemm_x(&dt, nd, xbuf.addr(), t.cols).unwrap();
-                eprintln!("{:8} {name} {direction}: primed q8 key with prequant_gemm_x", ty.name());
+            // Both directions start from X1: the previous iteration left X2 in the shared buffer.
+            gpu.put(&x1, &xbuf, 0).unwrap();
+            if int8 {
+                let (dtm, _) = mmq.as_ref().unwrap_or_else(|| panic!("{name}: no Q6_K tensor with {} columns", t.cols));
+                let d0 = gpu_own.test_cublas_dispatches();
+                if direction == "mmq-to-cublas" {
+                    let y1 = gpu.zeros::<f32>(nd * rows).unwrap();
+                    gpu.gemm_dense(dtm, nd, xbuf.addr(), t.cols, y1.addr(), rows, SAME_X).unwrap();
+                    eprintln!("{:8} {name} {direction}: primed q8 key with a real SAME_X MMQ GEMM (Q6_K)", ty.name());
+                } else {
+                    gpu.prequant_gemm_x(dtm, nd, xbuf.addr(), t.cols).unwrap();
+                    eprintln!("{:8} {name} {direction}: primed q8 key with prequant_gemm_x (Q6_K)", ty.name());
+                }
+                let dd = gpu_own.test_cublas_dispatches() - d0;
+                assert_eq!(dd, 0, "{name} {direction}: priming took the cuBLAS gate, q8_x was not reached");
+                assert_eq!(gpu_own.test_cache_keys().2, Some(primed), "{name} {direction}: real MMQ priming did not reach q8_x");
+                eprintln!("{:8} {name} {direction}: MMQ priming reached q8_x (cuBLAS dispatch delta {dd})", ty.name());
             } else {
                 eprintln!("{:8} {name} {direction}: primed q8 key via test hook (no int8 MMQ on this device)", ty.name());
             }
@@ -663,22 +689,28 @@ fn q8_cache_invalidation_before_cublas_dispatch() {
             assert!(nfy == 0 && ey <= 2e-4, "{name} {direction}: !same GEMM rel err {ey}, {nfy} nonfinite");
 
             if int8 {
-                // SAME_X consumer after the transition: it must quantize X2 afresh, not reuse X1's representation.
+                // SAME_X MMQ consumer after the transition: Q6_K bypasses the cuBLAS gate, so it must quantize X2
+                // afresh instead of reusing X1's representation. An IQ4_XS/Q5_K consumer here would be served by
+                // cuBLASLt with an f16 x and could not be checked against the int8 reference.
+                let (dtm, tm) = mmq.as_ref().unwrap_or_else(|| panic!("{name}: no Q6_K tensor with {} columns", t.cols));
                 let ym = gpu.zeros::<f32>(nd * rows).unwrap();
-                gpu.gemm_dense(&dt, nd, xbuf.addr(), t.cols, ym.addr(), rows, SAME_X).unwrap();
+                let d0 = gpu_own.test_cublas_dispatches();
+                gpu.gemm_dense(dtm, nd, xbuf.addr(), t.cols, ym.addr(), rows, SAME_X).unwrap();
+                let dd = gpu_own.test_cublas_dispatches() - d0;
+                assert_eq!(dd, 0, "{name} {direction}: SAME_X consumer took the cuBLAS gate, q8_x was not reached");
                 let want: Vec<f32> = (0..nd * rows).map(|k| {
                     let (i, r) = (k / rows, k % rows);
-                    t.row(r, &mut wr);
-                    let seen = as_seen(t.ty, &x2[i * t.cols..][..t.cols]);
+                    tm.row(r, &mut wr);
+                    let seen = as_seen(GgmlType::Q6K, &x2[i * t.cols..][..t.cols]);
                     wr.iter().zip(&seen).map(|(a, b)| a * b).sum()
                 }).collect();
                 let got = down::<f32>(gpu, &ym);
                 let e = rel_l2(&got, &want);
                 let nf = got.iter().filter(|v| !v.is_finite()).count();
-                eprintln!("{:8} {name} {direction}: SAME_X output rel err {e:.2e} (nonfinite {nf})", ty.name());
+                eprintln!("{:8} {name} {direction}: SAME_X MMQ consumer (Q6_K, cuBLAS dispatch delta {dd}) rel err {e:.2e} (nonfinite {nf})", ty.name());
                 assert!(nf == 0 && e <= 1e-4, "{name} {direction}: rel err {e}, {nf} nonfinite");
             } else {
-                eprintln!("SKIP: no int8 MMQ on {} ({name}, {direction}): output parity unavailable; cache-key and dispatch assertions passed", gpu.device());
+                eprintln!("SKIP: no int8 MMQ on {} ({name}, {direction}; Q6_K tensor prepared): output parity unavailable; cache-key and dispatch assertions passed", gpu.device());
             }
         }
     }
