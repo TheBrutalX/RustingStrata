@@ -57,8 +57,9 @@ enum SlotWriteStep {
 struct SlotPartLayout {
     /// Recurrent/DeltaNet/MTP/PLE/QSA buffer lengths, in file order.
     recurrent: Vec<u64>,
-    /// KV buffers as `(buffer bytes, row count)`, in file order.
-    kv: Vec<(u64, u64)>,
+    /// KV bytes per position (row size) per buffer, in file order. The live buffer may be smaller than the file:
+    /// a valid restore grows the target after the preflight, and `n_tokens <= ctx` is the only size bound here.
+    kv_rows: Vec<u64>,
 }
 
 /// The per-part buffer layout a `STRATASLOT` v1 stream must match.
@@ -118,19 +119,20 @@ fn validate_slot_stream<R: Read + Seek>(
 
         let n_kv = slot_file::read_u32(inp)? as usize;
         ensure!(
-            n_kv == part.kv.len(),
+            n_kv == part.kv_rows.len(),
             "slot file has {n_kv} KV buffers, this model has {}",
-            part.kv.len()
+            part.kv_rows.len()
         );
-        for &(buffer_bytes, rows) in &part.kv {
+        for &expected in &part.kv_rows {
             let row = slot_file::read_u64(inp)?;
-            let expected = buffer_bytes / rows.max(1);
             ensure!(
                 row == expected,
                 "slot file KV row is {row} bytes, this model has {expected}"
             );
             let bytes = row.checked_mul(n_tokens as u64).context("slot file KV size overflow")?;
-            ensure!(bytes <= buffer_bytes, "slot file KV rows do not fit the slot buffer");
+            // Do not compare `bytes` with the live buffer length: `prepare_segmented_restore` grows the target
+            // after this preflight, and `n_tokens <= ctx` is already enforced by the caller. The install pass
+            // checks the grown buffers as it copies.
             skip_slot_payload(inp, bytes)?;
         }
     }
@@ -783,6 +785,8 @@ impl GpuModel<'_> {
         // A generic reader cannot be rewound after a validation pass, so spool it first: no header, capacity
         // growth, eviction or buffer copy runs until the complete stream is on disk and has passed the preflight.
         let (_staged, mut f) = stage_slot_stream(inp)?;
+        // Select the target before any per-slot layout query: the preflight must see the slot the file is for.
+        self.use_slot(slot);
         self.preflight_slot_stream(&mut f).context("validating the staged slot stream")?;
         f.seek(SeekFrom::Start(0)).context("rewinding the staged slot stream")?;
         self.install_slot_stream(slot, &mut f, allow_evict, between)
@@ -877,6 +881,8 @@ impl GpuModel<'_> {
     pub fn restore_slot_file(&mut self, slot: usize, path: &Path, allow_evict: bool) -> Result<u64> {
         ensure!(slot < self.slots(), "slot {slot} of {}", self.slots());
         let mut f = File::open(path).with_context(|| format!("opening {}", path.display()))?;
+        // The preflight reads per-slot layout data; make the target current without changing its contents.
+        self.use_slot(slot);
         self.preflight_slot_stream(&mut f)
             .with_context(|| format!("validating {}", path.display()))?;
         f.seek(SeekFrom::Start(0))
@@ -891,6 +897,8 @@ impl GpuModel<'_> {
     pub fn restore_slot_file_async(&mut self, slot: usize, path: &Path, allow_evict: bool) -> Result<u64> {
         ensure!(slot < self.slots(), "slot {slot} of {}", self.slots());
         let mut f = File::open(path).with_context(|| format!("opening {}", path.display()))?;
+        // The preflight reads per-slot layout data; make the target current without changing its contents.
+        self.use_slot(slot);
         self.preflight_slot_stream(&mut f)
             .with_context(|| format!("validating {}", path.display()))?;
         f.seek(SeekFrom::Start(0))
@@ -932,14 +940,18 @@ impl GpuModel<'_> {
         Ok((header, tokens))
     }
 
-    /// The v1 framing layout of this model: per part, the recurrent buffer lengths and the KV `(bytes, rows)` pairs.
+    /// The v1 framing layout of this model: per part, the recurrent buffer lengths and the KV bytes per position.
     fn slot_file_layout(&self) -> SlotFileLayout {
         SlotFileLayout {
             parts: self
                 .parts()
                 .map(|p| SlotPartLayout {
                     recurrent: p.slot_file_recurrent_lengths(),
-                    kv: p.kv_bufs().iter().map(|&(b, rows)| (b.len() as u64, rows as u64)).collect(),
+                    kv_rows: p
+                        .kv_bufs()
+                        .iter()
+                        .map(|&(b, rows)| (b.len() / rows.max(1)) as u64)
+                        .collect(),
                 })
                 .collect(),
         }
@@ -2348,8 +2360,8 @@ mod tests {
     fn synthetic_layout() -> SlotFileLayout {
         SlotFileLayout {
             parts: vec![
-                SlotPartLayout { recurrent: vec![8, 4], kv: vec![(30, 3), (9, 3)] },
-                SlotPartLayout { recurrent: vec![2], kv: vec![] },
+                SlotPartLayout { recurrent: vec![8, 4], kv_rows: vec![10, 3] },
+                SlotPartLayout { recurrent: vec![2], kv_rows: vec![15] },
             ],
         }
     }
@@ -2377,9 +2389,8 @@ mod tests {
                 slot_file::write_u64(&mut out, len).unwrap();
                 out.extend(std::iter::repeat(0xA5).take(len as usize));
             }
-            slot_file::write_u32(&mut out, part.kv.len() as u32).unwrap();
-            for &(buffer_bytes, rows) in &part.kv {
-                let row = buffer_bytes / rows.max(1);
+            slot_file::write_u32(&mut out, part.kv_rows.len() as u32).unwrap();
+            for &row in &part.kv_rows {
                 slot_file::write_u64(&mut out, row).unwrap();
                 out.extend(std::iter::repeat(0x5A).take((row * tokens.len() as u64) as usize));
             }
@@ -2408,15 +2419,17 @@ mod tests {
         let bytes = synthetic_slot_bytes(&layout, &synthetic_tokens());
 
         let mut truncated = bytes.clone();
-        truncated.truncate(bytes.len() / 2);
+        truncated.truncate(bytes.len() - 17);
         let err = walk(&layout, &truncated).unwrap_err();
-        assert!(!err.to_string().is_empty(), "truncated payload was accepted");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("reading footer magic"), "{msg}");
+        assert!(msg.contains("failed to fill whole buffer"), "{msg}");
 
         let mut bad_magic = bytes.clone();
         let footer = bad_magic.len() - 16;
         bad_magic[footer] ^= 0xff;
         let err = walk(&layout, &bad_magic).unwrap_err();
-        assert!(format!("{err:#}").contains("footer"), "{err:#}");
+        assert!(format!("{err:#}").contains("bad slot footer magic"), "{err:#}");
 
         let mut bad_len = bytes.clone();
         let len = bad_len.len() - 8;
@@ -2427,7 +2440,7 @@ mod tests {
         let mut trailing = bytes.clone();
         trailing.extend_from_slice(b"garbage");
         let err = walk(&layout, &trailing).unwrap_err();
-        assert!(format!("{err:#}").contains("trailing"), "{err:#}");
+        assert!(format!("{err:#}").contains("trailing bytes after the footer"), "{err:#}");
     }
 
     #[test]
@@ -2442,7 +2455,7 @@ mod tests {
         assert!(format!("{err:#}").contains("recurrent buffer"), "{err:#}");
 
         let mut wrong = synthetic_layout();
-        wrong.parts[0].kv[0].0 += 16;
+        wrong.parts[0].kv_rows[0] += 1;
         let bytes = synthetic_slot_bytes(&wrong, &tokens);
         let err = walk(&layout, &bytes).unwrap_err();
         assert!(format!("{err:#}").contains("KV row"), "{err:#}");

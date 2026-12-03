@@ -201,15 +201,18 @@ continues the same conversation can reuse the whole prefix, not only the origina
 
 File restores are two-phase. The **preflight** reads only the framing (header, token list, every per-part
 length, footer) and seeks over payload bytes; it validates the complete file, the fingerprint, the
-dimensions, the footer payload length and that the file ends exactly after the footer. Capacity growth,
-eviction, `save_state` and every in-place copy happen only after it succeeds.
+dimensions, the footer payload length and that the file ends exactly after the footer. The only token-size
+bound is `n_tokens <= --ctx`: the target's *current* per-slot KV capacity is deliberately not used, because
+a valid restore may grow the target afterwards. The target slot is selected before the layout walk. Capacity
+growth, eviction, `save_state` and every in-place copy happen only after the preflight succeeds.
 
 ```
 restore_slot_file(path, allow_evict):
     open path
+    select the target slot
     preflight: header, tokens, fingerprint, dimensions, every frame length, footer, exact EOF
-    seek to 0
     require n_tokens <= ctx
+    seek to 0
     require the target slot is idle
     if unified and n_tokens > kv_cap[slot]:
         compute the victims kv_grow_unified would reclaim
@@ -400,9 +403,11 @@ Job::Slots { back }
   and retried after the next forward; the HTTP thread waits.
 - Info is answered immediately.
 - Save/restore/erase run between forwards, with the model thread blocked.
-- The target slot is validated (`0..n`). A restore sets `pinned[slot] = true` before growing the slot and
-  clears it if the restore fails; `erase` clears it. On admission of a chat to that slot the scheduler
-  clears the pin, since the request now owns the state.
+- The target slot is validated (`0..n`). A restore selects it before the preflight and validates the file
+  against the model layout and `--ctx`, not against the target's current KV capacity, so a valid snapshot
+  that needs growth is still accepted. Growth and pinning happen after the preflight. A restore sets
+  `pinned[slot] = true` before growing the slot and clears it if the restore fails; `erase` clears it. On
+  admission of a chat to that slot the scheduler clears the pin, since the request now owns the state.
 - `GET /slots` is answered on the model thread so `is_processing`, `pinned`, `n_ctx` and `n_past` are
   consistent with the slots.
 
@@ -453,6 +458,9 @@ save/restore/erase call the `GpuModel` methods directly. `GET /slots` reports th
   and a non-seekable stream that fails mid-copy leave the target and other resident slots unchanged.
 - `slot_restore_force_does_not_evict_for_a_rejected_file`: `force=1` plus a truncated file does not reclaim
   a non-empty unified victim.
+- `slot_restore_grows_a_valid_unified_file`: a valid file larger than the target's base share is restored
+  after `--kv-unified` growth; without `force` it refuses rather than evicting, with `force=1` it grows,
+  restores all rows/tokens and evicts the non-empty victim.
 - The round-trip covers prompt + generated tokens, KV rows, DeltaNet/MTP/PLE state and `q8` KV.
 
 ### Cross-slot and restart (E2E)

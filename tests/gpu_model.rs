@@ -1267,19 +1267,25 @@ fn slot_restore_rejects_bad_file_without_touching_slots() {
         let caps = gm.kv_caps().to_vec();
 
         let mut truncated = raw.clone();
-        truncated.truncate(raw.len() / 2);
+        // Remove the last payload byte and the footer: every frame length is intact, but the payload is short.
+        truncated.truncate(raw.len() - 17);
         let mut bad_footer = raw.clone();
         let footer = bad_footer.len() - 16;
         bad_footer[footer] ^= 0xff;
         let mut trailing = raw.clone();
         trailing.extend_from_slice(b"garbage");
 
-        for (what, bytes) in [("truncated", truncated), ("bad footer", bad_footer), ("trailing", trailing)] {
+        for (what, bytes, expected) in [
+            ("truncated", truncated, "reading footer magic"),
+            ("bad footer", bad_footer, "bad slot footer magic"),
+            ("trailing", trailing, "trailing bytes after the footer"),
+        ] {
             let path = dir.join(format!("{what}.slot"));
             std::fs::write(&path, &bytes).unwrap();
             let err = gm.restore_slot_file(0, &path, false).unwrap_err();
-            eprintln!("{bk} {what}: {err:#}");
-            assert!(format!("{err:#}").contains("slot"), "{bk}: unclear {what} error: {err:#}");
+            let msg = format!("{err:#}");
+            eprintln!("{bk} {what}: {msg}");
+            assert!(msg.contains(expected), "{bk}: {what} gave {msg}");
             assert_eq!(gm.slot_tokens(0), &target[..], "{bk}: {what} changed the target history");
             assert_eq!(gm.slot_pos(0), target_pos, "{bk}: {what} changed the target position");
             assert_eq!(gm.slot_tokens(1), &other[..], "{bk}: {what} changed another slot");
@@ -1290,8 +1296,10 @@ fn slot_restore_rejects_bad_file_without_touching_slots() {
         // A non-seekable stream that fails mid-copy is staged, so the failure happens before any slot changes.
         let mut failing = FailAfterBytes { data: raw.clone(), sent: 0, fail_at: raw.len() / 2 };
         let err = gm.restore_slot_from(0, &mut failing, false).unwrap_err();
-        eprintln!("{bk} failed stream: {err:#}");
-        assert!(format!("{err:#}").contains("injected read failure"), "{bk}: {err:#}");
+        let msg = format!("{err:#}");
+        eprintln!("{bk} failed stream: {msg}");
+        assert!(msg.contains("staging the slot stream"), "{bk}: {msg}");
+        assert!(msg.contains("injected read failure"), "{bk}: {msg}");
         assert_eq!(gm.slot_tokens(0), &target[..], "{bk}: failed stream changed the target");
         assert_eq!(gm.slot_pos(0), target_pos, "{bk}: failed stream changed the target position");
         assert_eq!(gm.slot_tokens(1), &other[..], "{bk}: failed stream changed another slot");
@@ -1345,15 +1353,86 @@ fn slot_restore_force_does_not_evict_for_a_rejected_file() {
         assert!(!gm.kv_reclaim_plan(0, 3069).is_empty(), "{bk}: fixture has no eviction victim");
 
         let truncated = dir.join("truncated.slot");
-        std::fs::write(&truncated, &raw[..raw.len() / 2]).unwrap();
+        // Remove the last payload byte and the footer, so the frame lengths are valid and only the payload/EOF
+        // check can reject it (the preflight does not bound the file by the live slot capacity).
+        std::fs::write(&truncated, &raw[..raw.len() - 17]).unwrap();
         let err = gm.restore_slot_file(0, &truncated, true).unwrap_err();
-        eprintln!("{bk} force + truncated: {err:#}");
-        assert!(format!("{err:#}").contains("slot"), "{bk}: unclear error: {err:#}");
+        let msg = format!("{err:#}");
+        eprintln!("{bk} force + truncated: {msg}");
+        assert!(msg.contains("reading footer magic"), "{bk}: {msg}");
+        assert!(msg.contains("failed to fill whole buffer"), "{bk}: {msg}");
+        assert!(!msg.contains("KV rows do not fit"), "{bk}: rejected at the capacity check: {msg}");
         assert_eq!(gm.slot_tokens(0), &target[..], "{bk}: force+truncated changed the target");
         assert_eq!(gm.slot_pos(0), target_pos, "{bk}: force+truncated changed the target position");
         assert_eq!(gm.slot_tokens(1), &victim[..], "{bk}: force+truncated evicted the victim");
         assert_eq!(gm.slot_pos(1), victim_pos, "{bk}: force+truncated changed the victim position");
         assert_eq!(gm.kv_caps(), &caps[..], "{bk}: force+truncated changed the capacities");
+    }
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// A valid file that needs KV growth is accepted: the preflight only enforces `n_tokens <= ctx`; the unified target
+/// grows afterwards, and `force=1` evicts a non-empty victim only for an accepted file. This is the regression for
+/// the live per-slot capacity being applied during the preflight. (GPU integration test; not part of the CPU-only
+/// pass.)
+#[test]
+fn slot_restore_grows_a_valid_unified_file() {
+    let _gpu = common::gpu_lock();
+    let Some(p) = common::model_path() else { return };
+    let g = Gguf::open(&p).unwrap();
+    let m = Model::load(&g).unwrap();
+    let tok = Tokenizer::from_gguf(&g).unwrap();
+    let ids = tok.encode(&"The quick brown fox jumps over the lazy dog. ".repeat(500)).unwrap();
+    assert!(ids.len() >= 3000, "{} tokens, need 3000", ids.len());
+    let base = std::env::temp_dir().join(format!("strata-slot-grow-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+
+    for (bk, gpu) in common::backends() {
+        eprintln!("backend {bk}");
+        let dir = base.join(bk);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut gm = GpuModel::load_slots_kv(&m, gpu, 4096, 64, 512 << 20, 2, true).unwrap();
+        gm.adapt_every = 0;
+
+        // Save a valid 3000-token conversation; prefill grows slot 0 past its base share (2048).
+        gm.use_slot(0);
+        gm.prefill(&ids[..3000]).unwrap();
+        let path = dir.join("grow.slot");
+        let written = gm.save_slot_file(0, &path).unwrap();
+        let raw = std::fs::read(&path).unwrap();
+        assert_eq!(written as usize, raw.len(), "{bk}: saved size");
+
+        // Erase the target: its capacity shrinks back to the base share.
+        gm.erase_slot(0).unwrap();
+        assert!(gm.slot_tokens(0).is_empty(), "{bk}: target emptied");
+        let target_cap = gm.kv_caps()[0];
+        assert!(3000 > target_cap, "{bk}: erase did not shrink the target (cap {target_cap})");
+
+        // A non-empty victim fills the remaining budget, so a plain restore must refuse and force must evict.
+        gm.use_slot(1);
+        gm.prefill(&ids[..1500]).unwrap();
+        let victim_cap = gm.kv_caps()[1];
+        assert!(victim_cap >= 1500, "{bk}: victim cap {victim_cap} does not fit its history");
+        let err = gm.restore_slot_file(0, &path, false).unwrap_err();
+        let msg = format!("{err:#}");
+        eprintln!("{bk} growth restore without force: {msg}");
+        assert!(msg.contains("evict"), "{bk}: {msg}");
+        assert!(gm.slot_tokens(0).is_empty(), "{bk}: refused restore changed the target");
+        assert_eq!(gm.slot_tokens(1), &ids[..1500], "{bk}: refused restore changed the victim");
+
+        // The same valid file is accepted with force; growth restores all 3000 tokens and evicts the victim.
+        let n = gm.restore_slot_file(0, &path, true).unwrap();
+        assert_eq!(n as usize, raw.len(), "{bk}: restored byte count");
+        assert_eq!(gm.slot_tokens(0), &ids[..3000], "{bk}: restored history");
+        assert_eq!(gm.slot_pos(0), 3000, "{bk}: restored position");
+        assert!(gm.kv_caps()[0] >= 3000, "{bk}: target did not grow");
+        assert!(gm.slot_tokens(1).is_empty(), "{bk}: force did not evict the victim");
+        // The restored KV rows are usable for a continuation.
+        gm.use_slot(0);
+        let next = gm.step(42).unwrap();
+        assert!(!next.is_empty(), "{bk}: continuation after the grown restore");
+        let _ = std::fs::remove_file(&path);
     }
     let _ = std::fs::remove_dir_all(&base);
 }
