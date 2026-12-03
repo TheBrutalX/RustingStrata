@@ -2468,8 +2468,8 @@ enum SaveCmd {
 /// sends block when the writer is [`ASYNC_SEGMENT_RING`] segments behind; that backpressure is deliberate.
 ///
 /// Dropping the sink before [`SegmentSink::finish`] aborts the save: the writer removes the state file, releases the
-/// segment references and commits no entry. After `finish` returns `Ok`, the entry is durable and the slot can be
-/// reused.
+/// segment references and commits no entry. After `finish` returns `Ok`, the entry is durable and can be restored
+/// into a slot.
 pub struct ChannelSegmentSink {
     tx: SyncSender<SaveCmd>,
     shared: SharedError,

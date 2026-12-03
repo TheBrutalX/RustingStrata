@@ -183,8 +183,10 @@ save_slot_file(path):
     write header (fingerprint, n_tokens=history.len(), rope_offset, owner, n_parts)
     write history
     for each part:
-        write slot buffer count and each captured buffer in 64 MB chunks
+        write slot buffer count and each captured buffer whole
+                                       # the capture copied it, yielding after each buffer
         write KV buffer count, row_bytes and rows 0..n_tokens in 64 MB chunks
+                                        # the writer yields after each part too
     write footer
     flush, fsync, rename temp -> path
 ```

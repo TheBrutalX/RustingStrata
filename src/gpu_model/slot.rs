@@ -260,8 +260,8 @@ pub trait SegmentSink {
     fn put(&mut self, parent: Option<&str>, tokens: &[u32], payload: &[u8]) -> Result<String>;
     /// Accept the entry's recurrent snapshot payload. `tokens` is the full history, not a segment range.
     fn state(&mut self, tokens: &[u32], payload: &[u8]) -> Result<()>;
-    /// Finish the save. Implementations that own a writer thread must report a commit failure here; the slot is
-    /// only reusable once this returns `Ok`.
+    /// Finish the save. Implementations that own a writer thread must report a commit failure here; the entry is
+    /// only durable once this returns `Ok`. The save never changes the slot's prompt-cache snapshot or its marker.
     fn finish(&mut self) -> Result<()>;
 }
 
@@ -777,10 +777,11 @@ impl GpuModel<'_> {
         self.save_slot_to_with(slot, out, &mut no_yield)
     }
 
-    /// Resumable [`Self::save_slot_to`]: `between(self)` runs after every 64 MiB GPU→host chunk, so a scheduler can
-    /// service other slots between copies. The callback must not change `slot`'s state (buffers, history or saved
-    /// marker); the caller marks the target active/saving for the duration so no request can use it. The target slot
-    /// is selected again before each copy because the callback may have switched the current slot.
+    /// Resumable [`Self::save_slot_to`]: `between(self)` runs after every captured recurrent buffer and after every
+    /// 64 MiB KV chunk, so a scheduler can service other slots between copies. The callback must not change
+    /// `slot`'s state (buffers, history or saved marker); the caller marks the target active/saving for the
+    /// duration so no request can use it. The target slot is selected again before each copy because the callback
+    /// may have switched the current slot.
     pub fn save_slot_to_with<W: Write, F: FnMut(&mut GpuModel<'_>) -> Result<()>>(
         &mut self,
         slot: usize,
@@ -1547,10 +1548,10 @@ impl GpuModel<'_> {
         self.save_recurrent_to_with(slot, out, &mut no_yield)
     }
 
-    /// Resumable [`Self::save_recurrent_to`]: `between(self)` runs after each captured recurrent buffer and after
-    /// each at-most-64-MiB output chunk (at least once when the snapshot has buffers). The callback must not change
-    /// `slot`'s live buffers; the caller marks the target active/saving for the duration. The target slot is
-    /// selected again before each capture because the callback may have left another slot current.
+    /// Resumable [`Self::save_recurrent_to`]: `between(self)` runs after each captured recurrent buffer and once per
+    /// part while the captured bytes are written (at least once when the snapshot has buffers). The callback must
+    /// not change `slot`'s live buffers; the caller marks the target active/saving for the duration. The target slot
+    /// is selected again before each capture because the callback may have left another slot current.
     pub fn save_recurrent_to_with<W: Write, F: FnMut(&mut GpuModel<'_>) -> Result<()>>(
         &mut self,
         slot: usize,
