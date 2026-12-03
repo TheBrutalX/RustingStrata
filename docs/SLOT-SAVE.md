@@ -54,7 +54,9 @@ A slot is the `GpuModel` view behind one `--parallel` id. The persistent state i
 - the PLE ring and the last two PLE token ids (`saved_ple_prev`);
 - the QSA ring (`qsa.saved`).
 
-These are copied by `save_state()` into the per-slot `saved` buffers and restored by `restore_state()`.
+These are the slot's live recurrent state. `save_state()` copies it into the per-slot `saved` buffers, which back
+`restore_state()` and the prompt-cache snapshot; a slot file or an archive checkpoint reads the live buffers into a
+temporary host capture instead, so the saved snapshot survives the save (see section 4).
 
 ### Attention KV (`GpuModel::kv_bufs()`)
 
@@ -176,11 +178,12 @@ fingerprint is rejected with `400` and the slot is not touched.
 save_slot_file(path):
     require pos == history.len()
     require the slot is not held/prefilling (enforced by the scheduler)
-    save_state()                       # copies recurrent state into `saved`
+    capture the live recurrent state into host memory
+                                       # does not touch `saved`/`saved_pos`/`saved_ids`/`saved_scope`
     write header (fingerprint, n_tokens=history.len(), rope_offset, owner, n_parts)
     write history
     for each part:
-        write slot buffer count and each saved buffer in 64 MB chunks
+        write slot buffer count and each captured buffer in 64 MB chunks
         write KV buffer count, row_bytes and rows 0..n_tokens in 64 MB chunks
     write footer
     flush, fsync, rename temp -> path
@@ -194,8 +197,11 @@ save_slot_file(path):
   and 10-20 s of disk at 0.5-1 GB/s. There is no progress log; the admin request returns when the stream
   and the rename are done.
 
-After a successful save the slot's `saved_ids` is set to the full history, so a later request that
-continues the same conversation can reuse the whole prefix, not only the original prompt prefix.
+The save writes the **live** state and leaves the prompt-cache snapshot alone. `saved_ids` therefore still
+describes the state in `saved` (the prompt boundary of the last `prefill_cached`), not the full history of the
+saved file: a later request that continues the conversation reuses the live sequence, and a prompt that only
+rewrites the tail after a checkpoint still reuses the saved prefix. Moving the marker to the full history
+would make `restore_state()` install the wrong recurrent state (issue #73).
 
 ## 5. Restore algorithm
 
@@ -204,7 +210,8 @@ length, footer) and seeks over payload bytes; it validates the complete file, th
 dimensions, the footer payload length and that the file ends exactly after the footer. The only token-size
 bound is `n_tokens <= --ctx`: the target's *current* per-slot KV capacity is deliberately not used, because
 a valid restore may grow the target afterwards. The target slot is selected before the layout walk. Capacity
-growth, eviction, `save_state` and every in-place copy happen only after the preflight succeeds.
+growth, eviction, the saved-buffer allocation (`ensure_saved_buffers`) and every in-place copy happen only after
+the preflight succeeds.
 
 ```
 restore_slot_file(path, allow_evict):
@@ -219,7 +226,7 @@ restore_slot_file(path, allow_evict):
         if any victim is non-empty and !allow_evict: error 409
     pin the target slot (scheduler)
     kv_need(slot, n_tokens)
-    save_state()                       # allocate `saved` if needed
+    ensure_saved_buffers()             # allocate `saved` if needed; the file overwrites it
     for each part:
         read slot buffers into `saved`
         read KV rows into the slot's KV buffers
@@ -465,6 +472,12 @@ save/restore/erase call the `GpuModel` methods directly. `GET /slots` reports th
 - `slot_restore_grows_a_valid_unified_file`: a valid file larger than the target's base share is restored
   after `--kv-unified` growth; without `force` it refuses rather than evicting, with `force=1` it grows,
   restores all rows/tokens and evicts the non-empty victim.
+- `checkpoint_keeps_the_prompt_snapshot`: a checkpoint taken while the live sequence is longer than the saved
+  prompt boundary leaves `saved_ids` at the boundary; the next prompt that rewrites the tail of the last reply
+  reuses exactly that prefix, for the v1 stream and the v2 segmented save, a single slot, two unified slots and
+  an MTP configuration.
+- `checkpoint_stream_is_the_live_state`: a v1 stream saved after the reply was decoded restores into another
+  slot and continues like the uninterrupted slot (the payload is the live state, not the prompt boundary).
 - The round-trip covers prompt + generated tokens, KV rows, DeltaNet/MTP/PLE state and `q8` KV.
 
 ### Cross-slot and restart (E2E)
