@@ -1430,6 +1430,213 @@ fn cache_reuses_the_common_prefix_of_a_diverged_tail() {
     }
 }
 
+/// A collecting [`SegmentSink`]: keeps a v2 checkpoint's pieces in memory so a test can inspect the recurrent
+/// payload without the archive or the disk.
+#[derive(Default)]
+struct CollectSegments {
+    tokens: Vec<u32>,
+    segments: Vec<(usize, usize, Vec<u8>)>,
+    state: Vec<u8>,
+    next: usize,
+}
+
+impl rusting_strata::gpu_model::SegmentSink for CollectSegments {
+    fn begin(&mut self, tokens: &[u32], _owner: u64, _fingerprint: u64, _rope_offset: i32) -> anyhow::Result<()> {
+        self.tokens = tokens.to_vec();
+        Ok(())
+    }
+
+    fn put(&mut self, _parent: Option<&str>, tokens: &[u32], payload: &[u8]) -> anyhow::Result<String> {
+        let start = self.next;
+        self.next += tokens.len();
+        self.segments.push((start, start + tokens.len(), payload.to_vec()));
+        Ok(format!("segment-{}", self.segments.len() - 1))
+    }
+
+    fn state(&mut self, _tokens: &[u32], payload: &[u8]) -> anyhow::Result<()> {
+        self.state = payload.to_vec();
+        Ok(())
+    }
+
+    fn finish(&mut self) -> anyhow::Result<()> { Ok(()) }
+}
+
+/// The two checkpoint writers #73 covers: the v1 full stream and the v2 segmented save.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CheckpointWriter { V1, V2 }
+
+fn take_checkpoint(gm: &mut GpuModel, writer: CheckpointWriter) {
+    match writer {
+        CheckpointWriter::V1 => {
+            let mut stream = Vec::new();
+            gm.save_slot_to(0, &mut stream).unwrap();
+            assert!(!stream.is_empty(), "the v1 checkpoint wrote no bytes");
+        }
+        CheckpointWriter::V2 => {
+            let owner = gm.slot_owner(0);
+            let mut sink = CollectSegments::default();
+            gm.save_segmented_to(0, owner, &mut sink, &mut |_: &mut GpuModel| -> anyhow::Result<()> { Ok(()) })
+                .unwrap();
+            assert!(!sink.state.is_empty(), "the v2 checkpoint wrote no recurrent state");
+        }
+    }
+}
+
+/// Prefill a 340-token prompt (the saved boundary at 300), decode three tokens (live = 343), then checkpoint. The
+/// checkpoint must leave `saved`/`saved_ids` at the prompt boundary while the live sequence stays at 343. Returns the
+/// live history.
+fn stage_checkpoint(gm: &mut GpuModel, writer: CheckpointWriter, ids: &[u32], label: &str) -> Vec<u32> {
+    gm.reset().unwrap();
+    let (_, reused) = gm.prefill_cached(&ids[..340], 0, 300).unwrap();
+    assert_eq!(reused, 0, "{label}: a fresh prompt reused {reused}");
+    let mut live = ids[..340].to_vec();
+    for _ in 0..3 {
+        gm.step(42).unwrap();
+        live.push(42);
+    }
+
+    take_checkpoint(gm, writer);
+
+    assert_eq!(gm.slot_saved(0).0, &ids[..300], "{label}: the checkpoint moved the prompt snapshot");
+    assert_eq!(gm.slot_pos(0), live.len(), "{label}: the checkpoint moved the live position");
+    assert_eq!(gm.slot_tokens(0), &live[..], "{label}: the checkpoint changed the live history");
+    live
+}
+
+/// The prompt boundary is still the prompt's first 300 tokens, so a prompt that rewrites the tail of the last reply
+/// reuses exactly those 300 and its continuation logits equal a fresh prefill.
+fn assert_tail_rewrite_reuses_the_snapshot(gm: &mut GpuModel, ids: &[u32], other: &[u32], label: &str) {
+    let mut second = ids[..300].to_vec();
+    second.extend_from_slice(other);
+    second.extend_from_slice(&ids[300..340]);
+    let keep = second.len() - 1;
+    let (got, reused) = gm.prefill_cached(&second, 0, keep).unwrap();
+    assert_eq!(reused, 300, "{label}: a tail rewrite reused {reused} tokens, expected the 300-token prompt boundary");
+    assert_eq!(gm.slot_tokens(0), &second[..], "{label}: history after the tail rewrite");
+
+    // The same chunk boundaries from a clean slot are the reference (the cached path prefills 300..keep, then keep..).
+    gm.reset().unwrap();
+    let _ = gm.prefill(&second[..300]).unwrap();
+    let _ = gm.prefill(&second[300..keep]).unwrap();
+    let want = gm.prefill(&second[keep..]).unwrap();
+    let diff = got.iter().zip(&want).fold(0f32, |a, (x, y)| a.max((x - y).abs()));
+    eprintln!("{label}: tail rewrite max |dlogit| {diff:.3e}");
+    assert_eq!(ops::argmax(&got), ops::argmax(&want), "{label}: logits after the tail rewrite");
+    assert!(diff <= 1e-4, "{label}: logits after the tail rewrite differ by {diff}");
+}
+
+/// A prompt that diverges before the saved boundary cannot reuse it: the slot resets and the logits equal a fresh
+/// prefill.
+fn assert_divergence_before_the_snapshot_resets(gm: &mut GpuModel, ids: &[u32], other: &[u32], label: &str) {
+    let mut second = ids[..200].to_vec();
+    second.extend_from_slice(other);
+    second.extend_from_slice(&ids[250..340]);
+    let keep = second.len() - 1;
+    let (got, reused) = gm.prefill_cached(&second, 0, keep).unwrap();
+    assert_eq!(reused, 0, "{label}: a prompt diverging before the saved boundary reused {reused}");
+    assert_eq!(gm.slot_tokens(0), &second[..], "{label}: history after the divergence");
+
+    gm.reset().unwrap();
+    let _ = gm.prefill(&second[..keep]).unwrap();
+    let want = gm.prefill(&second[keep..]).unwrap();
+    let diff = got.iter().zip(&want).fold(0f32, |a, (x, y)| a.max((x - y).abs()));
+    eprintln!("{label}: divergence max |dlogit| {diff:.3e}");
+    assert_eq!(ops::argmax(&got), ops::argmax(&want), "{label}: logits after the divergence");
+    assert!(diff <= 1e-4, "{label}: logits after the divergence differ by {diff}");
+}
+
+/// A checkpoint (the save taken because the client's history diverged from the live one) must not overwrite the
+/// prompt-cache snapshot: the next prompt that rewrites only the tail of the last reply still reuses the saved prefix
+/// instead of re-prefilling the whole conversation. Regression for #73; the v1 and v2 writers, single slot,
+/// `--kv-unified` and the MTP draft row are all covered. (GPU integration test; not part of the CPU-only pass.)
+#[test]
+fn checkpoint_keeps_the_prompt_snapshot() {
+    let _gpu = common::gpu_lock();
+    let Some(p) = common::model_path() else { return };
+    let g = Gguf::open(&p).unwrap();
+    let m = Model::load(&g).unwrap();
+    let tok = Tokenizer::from_gguf(&g).unwrap();
+    let ids = tok.encode(&"The quick brown fox jumps over the lazy dog. ".repeat(40)).unwrap();
+    if ids.len() < 400 { eprintln!("SKIP: {} tokens, need 400", ids.len()); return }
+    let other = tok.encode("Zebra quantum xylophone").unwrap();
+    assert_ne!(other[0], ids[300], "the test prompt collides at 300");
+
+    for bk in ["cuda", "vulkan"] {
+        for (name, unified, mtp) in [("single", false, false), ("unified-2-slots", true, false), ("mtp-2-slots", false, true)] {
+            for writer in [CheckpointWriter::V1, CheckpointWriter::V2] {
+                let Some(gpu) = common::backend(bk) else { continue };
+                let mut gm = if mtp {
+                    GpuModel::load_slots_kv_mtp(&m, gpu, 1024, 64, 512 << 20, 1, 2, unified).unwrap()
+                } else if unified {
+                    GpuModel::load_slots_kv(&m, gpu, 1024, 64, 512 << 20, 2, true).unwrap()
+                } else {
+                    GpuModel::load(&m, gpu, 1024, 64, 512 << 20, 0).unwrap()
+                };
+                gm.adapt_every = 0;
+                gm.owner = 7;
+                let label = format!("{bk} {name} {writer:?}");
+                eprintln!("{label}");
+                stage_checkpoint(&mut gm, writer, &ids, &label);
+                assert_tail_rewrite_reuses_the_snapshot(&mut gm, &ids, &other, &label);
+                stage_checkpoint(&mut gm, writer, &ids, &label);
+                assert_divergence_before_the_snapshot_resets(&mut gm, &ids, &other, &label);
+            }
+        }
+    }
+}
+
+/// The checkpoint stream is the live state, not the prompt boundary: a v1 stream saved after the reply was decoded
+/// restores into another slot and continues like the uninterrupted slot. It fails if the writer ever serializes the
+/// prompt boundary instead of the live sequence. (GPU integration test; not part of the CPU-only pass.)
+#[test]
+fn checkpoint_stream_is_the_live_state() {
+    let _gpu = common::gpu_lock();
+    let Some(p) = common::model_path() else { return };
+    let g = Gguf::open(&p).unwrap();
+    let m = Model::load(&g).unwrap();
+    let tok = Tokenizer::from_gguf(&g).unwrap();
+    let ids = tok.encode(&"The quick brown fox jumps over the lazy dog. ".repeat(40)).unwrap();
+    if ids.len() < 400 { eprintln!("SKIP: {} tokens, need 400", ids.len()); return }
+    let tail = tok.encode("Zebra quantum xylophone").unwrap();
+
+    for bk in ["cuda", "vulkan"] {
+        let Some(gpu) = common::backend(bk) else { continue };
+        eprintln!("{bk}");
+        let mut gm = GpuModel::load_slots(&m, gpu, 1024, 64, 512 << 20, 2).unwrap();
+        gm.adapt_every = 0;
+        gm.owner = 7;
+        gm.use_slot(0);
+        gm.prefill(&ids[..340]).unwrap();
+        let mut live = ids[..340].to_vec();
+        for _ in 0..3 {
+            gm.step(42).unwrap();
+            live.push(42);
+        }
+
+        // The checkpoint is taken because the client's history diverged: the payload must still be the live state.
+        let mut stream = Vec::new();
+        gm.save_slot_to(0, &mut stream).unwrap();
+        gm.restore_slot_from(1, &mut std::io::Cursor::new(&stream), false).unwrap();
+        assert_eq!(gm.slot_tokens(1), &live[..], "{bk}: the checkpoint stream lost the decoded tail");
+        assert_eq!(gm.slot_pos(1), live.len(), "{bk}: the checkpoint stream moved the position");
+
+        // Continue both slots with the same prompt: the restored slot must produce the live slot's logits.
+        let mut cont = live.clone();
+        cont.extend_from_slice(&tail);
+        let keep = live.len();
+        gm.use_slot(0);
+        let (want, r0) = gm.prefill_cached(&cont, 0, keep).unwrap();
+        assert_eq!(r0, keep, "{bk}: the live slot reused {r0}");
+        gm.use_slot(1);
+        let (got, r1) = gm.prefill_cached(&cont, 0, keep).unwrap();
+        assert_eq!(r1, keep, "{bk}: the restored slot reused {r1}");
+        let diff = got.iter().zip(&want).fold(0f32, |a, (x, y)| a.max((x - y).abs()));
+        eprintln!("{bk}: restored continuation max |dlogit| {diff:.3e}");
+        assert_eq!(ops::argmax(&got), ops::argmax(&want), "{bk}: restored continuation argmax");
+        assert!(diff <= 1e-4, "{bk}: restored continuation logits differ by {diff}");
+    }
+}
+
 /// A verify on another slot must not overwrite the snapshots slot 0 needs for its tail rewind.
 #[test]
 fn tail_snapshots_are_per_slot() {
