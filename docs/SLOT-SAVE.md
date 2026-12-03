@@ -330,8 +330,12 @@ Body: `{"filename": "slot1.bin"}`
 ## 7. Unified KV
 
 `--kv-unified` makes `--ctx` a shared token budget. Slots start at `ctx / parallel` and grow by reclaiming
-inactive slots down to one token. The existing `drop_slot_cache` clears a victim's `pos`, `saved`,
-`saved_ids`, `sys`, and owners, so a reclaimed slot cannot silently reuse another slot's rows.
+inactive slots down to one token. Growth rounds up to the next 1K chunk, clamped to `ctx` and to
+`ctx - (parallel - 1)`, and the same plan yields the archive checkpoint victims and the restore preflight, so a
+planned victim is always the one that is reclaimed. A request that still cannot fit after every idle slot is at
+its one-token floor fails before any victim is dropped or resized. The existing `drop_slot_cache` clears a
+victim's `pos`, `saved`, `saved_ids`, `sys`, and owners, so a reclaimed slot cannot silently reuse another slot's
+rows.
 
 ### Save
 

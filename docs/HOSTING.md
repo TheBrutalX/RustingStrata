@@ -54,7 +54,8 @@ What changes with `--parallel N`:
 
   `--kv-unified` makes `--ctx` the total budget instead: each slot starts at `ctx / N`, and a slot that needs
   more takes the KV of idle slots (down to one token each), so a 1M budget is four 256k slots or one near-1M
-  slot. The reclaim drops that slot's VRAM prefix cache and saved state. It is one GPU only, and the budget is
+  slot. `--ctx` must cover `256 * N` (the per-slot minimum); a smaller value is rejected. The reclaim drops that
+  slot's VRAM prefix cache and saved state. It is one GPU only, and the budget is
   reserved at load: a 1M q8 budget is 10.9 GB of KV with every expert resident on a 32 GB card. Unified mode
   prefills prompts one at a time but reuses a slot's saved prefix when the next prompt continues it (a diverging
   prompt clears the slot, with no host-memory parking).

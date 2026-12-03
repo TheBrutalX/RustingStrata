@@ -101,7 +101,8 @@ other MCP clients use, and pass it with `--mcp <file>` (or `STRATA_MCP`; the def
 - `--ctx` KV cache size in tokens (default 4096). For Inkling 2, Hy4, GLM, DeepSeek, Kolibri and Gemma 4 it is the prompt plus reply limit instead, and the default is the context the model was trained on; their caches grow with the text.
 - `--kv-unified` (`serve`): with `--parallel N`, `--ctx` is the total KV budget shared by the slots, not per slot.
   Each slot starts at `ctx / N`; a slot that needs more reclaims the KV of idle slots down to one token each, so a
-  1M budget gives four 256k slots or lets one slot grow to ~1M. The reclaimed slot loses its VRAM prefix cache and
+  1M budget gives four 256k slots or lets one slot grow to ~1M. `--ctx` must be at least `256 * N`; a smaller budget
+  is rejected with an error naming `--ctx` and `--parallel`. The reclaimed slot loses its VRAM prefix cache and
   its saved state. One GPU only; a 1M budget needs `--kv q8` on a 32 GB card. A slot's saved prefix is reused when
   the next prompt continues it (also after a restore); a diverging prompt clears the slot instead of parking its KV
   in RAM.

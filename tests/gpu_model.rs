@@ -1192,6 +1192,43 @@ fn unified_kv_budget_grows_one_slot() {
     }
 }
 
+/// An infeasible unified growth is rejected before any mutation: with one large active slot outside the target, the
+/// target cannot fit even after every idle slot is at its one-token floor. Capacities, histories and the active set
+/// must all be unchanged and no victim reclaimed.
+#[test]
+fn unified_kv_infeasible_growth_is_non_destructive() {
+    let _gpu = common::gpu_lock();
+    let Some(p) = common::model_path() else { return };
+    let g = Gguf::open(&p).unwrap();
+    let m = Model::load(&g).unwrap();
+    let tok = Tokenizer::from_gguf(&g).unwrap();
+    let ids = tok.encode(&"The quick brown fox jumps over the lazy dog. ".repeat(40)).unwrap();
+    assert!(ids.len() >= 300, "{} tokens for the 300-token prompt", ids.len());
+    for (bk, gpu) in common::backends() {
+        eprintln!("backend {bk}");
+        let mut gm = GpuModel::load_slots_kv(&m, gpu, 1024, 64, 512 << 20, 4, true).unwrap();
+        // Keep slot 1 active while it takes the budget; slots 0, 2 and 3 fall to one row each.
+        gm.set_active(&[false, true, false, false]);
+        gm.use_slot(1);
+        gm.prefill(&ids[..300]).unwrap();
+        let caps = gm.kv_caps().to_vec();
+        let active = gm.kv_active().to_vec();
+        let target = gm.slot_tokens(0).to_vec();
+        let victim = gm.slot_tokens(1).to_vec();
+        assert_eq!(caps[0], 1, "{bk}: fixture caps {caps:?}");
+        assert!(caps[1] >= 300, "{bk}: fixture caps {caps:?}");
+
+        let err = gm.prepare_segmented_restore(0, 300, false).unwrap_err();
+        let msg = format!("{err:#}");
+        eprintln!("{bk} infeasible growth: {msg}");
+        assert!(msg.contains("budget exhausted"), "{bk}: {msg}");
+        assert_eq!(gm.kv_caps(), &caps[..], "{bk}: infeasible plan changed the capacities");
+        assert_eq!(gm.kv_active(), &active[..], "{bk}: infeasible plan changed the active slots");
+        assert_eq!(gm.slot_tokens(0), &target[..], "{bk}: infeasible plan changed the target history");
+        assert_eq!(gm.slot_tokens(1), &victim[..], "{bk}: infeasible plan changed the victim history");
+    }
+}
+
 /// `--kv-unified` growth must resize the nextn MTP head with the main layers: prefill past the base share writes the
 /// draft head's KV too, and the first draft afterwards must match a model whose caches were full size from the start.
 #[test]
@@ -1611,7 +1648,7 @@ fn slot_restore_force_does_not_evict_for_a_rejected_file() {
         let victim_pos = gm.slot_pos(1);
         let caps = gm.kv_caps().to_vec();
         assert!(2500 > caps[0], "{bk}: fixture does not force growth (target cap {})", caps[0]);
-        assert!(!gm.kv_reclaim_plan(0, 3069).is_empty(), "{bk}: fixture has no eviction victim");
+        assert!(!gm.kv_plan(0, 3069).unwrap().victims.is_empty(), "{bk}: fixture has no eviction victim");
 
         let truncated = dir.join("truncated.slot");
         // Remove the last payload byte and the footer, so the frame lengths are valid and only the payload/EOF
