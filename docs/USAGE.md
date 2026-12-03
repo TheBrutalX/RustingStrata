@@ -514,6 +514,9 @@ to that conversation: an entry, a slot's saved prefix or its live sequence is re
 created it, even when two clients share a long system prompt. Without the field, reuse stays by token prefix within
 the same API-key owner. Entries record the id and use it in their generated id; entries saved without one stay valid
 and match only requests that also omit the field. Omitting `conversation_id` keeps the old behavior byte-for-byte.
+Both v1 and v2 checkpoints persist the scope: a v2 `STRSTATE` file stores it alongside the token list, and the
+manifest rebuild recovers it from that file, so a scoped request can still find its checkpoint after the manifest
+is lost. `""` is a valid scope distinct from no id.
 
 The match is exact on token ids, within the same model/KV/YaRN/split fingerprint and the same API-key owner. It is
 not a text-similarity or message-hash cache. The archive is off by default and must be a different directory from

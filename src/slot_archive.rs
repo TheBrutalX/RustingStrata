@@ -48,12 +48,15 @@ const EAGER_COMPACT_ENTRIES: usize = 256;
 pub const SEGMENT_TOKENS: usize = 1024;
 /// Magic of a v2 entry state file (`STRSTATE`): the token list, segment refs and the recurrent snapshot.
 pub const STATE_MAGIC: [u8; 8] = *b"STRSTATE";
-/// Version of the `STRSTATE` format written by this module. Version 1 files (no segment refs) stay readable.
-pub const STATE_VERSION: u32 = 2;
+/// Version of the `STRSTATE` format written by this module. Version 3 adds the optional conversation scope;
+/// unscoped saves still write the legacy v2 layout, and version 1 files (no segment refs) stay readable.
+pub const STATE_VERSION: u32 = 3;
 /// Fixed v1 `STRSTATE` header length: magic, version, fingerprint, owner, rope offset, token count.
 const STATE_V1_HEADER_LEN: u64 = 8 + 4 + 8 + 8 + 4 + 4;
 /// Fixed v2 `STRSTATE` header length: the v1 fields plus the segment-ref count.
 const STATE_HEADER_LEN: u64 = STATE_V1_HEADER_LEN + 4;
+/// Length of the v3 conversation field: a 1-byte presence tag, a 4-byte length and the UTF-8 bytes.
+const STATE_CONV_TAG_LEN: u64 = 1 + 4;
 /// Wire length of one ordered segment reference: 16-byte id, start u64, end u64.
 const STATE_SEGMENT_REF_LEN: u64 = 16 + 8 + 8;
 /// Depth of the segmented-restore reader channel: at most this many validated payloads are staged (see
@@ -72,6 +75,9 @@ const SEGMENT_MAX_PARENT_LEN: usize = 4096;
 const MAX_STATE_TOKENS: usize = 1 << 24;
 /// Sanity bound on the segment-ref list (1M refs, 32 MiB). Real 1024-token histories use far fewer.
 const MAX_STATE_SEGMENTS: usize = 1 << 20;
+/// Sanity bound on a persisted conversation id. `serve.rs` has no length limit, so a corrupt length field must not
+/// make the reader allocate an unbounded buffer.
+const MAX_STATE_CONVERSATION_LEN: usize = 1 << 20;
 
 /// Archive policy and location. Built from the `--slot-archive-*` flags.
 #[derive(Clone, Debug)]
@@ -652,6 +658,9 @@ pub struct SegmentedSave {
     id: String,
     tokens: Vec<u32>,
     owner: u64,
+    /// The conversation scope of this save. Snapshotted here so the state file, the manifest row and the lineage
+    /// all agree even if the caller's scope changes between the phases.
+    conversation: Option<String>,
     fingerprint: u64,
     prefix_hash: u64,
     rope_offset: i32,
@@ -1179,6 +1188,21 @@ impl Archive {
         rope_offset: i32,
         reason: &str,
     ) -> Result<SegmentedSave> {
+        self.begin_segmented_conv(tokens, owner, None, fingerprint, rope_offset, reason)
+    }
+
+    /// Conversation-scoped version of [`Archive::begin_segmented`]. The conversation is part of the entry id and
+    /// is persisted in the state file, so a scoped save never dedupes into another conversation's entry. Passing
+    /// `None` keeps the legacy unscoped id and layout.
+    pub fn begin_segmented_conv(
+        &mut self,
+        tokens: &[u32],
+        owner: u64,
+        conversation: Option<&str>,
+        fingerprint: u64,
+        rope_offset: i32,
+        reason: &str,
+    ) -> Result<SegmentedSave> {
         if tokens.is_empty() {
             bail!("slot archive: a segmented save has no token history");
         }
@@ -1190,11 +1214,12 @@ impl Archive {
             );
         }
         let prefix_hash = prefix_hash(tokens);
-        let id = id_for(fingerprint, owner, tokens.len(), prefix_hash);
+        let id = id_for_conv(fingerprint, owner, tokens.len(), prefix_hash, conversation);
         let mut save = SegmentedSave {
             id: id.clone(),
             tokens: tokens.to_vec(),
             owner,
+            conversation: conversation.map(str::to_string),
             fingerprint,
             prefix_hash,
             rope_offset,
@@ -1213,7 +1238,10 @@ impl Archive {
         // Same content is already archived: touch it. Only a complete v2 entry counts; a stale or v1 row with the
         // same id is removed and replaced (a lease blocks the replacement, never the touch of a live v2 entry).
         if let Some(existing) = self.entries.get(&id).cloned() {
-            let reusable = existing.format == 2
+            // A 64-bit conversation hash is part of the id; require the full text to agree in both the manifest
+            // row and the state header so a hash collision cannot reuse another conversation's entry.
+            let reusable = conversation_matches(&existing, conversation)
+                && existing.format == 2
                 && existing.n_tokens == tokens.len()
                 && self.entry_data_present(&existing)
                 && existing.state_file.as_deref().is_some_and(|path| {
@@ -1221,6 +1249,7 @@ impl Archive {
                         header.fingerprint == fingerprint
                             && header.owner == owner
                             && header.n_tokens == tokens.len()
+                            && header.conversation.as_deref() == conversation
                             && saved == tokens
                     })
                 });
@@ -1370,6 +1399,7 @@ impl Archive {
             owner: save.owner,
             rope_offset: save.rope_offset,
             n_tokens: tokens.len(),
+            conversation: save.conversation.clone(),
         };
         if let Err(err) =
             write_state_file_atomic(&path, &header, &save.refs, &save.tokens, payload)
@@ -1445,9 +1475,10 @@ impl Archive {
             return Err(err);
         }
 
-        // Lineage is computed after budget enforcement, so it never points at an entry evicted above.
+        // Lineage is computed after budget enforcement, so it never points at an entry evicted above. A different
+        // conversation cannot become an ancestor, even with an identical owner and token prefix.
         let parent_entry = self
-            .longest_prefix(save.owner, &save.tokens, save.fingerprint)
+            .longest_prefix_conv(save.owner, save.conversation.as_deref(), &save.tokens, save.fingerprint)
             .filter(|e| e.n_tokens < save.tokens.len() && e.id != save.id)
             .map(|e| e.id);
         let now = now_ms();
@@ -1459,8 +1490,7 @@ impl Archive {
             bytes,
             n_tokens: save.tokens.len(),
             owner: save.owner,
-            // Segmented saves are currently unscoped; they only answer unscoped (`None`) lookups.
-            conversation: None,
+            conversation: save.conversation.clone(),
             fingerprint: save.fingerprint,
             prefix_hash: save.prefix_hash,
             created_ms: now,
@@ -1520,6 +1550,19 @@ impl Archive {
         owner: u64,
         reason: &str,
     ) -> Result<ArchiveEntry> {
+        self.save_segmented_conv(g, slot, owner, None, reason)
+    }
+
+    /// Conversation-scoped version of [`Archive::save_segmented`]. `conversation` is recorded in the entry id,
+    /// the manifest row and the `STRSTATE` header; `None` keeps the legacy unscoped behavior.
+    pub fn save_segmented_conv(
+        &mut self,
+        g: &mut GpuModel<'_>,
+        slot: usize,
+        owner: u64,
+        conversation: Option<&str>,
+        reason: &str,
+    ) -> Result<ArchiveEntry> {
         if slot >= g.slots() {
             bail!("slot archive: slot {slot} of {}", g.slots());
         }
@@ -1537,7 +1580,7 @@ impl Archive {
         let fingerprint = g.slot_fingerprint();
         let rope_offset = g.slot_rope_offset(slot);
         let mut save =
-            self.begin_segmented(&tokens, owner, fingerprint, rope_offset, reason)?;
+            self.begin_segmented_conv(&tokens, owner, conversation, fingerprint, rope_offset, reason)?;
         if save.is_reusable() {
             return self.finish_segmented(&mut save);
         }
@@ -1604,6 +1647,14 @@ impl Archive {
                 state_path.display(),
                 header.owner,
                 entry.owner
+            );
+        }
+        if header.conversation.as_deref() != entry.conversation.as_deref() {
+            bail!(
+                "slot archive: {} header conversation {:?} does not match the entry {:?}",
+                state_path.display(),
+                header.conversation,
+                entry.conversation
             );
         }
         if header.n_tokens != entry.n_tokens || tokens.len() != entry.n_tokens {
@@ -2639,6 +2690,17 @@ pub fn start_async_segmented_save(
     owner: u64,
     reason: &str,
 ) -> Result<(ChannelSegmentSink, AsyncSegmentedSave)> {
+    start_async_segmented_save_conv(archive, owner, None, reason)
+}
+
+/// Conversation-scoped version of [`start_async_segmented_save`]. The scope is carried to the writer thread and
+/// persisted in the state file and the manifest; passing `None` keeps the legacy unscoped behavior.
+pub fn start_async_segmented_save_conv(
+    archive: Arc<Mutex<Archive>>,
+    owner: u64,
+    conversation: Option<&str>,
+    reason: &str,
+) -> Result<(ChannelSegmentSink, AsyncSegmentedSave)> {
     let (tx, rx) = sync_channel(ASYNC_SEGMENT_RING);
     let shared: SharedError = Arc::new(Mutex::new(None));
     let abort = Arc::new(AtomicBool::new(false));
@@ -2651,9 +2713,10 @@ pub fn start_async_segmented_save(
         finished: false,
     };
     let reason = reason.to_string();
+    let conversation = conversation.map(str::to_string);
     let handle = std::thread::Builder::new()
         .name("slot-archive-seg-save".into())
-        .spawn(move || async_segmented_writer(archive, owner, reason, rx, shared, abort))
+        .spawn(move || async_segmented_writer(archive, owner, conversation, reason, rx, shared, abort))
         .context("spawning the segmented archive writer")?;
     Ok((sink, AsyncSegmentedSave { handle: Some(handle) }))
 }
@@ -2680,6 +2743,7 @@ fn abort_segmented_locked(
 fn async_segmented_writer(
     archive: Arc<Mutex<Archive>>,
     expected_owner: u64,
+    conversation: Option<String>,
     reason: String,
     rx: Receiver<SaveCmd>,
     shared: SharedError,
@@ -2712,7 +2776,14 @@ fn async_segmented_writer(
     // `begin` may touch an existing entry; hold the lock only for that phase.
     let mut save = {
         let mut guard = lock_archive(&archive);
-        match guard.begin_segmented(&tokens, owner, fingerprint, rope_offset, &reason) {
+        match guard.begin_segmented_conv(
+            &tokens,
+            owner,
+            conversation.as_deref(),
+            fingerprint,
+            rope_offset,
+            &reason,
+        ) {
             Ok(save) => save,
             Err(err) => {
                 set_shared_error(&shared, &err);
@@ -2822,14 +2893,15 @@ pub(crate) fn read_entry_tokens(entry: &ArchiveEntry) -> Result<Vec<u32>> {
 // STRSTATE: the v2 entry's token list, segment refs and recurrent snapshot
 // ---------------------------------------------------------------------------------------------------------
 //
-// Version 2 (written here):
+// Version 3 (written for a conversation-scoped entry):
 // ```text
 // magic[8]  = "STRSTATE"
-// version: u32 = 2
+// version: u32 = 3
 // fingerprint: u64
 // owner: u64
 // rope_offset: i32
 // n_tokens: u32
+// conversation: u8 tag (0 = None, 1 = Some) [+ u32 len + len UTF-8 bytes when tag = 1]
 // n_segments: u32
 // segments: n_segments × { id[16], start u64, end u64 }
 // tokens: n_tokens × u32
@@ -2837,21 +2909,25 @@ pub(crate) fn read_entry_tokens(entry: &ArchiveEntry) -> Result<Vec<u32>> {
 // state: state_len bytes (the `STRRSEG` payload from GpuModel::save_recurrent_to)
 // ```
 //
-// Version 1 (read-only compatibility) has the same header through `n_tokens`, then `tokens` and the payload; it
-// carries no segment refs. A v1 state file is still restorable while its manifest row supplies the refs, but it
-// cannot be reconstructed after manifest loss (the refs would have to be invented).
+// Version 2 (still written for unscoped entries, so older binaries can read them) has the same layout without the
+// `conversation` field. Version 1 (read-only compatibility) has the header through `n_tokens`, then `tokens` and
+// the payload; it carries no segment refs and no conversation. Versions 1 and 2 are read as `conversation: None`.
 //
-// There is no footer: the exact file length is checked, so a truncated or extended file is rejected. The segment
-// refs are validated against the content-addressed chain over `tokens`, which lets `open` rebuild v2 entries from
-// the state file alone.
+// `None` and `Some("")` are distinct: the tag separates them from the length, so an empty conversation id is a
+// valid scope of its own. There is no footer: the exact file length is checked, so a truncated or extended file is
+// rejected. The segment refs are validated against the content-addressed chain over `tokens`, which lets `open`
+// rebuild v2 entries from the state file alone.
 
 /// The parsed `STRSTATE` header.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct StateHeader {
     pub fingerprint: u64,
     pub owner: u64,
     pub rope_offset: i32,
     pub n_tokens: usize,
+    /// The conversation scope of the entry. `None` is the legacy unscoped bucket; a version 3 file is only written
+    /// when this is `Some`, and versions 1/2 always read back as `None`.
+    pub conversation: Option<String>,
 }
 
 fn read_state_preamble<R: Read>(
@@ -2865,8 +2941,8 @@ fn read_state_preamble<R: Read>(
         );
     }
     let version = crate::slot_file::read_u32(r).context("reading the state file version")?;
-    if version != 1 && version != STATE_VERSION {
-        bail!("unsupported state file version {version}, expected 1 or {STATE_VERSION}");
+    if version == 0 || version > STATE_VERSION {
+        bail!("unsupported state file version {version}, expected 1, 2 or {STATE_VERSION}");
     }
     let fingerprint = crate::slot_file::read_u64(r).context("reading the state file fingerprint")?;
     let owner = crate::slot_file::read_u64(r).context("reading the state file owner")?;
@@ -2877,6 +2953,27 @@ fn read_state_preamble<R: Read>(
     if n_tokens == 0 || n_tokens > MAX_STATE_TOKENS {
         bail!("state file has {n_tokens} tokens, the expected range is 1..={MAX_STATE_TOKENS}");
     }
+
+    // Version 3 stores the optional scope before the segment refs. The tag keeps `None` distinct from `Some("")`.
+    let conversation = if version >= 3 {
+        let mut tag = [0u8; 1];
+        r.read_exact(&mut tag).context("reading the state conversation tag")?;
+        match tag[0] {
+            0 => None,
+            1 => {
+                let len = crate::slot_file::read_u32(r).context("reading the state conversation length")? as usize;
+                if len > MAX_STATE_CONVERSATION_LEN {
+                    bail!("state conversation is {len} bytes, above the {MAX_STATE_CONVERSATION_LEN}-byte limit");
+                }
+                let mut bytes = vec![0u8; len];
+                r.read_exact(&mut bytes).context("reading the state conversation id")?;
+                Some(String::from_utf8(bytes).context("state conversation id is not UTF-8")?)
+            }
+            other => bail!("invalid state conversation tag {other}, expected 0 or 1"),
+        }
+    } else {
+        None
+    };
 
     let mut segments = Vec::new();
     if version >= 2 {
@@ -2918,7 +3015,7 @@ fn read_state_preamble<R: Read>(
         );
     }
     let payload_len = crate::slot_file::read_u64(r).context("reading the state payload length")?;
-    let header = StateHeader { fingerprint, owner, rope_offset, n_tokens };
+    let header = StateHeader { fingerprint, owner, rope_offset, n_tokens, conversation };
     if version >= 2 {
         validate_segment_chain(fingerprint, &segments, &tokens)
             .context("validating the segment chain in the state file")?;
@@ -2926,9 +3023,11 @@ fn read_state_preamble<R: Read>(
     Ok((version, header, segments, tokens, payload_len))
 }
 
-/// Validate the file length against the header and return the expected total size.
+/// Validate the file length against the header and return the expected total size. A version 3 file adds the
+/// conversation field (tag, length and bytes); versions 1/2 have no such field and always read back unscoped.
 fn state_expected_len(
     version: u32,
+    conversation: Option<&str>,
     n_tokens: usize,
     n_segments: usize,
     payload_len: u64,
@@ -2939,8 +3038,18 @@ fn state_expected_len(
     let refs = (n_segments as u64)
         .checked_mul(STATE_SEGMENT_REF_LEN)
         .context("state segment ref list length overflow")?;
+    let conv = if version >= 3 {
+        match conversation {
+            Some(id) => STATE_CONV_TAG_LEN.checked_add(id.len() as u64),
+            None => Some(1),
+        }
+        .context("state conversation length overflow")?
+    } else {
+        0
+    };
     let base = if version >= 2 { STATE_HEADER_LEN } else { STATE_V1_HEADER_LEN };
-    base.checked_add(refs)
+    base.checked_add(conv)
+        .and_then(|n| n.checked_add(refs))
         .and_then(|n| n.checked_add(tokens))
         .and_then(|n| n.checked_add(8))
         .and_then(|n| n.checked_add(payload_len))
@@ -2968,7 +3077,13 @@ pub(crate) fn read_state_manifest(path: &Path) -> Result<(StateHeader, Vec<Segme
         let mut r = BufReader::new(f);
         read_state_preamble(&mut r).with_context(|| format!("reading {}", path.display()))?
     };
-    let expected = state_expected_len(version, header.n_tokens, segments.len(), payload_len)?;
+    let expected = state_expected_len(
+        version,
+        header.conversation.as_deref(),
+        header.n_tokens,
+        segments.len(),
+        payload_len,
+    )?;
     if meta.len() != expected {
         bail!(
             "state file {} is {} bytes, the header describes {expected}",
@@ -2987,7 +3102,13 @@ pub(crate) fn read_state_file(path: &Path) -> Result<(StateHeader, Vec<SegmentRe
     let mut r = BufReader::new(f);
     let (version, header, segments, tokens, payload_len) = read_state_preamble(&mut r)
         .with_context(|| format!("reading {}", path.display()))?;
-    let expected = state_expected_len(version, header.n_tokens, segments.len(), payload_len)?;
+    let expected = state_expected_len(
+        version,
+        header.conversation.as_deref(),
+        header.n_tokens,
+        segments.len(),
+        payload_len,
+    )?;
     if meta.len() != expected {
         bail!(
             "state file {} is {} bytes, the header describes {expected}",
@@ -3037,18 +3158,36 @@ fn write_state_file_atomic(
         .context("refusing to write an inconsistent segment chain")?;
     let n_tokens = u32::try_from(tokens.len()).context("state token count does not fit in u32")?;
     let n_segments = u32::try_from(segments.len()).context("segment count does not fit in u32")?;
+    // Unscoped saves keep the legacy v2 layout, so an older binary can still read them. Only a scoped entry pays
+    // for version 3; a downgrade cannot read those entries (documented in SLOT-ARCHIVE.md §7.3). Validate before
+    // opening the temp file so a bad scope cannot leave one behind.
+    let (version, conversation) = match header.conversation.as_deref() {
+        Some(id) => {
+            if id.len() > MAX_STATE_CONVERSATION_LEN {
+                bail!("conversation id is {} bytes, above the {MAX_STATE_CONVERSATION_LEN}-byte limit", id.len());
+            }
+            let len = u32::try_from(id.len()).context("state conversation id does not fit in u32")?;
+            (STATE_VERSION, Some((len, id.as_bytes())))
+        }
+        None => (2, None),
+    };
     let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
     ensure_dir(dir)?;
     let (tmp, mut file) = create_temp(dir, "state")?;
 
     let write = (|| -> Result<()> {
         file.write_all(&STATE_MAGIC).context("writing the state file magic")?;
-        crate::slot_file::write_u32(&mut file, STATE_VERSION)?;
+        crate::slot_file::write_u32(&mut file, version)?;
         crate::slot_file::write_u64(&mut file, header.fingerprint)?;
         crate::slot_file::write_u64(&mut file, header.owner)?;
         file.write_all(&header.rope_offset.to_le_bytes())
             .context("writing the state rope offset")?;
         crate::slot_file::write_u32(&mut file, n_tokens)?;
+        if let Some((len, bytes)) = conversation {
+            file.write_all(&[1]).context("writing the state conversation tag")?;
+            crate::slot_file::write_u32(&mut file, len)?;
+            file.write_all(bytes).context("writing the state conversation id")?;
+        }
         crate::slot_file::write_u32(&mut file, n_segments)?;
         for segment in segments {
             if segment.id.len() != 16 {
@@ -3198,7 +3337,7 @@ fn valid_segment_id(id: &str) -> bool {
 /// `0x100000001b3`. Each token contributes its four little-endian bytes, in order; the empty history hashes
 /// to the offset basis. FNV-1a is used instead of `DefaultHasher` because the manifest id must be identical
 /// across processes, restarts and Rust versions.
-pub(crate) fn prefix_hash(tokens: &[u32]) -> u64 {
+pub fn prefix_hash(tokens: &[u32]) -> u64 {
     const OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
     const PRIME: u64 = 0x0000_0100_0000_01b3;
     let mut hash = OFFSET;
@@ -3258,7 +3397,7 @@ fn conversation_hash(conversation: &str) -> u64 {
 /// The stable id of an entry, optionally scoped to a conversation. Unscoped ids keep the legacy v1 shape so
 /// old manifests and `commit_save` keep working; scoped ids append `-<conversation hash>`, so two
 /// conversations with identical owner/fingerprint/tokens cannot collide on the same entry id.
-pub(crate) fn id_for_conv(
+pub fn id_for_conv(
     fingerprint: u64,
     owner: u64,
     n_tokens: usize,
@@ -3538,6 +3677,13 @@ fn validate_entry(entry: &ArchiveEntry, segments: &SegmentStore) -> Result<()> {
                     entry.owner
                 );
             }
+            if header.conversation.as_deref() != entry.conversation.as_deref() {
+                bail!(
+                    "state file conversation {:?} does not match the manifest {:?}",
+                    header.conversation,
+                    entry.conversation
+                );
+            }
             if header.n_tokens != entry.n_tokens || tokens.len() != entry.n_tokens {
                 bail!(
                     "state file has {} tokens, the manifest says {}",
@@ -3672,7 +3818,13 @@ fn rebuild_manifest(dir: &Path, segments: &SegmentStore) -> Result<BTreeMap<Stri
                 );
                 continue;
             }
-            let expected = id_for(header.fingerprint, header.owner, tokens.len(), prefix_hash(&tokens));
+            let expected = id_for_conv(
+                header.fingerprint,
+                header.owner,
+                tokens.len(),
+                prefix_hash(&tokens),
+                header.conversation.as_deref(),
+            );
             if id != expected {
                 crate::say!(
                     "slot archive: state file {} names entry {id}, content says {expected}; skipping",
@@ -3688,8 +3840,8 @@ fn rebuild_manifest(dir: &Path, segments: &SegmentStore) -> Result<BTreeMap<Stri
                 bytes: meta.len(),
                 n_tokens: tokens.len(),
                 owner: header.owner,
-                // The state file carries no conversation id; a rebuild is necessarily unscoped.
-                conversation: None,
+                // A version 3 header carries the scope; legacy v1/v2 files read back as `None`.
+                conversation: header.conversation.clone(),
                 fingerprint: header.fingerprint,
                 prefix_hash: prefix_hash(&tokens),
                 created_ms: used,
@@ -5026,7 +5178,7 @@ mod tests {
         let path = state_path(&archive.cfg.dir, &id).unwrap();
         let state_bytes = write_state_file_atomic(
             &path,
-            &StateHeader { fingerprint: FP, owner, rope_offset: 0, n_tokens: tokens.len() },
+            &StateHeader { fingerprint: FP, owner, rope_offset: 0, n_tokens: tokens.len(), conversation: None },
             &refs,
             tokens,
             b"test-recurrent-payload",
@@ -5056,6 +5208,210 @@ mod tests {
         entry
     }
 
+    /// Build a v2 entry with the real phased writer and an optional conversation scope (no GPU). Uses 4-token
+    /// segments and a synthetic recurrent payload, so it exercises exactly the path the checkpoints use.
+    fn v2_entry_conv(
+        archive: &mut Archive,
+        owner: u64,
+        conversation: Option<&str>,
+        tokens: &[u32],
+        reason: &str,
+    ) -> ArchiveEntry {
+        let mut save = archive
+            .begin_segmented_conv(tokens, owner, conversation, FP, 0, reason)
+            .unwrap();
+        if save.is_reusable() {
+            return archive.finish_segmented(&mut save).unwrap();
+        }
+        let mut parent = save.parent().map(str::to_string);
+        for chunk in tokens.chunks(4) {
+            let payload: Vec<u8> = chunk.iter().flat_map(|t| t.to_le_bytes()).collect();
+            parent = Some(archive.put_segment(&mut save, parent.as_deref(), chunk, &payload).unwrap());
+        }
+        archive.put_state(&mut save, tokens, b"test-recurrent-payload").unwrap();
+        archive.finish_segmented(&mut save).unwrap()
+    }
+
+    /// A v2 checkpoint stores its scope in the entry, its id and its state file, and only the same scope can
+    /// restore it. Same owner and token history in another conversation gets a different id.
+    #[test]
+    fn segmented_save_persists_conversation_and_isolates_lookup() {
+        let tmp = TempDir::new("seg-conv-lookup");
+        let dir = tmp.path();
+        let mut archive = Archive::open(config(dir)).unwrap();
+        let tokens: Vec<u32> = (1..=16).collect();
+        let a = v2_entry_conv(&mut archive, 7, Some("A"), &tokens, "checkpoint");
+        let b = v2_entry_conv(&mut archive, 7, Some("B"), &tokens, "checkpoint");
+
+        assert_eq!(a.conversation.as_deref(), Some("A"));
+        assert_eq!(b.conversation.as_deref(), Some("B"));
+        assert_eq!(a.id, id_for_conv(FP, 7, tokens.len(), prefix_hash(&tokens), Some("A")));
+        assert_eq!(b.id, id_for_conv(FP, 7, tokens.len(), prefix_hash(&tokens), Some("B")));
+        assert_ne!(a.id, b.id, "two conversations must not dedupe into one entry");
+        assert_eq!(archive.stats().entries, 2);
+
+        let hit = archive.lookup_leased_conv(7, Some("A"), &tokens, 16, FP, 100).unwrap();
+        assert_eq!(hit.unwrap().0.id, a.id);
+        let hit = archive.lookup_leased_conv(7, Some("B"), &tokens, 16, FP, 100).unwrap();
+        assert_eq!(hit.unwrap().0.id, b.id);
+        assert!(archive.lookup_leased_conv(7, Some("C"), &tokens, 16, FP, 100).unwrap().is_none());
+        assert!(archive.lookup_leased_conv(7, None, &tokens, 16, FP, 100).unwrap().is_none());
+    }
+
+    /// Scoped v2 entries keep their ids and conversations through a normal reopen and a rebuild from the state
+    /// files after `manifest.json` is lost.
+    #[test]
+    fn segmented_scope_survives_reopen_and_manifest_rebuild() {
+        let tmp = TempDir::new("seg-conv-rebuild");
+        let dir = tmp.path();
+        let mut archive = Archive::open(config(dir)).unwrap();
+        let tokens: Vec<u32> = (1..=16).collect();
+        let a = v2_entry_conv(&mut archive, 7, Some("A"), &tokens, "checkpoint");
+        let b = v2_entry_conv(&mut archive, 7, Some("B"), &tokens, "checkpoint");
+        drop(archive);
+
+        // A normal reopen reads the scope from the manifest row.
+        let archive = Archive::open(config(dir)).unwrap();
+        for entry in &archive.list(None, 0) {
+            assert_eq!(entry.conversation.as_deref(), Some(if entry.id == a.id { "A" } else { "B" }));
+        }
+        drop(archive);
+
+        fs::remove_file(dir.join(MANIFEST)).unwrap();
+        let mut archive = Archive::open(config(dir)).unwrap();
+        let rebuilt = archive.list(None, 0);
+        assert_eq!(rebuilt.len(), 2, "both scoped checkpoints must survive manifest loss: {rebuilt:?}");
+        for want in [&a, &b] {
+            let got = rebuilt.iter().find(|e| e.id == want.id).unwrap();
+            assert_eq!(got.conversation, want.conversation);
+            assert_eq!(got.segments, want.segments);
+        }
+        assert_eq!(
+            archive.lookup_leased_conv(7, Some("A"), &tokens, 16, FP, 100).unwrap().unwrap().0.id,
+            a.id
+        );
+        assert!(archive.lookup_leased_conv(7, None, &tokens, 16, FP, 100).unwrap().is_none());
+    }
+
+    /// A v2 lineage parent stays inside its conversation; an identical token prefix in another conversation is
+    /// never an ancestor. The min-delta heuristic is scoped the same way.
+    #[test]
+    fn segmented_lineage_stays_within_a_conversation() {
+        let tmp = TempDir::new("seg-conv-lineage");
+        let mut archive = Archive::open(config(tmp.path())).unwrap();
+        let tokens: Vec<u32> = (1..=20).collect();
+        let a_short = v2_entry_conv(&mut archive, 7, Some("A"), &tokens[..8], "checkpoint");
+        let a_long = v2_entry_conv(&mut archive, 7, Some("A"), &tokens, "checkpoint");
+        let b_long = v2_entry_conv(&mut archive, 7, Some("B"), &tokens, "checkpoint");
+
+        assert_eq!(a_long.parent.as_deref(), Some(a_short.id.as_str()));
+        assert!(b_long.parent.is_none(), "B must not inherit A's lineage");
+        assert_eq!(archive.longest_prefix_conv(7, Some("A"), &tokens, FP).unwrap().id, a_long.id);
+        assert_eq!(archive.longest_prefix_conv(7, Some("B"), &tokens, FP).unwrap().id, b_long.id);
+        assert!(archive.longest_prefix_conv(7, Some("C"), &tokens, FP).is_none());
+    }
+
+    /// Segment ids are content-addressed and conversation-independent: two scoped entries with identical tokens
+    /// share every segment, and deleting one keeps the other's segments alive.
+    #[test]
+    fn segmented_segments_are_shared_across_conversations() {
+        let tmp = TempDir::new("seg-conv-share");
+        let mut archive = Archive::open(config(tmp.path())).unwrap();
+        let tokens: Vec<u32> = (1..=16).collect();
+        let a = v2_entry_conv(&mut archive, 7, Some("A"), &tokens, "checkpoint");
+        let b = v2_entry_conv(&mut archive, 7, Some("B"), &tokens, "checkpoint");
+
+        assert_eq!(a.segments, b.segments, "scoped entries with the same tokens share segments");
+        let files: Vec<PathBuf> = a
+            .segments
+            .iter()
+            .map(|s| archive.segments().segment(&s.id).unwrap().file.clone())
+            .collect();
+        for segment in &a.segments {
+            assert_eq!(archive.segments().segment(&segment.id).unwrap().refs, 2);
+        }
+        archive.delete(&a.id).unwrap();
+        assert_eq!(archive.stats().entries, 1);
+        for file in &files {
+            assert!(file.exists(), "a segment shared with B must survive A's deletion");
+        }
+        assert_eq!(
+            archive.lookup_leased_conv(7, Some("B"), &tokens, 16, FP, 100).unwrap().unwrap().0.id,
+            b.id
+        );
+    }
+
+    /// A legacy version-2 state file (no conversation field) rebuilds unscoped with the unscoped id: no legacy
+    /// entry is given a guessed scope, and unscoped requests keep matching it.
+    #[test]
+    fn legacy_v2_state_rebuilds_unscoped() {
+        let tmp = TempDir::new("v2-legacy-rebuild");
+        let dir = tmp.path();
+        let mut archive = Archive::open(config(dir)).unwrap();
+        let tokens: Vec<u32> = (1..=16).collect();
+        let entry = v2_entry(&mut archive, 7, &tokens, "legacy");
+        assert!(entry.conversation.is_none());
+        let raw = fs::read(entry.state_file.as_ref().unwrap()).unwrap();
+        assert_eq!(&raw[8..12], &2u32.to_le_bytes(), "unscoped saves must keep the legacy v2 layout");
+        drop(archive);
+
+        fs::remove_file(dir.join(MANIFEST)).unwrap();
+        let mut archive = Archive::open(config(dir)).unwrap();
+        let rebuilt = archive.list(None, 0);
+        assert_eq!(rebuilt.len(), 1);
+        assert_eq!(rebuilt[0].id, id_for(FP, 7, tokens.len(), prefix_hash(&tokens)));
+        assert_eq!(rebuilt[0].id, entry.id);
+        assert!(rebuilt[0].conversation.is_none());
+        assert_eq!(archive.lookup(7, &tokens, 16, FP, 100).unwrap().unwrap().id, entry.id);
+        assert!(archive.lookup_leased_conv(7, Some("A"), &tokens, 16, FP, 100).unwrap().is_none());
+    }
+
+    /// Version 3 round-trips `Some("A")` and `Some("")` as distinct from `None`; unscoped saves still write the
+    /// legacy version-2 layout, and a corrupt conversation field is refused.
+    #[test]
+    fn state_file_v3_round_trip_and_v2_backcompat() {
+        let tmp = TempDir::new("state-v3");
+        let dir = tmp.path();
+        let tokens: Vec<u32> = (1..=13).collect();
+        let refs = state_refs(&tokens);
+        for (index, conversation) in [Some("A"), Some(""), None].into_iter().enumerate() {
+            let path = dir.join(format!("v3-{index}.state"));
+            let header = StateHeader {
+                fingerprint: FP,
+                owner: 7,
+                rope_offset: -3,
+                n_tokens: tokens.len(),
+                conversation: conversation.map(str::to_string),
+            };
+            let bytes = write_state_file_atomic(&path, &header, &refs, &tokens, b"payload").unwrap();
+            assert_eq!(bytes, fs::metadata(&path).unwrap().len());
+            let (got, got_refs, got_tokens, payload) = read_state_file(&path).unwrap();
+            assert_eq!(got, header);
+            assert_eq!(got_refs, refs);
+            assert_eq!(got_tokens, tokens);
+            assert_eq!(payload, b"payload");
+            assert_eq!(got.conversation, conversation.map(str::to_string));
+            let raw = fs::read(&path).unwrap();
+            let want_version: u32 = if conversation.is_some() { 3 } else { 2 };
+            assert_eq!(&raw[8..12], &want_version.to_le_bytes());
+        }
+
+        // The conversation tag sits right after n_tokens (magic + version + fingerprint + owner + rope + count).
+        let path = dir.join("v3-0.state");
+        let good = fs::read(&path).unwrap();
+        let mut bad = good.clone();
+        bad[36] = 7;
+        fs::write(&path, &bad).unwrap();
+        let err = read_state_file(&path).unwrap_err();
+        assert!(format!("{err:#}").contains("conversation tag"), "{err:#}");
+        let mut bad = good.clone();
+        bad[37..41].copy_from_slice(&u32::MAX.to_le_bytes());
+        fs::write(&path, &bad).unwrap();
+        let err = read_state_file(&path).unwrap_err();
+        assert!(format!("{err:#}").contains("conversation"), "{err:#}");
+        fs::write(&path, &good).unwrap();
+    }
+
     /// A synthetic valid 4-token segment chain for state-file tests (no segment files needed).
     fn state_refs(tokens: &[u32]) -> Vec<SegmentRef> {
         let mut refs = Vec::new();
@@ -5076,7 +5432,7 @@ mod tests {
         let path = dir.join("ab").join("entry.state");
         let tokens: Vec<u32> = (1..=17).collect();
         let payload = b"opaque recurrent payload".to_vec();
-        let header = StateHeader { fingerprint: FP, owner: 0x1234, rope_offset: -7, n_tokens: tokens.len() };
+        let header = StateHeader { fingerprint: FP, owner: 0x1234, rope_offset: -7, n_tokens: tokens.len(), conversation: None };
         let refs = state_refs(&tokens);
         let bytes = write_state_file_atomic(&path, &header, &refs, &tokens, &payload).unwrap();
         assert_eq!(bytes, fs::metadata(&path).unwrap().len());
@@ -5102,7 +5458,7 @@ mod tests {
         let dir = tmp.path();
         let path = dir.join("entry.state");
         let tokens: Vec<u32> = (1..=9).collect();
-        let header = StateHeader { fingerprint: FP, owner: 1, rope_offset: 0, n_tokens: tokens.len() };
+        let header = StateHeader { fingerprint: FP, owner: 1, rope_offset: 0, n_tokens: tokens.len(), conversation: None };
         write_state_file_atomic(&path, &header, &state_refs(&tokens), &tokens, b"payload").unwrap();
         let good = fs::read(&path).unwrap();
 
@@ -5611,7 +5967,7 @@ mod tests {
         let tmp = TempDir::new("v1-state");
         let dir = tmp.path();
         let tokens: Vec<u32> = (1..=9).collect();
-        let header = StateHeader { fingerprint: FP, owner: 7, rope_offset: 0, n_tokens: tokens.len() };
+        let header = StateHeader { fingerprint: FP, owner: 7, rope_offset: 0, n_tokens: tokens.len(), conversation: None };
         let id = id_for(FP, 7, tokens.len(), prefix_hash(&tokens));
         let path = state_path(dir, &id).unwrap();
         write_state_v1(&path, &header, &tokens, b"legacy-payload");

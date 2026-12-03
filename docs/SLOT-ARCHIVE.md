@@ -149,10 +149,13 @@ layout. They are not a function of a conversation id, a session cookie or a chat
 accepted as an alias). It acts like llama.cpp's session id: archive lookups, checkpoints and saves only match entries
 recorded for the **same** conversation, and a `--parallel` slot's saved prefix is only reusable by the conversation
 that put it there. The id is stored with the manifest entry (and folded into the entry id), not compared as text
-against the messages. Omitting the field keeps the old behavior exactly: `None` matches unscoped entries only, and
-legacy unscoped entries stay valid, so token-prefix matching between requests that send no id is unchanged. Clients
-that share a long system prompt can opt into separate conversations to keep their hot KV apart; requests that name
-the same id get session-style isolation from other conversations without changing the token stream.
+against the messages. Both v1 `.slot` snapshots and v2 segmented checkpoints persist the scope of the slot that is
+checkpointed: the v2 writer records it in the entry id, the manifest row and the `STRSTATE` header, and scopes the
+lineage parent to the same conversation. Omitting the field keeps the old behavior exactly: `None` matches unscoped
+entries only, and legacy unscoped entries stay valid, so token-prefix matching between requests that send no id is
+unchanged. Clients that share a long system prompt can opt into separate conversations to keep their hot KV apart;
+requests that name the same id get session-style isolation from other conversations without changing the token
+stream. `Some("")` is a distinct scope from no id at all.
 
 The match is **exact on token ids**, never on text similarity, embeddings or message hashes:
 
@@ -227,8 +230,10 @@ is, how much disk it may use or which slot to pick. Triggers and matching belong
 ```
 
 - The two-hex shard is the first byte of the entry id, so one directory does not hold tens of thousands of files.
-- `id` is server-generated: `hex64(fingerprint) + "-" + hex64(owner) + "-" + n_tokens + "-" + hex64(prefix_hash)`.
-  It is stable for the same state, which makes entry-level dedupe trivial.
+- `id` is server-generated: `hex64(fingerprint) + "-" + hex64(owner) + "-" + n_tokens + "-" + hex64(prefix_hash)`,
+  plus `-hex64(conversation_hash)` for a scoped entry. It is stable for the same state and scope, which makes
+  entry-level dedupe trivial: two conversations with the same tokens get different ids but still share the
+  content-addressed KV segments.
 - New entries are format 2: an `id.state` file with the token list and recurrent snapshot, plus segment refs in
   the manifest. v1 `.slot` files remain listed and restorable.
 - A format-2 entry can no longer be copied into `--slot-save-path` as one file, because its KV lives in segments.
@@ -252,6 +257,7 @@ file; a v2 row adds `state_file` and an ordered `segments` array:
       "bytes": 7354321,
       "n_tokens": 1058,
       "owner": 7,
+      "conversation": "agent-a",
       "fingerprint": "a1b2c3d4e5f60718",
       "prefix_hash": "9f3c2a1b4d5e6f70",
       "created_ms": 1795766400000,
@@ -276,6 +282,9 @@ Fields:
   entry created; shared segments are not charged again. `st_blocks` is not used.
 - `n_tokens`: the entry's history length, i.e. the number of KV rows it restores.
 - `owner`: the **conversation owner**, not the owner of the request that triggered the checkpoint (§9.5).
+- `conversation` (optional): the conversation id of the slot that was checkpointed. Older rows omit it and are
+  unscoped; `None` matches only unscoped requests, and `""` is a distinct scope. For v2 entries it is verified
+  against the `STRSTATE` header on open and restore, and recovered from that header on rebuild.
 - `fingerprint`: the stable `slot_fingerprint` from SLOT-SAVE.
 - `prefix_hash`: a 64-bit hash of the full token history. It is only a candidate filter; the restore verifies the
   exact tokens, so a collision wastes a read but cannot select a wrong state.
@@ -303,17 +312,26 @@ Fields:
   - manifest updated, file missing: the entry is dropped at startup;
   - temp file left: deleted at startup (no writer survives a restart).
 - Startup validation parses the manifest, stats every file and (v1) reads the `STRATASLOT` header, or (v2) reads
-  the `STRSTATE` header and checks that every referenced segment exists with matching tokens. Full buffer/footer
+  the `STRSTATE` header and checks that every referenced segment exists with matching tokens. For a v2 entry the
+  header's conversation, owner, fingerprint and token count must also equal the manifest row. Full buffer/footer
   validation stays on restore.
-- A corrupt `manifest.json` is moved aside (`manifest.json.bad.<ts>`) and rebuilt from the v1 `.slot` files in the
-  shards. A v2 entry is not reconstructed from its `.state`/segments after manifest loss; the segment store's own
-  `segments.json` can be rebuilt from `.seg` files, but the entry rows cannot.
+- A corrupt or missing `manifest.json` is moved aside (`manifest.json.bad.<ts>`) when present and the index is
+  rebuilt by scanning the shard files: v1 `.slot` files are adopted from their header, and v2 `.state` files carry
+  their own ordered segment refs, so a v2 entry **is** reconstructed after manifest loss (the segment store's
+  `segments.json` is likewise rebuilt from `.seg` files). A v1 `STRSTATE` file with no refs cannot be rebuilt; it
+  is left on disk. A version-3 state file also carries the conversation scope, so a rebuilt entry keeps its id and
+  answers only scoped lookups. Legacy version-1/2 state files have no scope and rebuild unscoped, with their
+  original unscoped id — no scope is guessed.
+- `STRSTATE` versions: version 1 (read-only, no segment refs), version 2 (unscoped checkpoints, still written so
+  older binaries can read them) and version 3 (a length-prefixed optional conversation id, `None` distinct from
+  `Some("")`, stored before the segment refs). Only scoped entries use version 3; downgrading a binary cannot read
+  those entries, but unscoped archives stay readable.
 - Entries with a foreign fingerprint are kept (they may be valid after switching back to that model). A save
   under budget pressure evicts them before the least-recently-used entries; manual GC has no current-fingerprint
   argument, so it treats them as ordinary LRU candidates.
-- `manifest.json` rewriting is O(entries). At 10k entries it is about 3 MB; rewriting on checkpoints and GC is
-  acceptable now, and the archive does not batch touches or keep a journal. `segments.json` is a second full
-  rewrite. Switching to an append-only journal or SQLite remains open.
+- `manifest.json` rewriting is O(entries). At 10k entries it is about 3 MB; structural changes append to
+  `manifest.json` (the journal is compacted on size/record thresholds) and LRU touches are batched. `segments.json`
+  is a second full rewrite. Switching to SQLite remains open.
 
 ## 8. Matching and automatic restore
 
@@ -883,8 +901,9 @@ Still open:
   behavior holds and legacy unscoped entries remain usable.
 - `GET /slots/archive` and `DELETE` work; customer keys get `403`; metrics expose bytes, entries, pinned bytes,
   hits, misses, restores, evictions, expiries and failures.
-- Restart keeps the manifest and entries usable; a missing or corrupt v1-only manifest is rebuilt from the `.slot`
-  files. A v2 entry is not rebuilt from its `.state`/segments after manifest loss.
+- Restart keeps the manifest and entries usable; a missing or corrupt manifest is rebuilt from the surviving `.slot`
+  and `.state` files. A rebuilt v2 entry keeps the conversation scope recorded in its version-3 state header;
+  legacy unscoped state files rebuild unscoped.
 - Without `--slot-archive-dir`, the server behaves as before (the archive routes answer `501`).
 - The slot and prefill regressions listed in §16 stay green, and the server behaves as before without
   `--slot-archive-dir`.
