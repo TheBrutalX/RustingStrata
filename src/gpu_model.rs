@@ -145,9 +145,29 @@ fn alloc_saved(g: &dyn Backend, layers: &[Layer], host: bool) -> anyhow::Result<
         .map(|(c, s)| Ok((a(c)?, a(s)?))).collect()
 }
 
+/// The request scope that state belongs to: the API-key owner and the optional conversation id. The live sequence,
+/// the saved prefix, the system-prompt stash and a parked state each record their own scope, so the next request's
+/// scope never changes what the installed state may be reused for.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Scope {
+    pub owner: u64,
+    pub conversation: Option<String>,
+}
+
+impl Scope {
+    pub fn new(owner: u64, conversation: Option<&str>) -> Scope {
+        Scope { owner, conversation: conversation.map(str::to_string) }
+    }
+
+    /// Exact match: `None` is the legacy/unscoped bucket and only matches `None`, like the archive.
+    pub fn matches(&self, owner: u64, conversation: Option<&str>) -> bool {
+        self.owner == owner && self.conversation.as_deref() == conversation
+    }
+}
+
 /// A saved conversation state in host memory: its tokens, the PLE tokens before it, the `slot` buffers and the KV
 /// rows of its positions in each attention layer.
-struct Parked { ids: Vec<u32>, owner: u64, parts: Vec<PartCopy> }
+struct Parked { ids: Vec<u32>, scope: Scope, parts: Vec<PartCopy> }
 
 /// One part's share of a parked state: its history ring position, saved slot buffers and KV rows.
 struct PartCopy { ple_prev: [i64; 2], slot: Vec<Vec<u8>>, kv: Vec<Vec<u8>> }
@@ -533,8 +553,8 @@ impl MtpHead {
 
 /// What a slot keeps while another slot is current (`use_slot`): the `GpuModel` fields of the same names.
 #[derive(Default)]
-struct Seq { pos: usize, rope: i32, saved: Vec<(Buf, Buf)>, saved_pos: usize, saved_ids: Vec<u32>, history: Vec<u32>, saved_owner: u64, sys: Option<Stash>, sys_owner: u64,
-             snap_start: usize, snap_nt: usize }
+struct Seq { pos: usize, rope: i32, saved: Vec<(Buf, Buf)>, saved_pos: usize, saved_ids: Vec<u32>, history: Vec<u32>, live_scope: Scope, saved_scope: Scope,
+             sys: Option<Stash>, sys_scope: Scope, snap_start: usize, snap_nt: usize }
 
 /// See `GpuModel::sys`.
 type Stash = (Vec<Vec<u8>>, usize, [i64; 2], Vec<u32>);
@@ -602,9 +622,13 @@ pub struct GpuModel<'a> {
     /// Whose request `prefill_cached` serves (an API key's number): it reuses only states of the same owner, so one
     /// key cannot learn from the cached-token count or the response time what another key sent.
     pub owner: u64,
-    /// The owners of the saved and the stashed state.
-    saved_owner: u64,
-    sys_owner: u64,
+    /// The optional conversation id of the current request, scoped alongside `owner`.
+    pub conversation: Option<String>,
+    /// The scope of the installed live history, of the saved prefix and of the system-prompt stash. Recorded when
+    /// each state is installed, never derived from the next request.
+    live_scope: Scope,
+    saved_scope: Scope,
+    sys_scope: Scope,
     /// Host memory for `parked`, in bytes (0 = keep none).
     pub cache_ram: usize,
     /// Optional disk path for persisting `parked` / `saved` conversation states across restarts (Warm Start).
@@ -1456,7 +1480,7 @@ impl<'a> GpuModel<'a> {
         let keep_decode_set = std::env::var_os("STRATA_RESET_COUNTS").is_some();
         let _ = &mut ext_draft;
         crate::weights::trim_working_set();
-        Ok(GpuModel { m, gpu, layers, output_norm, output_hc, output, ple_ring, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, x, worker, logits, amax, ids, slots, step_buf, rope_buf, rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, snap_start: 0, snap_nt: 0, saved, saved_pos: 0, saved_ids: vec![], history: vec![], sys: None, parked: vec![], owner: 0, saved_owner: 0, sys_owner: 0, cache_ram: 0, cache, adapt_every, adapt_swaps, keep_decode_set, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, cpu_time: Duration::ZERO, resumed: Default::default(), lora_applied: Default::default(), drafts: (0, 0), split_time: Default::default(), k, nsnap, short: 32, pf, prompt_cache_path: None, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), mhc_ones, graph_tag: 0, ngram: None, ngrams: (0..ns).map(|_| None).collect(), ngram_cur: 0, first: range.start, next: None,
+        Ok(GpuModel { m, gpu, layers, output_norm, output_hc, output, ple_ring, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, x, worker, logits, amax, ids, slots, step_buf, rope_buf, rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, snap_start: 0, snap_nt: 0, saved, saved_pos: 0, saved_ids: vec![], history: vec![], sys: None, parked: vec![], owner: 0, conversation: None, live_scope: Scope::default(), saved_scope: Scope::default(), sys_scope: Scope::default(), cache_ram: 0, cache, adapt_every, adapt_swaps, keep_decode_set, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, cpu_time: Duration::ZERO, resumed: Default::default(), lora_applied: Default::default(), drafts: (0, 0), split_time: Default::default(), k, nsnap, short: 32, pf, prompt_cache_path: None, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), mhc_ones, graph_tag: 0, ngram: None, ngrams: (0..ns).map(|_| None).collect(), ngram_cur: 0, first: range.start, next: None,
                       cur: 0, seqs, kv_cap: if grow { vec![kv0; ns] } else { vec![] },
                       kv_invalid: if grow { vec![false; ns] } else { vec![] }, kv0, kv_budget: if unified { ctx } else { 0 }, active: vec![false; ns], rows: vec![], row_tokens: 0, cpu_frac: 0.5, kv_stage })
     }
@@ -1467,7 +1491,9 @@ impl<'a> GpuModel<'a> {
         self.history.clear();
         self.snap_nt = 0;
         self.saved_pos = 0;
-        self.saved_owner = 0;
+        self.live_scope = Scope::default();
+        self.saved_scope = Scope::default();
+        self.sys_scope = Scope::default();
         self.saved_ple_prev = [-1, -1];
         self.sys = None;
         if let Some(h) = self.mtp.as_mut() {
@@ -1580,10 +1606,14 @@ impl<'a> GpuModel<'a> {
         if keep > reused {
             self.prefill_image_range(p, embs, reused, keep, between)?;
             self.save_state()?;
-            (self.saved_ids, self.saved_owner) = (keys[..keep].to_vec(), self.owner);
+            (self.saved_ids, self.saved_scope) = (keys[..keep].to_vec(), self.request_scope());
+            let scope = self.request_scope();
+            self.set_saved_scope_all(&scope);
         }
         let logits = self.prefill_image_range(p, embs, reused.max(keep), p.ids.len(), between)?;
         self.rope_offset = p.next_position - self.pos as i32;
+        let scope = self.request_scope();
+        self.set_live_scope_all(&scope);
         Ok((logits, reused))
     }
 
@@ -1669,9 +1699,10 @@ impl<'a> GpuModel<'a> {
         std::mem::swap(&mut self.saved_pos, &mut q.saved_pos);
         std::mem::swap(&mut self.saved_ids, &mut q.saved_ids);
         std::mem::swap(&mut self.history, &mut q.history);
-        std::mem::swap(&mut self.saved_owner, &mut q.saved_owner);
+        std::mem::swap(&mut self.live_scope, &mut q.live_scope);
+        std::mem::swap(&mut self.saved_scope, &mut q.saved_scope);
         std::mem::swap(&mut self.sys, &mut q.sys);
-        std::mem::swap(&mut self.sys_owner, &mut q.sys_owner);
+        std::mem::swap(&mut self.sys_scope, &mut q.sys_scope);
         std::mem::swap(&mut self.snap_start, &mut q.snap_start);
         std::mem::swap(&mut self.snap_nt, &mut q.snap_nt);
         self.seqs[self.cur] = q;
@@ -1748,7 +1779,22 @@ impl<'a> GpuModel<'a> {
 
     /// The tokens behind slot `s`'s saved state and their owner (see `prefill_cached`).
     pub fn slot_saved(&self, s: usize) -> (&[u32], u64) {
-        if s == self.cur { (&self.saved_ids, self.saved_owner) } else { (&self.seqs[s].saved_ids, self.seqs[s].saved_owner) }
+        if s == self.cur { (&self.saved_ids, self.saved_scope.owner) } else { (&self.seqs[s].saved_ids, self.seqs[s].saved_scope.owner) }
+    }
+
+    /// The recorded scope of slot `s`'s saved prefix.
+    pub fn slot_saved_scope(&self, s: usize) -> &Scope {
+        if s == self.cur { &self.saved_scope } else { &self.seqs[s].saved_scope }
+    }
+
+    /// The recorded scope of slot `s`'s installed live history.
+    pub fn slot_live_scope(&self, s: usize) -> &Scope {
+        if s == self.cur { &self.live_scope } else { &self.seqs[s].live_scope }
+    }
+
+    /// The conversation id of slot `s`'s saved state (the state a checkpoint would write).
+    pub fn slot_conversation(&self, s: usize) -> Option<&str> {
+        if s == self.cur { self.saved_scope.conversation.as_deref() } else { self.seqs[s].saved_scope.conversation.as_deref() }
     }
 
     /// The full token history of slot `s` (prompt and generated tokens), one per KV row in use.
@@ -1758,7 +1804,30 @@ impl<'a> GpuModel<'a> {
 
     /// Owner of slot `s`'s saved conversation (the API key id that produced it), not the current request's owner.
     pub fn slot_owner(&self, s: usize) -> u64 {
-        if s == self.cur { self.saved_owner } else { self.seqs[s].saved_owner }
+        if s == self.cur { self.saved_scope.owner } else { self.seqs[s].saved_scope.owner }
+    }
+
+    /// The current request's owner and conversation id.
+    fn request_scope(&self) -> Scope {
+        Scope { owner: self.owner, conversation: self.conversation.clone() }
+    }
+
+    /// Record `scope` as the scope of the installed live history in every part of a split model.
+    fn set_live_scope_all(&mut self, scope: &Scope) {
+        let mut p = Some(&mut *self);
+        while let Some(q) = p {
+            q.live_scope = scope.clone();
+            p = q.next.as_deref_mut();
+        }
+    }
+
+    /// Record `scope` as the scope of the saved prefix in every part of a split model.
+    fn set_saved_scope_all(&mut self, scope: &Scope) {
+        let mut p = Some(&mut *self);
+        while let Some(q) = p {
+            q.saved_scope = scope.clone();
+            p = q.next.as_deref_mut();
+        }
     }
 
     /// Current KV position of slot `s`.
@@ -1912,12 +1981,14 @@ impl<'a> GpuModel<'a> {
             self.pos = 0; self.rope_offset = 0;
             self.saved_ids.clear(); self.history.clear(); self.saved.clear(); self.saved_pos = 0;
             self.saved_ple_prev = [-1, -1];
-            self.sys = None; self.saved_owner = 0; self.sys_owner = 0;
+            self.sys = None;
+            self.live_scope = Scope::default(); self.saved_scope = Scope::default(); self.sys_scope = Scope::default();
         } else {
             let q = &mut self.seqs[i];
             q.pos = 0; q.rope = 0;
             q.saved_ids.clear(); q.history.clear(); q.saved.clear(); q.saved_pos = 0;
-            q.sys = None; q.saved_owner = 0; q.sys_owner = 0;
+            q.sys = None;
+            q.live_scope = Scope::default(); q.saved_scope = Scope::default(); q.sys_scope = Scope::default();
         }
     }
 
@@ -2400,12 +2471,15 @@ impl<'a> GpuModel<'a> {
     /// `save_state`, and keep a host copy of it as the state after `ids` (the system prompt).
     pub fn stash(&mut self, ids: &[u32]) -> anyhow::Result<()> {
         self.save_state()?;
+        let scope = self.request_scope();
         let mut p = Some(self);
         while let Some(q) = p {
             let data = q.slot().iter().map(|b| q.gpu.get::<u8>(b, 0, b.len())).collect::<anyhow::Result<_>>()?;
             q.saved_ids = ids.to_vec();
             q.sys = Some((data, q.saved_pos, q.saved_ple_prev, q.saved_ids.clone()));
-            (q.saved_owner, q.sys_owner) = (q.owner, q.owner);
+            q.live_scope = scope.clone();
+            q.saved_scope = scope.clone();
+            q.sys_scope = scope.clone();
             p = q.next.as_deref_mut();
         }
         Ok(())
@@ -2444,11 +2518,11 @@ impl<'a> GpuModel<'a> {
             parts.push(PartCopy { ple_prev: q.saved_ple_prev, slot, kv });
             p = q.next.as_deref();
         }
-        Ok(Some(Parked { ids: self.saved_ids.clone(), owner: self.saved_owner, parts }))
+        Ok(Some(Parked { ids: self.saved_ids.clone(), scope: self.saved_scope.clone(), parts }))
     }
 
     fn insert_parked(&mut self, pk: Parked) {
-        self.parked.retain(|old| !(old.owner == pk.owner && (pk.ids.starts_with(&old.ids) || old.ids == pk.ids)));
+        self.parked.retain(|old| !(old.scope == pk.scope && (pk.ids.starts_with(&old.ids) || old.ids == pk.ids)));
         self.parked.insert(0, pk);
         while self.parked.iter().map(Parked::bytes).sum::<usize>() > self.cache_ram { self.parked.pop(); }
     }
@@ -2517,11 +2591,20 @@ impl<'a> GpuModel<'a> {
         let f = std::fs::File::create(&tmp)?;
         let mut w = std::io::BufWriter::with_capacity(8 << 20, f);
         w.write_all(b"STRATAPC")?;
-        w.write_all(&1u32.to_le_bytes())?;
+        w.write_all(&2u32.to_le_bytes())?;
         w.write_all(&self.prompt_cache_fingerprint().to_le_bytes())?;
         w.write_all(&(entries.len() as u32).to_le_bytes())?;
         for pk in entries {
-            w.write_all(&pk.owner.to_le_bytes())?;
+            w.write_all(&pk.scope.owner.to_le_bytes())?;
+            // Version 2 adds the optional conversation id; version 1 files read back as unscoped.
+            match &pk.scope.conversation {
+                Some(c) => {
+                    w.write_all(&1u32.to_le_bytes())?;
+                    w.write_all(&(c.len() as u32).to_le_bytes())?;
+                    w.write_all(c.as_bytes())?;
+                }
+                None => w.write_all(&0u32.to_le_bytes())?,
+            }
             w.write_all(&(pk.ids.len() as u32).to_le_bytes())?;
             for &id in &pk.ids {
                 w.write_all(&id.to_le_bytes())?;
@@ -2590,7 +2673,7 @@ impl<'a> GpuModel<'a> {
         let mut u8b = [0u8; 8];
         r.read_exact(&mut u4)?;
         let ver = u32::from_le_bytes(u4);
-        ensure!(ver == 1, "unsupported prompt cache version {ver}");
+        ensure!(ver == 1 || ver == 2, "unsupported prompt cache version {ver}");
         r.read_exact(&mut u8b)?;
         let fp = u64::from_le_bytes(u8b);
         let expected_fp = self.prompt_cache_fingerprint();
@@ -2602,6 +2685,23 @@ impl<'a> GpuModel<'a> {
         for _ in 0..n_entries {
             r.read_exact(&mut u8b)?;
             let owner = u64::from_le_bytes(u8b);
+            let conversation = if ver >= 2 {
+                r.read_exact(&mut u4)?;
+                match u32::from_le_bytes(u4) {
+                    0 => None,
+                    1 => {
+                        r.read_exact(&mut u4)?;
+                        let n = u32::from_le_bytes(u4) as usize;
+                        ensure!(n <= file_len, "truncated or corrupt");
+                        let mut bytes = vec![0u8; n];
+                        r.read_exact(&mut bytes)?;
+                        Some(String::from_utf8(bytes).context("conversation id is not UTF-8")?)
+                    }
+                    other => bail!("prompt cache conversation flag {other} is not 0 or 1"),
+                }
+            } else {
+                None
+            };
             r.read_exact(&mut u4)?;
             let n_ids = u32::from_le_bytes(u4) as usize;
             if n_ids == 0 || n_ids > self.ctx {
@@ -2645,7 +2745,7 @@ impl<'a> GpuModel<'a> {
                 }
                 parts.push(PartCopy { ple_prev: [p0, p1], slot, kv });
             }
-            loaded.push(Parked { ids, owner, parts });
+            loaded.push(Parked { ids, scope: Scope { owner, conversation }, parts });
         }
         Ok(loaded)
     }
@@ -2673,7 +2773,9 @@ impl<'a> GpuModel<'a> {
             let Some(m) = q else { break };
             for (b, d) in m.slot().iter().zip(&c.slot) { m.gpu.put(d, b, 0)?; }
             for ((b, _), d) in m.kv_bufs().iter().zip(&c.kv) { m.gpu.put(d, b, 0)?; }
-            (m.saved_pos, m.saved_ple_prev, m.saved_ids, m.saved_owner) = (p.ids.len(), c.ple_prev, p.ids.clone(), p.owner);
+            (m.saved_pos, m.saved_ple_prev, m.saved_ids) = (p.ids.len(), c.ple_prev, p.ids.clone());
+            m.saved_scope = p.scope.clone();
+            m.live_scope = p.scope.clone();
             m.history = p.ids.clone();
             q = m.next.as_deref_mut();
         }
@@ -2686,7 +2788,9 @@ impl<'a> GpuModel<'a> {
         while let Some(q) = p {
             let s = q.sys.as_ref().ok_or_else(|| anyhow::anyhow!("unstash without stash"))?;
             for (b, d) in q.slot().iter().zip(&s.0) { q.gpu.put(d, b, 0)?; }
-            (q.saved_pos, q.saved_ple_prev, q.saved_ids, q.saved_owner) = (s.1, s.2, s.3.clone(), q.sys_owner);
+            (q.saved_pos, q.saved_ple_prev, q.saved_ids) = (s.1, s.2, s.3.clone());
+            q.saved_scope = q.sys_scope.clone();
+            q.live_scope = q.sys_scope.clone();
             q.history = s.3.clone();
             p = q.next.as_deref_mut();
         }

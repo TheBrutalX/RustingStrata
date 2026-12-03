@@ -252,12 +252,17 @@ impl GpuModel<'_> {
         if keep > from {
             self.prefill_with(&tokens[from..keep], between)?;
             self.save_state()?;
-            (self.saved_ids, self.saved_owner) = (tokens[..keep].to_vec(), self.owner);
+            let scope = self.request_scope();
+            (self.saved_ids, self.saved_scope) = (tokens[..keep].to_vec(), scope.clone());
+            self.set_saved_scope_all(&scope);
+            self.set_live_scope_all(&scope);
             if let Err(e) = self.sync_saved_to_prompt_cache() {
                 crate::say!("warning: could not save prompt cache: {e:#}");
             }
         }
         let logits = self.prefill_with(&tokens[keep..], between)?;
+        let scope = self.request_scope();
+        self.set_live_scope_all(&scope);
         // The chunked prefill leaves the last token's hidden row in row 0 of `x`; keep it for the first draft pass
         // (another slot's forward overwrites `x` under `--parallel`).
         if self.tail().mtp.is_some() { self.stash_draft_rows(0)?; }
@@ -276,11 +281,12 @@ impl GpuModel<'_> {
         let live = self.reuse_live(tokens, keep)?;
         // A text prompt: positions are KV rows again (after an image prompt they were offset).
         self.rope_offset = 0;
-        let (hit, own) = (self.saved_ids.len(), self.owner);
-        let stashed = self.sys.as_ref().filter(|_| self.sys_owner == own).map_or(0, |s| if tokens[..keep].starts_with(&s.3) { s.3.len() } else { 0 });
-        let extends = hit > 0 && hit >= stashed && self.saved_owner == own && tokens[..keep].starts_with(&self.saved_ids);
+        let (hit, scope) = (self.saved_ids.len(), self.request_scope());
+        let stashed = self.sys.as_ref().filter(|_| self.sys_scope.matches(scope.owner, scope.conversation.as_deref()))
+            .map_or(0, |s| if tokens[..keep].starts_with(&s.3) { s.3.len() } else { 0 });
+        let extends = hit > 0 && hit >= stashed && self.saved_scope == scope && tokens[..keep].starts_with(&self.saved_ids);
         // The longest parked state this prompt continues, if it beats the saved one and the stash.
-        let best = self.parked.iter().enumerate().filter(|(_, p)| p.owner == own && tokens[..keep].starts_with(&p.ids))
+        let best = self.parked.iter().enumerate().filter(|(_, p)| p.scope == scope && tokens[..keep].starts_with(&p.ids))
             .max_by_key(|(_, p)| p.ids.len()).map(|(i, p)| (i, p.ids.len()))
             .filter(|&(_, n)| n > stashed && !(extends && n <= hit));
         if live > 0 && live >= stashed && best.map_or(true, |(_, n)| n <= live) && (live > hit || !extends) {
@@ -315,8 +321,9 @@ impl GpuModel<'_> {
         let live = self.reuse_live(tokens, keep)?;
         self.rope_offset = 0;
         let hit = self.saved_ids.len();
+        let scope = self.request_scope();
         let extends = !shifted && hit > 0 && hit <= keep && hit <= self.kv_rows() && self.saved_pos == hit
-            && self.saved_owner == self.owner && tokens[..keep].starts_with(&self.saved_ids);
+            && self.saved_scope == scope && tokens[..keep].starts_with(&self.saved_ids);
         // A checkpoint may have marked the full live sequence as saved even when the client's history no longer
         // extends it; then the shorter rewound live prefix is still the best state to continue from.
         if live > 0 && (live > hit || !extends) { return Ok(live); }
@@ -332,6 +339,9 @@ impl GpuModel<'_> {
     /// The longest reusable prefix of the current slot's live sequence (see `GpuModel::slot_live_match`). When it is
     /// shorter than the live sequence, cut the sequence back first: the KV rows past it are overwritten by the prefill.
     fn reuse_live(&mut self, tokens: &[u32], keep: usize) -> anyhow::Result<usize> {
+        // The live history may only be reused by the scope that installed it, even when the token prefix matches.
+        let scope = self.request_scope();
+        if !self.live_scope.matches(scope.owner, scope.conversation.as_deref()) { return Ok(0); }
         let common = self.slot_live_match(self.cur, tokens, keep);
         if common == 0 || common >= self.history.len() { return Ok(common); }
         if self.live_rewind_safe() {
@@ -361,17 +371,17 @@ impl GpuModel<'_> {
     }
 
     /// `prefill_cached` for several slots in shared forwards (models with `batch_cap`): `jobs` holds (slot, owner,
-    /// tokens, sys, keep) for distinct slots, each prompt within the context. The rows of all prompts go through the
-    /// batched forward in job order; `between` runs between two forwards. Returns per job the logits and the tokens
-    /// reused. On an error the jobs' slots are reset.
-    pub fn prefill_slots(&mut self, jobs: &[(usize, u64, &[u32], usize, usize)], between: &mut dyn FnMut(&mut Self) -> anyhow::Result<()>)
+    /// conversation, tokens, sys, keep) for distinct slots, each prompt within the context. The rows of all prompts go
+    /// through the batched forward in job order; `between` runs between two forwards. Returns per job the logits and
+    /// the tokens reused. On an error the jobs' slots are reset.
+    pub fn prefill_slots(&mut self, jobs: &[(usize, u64, Option<&str>, &[u32], usize, usize)], between: &mut dyn FnMut(&mut Self) -> anyhow::Result<()>)
         -> anyhow::Result<Vec<(Vec<f32>, usize)>> {
         let r = self.prefill_slots_run(jobs, between);
         if r.is_err() { for j in jobs { self.use_slot(j.0); self.reset()?; } }
         r
     }
 
-    fn prefill_slots_run(&mut self, jobs: &[(usize, u64, &[u32], usize, usize)], between: &mut dyn FnMut(&mut Self) -> anyhow::Result<()>)
+    fn prefill_slots_run(&mut self, jobs: &[(usize, u64, Option<&str>, &[u32], usize, usize)], between: &mut dyn FnMut(&mut Self) -> anyhow::Result<()>)
         -> anyhow::Result<Vec<(Vec<f32>, usize)>> {
         use crate::backend::ATT_SPLITS;
         let (cap, max) = (self.batch_cap(), self.bt.as_ref().map_or(0, |b| b.rows));
@@ -381,20 +391,24 @@ impl GpuModel<'_> {
         // (a saved state is a position, and the forwards write its KV); else a phase's forwards end where the
         // states of its prompts are stashed or saved.
         let (mut phases, mut reused) = ([vec![], vec![], vec![]], vec![]);
-        for &(sl, owner, tokens, sys, keep) in jobs {
+        for &(sl, owner, conversation, tokens, sys, keep) in jobs {
             anyhow::ensure!(sys <= keep && keep < tokens.len() && tokens.len() <= self.ctx, "prefill_slots: sys {sys}, keep {keep} of {} tokens", tokens.len());
             self.use_slot(sl);
             self.kv_need(sl, tokens.len())?;
             self.owner = owner;
+            self.conversation = conversation.map(str::to_string);
             let n = if self.kv_budget > 0 { self.cache_begin_unified(tokens, keep)? } else { self.cache_begin(tokens, keep)? };
+            let scope = self.request_scope();
             if dense {
                 if sys > n { self.pos = sys; self.stash(&tokens[..sys])?; }
                 if keep > n.max(sys) {
                     self.pos = keep;
                     self.save_state()?;
-                    (self.saved_ids, self.saved_owner) = (tokens[..keep].to_vec(), owner);
+                    (self.saved_ids, self.saved_scope) = (tokens[..keep].to_vec(), scope.clone());
+                    self.set_saved_scope_all(&scope);
                 }
             }
+            self.set_live_scope_all(&scope);
             self.pos = n;
             let cut = if dense { [n, n, n] } else { [n, sys.max(n), keep.max(n)] };
             for (ph, w) in phases.iter_mut().zip([cut[0]..cut[1], cut[1]..cut[2], cut[2]..tokens.len()]) {
@@ -403,7 +417,7 @@ impl GpuModel<'_> {
             reused.push(n);
         }
         // The attention partials hold `cap` rows at ATT_SPLITS splits; short prompts need fewer splits a row.
-        let splits = jobs.iter().map(|j| j.2.len()).max().unwrap().div_ceil(256).clamp(1, ATT_SPLITS);
+        let splits = jobs.iter().map(|j| j.3.len()).max().unwrap().div_ceil(256).clamp(1, ATT_SPLITS);
         let (mut out, mut first) = (vec![], true);
         for (p, rows) in phases.iter().enumerate() {
             for ch in rows.chunks(max.min(cap * ATT_SPLITS / splits)) {
@@ -417,22 +431,33 @@ impl GpuModel<'_> {
                 }
             }
             if rows.is_empty() || p == 2 { continue; }
-            for &(sl, owner, tokens, sys, keep) in jobs {
+            for &(sl, owner, conversation, tokens, sys, keep) in jobs {
                 let at = if p == 0 { sys } else { keep };
                 if !rows.iter().any(|r| r.0 == sl) { continue; }
                 self.use_slot(sl);
                 self.owner = owner;
+                self.conversation = conversation.map(str::to_string);
                 anyhow::ensure!(self.pos == at, "prefill_slots: slot {sl} at {} after phase {p}, not {at}", self.pos);
                 if p == 0 { self.stash(&tokens[..sys])?; } else {
                     self.save_state()?;
-                    (self.saved_ids, self.saved_owner) = (tokens[..keep].to_vec(), owner);
+                    let scope = self.request_scope();
+                    (self.saved_ids, self.saved_scope) = (tokens[..keep].to_vec(), scope.clone());
+                    self.set_saved_scope_all(&scope);
                 }
             }
+        }
+        // The live sequence each slot now holds belongs to the scope of the job that prefilled it.
+        for &(sl, owner, conversation, _, _, _) in jobs {
+            self.use_slot(sl);
+            self.owner = owner;
+            self.conversation = conversation.map(str::to_string);
+            let scope = self.request_scope();
+            self.set_live_scope_all(&scope);
         }
         // Seed each slot's ngram drafter with its prompt, as `prefill_cached_with` does for a lone request. Without
         // this the batched path (two or more prompts admitted together) leaves every drafter empty, so the hybrid
         // speculative path falls back to MTP only.
-        for &(sl, _, tokens, _, _) in jobs {
+        for &(sl, _, _, tokens, _, _) in jobs {
             self.use_slot(sl);
             if let Some(ng) = self.ngram.as_mut() { ng.begin(tokens); }
         }
