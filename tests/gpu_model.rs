@@ -1486,6 +1486,7 @@ fn take_checkpoint(gm: &mut GpuModel, writer: CheckpointWriter) {
 /// checkpoint must leave `saved`/`saved_ids` at the prompt boundary while the live sequence stays at 343. Returns the
 /// live history.
 fn stage_checkpoint(gm: &mut GpuModel, writer: CheckpointWriter, ids: &[u32], label: &str) -> Vec<u32> {
+    gm.use_slot(0);
     gm.reset().unwrap();
     let (_, reused) = gm.prefill_cached(&ids[..340], 0, 300).unwrap();
     assert_eq!(reused, 0, "{label}: a fresh prompt reused {reused}");
