@@ -10,7 +10,15 @@ jobs:
   build:
     strategy:
       matrix:
-        os: [ubuntu-22.04, windows-latest]
+        include:
+          - os: ubuntu-22.04
+            bin: rustingstrata
+            asset: rustingstrata-linux-x86_64
+            ext: ''
+          - os: windows-latest
+            bin: rustingstrata.exe
+            asset: rustingstrata-windows-x86_64
+            ext: '.exe'
     runs-on: ${{ matrix.os }}
     env:
       RUSTFLAGS: -C target-cpu=x86-64-v3
@@ -21,6 +29,11 @@ jobs:
           persist-credentials: false
       - run: rustup update stable
       - run: cargo build --release --locked
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.asset }}-${{ github.run_number }}${{ matrix.ext }}
+          path: target/release/${{ matrix.bin }}
+          if-no-files-found: error
 
   # Model-free Rust suites. The NVRTC tests need a CUDA toolkit and a device; the GPU procedure in docs/CI.md covers
   # them (and every other GPU/backend test) on the V100. A SKIP: line is unavailable coverage, not a pass.
