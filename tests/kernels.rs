@@ -1596,6 +1596,26 @@ fn norm_rope_and_gate_ops_match_cpu() {
         for v in want.chunks_mut(hd) { ops::rope_mrope(v, n_rot, mpos, sec, 1e7) }
         let got = down::<f32>(gpu, &dx);
         close(&got, &want, "rope_mrope");
+        // rope_mrope with a linear plan (issue #43): section positions differ, pair frequencies are global.
+        let linear = RopeParams::linear(1e7, n_rot, 2.0).unwrap();
+        let dx = up(gpu, &x[..2 * hd]);
+        let step = up(gpu, &mpos.map(|p| [p, 0]).concat());
+        gpu.rope_mrope(dx.addr(), hd, 2, 2, n_rot, step.addr(), &linear, sec).unwrap();
+        let mut want = x[..2 * hd].to_vec();
+        for v in want.chunks_mut(hd) { ops::rope_mrope(v, n_rot, mpos, sec, linear.base) }
+        let got = down::<f32>(gpu, &dx);
+        close(&got, &want, "rope_mrope_linear");
+        report("rope_mrope_linear", "hd 128, 64 rotated, sections [11,11,10,0], linear x2", &got, &want);
+        // rope_mrope with the YaRN plan from the 1-D case at 500000, with four distinct section positions.
+        let ympos = [500_000, 499_993, 500_013, 500_005];
+        let dx = up(gpu, &x[..2 * hd]);
+        let step = up(gpu, &ympos.map(|p| [p, 0]).concat());
+        gpu.rope_mrope(dx.addr(), hd, 2, 2, n_rot, step.addr(), &yarn, sec).unwrap();
+        let mut want = x[..2 * hd].to_vec();
+        for v in want.chunks_mut(hd) { ops::rope_mrope(v, n_rot, ympos, sec, yarn.base) }
+        let got = down::<f32>(gpu, &dx);
+        close(&got, &want, "rope_mrope_yarn");
+        report("rope_mrope_yarn", "hd 128, 64 rotated, pos 500000, yarn x2", &got, &want);
         // rope_mrope_segments: an image grid 5 wide, 3 high, after a text token, matches rope_mrope token by token.
         let mut tp: Vec<[i32; 4]> = vec![[39; 4]];
         tp.extend((0..15).map(|k| [40, 40 + k / 5, 40 + k % 5, 0]));
