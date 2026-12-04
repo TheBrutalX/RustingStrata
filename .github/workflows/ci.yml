@@ -1,13 +1,43 @@
 # Catches platform link errors before a release tag: the Windows build only ran on tags (issue #21).
+# PRs are the normal gate. A push to main only classifies the merge (issue #107): build/test run when the final
+# merge tree differs from the tested PR head, an identical tree skips them, and a push whose SHA is not the merge
+# commit of a GitHub-recorded merged PR fails. The decision lives in tools/ci_merge_decision.sh, covered by
+# tools/test_ci_merge_decision.sh. Release binaries are built on demand (workflow_dispatch on main) or at version
+# tags (release.yml); PR, merge and off-main dispatch runs upload nothing.
 name: ci
 on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
 permissions:
   contents: read
 jobs:
+  # Cheap policy decision: no compilation, one API call on pushes only.
+  classify:
+    permissions:
+      contents: read
+      pull-requests: read
+    runs-on: ubuntu-22.04
+    outputs:
+      checks: ${{ steps.decide.outputs.checks }}
+      artifacts: ${{ steps.decide.outputs.artifacts }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: ${{ github.event_name == 'push' && '0' || '1' }}
+      - name: Decide what the trigger needs
+        id: decide
+        env:
+          EVENT: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          GH_TOKEN: ${{ github.token }}
+        run: bash tools/ci_merge_decision.sh
+
   build:
+    needs: classify
+    if: needs.classify.outputs.checks == 'true'
     strategy:
       matrix:
         include:
@@ -29,15 +59,21 @@ jobs:
           persist-credentials: false
       - run: rustup update stable
       - run: cargo build --release --locked
-      - uses: actions/upload-artifact@v4
+      # Only an explicit on-demand main-branch build produces downloadable binaries.
+      - name: Upload the requested main-branch binary
+        if: needs.classify.outputs.artifacts == 'true'
+        uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.asset }}-${{ github.run_number }}${{ matrix.ext }}
           path: target/release/${{ matrix.bin }}
           if-no-files-found: error
 
   # Model-free Rust suites. The NVRTC tests need a CUDA toolkit and a device; the GPU procedure in docs/CI.md covers
-  # them (and every other GPU/backend test) on the V100. A SKIP: line is unavailable coverage, not a pass.
+  # them (and every other GPU/backend test) on the V100. The backend target prints SKIP: for unavailable GPU/model/
+  # toolchain cases; a SKIP: line is unavailable coverage, not a pass.
   test:
+    needs: classify
+    if: needs.classify.outputs.checks == 'true'
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
@@ -50,4 +86,6 @@ jobs:
       - run: cargo test --locked --test gguf
       - run: cargo test --locked --test quant
       - run: cargo test --locked --test serve
+      # spirv_is_fresh stays advisory (issue #87): only spirv.yml runs it, with continue-on-error.
+      - run: cargo test --locked --test backend -- --nocapture --skip spirv_is_fresh
       - run: cargo test --locked --test jinja_integration

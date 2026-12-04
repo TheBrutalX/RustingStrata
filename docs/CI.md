@@ -1,31 +1,73 @@
 # CI and GPU validation
 
 The fork uses `.github/workflows/ci.yml` as the merge gate. GitHub-hosted runners are CPU-only, so the
-workflow runs the model-free suites and the shader freshness checks; GPU/backend validation is a documented
-window on the V100.
+workflow runs the model-free suites; GPU/backend validation is a documented window on the V100.
 
-## Regular CI
+## Triggers and jobs
 
-| Job | What it runs |
-|---|---|
-| `build` | `cargo build --release --locked` on Ubuntu 22.04 and Windows (link/compile gate); retains both release binaries as artifacts named `rustingstrata-linux-x86_64-<build number>` and `rustingstrata-windows-x86_64-<build number>.exe` (GitHub default 90-day retention). |
-| `test` | `cargo test --locked --lib -- --skip cuda::tests::nvrtc`, then the binary, `ops`, `gguf`, `quant`, `serve` and `jinja_integration` suites. |
-| `spirv.yml` | Runs only when shader sources, committed `.spv` files, `tools/gen_spirv.sh` or the workflow change; installs `glslc` and runs the blocking GLSL-table and committed shared-memory checks. `spirv_is_fresh` is advisory until issue #87. |
+`ci.yml` runs on every pull request, on pushes to `main`, and on demand (`workflow_dispatch`).
 
-The `build` artifacts use the platform asset name plus the run number and are kept for 90 days by default;
-tag releases still attach both binaries to the release through `release.yml`.
+| Job | When it runs | What it runs |
+|---|---|---|
+| `classify` | Every trigger | Cheap policy decision, no compilation and one API call on pushes only. A PR requests full checks and no artifacts; a main-branch dispatch also requests artifacts; a push to `main` verifies the merged-PR association and compares the tree (below). |
+| `build` | Only when `classify` requests checks | `cargo build --release --locked` on Ubuntu 22.04 and Windows (link/compile gate). Uploads binaries only for a main-branch dispatch. |
+| `test` | Only when `classify` requests checks | `cargo test --locked --lib -- --skip cuda::tests::nvrtc`, then the binary, `ops`, `gguf`, `quant`, `serve`, `backend -- --nocapture --skip spirv_is_fresh` and `jinja_integration` suites. |
+| `spirv.yml` / `freshness` | PRs only, when shader sources, committed `.spv` files, `tools/gen_spirv.sh` or the workflow change | Installs `glslc` and runs a single advisory `spirv_is_fresh` report. The blocking GLSL-table and shared-memory checks now run in the full `backend` target in `ci.yml`. |
 
-The NVRTC tests compile the CUDA source and need the toolkit/device; they run in the GPU window below. Other
-GPU/model tests skip themselves when `STRATA_MODEL` or a device is absent. **A `SKIP:` line is unavailable
-coverage, not a pass**: the PR body and the reviewer must say what actually ran.
+### Main-push classification
+
+A push to `main` is expected to be the merge commit of a PR that was already tested on its head.
+The decision lives in `tools/ci_merge_decision.sh`, called by `classify` with `contents: read`,
+`pull-requests: read` and `GH_TOKEN` from `github.token`; PR and dispatch cases need no API call. For a push
+the script:
+
+1. Requires a `Merge pull request #N from ...` subject, two parents and a readable second parent.
+2. Calls `GET /repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/pulls` and requires at least one PR with
+   `merged_at != null` **and** `merge_commit_sha == $GITHUB_SHA`. The subject is forgeable in a local merge, and
+   the endpoint also returns PR-head commits, so both conditions are mandatory. A missing `gh`, a failed API
+   call, an empty/malformed response or zero matches fails the job with a clear `::error::` message.
+3. Only after that association is proven compares `HEAD^{tree}` with `HEAD^2^{tree}`:
+
+- **Identical tree** (the common case): `build` and `test` are skipped; the PR run already tested those bytes.
+- **Changed tree** (for example PR #106, merge `34866e37`, which added 72 lines and removed 11 in `tests/kernels.rs` while merging): `build` and `test` run on the final tree.
+- **No merged-PR association**: `classify` fails, including a locally forged merge with a standard subject. This
+  detects a direct push after it lands; the repository has no branch-protection rule, so it cannot prevent one
+  (a ruleset is a separate decision).
+
+No merge run uploads binaries. When a merge tree differs, only the build/test jobs rerun; nothing is published.
+
+`tools/test_ci_merge_decision.sh` makes this regression permanent offline with a stub `gh`: it asserts that a
+forged merge with an empty API result fails, that a PR whose `merge_commit_sha` differs from the pushed SHA fails,
+that API errors/malformed responses fail, that a non-merge push fails, that identical/changed trees yield the
+expected checks, and that PR/dispatch outputs are unchanged. Run it from the repository root.
+
+### Skips are not passes
+
+The `backend` target calls the helpers in `tests/common/mod.rs`: when a GPU device, `STRATA_MODEL` file or
+`glslc` is unavailable, the affected cases print `SKIP: ...` and do not assert anything. The CPU-only
+assertions (`shared_memory_matches_the_committed_spirv`,
+`shared_memory_refusal_names_kernel_spec_bytes_and_limit`, `glsl_tables_are_fresh`) do run on the GitHub
+runner. **A `SKIP:` line is unavailable coverage, not a pass**: the PR body and the reviewer must say what
+actually ran. The `gemm_speed` case is `#[ignore]` and stays out of CI. The blocking command is
+`cargo test --locked --test backend -- --nocapture --skip spirv_is_fresh`: `spirv_is_fresh` is never part of
+the merge gate.
+
+### Artifacts
+
+`build` uploads binaries only when CI is dispatched manually on `main`: the two artifacts are
+`rustingstrata-linux-x86_64-<run number>` and `rustingstrata-windows-x86_64-<run number>.exe`, with
+GitHub's default 90-day retention and `if-no-files-found: error`. Ordinary PR runs, main-push runs and
+dispatches off `main` upload nothing. `release.yml` still attaches both binaries to draft releases on
+`v*` tags.
 
 The SPIR-V check is byte-exact and therefore sensitive to the `glslc`/shaderc version. `spirv.yml` runs in
 Debian 13 (trixie) with glslc 2025.2-1, which compiles the current shaders, but the committed `.spv` predate that
 toolchain and byte-differ; regenerating with 2025.2 regresses `vulkan_type_matrix` (F32, IQ2_XS, IQ2_S, BF16,
 F8_E4M3 and TQ2_T fail in addition to the known TQK6/TQK7 issue #29). The committed artifacts therefore stay, and
-`spirv_is_fresh` is **advisory** (it runs and reports, `continue-on-error`) until the original toolchain or a
-semantic check is chosen in issue #87. `glsl_tables_are_fresh` and
-`shared_memory_matches_the_committed_spirv` are blocking.
+`spirv_is_fresh` is **advisory**: only `spirv.yml` runs it, with `continue-on-error`, until the original toolchain
+or a semantic check is chosen in issue #87. `ci.yml` skips it structurally, so the known drift can never fail the
+blocking `test` job. `glsl_tables_are_fresh` and `shared_memory_matches_the_committed_spirv` remain blocking
+assertions in the `backend` target in `ci.yml`.
 
 If a fork PR shows no checks, Actions is not enabled for the fork (or the workflow is not on `main` yet).
 Until that is fixed, the merge gate is the same local commands plus the independent reviewer; do not treat an
@@ -84,7 +126,8 @@ HIP/ROCm has no device on this host: record it as unavailable, do not run it, an
 
 ## Merge gate
 
-1. CI green (`build`, `test`, and `spirv` when the shader paths changed) and an independent `review:pass` on the PR.
+1. CI green (`classify`, `build`, `test` and `spirv` when the shader paths changed) and an independent
+   `review:pass` on the PR. A direct push that fails `classify` is not a merge.
 2. For a change touching CUDA/HIP/Vulkan, the model, serving or the KV/slot paths: a completed GPU window with
    the expected model/backend, the commands and the results in the PR body.
 3. Upstream merges go through fork `main` (the integration point); run the same tests before merging upstream
