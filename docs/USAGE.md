@@ -238,8 +238,10 @@ other MCP clients use, and pass it with `--mcp <file>` (or `STRATA_MCP`; the def
   architectures are included: Inkling 2, Hy4, GLM, DeepSeek and Gemma 4 are measured through their own `bench` path.
   `--mtp-model` and `--draft-model` need a single model file.
 - `--thinking-budget N` (`chat` and `serve`) ends the thinking block after `N` tokens by inserting `</think>`,
-  so the model goes on to the answer (0, the default, is no limit). A request overrides it with
-  `thinking_budget` or `chat_template_kwargs.thinking_budget` (Anthropic: `thinking.budget_tokens`).
+  so the model goes on to the answer (0, the default, is no limit). Zero disables only this **forced** closing:
+  natural `<think>` / `</think>` markers written by the model are always tracked, even with an unlimited budget,
+  so reply penalties follow the current phase (including markers split across output pieces). A request overrides
+  the budget with `thinking_budget` or `chat_template_kwargs.thinking_budget` (Anthropic: `thinking.budget_tokens`).
 - `--jinja` (`chat` and `serve`; off by default) renders prompts with the model's own `tokenizer.chat_template`
   from the GGUF, like llama.cpp's `--jinja`. Without it the built-in renderer picks a format from markers in the
   template text and produces exactly the prompts it did before. With it every `chat_template_kwargs` key is put

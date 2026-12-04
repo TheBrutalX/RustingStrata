@@ -206,3 +206,51 @@ fn no_penalties_inside_tool_calls() {
     assert!(!s.in_tool);
     assert_eq!(s.hist, vec![0, 1]);
 }
+
+/// Issue #58: natural markers are tracked without any budget, including when split over several pieces, and the
+/// first close stops tracking (the existing one-block contract is preserved).
+#[test]
+fn think_boundary_follows_split_markers() {
+    let mut b = ThinkBoundary::new(true);
+    assert!(!b.feed("</th"));                 // "</" + "th" held in the tail, not a close yet
+    assert!(b.feed("ink>"));                  // "ink" + ">" completes "</think>"
+    assert!(!b.in_think && b.saw_close);
+    assert!(!b.feed("<think>"));              // after a close the old scanner stopped too
+    assert!(!b.in_think);
+
+    let mut b = ThinkBoundary::new(false);
+    assert!(!b.feed("<th"));
+    assert!(b.feed("ink>"));                  // "<th" + "ink>" = "<think>"
+    assert!(b.in_think && !b.saw_close);
+    assert!(!b.feed("reasoning</th"));
+    assert!(b.feed("ink>"));
+    assert!(!b.in_think && b.saw_close);
+}
+
+/// Issue #58: the sampler feeds the boundary on every accepted token, so a candidate picked *inside* a speculative
+/// accept loop, just after a split close, already uses the outside-thinking penalties. This is the state transition
+/// that a post-batch scan of the accepted pieces would miss.
+#[test]
+fn speculative_accept_loop_sees_the_boundary_before_the_next_pick() {
+    let mut texts = vec![String::new(); 8];
+    for (id, s) in [(0, "</"), (1, "th"), (2, "ink"), (3, ">"), (4, "A"), (5, "B")] {
+        texts[id] = s.into();
+    }
+    let mut s = Sampler {
+        temp: 1.0, rng: 7, presence: 2.0, in_think: true,
+        boundary: Some(ThinkBoundary::new(true).with_texts(std::sync::Arc::new(texts))),
+        ..Sampler::greedy()
+    };
+    let strong = |d: usize| { let mut l = vec![0.0f32; 8]; l[d] = 50.0; l };
+    for d in [0usize, 1, 2, 3] {
+        // As `spec_step` does: keep the draft when the target distribution accepts it.
+        assert!(s.accept(&strong(d), d).unwrap().is_none(), "draft {d} was not accepted");
+    }
+    assert!(!s.in_think, "boundary was not visible inside the speculative accept loop");
+    assert!(s.hist.is_empty(), "structural close tokens entered the penalty history: {:?}", s.hist);
+
+    s.note(4);                                 // "A" is now known reply history (nonzero presence penalty)
+    s.temp = 0.0;                              // fixed logits, deterministic pick
+    let l = [-10.0f32, -10.0, -10.0, -10.0, 2.0, 1.6, -10.0, -10.0]; // A=4 penalized, B=5
+    assert_eq!(s.pick(&l).unwrap(), 5, "candidate after the boundary ignored the outside-thinking penalty");
+}

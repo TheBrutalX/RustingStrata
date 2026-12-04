@@ -8,7 +8,7 @@ use std::sync::atomic::AtomicUsize;
 use rusting_strata::{say, term};
 use rusting_strata::model::{Model, State};
 use rusting_strata::{backend, gpu_model::GpuModel};
-use rusting_strata::{config::ModelConfig, gguf::Gguf, hf, ops, ops::Sampler, quant::GgmlType, serve, tokenizer::Tokenizer};
+use rusting_strata::{config::ModelConfig, gguf::Gguf, hf, ops, ops::{Sampler, ThinkBoundary}, quant::GgmlType, serve, tokenizer::Tokenizer};
 use rusting_strata::chat::{Hold, Msg, Template, Think};
 use rusting_strata::jinja::JinjaTemplate;
 use rusting_strata::slot_archive::{self, Archive, ArchiveConfig, ArchiveEntry, Lease};
@@ -384,11 +384,37 @@ struct Hosting {
 
 /// `Own`: a model outside the main engine (`config::OWN_ARCHS`). Its chat answers a request whole, so the token
 /// methods below do not apply to it.
-enum Runner<'a> { Cpu(&'a Model<'a>, State), Gpu(Box<GpuModel<'a>>), Slot(Client), Own(serve::Own<'a>) }
+enum Runner<'a> {
+    Cpu(&'a Model<'a>, State), Gpu(Box<GpuModel<'a>>), Slot(Client), Own(serve::Own<'a>),
+    /// Test-only runner that returns logits forcing a fixed token sequence, so `decode` can be exercised on the CPU
+    /// without a model or a GPU. The logit of the scripted token is far above the rest, so even with penalties every
+    /// step is deterministic.
+    #[cfg(test)]
+    Scripted { tokens: Vec<u32>, at: usize },
+}
+
+/// Logits with `want` far above every other entry of a small fixed vocabulary, for the scripted test runner.
+#[cfg(test)]
+fn forced_logits(tokens: &[u32], want: u32) -> Vec<f32> {
+    let size = tokens.iter().copied().chain([want]).max().unwrap_or(0) as usize + 1;
+    let mut l = vec![-50.0f32; size];
+    l[want as usize] = 50.0;
+    l
+}
 
 impl Runner<'_> {
     fn step(&mut self, t: u32) -> anyhow::Result<Vec<f32>> {
-        match self { Runner::Cpu(m, st) => Ok(m.step(st, t)), Runner::Gpu(g) => g.step(t), Runner::Slot(c) => Ok(c.step(t, true)?.1), Runner::Own(_) => anyhow::bail!("step on a model outside the main engine") }
+        match self {
+            Runner::Cpu(m, st) => Ok(m.step(st, t)), Runner::Gpu(g) => g.step(t), Runner::Slot(c) => Ok(c.step(t, true)?.1), Runner::Own(_) => anyhow::bail!("step on a model outside the main engine"),
+            #[cfg(test)]
+            Runner::Scripted { tokens, at } => {
+                // `decode` picks `next` from the logits it already holds, then steps it to get the logits for the
+                // *following* pick. So the first `step` must hand back the second scripted token.
+                *at += 1;
+                let want = tokens.get(*at).copied().or_else(|| tokens.last().copied()).context("empty script")?;
+                Ok(forced_logits(tokens, want))
+            }
+        }
     }
     /// Feed a prompt; returns the logits after its last token.
     fn prefill(&mut self, ts: &[u32]) -> anyhow::Result<Vec<f32>> {
@@ -396,6 +422,8 @@ impl Runner<'_> {
             Runner::Cpu(m, st) => Ok(m.prefill(st, ts, &mut term::prefilled)),
             Runner::Gpu(g) => g.prefill(ts),
             Runner::Slot(_) | Runner::Own(_) => anyhow::bail!("prefill on a slot or a model outside the main engine"),
+            #[cfg(test)]
+            Runner::Scripted { .. } => anyhow::bail!("prefill on a scripted test runner"),
         }
     }
     /// Feed a chat prompt as a fresh sequence, reusing the earlier request's state for the shared message history
@@ -423,11 +451,19 @@ impl Runner<'_> {
             Runner::Gpu(g) => g.prefill_image_with(p, embs, hashes, keep, &mut |_| Ok(())),
             Runner::Slot(c) => c.chat_image(p, embs, hashes, keep),
             Runner::Own(_) => anyhow::bail!("image input on a model outside the main engine"),
+            #[cfg(test)]
+            Runner::Scripted { .. } => anyhow::bail!("image input on a scripted test runner"),
         }
     }
     /// Forget the sequence so far.
     fn reset(&mut self) -> anyhow::Result<()> {
-        match self { Runner::Cpu(m, st) => { *st = State::new(&m.cfg); Ok(()) } Runner::Gpu(g) => g.reset(), Runner::Slot(_) | Runner::Own(_) => Ok(()) }
+        match self {
+            Runner::Cpu(m, st) => { *st = State::new(&m.cfg); Ok(()) }
+            Runner::Gpu(g) => g.reset(),
+            Runner::Slot(_) | Runner::Own(_) => Ok(()),
+            #[cfg(test)]
+            Runner::Scripted { .. } => Ok(()),
+        }
     }
     /// Seconds spent waiting on CPU experts so far (GPU only).
     fn cpu_secs(&self) -> f64 { if let Runner::Gpu(g) = self { g.parts().map(|p| p.cpu_time.as_secs_f64()).sum() } else { 0.0 } }
@@ -449,6 +485,8 @@ impl Runner<'_> {
             Runner::Gpu(g) => g.parts().next().map_or("cpu", |p| p.gpu.name()),
             Runner::Slot(_) => "slot",
             Runner::Own(_) => "own",
+            #[cfg(test)]
+            Runner::Scripted { .. } => "scripted",
         }
     }
     /// Expert-cache counters summed over the parts, for `finish()` and the benchmark JSON (`None` off the GPU).
@@ -3680,9 +3718,10 @@ fn dry_breakers(tok: &Tokenizer, model: &str) -> std::sync::Arc<Vec<bool>> {
 }
 
 /// Decoding of up to `n` tokens after `logits`; `emit` gets each new complete piece of text and returns true to stop.
-/// When `think_cap` is `Some((start_open, budget))` with `budget > 0`, forces `</think>\n\n` once `out.len() >= budget`
-/// while still inside a `<think>` block so the model proceeds directly to the answer.
-/// Returns the tokens and whether an end-of-turn token or `emit` stopped it.
+/// Natural `<think>` / `</think>` boundaries are tracked on every path regardless of the budget; a positive
+/// `think_cap` budget additionally forces `</think>\n\n` once `out.len() >= budget` while still inside a block.
+/// The tracker lives in the sampler so the next `accept`/`pick` sees a boundary crossed by an accepted token, even
+/// inside a speculative batch (issue #58). Returns the tokens and whether EOS or `emit` stopped it.
 fn decode(r: &mut Runner, tok: &Tokenizer, mtp: bool, smp: &mut Sampler, mut logits: Vec<f32>, n: usize,
           think_cap: Option<(bool, usize)>,
           emit: &mut dyn FnMut(&str) -> anyhow::Result<bool>) -> anyhow::Result<(Vec<u32>, bool)> {
@@ -3692,12 +3731,15 @@ fn decode(r: &mut Runner, tok: &Tokenizer, mtp: bool, smp: &mut Sampler, mut log
     let (mut out, mut start, mut row, mut ahead, mut stopped) = (Vec::new(), 0, 0, None, false);
     // Set if this client's slot turned out to have no drafter: the rest of the reply then uses one-token steps.
     let mut plain = false;
-    let (mut in_think, budget) = think_cap.unwrap_or((false, 0));
-    let (mut saw_close, mut tail) = (false, String::new());
+    let (start_open, budget) = think_cap.unwrap_or((false, 0));
+    // Natural boundaries must be tracked with budget 0 (unlimited) too: only the forced close is budget-gated.
+    // The sampler feeds the tracker from every token it accepts, so a boundary crossed inside a speculative batch
+    // is visible to the very next pick; `decode` only catches up tokens a greedy speculative step did not note.
+    smp.boundary = Some(ThinkBoundary::new(start_open).with_texts(tok.token_texts()));
     // With a logit_bias or grammar every token is picked from the logits here: no speculation, no argmax on the GPU.
     let free = smp.limit.is_none();
     'outer: while out.len() < n {
-        smp.in_think = in_think;
+        if let Some(b) = &smp.boundary { smp.in_think = b.in_think; }
         let next = match ahead.take() { Some(t) => t, None => smp.pick(&logits)? as u32 };
         if eos.contains(&next) { stopped = true; break; }
         let toks = match r {
@@ -3745,23 +3787,26 @@ fn decode(r: &mut Runner, tok: &Tokenizer, mtp: bool, smp: &mut Sampler, mut log
             if out.len() == n { break; }
             out.push(t);
             term::decoded(1);
+            // Greedy speculative steps accept drafts without calling the sampler: catch their text up here so
+            // natural boundaries are still tracked. With temp > 0 every token was already noted inside `spec_step`.
+            if let Some(b) = smp.boundary.as_mut() {
+                while b.fed < out.len() {
+                    let id = out[b.fed] as usize;
+                    b.observe(id);
+                }
+            }
             let s = tok.decode(&out[start..])?;
             if !s.ends_with('\u{fffd}') {
-                if budget > 0 && !saw_close {
-                    tail.push_str(&s);
-                    while tail.len() > 64 {
-                        let c = tail.char_indices().nth(1).map_or(tail.len(), |(i, _)| i);
-                        tail.drain(..c);
-                    }
-                    if !in_think && tail.contains("<think>") { in_think = true; }
-                    if in_think && tail.contains("</think>") { in_think = false; saw_close = true; }
-                }
                 if emit(&s)? { stopped = true; break 'outer; }
                 start = out.len();
             }
         }
+        let (in_think, saw_close, tail_nl) = match &smp.boundary {
+            Some(b) => (b.in_think, b.saw_close, b.tail.ends_with('\n')),
+            None => (smp.in_think, false, false),
+        };
         if budget > 0 && in_think && !saw_close && out.len() >= budget && out.len() < n {
-            let close_str = if tail.ends_with('\n') { "</think>\n\n" } else { "\n</think>\n\n" };
+            let close_str = if tail_nl { "</think>\n\n" } else { "\n</think>\n\n" };
             let mut close_ids = tok.encode(close_str)?;
             close_ids.truncate(n - out.len());
             if !close_ids.is_empty() {
@@ -3771,6 +3816,8 @@ fn decode(r: &mut Runner, tok: &Tokenizer, mtp: bool, smp: &mut Sampler, mut log
                     Runner::Cpu(..) | Runner::Slot(..) | Runner::Own(..) => {
                         for &ct in &close_ids { logits = r.step(ct)?; }
                     }
+                    #[cfg(test)]
+                    Runner::Scripted { .. } => { for &ct in &close_ids { logits = r.step(ct)?; } }
                 }
                 for ct in close_ids {
                     out.push(ct);
@@ -3781,8 +3828,11 @@ fn decode(r: &mut Runner, tok: &Tokenizer, mtp: bool, smp: &mut Sampler, mut log
                     }
                 }
             }
-            in_think = false;
-            saw_close = true;
+            if let Some(b) = smp.boundary.as_mut() {
+                b.forced_close();
+                // The injected close tokens never went through the sampler; do not re-feed them as reply text.
+                b.fed = out.len();
+            }
         }
     }
     if let Runner::Gpu(g) = r && let Some(ng) = g.ngram.as_mut() {
@@ -7771,5 +7821,93 @@ mod checkpoint_scope_tests {
         assert_eq!(entries[0].conversation.as_deref(), Some("A"));
         drop(rebuilt);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// Regression coverage for issue #58: natural reasoning boundaries must be tracked with an unlimited budget,
+/// in ordinary decode as well as between the accept/pick calls of a speculative batch. All fixtures are fixed-logit,
+/// fixed-seed and CPU-only (the scripted `Runner` never touches a model or the GPU).
+#[cfg(test)]
+mod reasoning_boundary_tests {
+    use super::*;
+
+    const ORCA: &str = "/mnt/models/orcarouter/OrcaSAQ-2-Cyber-27B-Uncensored-GGUF/OrcaSAQ-2-27B-Uncensored.gguf";
+
+    fn tokenizer() -> Option<Tokenizer> {
+        let p = std::env::var_os("STRATA_MODEL").map(std::path::PathBuf::from).unwrap_or_else(|| ORCA.into());
+        if !p.exists() { eprintln!("SKIP: no GGUF at {}", p.display()); return None; }
+        let g = Gguf::open(&p).unwrap();
+        Some(Tokenizer::from_gguf(&g).unwrap())
+    }
+
+    fn sampler(start_in_think: bool) -> Sampler {
+        Sampler { temp: 1.0, rng: 7, presence: 1.0, frequency: 0.5, last_n: 64, in_think: start_in_think, ..Sampler::greedy() }
+    }
+
+    /// With `thinking_budget = 0`, a prompt that ends in `<think>` must follow a natural `</think>` split across
+    /// emitted pieces: the answer token is recorded with outside-thinking penalties instead of staying inside.
+    #[test]
+    fn unlimited_budget_follows_a_split_natural_close() {
+        let Some(tok) = tokenizer() else { return };
+        // "</th" (510, 337) + "ink>" (741, 29) = "</think>"; 32 = "A".
+        let script = vec![510u32, 337, 741, 29, 32];
+        let mut r = Runner::Scripted { tokens: script.clone(), at: 0 };
+        let mut smp = sampler(true);
+        let mut pieces = Vec::new();
+        let (out, _) = decode(&mut r, &tok, false, &mut smp, forced_logits(&script, script[0]), script.len(),
+            Some((true, 0)), &mut |s| { pieces.push(s.to_string()); Ok(false) }).unwrap();
+        assert_eq!(out, script, "scripted decode changed the token stream");
+        assert!(!smp.in_think, "budget 0 left the sampler inside the naturally closed thinking block");
+        assert!(smp.hist.ends_with(&[32]), "answer token was not recorded with outside-thinking history: {:?}", smp.hist);
+        assert!(!smp.hist.iter().any(|t| [510, 337, 741, 29].contains(t)), "structural close tokens entered penalty history");
+        assert_eq!(pieces.concat(), "</think>A");
+
+        // The answer token A (32) is now in `hist` with outside-thinking penalties, so presence + frequency
+        // subtract 1.0 + 0.5 from its logit and the close competitor B (33) must win the greedy pick. Index the
+        // logits by real token ids: on the stale base `hist` is still empty (no penalty) and A wins unchanged.
+        smp.temp = 0.0; // argmax, no RNG: the outcome is fully deterministic
+        let mut l = vec![-50.0f32; 34];
+        l[32] = 2.0;
+        l[33] = 1.9;
+        let pick = smp.pick(&l).unwrap();
+        assert_eq!(pick, 33, "answer token was sampled without the outside-thinking penalty: picked {pick}");
+    }
+
+    /// Reverse transition from an initially closed prompt: a model-written `<think>` and `</think>` split over
+    /// pieces must keep the reasoning body out of the penalty history; the next answer token uses penalties.
+    #[test]
+    fn unlimited_budget_keeps_reasoning_out_of_history() {
+        let Some(tok) = tokenizer() else { return };
+        // "<th" (13314) + "ink>" (741, 29) = "<think>"; 1 = a body token; "</th" (510, 337) + "ink>" (741, 29).
+        let script = vec![13314u32, 741, 29, 1, 510, 337, 741, 29, 32];
+        let mut r = Runner::Scripted { tokens: script.clone(), at: 0 };
+        let mut smp = sampler(false);
+        decode(&mut r, &tok, false, &mut smp, forced_logits(&script, script[0]), script.len(),
+            Some((false, 0)), &mut |_| Ok(false)).unwrap();
+        assert!(!smp.in_think, "sampler stayed inside the closed block: {:?}", smp.hist);
+        // The tokens that write `<think>` are recorded as before (the scan used to run after `note`); the body and
+        // the closing marker must not be, and the answer uses the outside-thinking penalties.
+        assert_eq!(smp.hist, [13314, 741, 29, 32], "reasoning body entered the penalty history: {:?}", smp.hist);
+    }
+
+    /// A positive budget still forces the close exactly once at the threshold and the next reply token uses
+    /// outside-thinking penalties (regression guard: this behavior already worked before #58).
+    #[test]
+    fn positive_budget_forces_close_once() {
+        let Some(tok) = tokenizer() else { return };
+        let script = vec![1u32, 2, 3, 4, 32];
+        let mut r = Runner::Scripted { tokens: script.clone(), at: 0 };
+        let mut smp = sampler(true);
+        let mut pieces = Vec::new();
+        decode(&mut r, &tok, false, &mut smp, forced_logits(&script, script[0]), script.len() + 8,
+            Some((true, 4)), &mut |s| {
+                pieces.push(s.to_string());
+                let text = pieces.concat();
+                Ok(text.contains("</think>") && text.contains('A'))
+            }).unwrap();
+        let text = pieces.concat();
+        assert_eq!(text.matches("</think>").count(), 1, "forced close was not injected exactly once: {text:?}");
+        assert!(!smp.in_think, "forced close left the sampler inside thinking");
+        assert_eq!(smp.hist, [32], "reply token did not use outside-thinking history: {:?}", smp.hist);
     }
 }
