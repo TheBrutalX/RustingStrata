@@ -76,8 +76,9 @@ type Matmul = unsafe extern "C" fn(
     *const Algo, *mut c_void, usize, *mut c_void,
 ) -> Status;
 
-struct Lt {
+struct Lt<L: Loader = Library> {
     handle: Handle,
+    destroy: Destroy,
     desc_create: DescCreate,
     desc_destroy: DescDestroy,
     desc_set_attr: DescSetAttr,
@@ -93,12 +94,12 @@ struct Lt {
     call_lock: Mutex<()>,
     /// The candidate that loaded (canonicalised when the path exists), for the startup log.
     path: PathBuf,
-    _lib: Library,
+    _lib: L,
 }
 
 // The handle and function pointers are raw; `call_lock` makes concurrent use safe, so the loader may be shared.
-unsafe impl Send for Lt {}
-unsafe impl Sync for Lt {}
+unsafe impl<L: Loader + Send> Send for Lt<L> {}
+unsafe impl<L: Loader + Send + Sync> Sync for Lt<L> {}
 
 /// Candidate library names, in order. `STRATA_CUBLASLT` (a path or a name) replaces the whole list.
 pub fn candidates() -> Vec<PathBuf> {
@@ -134,31 +135,72 @@ fn names(windows: bool, forced: Option<PathBuf>, roots: Vec<PathBuf>) -> Vec<Pat
     v
 }
 
+/// The symbols `open_with` needs. `Library` is the production loader; the unit tests inject a fake.
+trait Loader {
+    unsafe fn create(&self) -> Option<Create>;
+    unsafe fn destroy(&self) -> Option<Destroy>;
+    unsafe fn desc_create(&self) -> Option<DescCreate>;
+    unsafe fn desc_destroy(&self) -> Option<DescDestroy>;
+    unsafe fn desc_set_attr(&self) -> Option<DescSetAttr>;
+    unsafe fn layout_create(&self) -> Option<LayoutCreate>;
+    unsafe fn layout_destroy(&self) -> Option<LayoutDestroy>;
+    unsafe fn pref_create(&self) -> Option<PrefCreate>;
+    unsafe fn pref_destroy(&self) -> Option<PrefDestroy>;
+    unsafe fn pref_set_attr(&self) -> Option<PrefSetAttr>;
+    unsafe fn get_heuristic(&self) -> Option<GetHeuristic>;
+    unsafe fn matmul(&self) -> Option<Matmul>;
+}
+
+impl Loader for Library {
+    unsafe fn create(&self) -> Option<Create> { unsafe { self.get(b"cublasLtCreate\0") }.ok().map(|s| *s) }
+    unsafe fn destroy(&self) -> Option<Destroy> { unsafe { self.get(b"cublasLtDestroy\0") }.ok().map(|s| *s) }
+    unsafe fn desc_create(&self) -> Option<DescCreate> { unsafe { self.get(b"cublasLtMatmulDescCreate\0") }.ok().map(|s| *s) }
+    unsafe fn desc_destroy(&self) -> Option<DescDestroy> { unsafe { self.get(b"cublasLtMatmulDescDestroy\0") }.ok().map(|s| *s) }
+    unsafe fn desc_set_attr(&self) -> Option<DescSetAttr> { unsafe { self.get(b"cublasLtMatmulDescSetAttribute\0") }.ok().map(|s| *s) }
+    unsafe fn layout_create(&self) -> Option<LayoutCreate> { unsafe { self.get(b"cublasLtMatrixLayoutCreate\0") }.ok().map(|s| *s) }
+    unsafe fn layout_destroy(&self) -> Option<LayoutDestroy> { unsafe { self.get(b"cublasLtMatrixLayoutDestroy\0") }.ok().map(|s| *s) }
+    unsafe fn pref_create(&self) -> Option<PrefCreate> { unsafe { self.get(b"cublasLtMatmulPreferenceCreate\0") }.ok().map(|s| *s) }
+    unsafe fn pref_destroy(&self) -> Option<PrefDestroy> { unsafe { self.get(b"cublasLtMatmulPreferenceDestroy\0") }.ok().map(|s| *s) }
+    unsafe fn pref_set_attr(&self) -> Option<PrefSetAttr> { unsafe { self.get(b"cublasLtMatmulPreferenceSetAttribute\0") }.ok().map(|s| *s) }
+    unsafe fn get_heuristic(&self) -> Option<GetHeuristic> { unsafe { self.get(b"cublasLtMatmulAlgoGetHeuristic\0") }.ok().map(|s| *s) }
+    unsafe fn matmul(&self) -> Option<Matmul> { unsafe { self.get(b"cublasLtMatmul\0") }.ok().map(|s| *s) }
+}
+
 fn open(path: &Path) -> Option<Lt> {
+    let lib = unsafe { Library::new(path) }.ok()?;
+    open_with(lib, path)
+}
+
+fn open_with<L: Loader>(lib: L, path: &Path) -> Option<Lt<L>> {
     unsafe {
-        let lib = Library::new(path).ok()?;
+        // Every symbol before the handle: a missing one must not leave a live handle behind, and must let the caller
+        // try the next candidate. The handle is context-agnostic; every matmul uses the caller's current context.
+        let create: Create = lib.create()?;
+        let destroy: Destroy = lib.destroy()?;
+        let desc_create: DescCreate = lib.desc_create()?;
+        let desc_destroy: DescDestroy = lib.desc_destroy()?;
+        let desc_set_attr: DescSetAttr = lib.desc_set_attr()?;
+        let layout_create: LayoutCreate = lib.layout_create()?;
+        let layout_destroy: LayoutDestroy = lib.layout_destroy()?;
+        let pref_create: PrefCreate = lib.pref_create()?;
+        let pref_destroy: PrefDestroy = lib.pref_destroy()?;
+        let pref_set_attr: PrefSetAttr = lib.pref_set_attr()?;
+        let get_heuristic: GetHeuristic = lib.get_heuristic()?;
+        let matmul: Matmul = lib.matmul()?;
+        let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
         let mut handle: Handle = std::ptr::null_mut();
-        // The handle is context-agnostic; every matmul uses the caller's current context. Creating it before a
-        // context exists is therefore harmless. If a toolkit rejects that, the caller falls back to the fused GEMM.
-        let create: Create = *lib.get(b"cublasLtCreate\0").ok()?;
-        let _destroy: Destroy = *lib.get(b"cublasLtDestroy\0").ok()?;
         if create(&mut handle) != CUBLAS_STATUS_SUCCESS { return None; }
         Some(Lt {
-            handle,
-            desc_create: *lib.get(b"cublasLtMatmulDescCreate\0").ok()?,
-            desc_destroy: *lib.get(b"cublasLtMatmulDescDestroy\0").ok()?,
-            desc_set_attr: *lib.get(b"cublasLtMatmulDescSetAttribute\0").ok()?,
-            layout_create: *lib.get(b"cublasLtMatrixLayoutCreate\0").ok()?,
-            layout_destroy: *lib.get(b"cublasLtMatrixLayoutDestroy\0").ok()?,
-            pref_create: *lib.get(b"cublasLtMatmulPreferenceCreate\0").ok()?,
-            pref_destroy: *lib.get(b"cublasLtMatmulPreferenceDestroy\0").ok()?,
-            pref_set_attr: *lib.get(b"cublasLtMatmulPreferenceSetAttribute\0").ok()?,
-            get_heuristic: *lib.get(b"cublasLtMatmulAlgoGetHeuristic\0").ok()?,
-            matmul: *lib.get(b"cublasLtMatmul\0").ok()?,
-            call_lock: Mutex::new(()),
-            path: path.canonicalize().unwrap_or_else(|_| path.to_path_buf()),
-            _lib: lib,
+            handle, destroy, desc_create, desc_destroy, desc_set_attr, layout_create, layout_destroy,
+            pref_create, pref_destroy, pref_set_attr, get_heuristic, matmul, call_lock: Mutex::new(()), path, _lib: lib,
         })
+    }
+}
+
+impl<L: Loader> Drop for Lt<L> {
+    fn drop(&mut self) {
+        // `_lib` drops after this method, so the library is still loaded while the handle is destroyed.
+        if !self.handle.is_null() { unsafe { let _ = (self.destroy)(self.handle); } }
     }
 }
 
@@ -272,5 +314,86 @@ mod tests {
     fn forced_name_is_the_only_candidate() {
         let v = names(false, Some("/opt/cuda/lib64/libcublasLt.so".into()), vec![]);
         assert_eq!(v, vec![PathBuf::from("/opt/cuda/lib64/libcublasLt.so")]);
+    }
+
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static CREATED: AtomicUsize = AtomicUsize::new(0);
+    static DESTROYED: AtomicUsize = AtomicUsize::new(0);
+    static LOADER_TEST: Mutex<()> = Mutex::new(());
+
+    unsafe extern "C" fn test_create(h: *mut Handle) -> Status {
+        CREATED.fetch_add(1, Ordering::SeqCst);
+        unsafe { *h = 0x1 as Handle };
+        CUBLAS_STATUS_SUCCESS
+    }
+    unsafe extern "C" fn test_create_fail(_: *mut Handle) -> Status {
+        CREATED.fetch_add(1, Ordering::SeqCst);
+        1
+    }
+    unsafe extern "C" fn test_destroy(_: Handle) -> Status {
+        DESTROYED.fetch_add(1, Ordering::SeqCst);
+        CUBLAS_STATUS_SUCCESS
+    }
+    unsafe extern "C" fn nop_desc_create(_: *mut MatmulDesc, _: c_int, _: c_int) -> Status { unreachable!() }
+    unsafe extern "C" fn nop_desc_destroy(_: MatmulDesc) -> Status { unreachable!() }
+    unsafe extern "C" fn nop_desc_set_attr(_: MatmulDesc, _: c_int, _: *const c_void, _: usize) -> Status { unreachable!() }
+    unsafe extern "C" fn nop_layout_create(_: *mut MatrixLayout, _: c_int, _: u64, _: u64, _: i64) -> Status { unreachable!() }
+    unsafe extern "C" fn nop_layout_destroy(_: MatrixLayout) -> Status { unreachable!() }
+    unsafe extern "C" fn nop_pref_create(_: *mut Preference) -> Status { unreachable!() }
+    unsafe extern "C" fn nop_pref_destroy(_: Preference) -> Status { unreachable!() }
+    unsafe extern "C" fn nop_pref_set_attr(_: Preference, _: c_int, _: *const c_void, _: usize) -> Status { unreachable!() }
+    unsafe extern "C" fn nop_get_heuristic(_: Handle, _: MatmulDesc, _: MatrixLayout, _: MatrixLayout, _: MatrixLayout,
+                                           _: MatrixLayout, _: Preference, _: c_int, _: *mut Heuristic, _: *mut c_int) -> Status { unreachable!() }
+    unsafe extern "C" fn nop_matmul(_: Handle, _: MatmulDesc, _: *const c_void, _: *const c_void, _: MatrixLayout,
+                                    _: *const c_void, _: MatrixLayout, _: *const c_void, _: *const c_void, _: MatrixLayout,
+                                    _: *mut c_void, _: MatrixLayout, _: *const Algo, _: *mut c_void, _: usize,
+                                    _: *mut c_void) -> Status { unreachable!() }
+
+    struct Fake { missing: Option<&'static [u8]>, fail_create: bool }
+    impl Fake {
+        fn pick<T: Copy>(&self, name: &'static [u8], stub: T) -> Option<T> {
+            (self.missing != Some(name)).then_some(stub)
+        }
+    }
+    impl Loader for Fake {
+        unsafe fn create(&self) -> Option<Create> {
+            let stub: Create = if self.fail_create { test_create_fail } else { test_create };
+            self.pick(b"cublasLtCreate\0", stub)
+        }
+        unsafe fn destroy(&self) -> Option<Destroy> { self.pick(b"cublasLtDestroy\0", test_destroy) }
+        unsafe fn desc_create(&self) -> Option<DescCreate> { self.pick(b"cublasLtMatmulDescCreate\0", nop_desc_create) }
+        unsafe fn desc_destroy(&self) -> Option<DescDestroy> { self.pick(b"cublasLtMatmulDescDestroy\0", nop_desc_destroy) }
+        unsafe fn desc_set_attr(&self) -> Option<DescSetAttr> { self.pick(b"cublasLtMatmulDescSetAttribute\0", nop_desc_set_attr) }
+        unsafe fn layout_create(&self) -> Option<LayoutCreate> { self.pick(b"cublasLtMatrixLayoutCreate\0", nop_layout_create) }
+        unsafe fn layout_destroy(&self) -> Option<LayoutDestroy> { self.pick(b"cublasLtMatrixLayoutDestroy\0", nop_layout_destroy) }
+        unsafe fn pref_create(&self) -> Option<PrefCreate> { self.pick(b"cublasLtMatmulPreferenceCreate\0", nop_pref_create) }
+        unsafe fn pref_destroy(&self) -> Option<PrefDestroy> { self.pick(b"cublasLtMatmulPreferenceDestroy\0", nop_pref_destroy) }
+        unsafe fn pref_set_attr(&self) -> Option<PrefSetAttr> { self.pick(b"cublasLtMatmulPreferenceSetAttribute\0", nop_pref_set_attr) }
+        unsafe fn get_heuristic(&self) -> Option<GetHeuristic> { self.pick(b"cublasLtMatmulAlgoGetHeuristic\0", nop_get_heuristic) }
+        unsafe fn matmul(&self) -> Option<Matmul> { self.pick(b"cublasLtMatmul\0", nop_matmul) }
+    }
+
+    /// Issue #35: every symbol is resolved before the handle, a failed create leaves nothing to destroy, and the
+    /// `Lt` owner destroys the handle on drop while its library is still loaded.
+    #[test]
+    fn loader_resolves_before_create_and_owns_the_handle() {
+        let _g = LOADER_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        let p = Path::new("libfake.so");
+        let reset = || { CREATED.store(0, Ordering::SeqCst); DESTROYED.store(0, Ordering::SeqCst); };
+
+        reset();
+        assert!(open_with(Fake { missing: Some(b"cublasLtMatmul\0"), fail_create: false }, p).is_none());
+        assert_eq!(CREATED.load(Ordering::SeqCst), 0, "a missing symbol created a handle");
+
+        reset();
+        assert!(open_with(Fake { missing: None, fail_create: true }, p).is_none());
+        assert_eq!((CREATED.load(Ordering::SeqCst), DESTROYED.load(Ordering::SeqCst)), (1, 0));
+
+        reset();
+        let lt = open_with(Fake { missing: None, fail_create: false }, p).expect("complete fake loader");
+        assert_eq!(CREATED.load(Ordering::SeqCst), 1);
+        drop(lt);
+        assert_eq!(DESTROYED.load(Ordering::SeqCst), 1, "the handle was not destroyed on drop");
     }
 }
