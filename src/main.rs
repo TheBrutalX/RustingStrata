@@ -3742,6 +3742,7 @@ fn decode(r: &mut Runner, tok: &Tokenizer, mtp: bool, smp: &mut Sampler, mut log
         if let Some(b) = &smp.boundary { smp.in_think = b.in_think; }
         let next = match ahead.take() { Some(t) => t, None => smp.pick(&logits)? as u32 };
         if eos.contains(&next) { stopped = true; break; }
+        let mut feed = false;
         let toks = match r {
             Runner::Gpu(g) if free && mtp && g.ngram.is_some() => {
                 let (toks, nx, rw) = g.hybrid_spec_step(next, row, smp)?;
@@ -3779,9 +3780,15 @@ fn decode(r: &mut Runner, tok: &Tokenizer, mtp: bool, smp: &mut Sampler, mut log
             }
             // Greedy without MTP: the argmax on the GPU, so only the token id is copied back, not the logits.
             Runner::Gpu(g) if free && smp.temp <= 0.0 => { ahead = Some(g.step_greedy(next)?); vec![next] }
-            Runner::Slot(c) if free && smp.temp <= 0.0 => { ahead = Some(c.step(next, false)?.0); vec![next] }
+            // `--parallel`: a slot's step waits for the scheduler, which may prefill other prompts first, so the token
+            // is emitted before it is fed (else every request's first token waits for all queued prefills).
+            Runner::Slot(_) => { feed = true; vec![next] }
             _ => { logits = r.step(next)?; vec![next] }
         };
+        macro_rules! feed { () => { if std::mem::take(&mut feed) { match r {
+            Runner::Slot(c) if free && smp.temp <= 0.0 => ahead = Some(c.step(next, false)?.0),
+            _ => logits = r.step(next)?,
+        } } } }
         for t in toks {
             if eos.contains(&t) { stopped = true; break 'outer; }
             if out.len() == n { break; }
@@ -3797,10 +3804,11 @@ fn decode(r: &mut Runner, tok: &Tokenizer, mtp: bool, smp: &mut Sampler, mut log
             }
             let s = tok.decode(&out[start..])?;
             if !s.ends_with('\u{fffd}') {
-                if emit(&s)? { stopped = true; break 'outer; }
+                if emit(&s)? { stopped = true; if feed { r.step(next)?; } break 'outer; }
                 start = out.len();
             }
         }
+        feed!();
         let (in_think, saw_close, tail_nl) = match &smp.boundary {
             Some(b) => (b.in_think, b.saw_close, b.tail.ends_with('\n')),
             None => (smp.in_think, false, false),
@@ -6271,9 +6279,9 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, mut l: Option<&mu
             if anthropic_refused(&mut w, &l.r) { return Ok(()); }
             // An image the server cannot use (no projector, a URL that is not an image) gets a 400 like a malformed body.
             let n = serve::messages_body(&body).and_then(|b| serve::chat_request(&b)).and_then(|req| {
-                let think = req.think.unwrap_or(e.think_default);
+                let (tpl, think) = l.tpl.with_effort(req.reasoning_effort.as_deref(), req.think);
                 let preserve = req.preserve_thinking.unwrap_or(e.preserve_thinking);
-                let (prompt, _, _) = render_chat(l.tpl, l.jinja.as_deref(), &req, think, preserve)?;
+                let (prompt, _, _) = render_chat(tpl, l.jinja.as_deref(), &req, think.unwrap_or(e.think_default), preserve)?;
                 let images: Vec<String> = req.messages.iter().flat_map(|m| m.images.iter().cloned()).collect();
                 Ok(if images.is_empty() { l.tok.encode(&prompt)?.len() } else {
                     let mmproj = e.mmproj_for(&l.path);
@@ -6304,6 +6312,9 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, mut l: Option<&mu
                 Ok(q) => q,
                 Err(err) => return send(&mut w, "400 Bad Request", json!({"error": {"message": format!("{err:#}"), "type": "invalid_request_error"}})),
             };
+            // Qwen4 reads the effort level itself; "off" turns its thinking off.
+            let (tpl, think) = tpl.with_effort(req.reasoning_effort.as_deref(), req.think);
+            req.think = think;
             if e.force_sampling { req.drop_sampling(); }
             // The conversation id travels with this request's slot jobs; without one, slot reuse stays token-only
             // within the same owner.

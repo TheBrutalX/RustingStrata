@@ -220,7 +220,7 @@ impl Msg {
             }).collect::<anyhow::Result<_>>()?,
             _ => bail!("tool_calls must be an array on an assistant message"),
         };
-        Ok(Msg { role: role.into(), content, reasoning: m.get("reasoning_content").as_str().map(Into::into), calls, images,
+        Ok(Msg { role: role.into(), content, reasoning: m.get("reasoning_content").as_str().or_else(|| m.get("reasoning").as_str()).map(Into::into), calls, images,
             tool_call_id: m.get("tool_call_id").as_str().map(Into::into) })
     }
 }
@@ -253,11 +253,12 @@ pub enum Template {
     /// Recursive Flint: `<|system|>`/`<|user|>`/`<|assistant|>`/`<|observation|>` turns and compact
     /// `<tool_call>name<arg_key>..</arg_key><arg_value>..</arg_value></tool_call>` calls.
     Flint,
-    /// Qwen4: a system turn with `Reasoning effort is set to high|off.` (and the tools) before every conversation, an
-    /// always-present `<think>..</think>` in each assistant turn, `<function=name>` calls as in Qwen3.6. Only think
-    /// on/off is read (high/off); a request's `reasoning_effort` (low, xhigh) is not passed on.
+    /// Qwen4: a system turn with `Reasoning effort is set to xhigh|high|low|off.` (and the tools) before every
+    /// conversation, an always-present `<think>..</think>` in each assistant turn, `<function=name>` calls as in
+    /// Qwen3.6. `effort` is a request's `reasoning_effort` (see `with_effort`); without one, think on renders high.
     // ponytail: tool results print in message order; the template re-sorts them by tool_call_id (Msg keeps no ids).
-    Qwen4,
+    // Clients send results in call order, so add ids to Msg only if one does not.
+    Qwen4 { effort: Option<&'static str> },
 }
 
 const XML_RULES: &str = "\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT>";
@@ -339,8 +340,10 @@ fn render_ds(msgs: &[Msg], tools: &[Json], think: bool, preserve: bool, generate
 }
 
 /// Qwen4's chat template (the GGUF's `tokenizer.chat_template`): see `Template::Qwen4`.
-fn render_qwen4(msgs: &[Msg], tools: &[Json], think: bool, preserve: bool, generate: bool) -> String {
-    let mut s = format!("<|im_start|>system\nReasoning effort is set to {}.", if think { "high" } else { "off" });
+fn render_qwen4(msgs: &[Msg], tools: &[Json], effort: Option<&str>, think: bool, preserve: bool, generate: bool) -> String {
+    let effort = effort.unwrap_or(if think { "high" } else { "off" });
+    let think = effort != "off";
+    let mut s = format!("<|im_start|>system\nReasoning effort is set to {effort}.");
     if !tools.is_empty() {
         s += "\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n";
         for t in tools { s += &t.dump(); s += "\n"; }
@@ -495,7 +498,7 @@ impl Template {
     /// The family of a GGUF's `tokenizer.chat_template`. Files without one get Qwen3.6's format.
     pub fn detect(src: Option<&str>) -> Template {
         match src {
-            Some(s) if s.contains("Reasoning effort is set to") && s.contains("'<think>' + reasoning + '</think>' + content") => Template::Qwen4,
+            Some(s) if s.contains("Reasoning effort is set to") && s.contains("'<think>' + reasoning + '</think>' + content") => Template::Qwen4 { effort: None },
             Some(s) if s.contains("｜DSML｜") => Template::Ds,
             Some(s) if s.contains("<|observation|>") && s.contains("<|begin_of_text|>") => Template::Flint,
             Some(s) if !s.contains("<function=") && s.contains(TAG) => Template::Json { reasoning: s.contains("reasoning_content"), hybrid: s.contains("enable_thinking") },
@@ -515,7 +518,7 @@ impl Template {
         match *self {
             Template::Flint => s += &render_flint(msgs, tools, generate),
             Template::Ds => s += &render_ds(msgs, tools, think, preserve, generate),
-            Template::Qwen4 => s += &render_qwen4(msgs, tools, think, preserve, generate),
+            Template::Qwen4 { effort } => s += &render_qwen4(msgs, tools, effort, think, preserve, generate),
             Template::Xml => {
                 // Every leading system message goes into the one system block (SillyTavern sends a card as many).
                 let n_sys = msgs.iter().take_while(|m| m.role == "system").count();
@@ -604,6 +607,24 @@ impl Template {
         s
     }
 
+    /// The template a request renders with, and its thinking switch. Qwen4 takes the request's `reasoning_effort`:
+    /// its own levels xhigh, high, low and off, and the OpenAI names clients send (max, medium, minimal, none) as the
+    /// nearest of them. Where its jinja raises, a request still gets a reply: an unknown level is ignored, and
+    /// thinking is off when either the level or `enable_thinking` (or a grammar) says so. Other templates are
+    /// returned as they are.
+    pub fn with_effort(self, effort: Option<&str>, think: Option<bool>) -> (Template, Option<bool>) {
+        let Template::Qwen4 { .. } = self else { return (self, think) };
+        let e = match effort.unwrap_or("") {
+            "xhigh" | "max" => "xhigh",
+            "high" | "medium" => "high",
+            "low" | "minimal" => "low",
+            "off" | "none" => "off",
+            _ => return (self, think),
+        };
+        let e = if think == Some(false) { "off" } else { e };
+        (Template::Qwen4 { effort: Some(e) }, Some(e != "off"))
+    }
+
     /// The prompt that ends inside the last message when it is an assistant message without tool calls, so the
     /// model continues that reply (prefill, as llama.cpp's server and the Anthropic Messages API do). `None` when
     /// the last message is not one.
@@ -632,7 +653,7 @@ impl Template {
             if rest.is_empty() { break; }
             let inner;
             (inner, rest) = rest.strip_prefix(TAG)?.split_once("</tool_call>")?;
-            calls.push(match self { Template::Ds | Template::Flint => unreachable!(), Template::Xml | Template::Qwen4 => xml_call(inner, tools)?, Template::Json { .. } => json_call(inner)? });
+            calls.push(match self { Template::Ds | Template::Flint => unreachable!(), Template::Xml | Template::Qwen4 { .. } => xml_call(inner, tools)?, Template::Json { .. } => json_call(inner)? });
         }
         Some((text[..start].trim_end().to_string(), calls))
     }
@@ -655,10 +676,10 @@ impl Template {
         let mut rest = &text[start..];
         while let Some(r) = rest.trim_start().strip_prefix(TAG) {
             let Some((inner, after)) = r.split_once("</tool_call>") else {
-                if matches!(self, Template::Xml | Template::Qwen4) && let Some(c) = xml_partial(r, tools) { out.push(c); }
+                if matches!(self, Template::Xml | Template::Qwen4 { .. }) && let Some(c) = xml_partial(r, tools) { out.push(c); }
                 break;
             };
-            match if matches!(self, Template::Xml | Template::Qwen4) { xml_call(inner, tools) } else { json_call(inner) } { Some(c) => out.push(c), None => break }
+            match if matches!(self, Template::Xml | Template::Qwen4 { .. }) { xml_call(inner, tools) } else { json_call(inner) } { Some(c) => out.push(c), None => break }
             rest = after;
         }
         out
@@ -1019,7 +1040,7 @@ mod qwen4_tests {
 
     #[test]
     fn qwen4_plain_chat() {
-        let t = Template::Qwen4;
+        let t = Template::Qwen4 { effort: None };
         let u = [Msg::new("user", "Hi")];
         assert_eq!(t.render(&u, &[], true, false, true), "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>");
         assert_eq!(t.render(&u, &[], false, false, true), "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think></think>");
@@ -1040,14 +1061,41 @@ mod qwen4_tests {
         let mut a = Msg::new("assistant", "");
         a.calls.push(Call { name: "get_weather".into(), args: serde_json::from_str(r#"{"city":"Paris","days":3}"#).unwrap() });
         let m = [Msg::new("user", "Weather in Paris?"), a, Msg::new("tool", "Sunny, 21C")];
-        assert_eq!(Template::Qwen4.render(&m, &[tool], true, false, true), "<|im_start|>system\nReasoning effort is set to high.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Get the weather for a city.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\", \"description\": \"City name\"}, \"days\": {\"type\": \"integer\", \"description\": \"Days ahead\"}}, \"required\": [\"city\"]}}}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\nWeather in Paris?<|im_end|>\n<|im_start|>assistant\n<think></think><tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n<parameter=days>\n3\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>tool\nSunny, 21C\n<|im_end|>\n<|im_start|>assistant\n<think>");
+        assert_eq!(Template::Qwen4 { effort: None }.render(&m, &[tool], true, false, true), "<|im_start|>system\nReasoning effort is set to high.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Get the weather for a city.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\", \"description\": \"City name\"}, \"days\": {\"type\": \"integer\", \"description\": \"Days ahead\"}}, \"required\": [\"city\"]}}}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\nWeather in Paris?<|im_end|>\n<|im_start|>assistant\n<think></think><tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n<parameter=days>\n3\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>tool\nSunny, 21C\n<|im_end|>\n<|im_start|>assistant\n<think>");
     }
 
     #[test]
     fn qwen4_detect() {
         let src = include_str!("../tools/qwen4_ref/template.jinja");
-        assert_eq!(Template::detect(Some(src)), Template::Qwen4);
+        assert_eq!(Template::detect(Some(src)), Template::Qwen4 { effort: None });
         assert_eq!(Template::detect(Some("{{ 'Reasoning effort is set to high' }}")), Template::Xml);
+    }
+
+    #[test]
+    fn qwen4_effort() {
+        let t = Template::Qwen4 { effort: None };
+        let u = [Msg::new("user", "Hi")];
+        let render = |effort: &str, think: Option<bool>| {
+            let (t, think) = t.with_effort(Some(effort), think);
+            t.render(&u, &[], think.unwrap_or(true), false, true)
+        };
+        let want = |e: &str, open: &str| format!("<|im_start|>system\nReasoning effort is set to {e}.<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n{open}");
+        assert_eq!(render("low", None), want("low", "<think>"));
+        assert_eq!(render("xhigh", Some(true)), want("xhigh", "<think>"));
+        assert_eq!(render("off", None), want("off", "<think></think>"));
+        assert_eq!(render("none", None), want("off", "<think></think>"));
+        assert_eq!(render("off", Some(false)), want("off", "<think></think>"));
+        // The OpenAI names that the template does not have (clients send "medium" by default).
+        assert_eq!(render("medium", None), want("high", "<think>"));
+        assert_eq!(render("minimal", None), want("low", "<think>"));
+        assert_eq!(render("max", None), want("xhigh", "<think>"));
+        // Where the jinja raises: off wins a contradiction, and an unknown level leaves the default.
+        assert_eq!(render("off", Some(true)), want("off", "<think></think>"));
+        assert_eq!(render("low", Some(false)), want("off", "<think></think>"));
+        assert_eq!(render("7", None), want("high", "<think>"));
+        assert_eq!(render("7", Some(false)), want("off", "<think></think>"));
+        // Other templates ignore the level.
+        assert_eq!(Template::Xml.with_effort(Some("medium"), None), (Template::Xml, None));
     }
 
     /// The reply continues the prompt: after `<think>` it is reasoning until `</think>`; after `<think></think>` it is all answer.
@@ -1059,8 +1107,8 @@ mod qwen4_tests {
             let (x, y) = t.finish(); r += &x; a += &y;
             (r, a)
         };
-        let on = Template::Qwen4.render(&[Msg::new("user", "Hi")], &[], true, false, true);
-        let off = Template::Qwen4.render(&[Msg::new("user", "Hi")], &[], false, false, true);
+        let on = Template::Qwen4 { effort: None }.render(&[Msg::new("user", "Hi")], &[], true, false, true);
+        let off = Template::Qwen4 { effort: None }.render(&[Msg::new("user", "Hi")], &[], false, false, true);
         assert!(on.trim_end().ends_with("<think>") && !off.trim_end().ends_with("<think>"));
         assert_eq!(run(true, &["hm ok", "</think>", "Hi!"]), ("hm ok".into(), "Hi!".into()));
         assert_eq!(run(false, &["Hi!", " there"]), ("".into(), "Hi! there".into()));
