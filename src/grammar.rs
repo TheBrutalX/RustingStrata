@@ -610,6 +610,12 @@ impl std::fmt::Debug for Constraint {
 }
 
 impl Constraint {
+    /// A bias-only constraint for tests in other modules of the library (no grammar, so no tokenizer is needed).
+    #[cfg(test)]
+    pub(crate) fn biased(bias: Vec<(u32, f32)>) -> Constraint {
+        Constraint { bias, gram: None, eos: vec![] }
+    }
+
     /// None when the request has neither.
     pub fn new(q: &crate::serve::ChatRequest, tok: &crate::tokenizer::Tokenizer) -> anyhow::Result<Option<Constraint>> {
         Constraint::of(&q.logit_bias, q.grammar.clone(), tok)
