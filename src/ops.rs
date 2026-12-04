@@ -1,5 +1,7 @@
 //! Scalar f32 reference math.
 
+use crate::rope::RopeParams;
+
 pub fn rms_norm(x: &[f32], w: &[f32], eps: f32, out: &mut [f32]) {
     let ms = x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32;
     let s = 1.0 / (ms + eps).sqrt();
@@ -80,18 +82,28 @@ pub fn rope_vision(x: &mut [f32], y: i32, x_pos: i32, base: f32) {
     }
 }
 
-/// Text-model M-RoPE: pairs `(i, i + n_rot/2)`, the section only selects the position; the theta exponent is
-/// global `i`, matching `ggml_rope_multi` for `GGML_ROPE_TYPE_MROPE`.
-pub fn rope_mrope(x: &mut [f32], n_rot: usize, pos: [i32; 4], sections: [usize; 4], base: f32) {
+/// Text-model M-RoPE: pairs `(i, i + n_rot/2)`, the section only selects the position; the pair index `i` is
+/// global, matching `ggml_rope_multi` for `GGML_ROPE_TYPE_MROPE`. A scaled plan (linear/YaRN) supplies the
+/// effective per-pair frequency, as it already does on GPU (`rope_pairs(..., lo, hi)`); unscaled keeps the
+/// original f32 calculation verbatim so plain M-RoPE stays bit-identical.
+pub fn rope_mrope(x: &mut [f32], n_rot: usize, pos: [i32; 4], sections: [usize; 4], rope: &RopeParams) {
     let half = n_rot / 2;
-    let theta_scale = base.powf(-2.0 / n_rot as f32);
+    let theta_scale = rope.base.powf(-2.0 / n_rot as f32);
+    let freqs = rope.freqs();
+    let scaled = rope.is_scaled();
     let mut ends = [0usize; 4];
     let mut acc = 0;
     for i in 0..4 { acc += sections[i]; ends[i] = acc; }
     for i in 0..half {
         let sec = if i < ends[0] { 0 } else if i < ends[1] { 1 } else if i < ends[2] { 2 } else { 3 };
-        let theta = pos[sec] as f32 * theta_scale.powi(i as i32);
-        let (s, c) = (theta.sin(), theta.cos());
+        let (s, c) = if scaled {
+            // Keep the position signed: casting to usize would wrap negative multimodal positions.
+            let theta = pos[sec] as f64 * freqs.get(i).copied().unwrap_or(0.0);
+            (theta.sin() as f32, theta.cos() as f32)
+        } else {
+            let theta = pos[sec] as f32 * theta_scale.powi(i as i32);
+            (theta.sin(), theta.cos())
+        };
         let (a, b) = (x[i], x[i + half]);
         x[i] = a * c - b * s;
         x[i + half] = a * s + b * c;
@@ -466,7 +478,7 @@ mod tests {
             let a: Vec<f32> = (0..n_rot).map(|i| (i as f32 * 0.13).sin()).collect();
             let (mut neox, mut mrope) = (a.clone(), a);
             rope_neox(&mut neox, n_rot, pos, base);
-            rope_mrope(&mut mrope, n_rot, [pos as i32; 4], sections, base);
+            rope_mrope(&mut mrope, n_rot, [pos as i32; 4], sections, &RopeParams::plain(base, n_rot));
             for (x, y) in neox.iter().zip(&mrope) {
                 assert!((x - y).abs() < 1e-5, "pos {pos}: {x} vs {y}");
             }
@@ -511,7 +523,7 @@ mod tests {
         for (name, rope, positions) in cases {
             for pos in positions {
                 let mut got = input.clone();
-                rope_mrope(&mut got, n_rot, *pos, sections, rope.base);
+                rope_mrope(&mut got, n_rot, *pos, sections, rope);
                 let mut want = input.clone();
                 scaled_mrope_ref(&mut want, n_rot, *pos, sections, rope);
                 for (i, (a, b)) in got.iter().zip(&want).enumerate() {
@@ -528,7 +540,7 @@ mod tests {
         let pos = [40, 7, 13, 5];
         let input: Vec<f32> = (0..n_rot).map(|i| (i as f32 * 0.13).sin()).collect();
         let mut got = input.clone();
-        rope_mrope(&mut got, n_rot, pos, sections, base);
+        rope_mrope(&mut got, n_rot, pos, sections, &RopeParams::plain(base, n_rot));
         // The original calculation, kept verbatim (f32 theta_scale, global `powi(i)`).
         let half = n_rot / 2;
         let theta_scale = base.powf(-2.0 / n_rot as f32);

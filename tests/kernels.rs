@@ -1593,7 +1593,7 @@ fn norm_rope_and_gate_ops_match_cpu() {
         let step = up(gpu, &mpos.map(|p| [p, 0]).concat());
         gpu.rope_mrope(dx.addr(), hd, 2, 2, n_rot, step.addr(), &RopeParams::plain(1e7, n_rot), sec).unwrap();
         let mut want = x[..2 * hd].to_vec();
-        for v in want.chunks_mut(hd) { ops::rope_mrope(v, n_rot, mpos, sec, 1e7) }
+        for v in want.chunks_mut(hd) { ops::rope_mrope(v, n_rot, mpos, sec, &RopeParams::plain(1e7, n_rot)) }
         let got = down::<f32>(gpu, &dx);
         close(&got, &want, "rope_mrope");
         // rope_mrope with a linear plan (issue #43): section positions differ, pair frequencies are global.
@@ -1602,7 +1602,7 @@ fn norm_rope_and_gate_ops_match_cpu() {
         let step = up(gpu, &mpos.map(|p| [p, 0]).concat());
         gpu.rope_mrope(dx.addr(), hd, 2, 2, n_rot, step.addr(), &linear, sec).unwrap();
         let mut want = x[..2 * hd].to_vec();
-        for v in want.chunks_mut(hd) { ops::rope_mrope(v, n_rot, mpos, sec, linear.base) }
+        for v in want.chunks_mut(hd) { ops::rope_mrope(v, n_rot, mpos, sec, &linear) }
         let got = down::<f32>(gpu, &dx);
         close(&got, &want, "rope_mrope_linear");
         report("rope_mrope_linear", "hd 128, 64 rotated, sections [11,11,10,0], linear x2", &got, &want);
@@ -1612,7 +1612,7 @@ fn norm_rope_and_gate_ops_match_cpu() {
         let step = up(gpu, &ympos.map(|p| [p, 0]).concat());
         gpu.rope_mrope(dx.addr(), hd, 2, 2, n_rot, step.addr(), &yarn, sec).unwrap();
         let mut want = x[..2 * hd].to_vec();
-        for v in want.chunks_mut(hd) { ops::rope_mrope(v, n_rot, ympos, sec, yarn.base) }
+        for v in want.chunks_mut(hd) { ops::rope_mrope(v, n_rot, ympos, sec, &yarn) }
         let got = down::<f32>(gpu, &dx);
         close(&got, &want, "rope_mrope_yarn");
         report("rope_mrope_yarn", "hd 128, 64 rotated, pos 500000, yarn x2", &got, &want);
@@ -1627,7 +1627,7 @@ fn norm_rope_and_gate_ops_match_cpu() {
         let step = up(gpu, &first);
         rusting_strata::backend::rope_mrope_segments(gpu, dx.addr(), hd, 2, &segs, step.addr(), n_rot, &RopeParams::plain(1e7, n_rot), sec).unwrap();
         let mut want = x[..2 * n * hd].to_vec();
-        for (h, v) in want.chunks_mut(hd).enumerate() { ops::rope_mrope(v, n_rot, tp[h / 2], sec, 1e7) }
+        for (h, v) in want.chunks_mut(hd).enumerate() { ops::rope_mrope(v, n_rot, tp[h / 2], sec, &RopeParams::plain(1e7, n_rot)) }
         let got = down::<f32>(gpu, &dx);
         close(&got, &want, "rope_mrope_segments");
         // rms_norm_rope == rms_norm then rope_neox, from rows 160 floats apart.
