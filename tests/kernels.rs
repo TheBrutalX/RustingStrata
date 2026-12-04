@@ -349,6 +349,55 @@ fn f16_in(bk: &str, v: f32) -> f32 {
     if bk == "vulkan" && std::env::var_os("STRATA_VK_F16_TRUNC").is_some() { f16tz(v) } else { f16r(v) }
 }
 
+/// The f16 conversion this Vulkan device's f16 GEMM shader actually performs when it packs its F32 operands with
+/// `packFloat2x16(f16vec2(..))` (SPIR-V `OpFConvert`). The shader does not read `STRATA_VK_F16_TRUNC`; that variable
+/// only selects the Rust reference. One-hot F32 weights (not an mmq type, so the f16 path runs) make each output a
+/// single converted input; the inputs below have 0.75 f16 ULP past a representable value, so round-to-nearest rounds
+/// up while truncation keeps the lower value. An observed output is accepted only if it matches exactly one of them.
+struct VkF16Conversion {
+    round: usize,
+    truncate: usize,
+    total: usize,
+    reference: &'static str,
+}
+
+fn vk_f16_conversion_probe(gpu: &dyn Backend) -> VkF16Conversion {
+    let values: Vec<f32> = [0i32, 1, 2].into_iter().flat_map(|b| {
+        let base = 2f32.powi(b);
+        let ulp = 2f32.powi(b - 10);
+        [base + 0.75 * ulp, -(base + 0.75 * ulp)]
+    }).collect();
+    let (rows, cols, m) = (1, 256, values.len());
+    let mut w = vec![0f32; rows * cols];
+    w[0] = 1.0;  // one-hot: output row 0 sums only x column 0, with the weight exactly representable in f16
+    let wbytes: Vec<u8> = w.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let wt = {
+        let b = gpu.alloc(wbytes.len()).unwrap();
+        gpu.htod(&wbytes, &b, 0).unwrap();
+        GpuTensor::new(GgmlType::F32, rows, cols, b)
+    };
+    let mut x = vec![0f32; m * cols];
+    for (i, &v) in values.iter().enumerate() { x[i * cols] = v; }
+    let (dx, dy) = (up(gpu, &x), gpu.zeros::<f32>(m * rows).unwrap());
+    gpu.gemm_dense(&wt, m, dx.addr(), cols, dy.addr(), rows, 0).unwrap();
+    let observed = down::<f32>(gpu, &dy);
+    assert_eq!(observed.len(), m, "f16 conversion probe output length");
+    assert!(observed.iter().all(|v| v.is_finite()), "f16 conversion probe: non-finite output {observed:?}");
+    let (mut round, mut truncate) = (0, 0);
+    for (i, (&v, &got)) in values.iter().zip(&observed).enumerate() {
+        let (r, t) = (f16r(v), f16tz(v));
+        assert!(r != t, "f16 probe value {i} ({v}) does not distinguish round {r} from truncate {t}");
+        let (mr, mt) = (got == r, got == t);
+        assert!(mr ^ mt, "f16 probe value {i} ({v}): observed {got} matched round {r} ({mr}) and truncate {t} ({mt}); cannot identify the conversion");
+        eprintln!("F16_PROBE i={i} input={v} observed={got} f16r={r} f16tz={t} mode={}", if mr { "round" } else { "truncate" });
+        if mr { round += 1 } else { truncate += 1 }
+    }
+    let reference = if truncate == 0 && round == m { "round" }
+                    else if round == 0 && truncate == m { "truncate" }
+                    else { panic!("f16 probe matches neither or both modes: round {round}/{m}, truncate {truncate}/{m}") };
+    VkF16Conversion { round, truncate, total: m, reference }
+}
+
 /// Tensor-core GEMM over a tile list matches per-row dot products, for every type, with a gathered X and partial
 /// tiles. Types on the int8 path (`Backend::mmq`, i.e. `Gpu::mmq` gated on the device) see X as int8 per 32 (as the
 /// GEMV path does), the others fp16 inputs.
@@ -2092,6 +2141,11 @@ fn vulkan_type_matrix() {
     let Ok(g) = common::vk_new() else { return eprintln!("SKIP: no Vulkan device"); };
     let gpu: &dyn Backend = &g;
     let not_impl = |e: &anyhow::Error| format!("{e:#}").contains("not implemented");
+    let probe = vk_f16_conversion_probe(gpu);
+    eprintln!("F16_PROBE_SUMMARY reference={} round={}/{} truncate={}/{} STRATA_VK_F16_TRUNC={}",
+        probe.reference, probe.round, probe.total, probe.truncate, probe.total,
+        if std::env::var_os("STRATA_VK_F16_TRUNC").is_some() { "set" } else { "unset" });
+    eprintln!("non-Volta comparison: not available here (device={}; CPU Vulkan devices are rejected by Vk::new)", gpu.device());
     let types = all_types();
     assert_eq!(types.len(), 31, "GgmlType variants");
     let (rows, ne, cols, nt) = (40, 4, 256, 3);
@@ -2099,24 +2153,26 @@ fn vulkan_type_matrix() {
     for ty in types {
         let smem = match g.max_shared_bytes(&[ty]) {
             Ok(b) => b,
-            Err(e) => { eprintln!("MATRIX ty={} dequant=fail gemv=fail gemvn=fail gemvq=fail moe_gemv=fail gemm_dense=fail gemm=fail smem=? note=preflight: {e:#}", ty.name()); failures += 1; continue; }
+            Err(e) => { eprintln!("MATRIX ty={} dequant=fail gemv=fail gemvn=fail gemvq=fail moe_gemv=fail gemm_dense=fail gemm=fail smem=? gemm_path=n/a f16_reference=n/a note=preflight: {e:#}", ty.name()); failures += 1; continue; }
         };
         if let Err(e) = g.preflight(&[ty], true) {
-            eprintln!("MATRIX ty={} dequant=fail gemv=fail gemvn=fail gemvq=fail moe_gemv=fail gemm_dense=fail gemm=fail smem={smem} note=preflight: {e:#}", ty.name());
+            eprintln!("MATRIX ty={} dequant=fail gemv=fail gemvn=fail gemvq=fail moe_gemv=fail gemm_dense=fail gemm=fail smem={smem} gemm_path=n/a f16_reference=n/a note=preflight: {e:#}", ty.name());
             failures += 1;
             continue;
         }
         if ty == GgmlType::F16 {
-            eprintln!("MATRIX ty={} dequant=unsupported gemv=unsupported gemvn=unsupported gemvq=unsupported moe_gemv=unsupported gemm_dense=unsupported gemm=unsupported smem={smem} note=no F16 shader path; loader uploads it as F32", ty.name());
+            eprintln!("MATRIX ty={} dequant=unsupported gemv=unsupported gemvn=unsupported gemvq=unsupported moe_gemv=unsupported gemm_dense=unsupported gemm=unsupported smem={smem} gemm_path=n/a f16_reference=n/a note=no F16 shader path; loader uploads it as F32", ty.name());
             continue;
         }
         let (mut dequant, mut gemv, mut gemvn, mut gemvq, mut moe_gemv, mut gemm_dense, mut gemm) =
             ("pass", "pass", "pass", "pass", "pass", "pass", "pass");
         let mut note = String::new();
-        // The f16 GEMM path converts its operands with packFloat2x16; on this Volta driver OpFConvert truncates.
-        if ty.float_x() || matches!(ty, GgmlType::IQ2XS | GgmlType::IQ2S) {
-            note = format!("{note}{}f16 GEMM inputs truncate (Volta OpFConvert); reference matches", if note.is_empty() { "" } else { "; " });
-        }
+        // These matrix calls are non-batched, use act = 0 and cols = 256, so their GEMM dispatch follows the same
+        // device-gated predicate as gemm_raw: int8 only when this device runs mmq for the type on aligned columns.
+        let int8_path = gpu.mmq(ty) && cols % 128 == 0;
+        let gemm_path = if int8_path { "int8_mmq" } else { "f16_gemm" };
+        let f16_reference = if int8_path { "n/a" } else { probe.reference };
+        let f16 = |v: f32| if probe.reference == "truncate" { f16tz(v) } else { f16r(v) };
         let data = random_tensor(ty, ne * rows, cols, cols as u32 + ty as u32);
         let all = Tensor { ty, cols, rows: ne * rows, data: &data, scale: 1.0 };
         let t = Tensor { rows, data: &data[..ty.row_bytes(cols as u64) * rows], ..all };
@@ -2208,16 +2264,18 @@ fn vulkan_type_matrix() {
         let (dxm, dym) = (up(gpu, &xm), gpu.zeros::<f32>(m * rows).unwrap());
         match gpu.gemm_dense(&dt, m, dxm.addr(), cols, dym.addr(), rows, 0) {
             Ok(()) => {
+                let got = down::<f32>(gpu, &dym);
+                assert!(got.iter().all(|v| v.is_finite()), "{}: gemm_dense: non-finite output", ty.name());
                 let mut wr = vec![0f32; cols];
                 let mut want = vec![0f32; m * rows];
                 for r in 0..rows {
                     t.row(r, &mut wr);
                     for (i, xv) in xm.chunks(cols).enumerate() {
                         want[i * rows + r] = if gpu.mmq(ty) && cols % 128 == 0 { wr.iter().zip(as_seen(ty, xv)).map(|(a, b)| a * b).sum() }
-                                             else { wr.iter().zip(xv).map(|(a, b)| f16_in("vulkan", *a) * f16_in("vulkan", *b)).sum() };
+                                             else { wr.iter().zip(xv).map(|(a, b)| f16(*a) * f16(*b)).sum() };
                     }
                 }
-                let e = rel_l2(&down::<f32>(gpu, &dym), &want);
+                let e = rel_l2(&got, &want);
                 if e > 1e-4 { gemm_dense = "fail"; note = format!("gemm_dense rel err {e}: {note}"); }
             }
             Err(e) if not_impl(&e) => { gemm_dense = "unsupported"; note = format!("gemm_dense: {e:#}"); }
@@ -2232,6 +2290,7 @@ fn vulkan_type_matrix() {
         match gpu.gemm(ty, rows, cols, dtl.addr(), 3, dxr.addr(), cols, n_x, drow.addr(), dyt.addr(), rows, 0) {
             Ok(()) => {
                 let got = down::<f32>(gpu, &dyt);
+                assert!(got.iter().all(|v| v.is_finite()), "{}: gemm: non-finite output", ty.name());
                 let mut wr = vec![0f32; cols];
                 let mut want = vec![0f32; mt * rows];
                 for r in 0..rows {
@@ -2239,7 +2298,7 @@ fn vulkan_type_matrix() {
                     for (i, &xri) in xrow.iter().enumerate() {
                         let xv = &xr[xri as usize * cols..][..cols];
                         want[i * rows + r] = if gpu.mmq(ty) && cols % 128 == 0 { wr.iter().zip(as_seen(ty, xv)).map(|(a, b)| a * b).sum() }
-                                             else { wr.iter().zip(xv).map(|(a, b)| f16_in("vulkan", *a) * f16_in("vulkan", *b)).sum() };
+                                             else { wr.iter().zip(xv).map(|(a, b)| f16(*a) * f16(*b)).sum() };
                     }
                 }
                 let e = rel_l2(&got, &want);
@@ -2250,7 +2309,9 @@ fn vulkan_type_matrix() {
         }
         if [dequant, gemv, gemvn, gemvq, moe_gemv, gemm_dense, gemm].contains(&"fail") { failures += 1; }
         eprintln!("MATRIX ty={} dequant={dequant} gemv={gemv} gemvn={gemvn} gemvq={gemvq} moe_gemv={moe_gemv} \
-            gemm_dense={gemm_dense} gemm={gemm} smem={smem} note={note}", ty.name());
+            gemm_dense={gemm_dense} gemm={gemm} smem={smem} gemm_path={gemm_path} f16_reference={f16_reference} \
+            f16_probe_round={}/{} f16_probe_truncate={}/{} note={note}",
+            ty.name(), probe.round, probe.total, probe.truncate, probe.total);
     }
     assert_eq!(failures, 0, "type matrix failures");
 }
