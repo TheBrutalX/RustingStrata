@@ -871,22 +871,52 @@ fn check_unified_ctx(ns: usize, ctx: usize) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// How a unified growth chooses its target. `Proactive` is the prefill policy: once a slot crosses 90% of its
+/// capacity it grows by at least one 2%-of-`ctx` step, so a long prompt does not stage the whole KV every 1K tokens.
+/// `Exact` grows only to the requested tokens; a restore needs exactly the saved rows, not a proactive extra step.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Growth { Proactive, Exact }
+
+/// The proactive step: 2% of `ctx`, rounded to the nearest 1 KiB and floored at 2048 positions. For the 524288-token
+/// service this is 10240; a small `ctx` stays at the 2048 floor.
+fn kv_growth_step(ctx: usize) -> usize {
+    let two_pct = ctx / 50;
+    let rounded = two_pct.saturating_add(512) / 1024 * 1024;
+    rounded.max(2048)
+}
+
 /// Plan a unified growth of slot `s` to hold `upto` tokens. The target is rounded up to the 1K chunk and clamped to
-/// `ctx` and to `budget - (slots - 1)`, exactly as `kv_need` grows it; the victims come from that target, not from the
-/// raw `upto`. It errors if `upto` is past the reserved maximum or if the target still does not fit after every
-/// eligible idle slot is at its one-token floor (`budget == 0`: not unified, nothing to plan).
-fn unified_plan(caps: &[usize], active: &[bool], budget: usize, ctx: usize, s: usize, upto: usize)
-    -> anyhow::Result<KvPlan>
+/// `ctx` and to `budget - (slots - 1)`; the victims come from that target, not from the raw `upto`. It errors if
+/// `upto` is past the reserved maximum or if the target still does not fit after every eligible idle slot is at its
+/// one-token floor (`budget == 0`: not unified, nothing to plan). `growth` chooses the per-slot policy: proactive for
+/// prompts, exact for restores.
+fn unified_plan(caps: &[usize], active: &[bool], budget: usize, ctx: usize, s: usize, upto: usize,
+                growth: Growth) -> anyhow::Result<KvPlan>
 {
     let Some(&cap) = caps.get(s) else { return Ok(KvPlan::unchanged(0)); };
-    if budget == 0 || upto <= cap || upto > ctx {
+    if budget == 0 || upto > ctx {
         return Ok(KvPlan::unchanged(cap));
     }
+    let target_hint = match growth {
+        Growth::Exact => {
+            if upto <= cap { return Ok(KvPlan::unchanged(cap)); }
+            upto
+        }
+        Growth::Proactive => {
+            // 10% headroom: the copy is paid once per step, not once per 1K token. `ceil(cap / 0.9)` keeps the
+            // post-growth usage at or below 90%, so the very next token cannot trigger a second copy; the 2% step is
+            // a floor for a small `cap`, and `upto` wins when the prompt itself is longer.
+            if upto <= cap.saturating_mul(9) / 10 { return Ok(KvPlan::unchanged(cap)); }
+            let headroom = cap.saturating_mul(10).div_ceil(9);
+            upto.max(cap.saturating_add(kv_growth_step(ctx))).max(headroom)
+        }
+    };
     // One token per other slot stays reserved, so the sum of the capacities never exceeds the budget.
     let max = budget.saturating_sub(caps.len().saturating_sub(1));
     anyhow::ensure!(upto <= max,
         "unified KV budget full: a slot can hold {max} tokens with the other slots reserved");
-    let target = upto.next_multiple_of(1024).min(ctx).min(max);
+    let target = target_hint.next_multiple_of(1024).min(ctx).min(max);
+    if target <= cap { return Ok(KvPlan::unchanged(cap)); }
     let victims = reclaim_plan(caps, active, budget, s, target);
     let mut after = caps.to_vec();
     for &v in &victims { after[v] = 1; }
@@ -1994,13 +2024,17 @@ impl<'a> GpuModel<'a> {
             anyhow::bail!("slot {s}: KV cache was invalidated by a failed resize; reset the slot and retry");
         }
         let Some(&cap) = self.kv_cap.get(s) else { return Ok(()) };
-        if upto <= cap || upto > self.ctx { return Ok(()) }
+        if upto > self.ctx { return Ok(()) }
         if self.kv_budget > 0 {
+            // The proactive policy needs the plan even while `upto` is still inside the capacity; only the 90% fast
+            // path (and the planner's final `target <= cap`) skip the copy.
+            if upto <= cap.saturating_mul(9) / 10 { return Ok(()); }
             let plan = match plan { Some(p) => p.clone(), None => self.kv_plan(s, upto)? };
             if plan.target <= cap { return Ok(()); }
-            crate::say!("unified KV: slot {s} needs {upto} > {cap} (growing to {})", plan.target);
+            crate::say!("unified KV: slot {s} at {upto} of {cap} (growing to {})", plan.target);
             self.kv_grow_unified(s, &plan)
         } else {
+            if upto <= cap { return Ok(()); }
             let new = upto.max(2 * cap).next_multiple_of(self.kv0).min(self.ctx);
             self.kv_resize(s, new, true)
         }
@@ -2056,7 +2090,12 @@ impl<'a> GpuModel<'a> {
     /// reads capacities and `active`, changes nothing. `kv_need`, the archive preview/checkpoint and the restore
     /// preflight all use it, so planned and actual victims cannot diverge.
     pub fn kv_plan(&self, s: usize, upto: usize) -> anyhow::Result<KvPlan> {
-        unified_plan(&self.kv_cap, &self.active, self.kv_budget, self.ctx, s, upto)
+        unified_plan(&self.kv_cap, &self.active, self.kv_budget, self.ctx, s, upto, Growth::Proactive)
+    }
+
+    /// The exact plan for a restore: grow only to `upto` (rounded to the 1K chunk), never by the proactive step.
+    pub fn kv_plan_exact(&self, s: usize, upto: usize) -> anyhow::Result<KvPlan> {
+        unified_plan(&self.kv_cap, &self.active, self.kv_budget, self.ctx, s, upto, Growth::Exact)
     }
 
     /// Grow slot `s` within the total budget, reclaiming exactly the planned inactive slots (largest first) down to
@@ -4756,7 +4795,7 @@ impl<'a> GpuModel<'a> {
 
 #[cfg(test)]
 mod tests {
-    use super::{GpuModel, KvPlan, check_unified_ctx, ngram_at, ngram_present, ngram_set, ngram_swap, reclaim_plan, split_ends, split_shares, tally, unified_plan};
+    use super::{GpuModel, Growth, KvPlan, check_unified_ctx, kv_growth_step, ngram_at, ngram_present, ngram_set, ngram_swap, reclaim_plan, split_ends, split_shares, tally, unified_plan};
     use crate::ngram::{NgramConfig, NgramDrafter, SpecType};
 
     fn ngram_cfg() -> NgramConfig {
@@ -4995,7 +5034,7 @@ mod tests {
     fn unified_plan_below_equal_above_base_share() {
         let caps = [256, 256, 256, 256];
         let active = [false; 4];
-        let plan = |upto| unified_plan(&caps, &active, 4096, 4096, 0, upto).unwrap();
+        let plan = |upto| unified_plan(&caps, &active, 4096, 4096, 0, upto, Growth::Exact).unwrap();
         assert_eq!(plan(255), KvPlan { target: 256, victims: vec![] });
         assert_eq!(plan(256), KvPlan { target: 256, victims: vec![] });
         assert_eq!(plan(257), KvPlan { target: 1024, victims: vec![] });
@@ -5007,12 +5046,12 @@ mod tests {
     fn unified_plan_rounds_at_boundary_and_clamps_to_max() {
         let caps = [256, 256, 256, 256];
         let active = [false; 4];
-        assert_eq!(unified_plan(&caps, &active, 4096, 4096, 0, 1024).unwrap(),
+        assert_eq!(unified_plan(&caps, &active, 4096, 4096, 0, 1024, Growth::Exact).unwrap(),
             KvPlan { target: 1024, victims: vec![] });
-        assert_eq!(unified_plan(&caps, &active, 4096, 4096, 0, 1025).unwrap(),
+        assert_eq!(unified_plan(&caps, &active, 4096, 4096, 0, 1025, Growth::Exact).unwrap(),
             KvPlan { target: 2048, victims: vec![] });
         // 4 x 450 = 1800; max is 1797, so 1025 rounds to 2048 and is clamped to 1797.
-        assert_eq!(unified_plan(&[450, 450, 450, 450], &active, 1800, 1800, 0, 1025).unwrap(),
+        assert_eq!(unified_plan(&[450, 450, 450, 450], &active, 1800, 1800, 0, 1025, Growth::Exact).unwrap(),
             KvPlan { target: 1797, victims: vec![1, 2, 3] });
     }
 
@@ -5023,7 +5062,7 @@ mod tests {
     fn unified_plan_uses_the_rounded_target_for_victims() {
         let caps = [256, 256, 256, 256];
         let active = [false; 4];
-        assert_eq!(unified_plan(&caps, &active, 1024, 1024, 0, 300).unwrap(),
+        assert_eq!(unified_plan(&caps, &active, 1024, 1024, 0, 300, Growth::Exact).unwrap(),
             KvPlan { target: 1021, victims: vec![1, 2, 3] });
         // The raw-count plan is the bug: it names only one victim.
         assert_eq!(reclaim_plan(&caps, &active, 1024, 0, 300), vec![1]);
@@ -5036,10 +5075,79 @@ mod tests {
         let caps = [2000, 999, 1];
         let active = [true, false, false];
         let (caps_before, active_before) = (caps, active);
-        let err = unified_plan(&caps, &active, 3000, 3000, 2, 1000).unwrap_err();
+        let err = unified_plan(&caps, &active, 3000, 3000, 2, 1000, Growth::Exact).unwrap_err();
         assert!(format!("{err:#}").contains("budget exhausted"), "{err:#}");
         assert_eq!(caps, caps_before);
         assert_eq!(active, active_before);
+    }
+
+    /// #72: a restore is exact even when the restored `n` is past 90% of the current capacity; the same request would
+    /// trigger a proactive step for a prefill.
+    #[test]
+    fn unified_plan_exact_ignores_the_proactive_policy() {
+        let caps = [1000];
+        let active = [true];
+        assert_eq!(unified_plan(&caps, &active, 10000, 10000, 0, 950, Growth::Exact).unwrap(),
+            KvPlan { target: 1000, victims: vec![] });
+        assert_eq!(unified_plan(&caps, &active, 10000, 10000, 0, 950, Growth::Proactive).unwrap(),
+            KvPlan { target: 3072, victims: vec![] });
+    }
+
+    /// #72: the prefill policy triggers above 90% of the current capacity and grows by at least one 2%-of-ctx step,
+    /// so a long prompt does not re-stage the whole KV every 1K tokens. At exactly 90% it does not grow.
+    #[test]
+    fn unified_plan_proactive_crosses_90_percent_by_a_step() {
+        let caps = [1000, 1000, 1000];
+        let active = [true, false, false];
+        let plan = |upto| unified_plan(&caps, &active, 10000, 10000, 0, upto, Growth::Proactive).unwrap();
+        assert_eq!(plan(899), KvPlan { target: 1000, victims: vec![] });
+        assert_eq!(plan(900), KvPlan { target: 1000, victims: vec![] });
+        // 2% of 10000 rounds to 0, floored at 2048; target max(901, 3048) rounded to 3072.
+        assert_eq!(plan(901), KvPlan { target: 3072, victims: vec![] });
+    }
+
+    #[test]
+    fn kv_growth_step_rounds_and_floors() {
+        assert_eq!(kv_growth_step(524288), 10240);
+        assert_eq!(kv_growth_step(32768), 2048);
+        assert_eq!(kv_growth_step(1024), 2048);
+        assert_eq!(kv_growth_step(1 << 20), 20480);
+    }
+
+    #[test]
+    fn unified_plan_proactive_uses_the_new_target_for_victims() {
+        let caps = [4000, 3000, 3000];
+        let active = [true, false, false];
+        // 3601 is past 90% of 4000; target max(3601, 6048, ceil(4000/0.9)) -> 6144, which needs the largest idle
+        // slot (slot 1); the sum then fits.
+        assert_eq!(unified_plan(&caps, &active, 10000, 10000, 0, 3601, Growth::Proactive).unwrap(),
+            KvPlan { target: 6144, victims: vec![1] });
+    }
+
+    #[test]
+    fn unified_plan_proactive_grows_to_upto_when_it_is_past_the_step() {
+        let caps = [1000];
+        let active = [true];
+        // step 2048; upto 5000 > 3048, so the target is 5000 rounded to 5120.
+        assert_eq!(unified_plan(&caps, &active, 10000, 10000, 0, 5000, Growth::Proactive).unwrap(),
+            KvPlan { target: 5120, victims: vec![] });
+    }
+
+    #[test]
+    fn proactive_growth_amortizes_the_live_service_range() {
+        // 3 x 174762 = 524286, budget/ctx 524288; the live Ornith range 174762 -> 195584.
+        let mut caps = vec![174762usize; 3];
+        let active = [true, false, false];
+        let mut growths = 0;
+        for upto in 174763..=195584 {
+            let plan = unified_plan(&caps, &active, 524288, 524288, 0, upto, Growth::Proactive).unwrap();
+            if plan.target > caps[0] {
+                caps[0] = plan.target;
+                for &v in &plan.victims { caps[v] = 1; }
+                growths += 1;
+            }
+        }
+        assert!(growths <= 3, "proactive policy still copied {growths} times");
     }
 
     /// `MtpSlotState::clear` forgets only that sequence's draft state (the KV caches are per slot too). `MtpHead`

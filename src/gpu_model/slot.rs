@@ -1962,9 +1962,10 @@ impl GpuModel<'_> {
         ensure!(n <= self.ctx, "restored state has {n} tokens, --ctx is {}", self.ctx);
         self.use_slot(slot);
         let cap = self.kv_cap.get(slot).copied().unwrap_or(self.ctx);
-        if self.kv_budget > 0 && n > cap {
-            // One plan decides the rounded target and the victims; an infeasible plan errors before any mutation.
-            let plan = self.kv_plan(slot, n)?;
+        if self.kv_budget > 0 {
+            // A restore is exact: grow only to the restored `n`, never by the proactive prefill step. One plan decides
+            // the rounded target and the victims; an infeasible plan errors before any mutation.
+            let plan = self.kv_plan_exact(slot, n)?;
             if plan.target > cap {
                 let victims: Vec<usize> = plan.victims.iter().copied()
                     .filter(|&i| !self.slot_empty(i)).collect();
@@ -1979,6 +1980,7 @@ impl GpuModel<'_> {
                 // Apply exactly the plan the preflight inspected (the other parts grow on the same capacities).
                 return self.kv_need_plan(slot, n, Some(&plan));
             }
+            return Ok(());
         }
         self.kv_need(slot, n)?;
         Ok(())

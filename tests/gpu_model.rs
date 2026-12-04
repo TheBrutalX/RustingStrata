@@ -1320,6 +1320,52 @@ fn unified_kv_mtp_grows_and_matches_fresh() {
     }
 }
 
+/// #72: crossing 90% of the base share grows once by the proactive plan (2% step / 10% headroom), keeps the MTP head
+/// at the new capacity, and the next few tokens reuse the prefix without another whole-KV copy.
+#[test]
+fn unified_kv_proactive_growth_amortizes_and_keeps_mtp() {
+    let _gpu = common::gpu_lock();
+    unsafe { std::env::set_var("STRATA_FIXED_EXPERTS", "1") }
+    let Some(p) = common::model_path() else { return };
+    let g = Gguf::open(&p).unwrap();
+    let m = Model::load(&g).unwrap();
+    if m.cfg.n_nextn == 0 { eprintln!("SKIP: no nextn layer"); return }
+    let tok = Tokenizer::from_gguf(&g).unwrap();
+    let ids = tok.encode(&"The quick brown fox jumps over the lazy dog. ".repeat(240)).unwrap();
+    if ids.len() < 1910 { eprintln!("SKIP: {} tokens, need 1910", ids.len()); return }
+    let prompt = &ids[..1900];
+    for (bk, gpu) in common::backends() {
+        eprintln!("backend {bk}");
+        let mut gm = GpuModel::load_slots_kv_mtp(&m, gpu, 4096, 64, 512 << 20, 2, 2, true).unwrap();
+        gm.adapt_every = 0;
+        gm.use_slot(0);
+        let base = gm.kv_caps()[0];
+        assert_eq!(base, 2048, "{bk}: base share");
+        // The archive preview / prefill planner before the growth must name the capacity the prefill applies.
+        let plan = gm.kv_plan(0, prompt.len()).unwrap();
+        gm.prefill(prompt).unwrap();
+        let cap = gm.kv_caps()[0];
+        eprintln!("{bk}: base {base}, proactive cap {cap}, plan {plan:?}");
+        assert!(cap > base, "{bk}: the proactive step did not grow past the base share");
+        assert_eq!(plan.target, cap, "{bk}: the plan and the applied capacity disagree");
+        assert_eq!(cap, 4095, "{bk}: 2% of 4096 is the 2048 floor; the clamped target is 4095");
+        let rows = gm.kv_slot_rows(0);
+        assert!(!rows.is_empty(), "{bk}: no slot-capacity rows");
+        let mut saw_mtp = false;
+        for (is_mtp, k, v) in rows {
+            assert_eq!((k, v), (cap, cap), "{bk}: {} rows do not track {cap}", if is_mtp { "MTP" } else { "main" });
+            saw_mtp |= is_mtp;
+        }
+        assert!(saw_mtp, "{bk}: the MTP head is not in the slot-capacity rows");
+        // A continuation inside the new capacity reuses the live prefix and must not copy the KV again.
+        let mut cont = prompt.to_vec();
+        cont.extend_from_slice(&ids[1900..1910]);
+        let (_, reused) = gm.prefill_cached(&cont, 0, prompt.len()).unwrap();
+        assert!(reused >= prompt.len(), "{bk}: continuation reused {reused} of {}", prompt.len());
+        assert_eq!(gm.kv_caps()[0], cap, "{bk}: the short continuation triggered another growth");
+    }
+}
+
 /// A failure in the staged unified resize must leave the slot usable: either the old caches are restored or the slot
 /// is reset to its base capacity. The next prefill/draft must not read a half-installed set.
 #[test]
