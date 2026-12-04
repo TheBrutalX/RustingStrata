@@ -984,8 +984,8 @@ impl GpuModel<'_> {
             }
         }
         if let Some(h) = &self.mtp { v.push(h.saved_x.len() as u64); }
-        if let Some((_, ring)) = &self.ple_ring { v.push(ring.len() as u64); }
-        if let Some(q) = &self.qsa { v.push(q.saved.len() as u64); }
+        if let Some(pr) = &self.ple_ring { v.push(pr[self.cur].1.len() as u64); }
+        if let Some(q) = &self.qsa { v.push(q.saved[self.cur].len() as u64); }
         v
     }
 
@@ -1023,8 +1023,8 @@ impl GpuModel<'_> {
                 let src = h.eagle.as_ref().map_or(&p.x, |e| &e.cur_g);
                 v.push(p.gpu.get::<u8>(src, 0, h.saved_x.len())?);
             }
-            if let Some((r, _)) = &p.ple_ring { v.push(p.gpu.get::<u8>(r, 0, r.len())?); }
-            if let Some(q) = &p.qsa { v.push(p.gpu.get::<u8>(&q.ring, 0, q.ring.len())?); }
+            if let Some(pr) = &p.ple_ring { let (r, _) = &pr[p.cur]; v.push(p.gpu.get::<u8>(r, 0, r.len())?); }
+            if let Some(q) = &p.qsa { let r = &q.ring[p.cur]; v.push(p.gpu.get::<u8>(r, 0, r.len())?); }
             ple_prev.push(p.ple_prev);
             aux.push(v);
         }
@@ -2033,8 +2033,8 @@ impl GpuModel<'_> {
                 }
             }
             if let Some(m) = &q.mtp { m.saved_x.len().hash(&mut h); }
-            if let Some((_, ring)) = &q.ple_ring { ring.len().hash(&mut h); }
-            if let Some(qsa) = &q.qsa { qsa.saved.len().hash(&mut h); }
+            if let Some(pr) = &q.ple_ring { pr[q.cur].0.len().hash(&mut h); }
+            if let Some(qsa) = &q.qsa { qsa.ring[q.cur].len().hash(&mut h); }
             q.kv_bufs().len().hash(&mut h);
             for (b, rows) in q.kv_bufs() { (b.len() / rows.max(1)).hash(&mut h); }
             q.gpu.kv_words(q.ctx).hash(&mut h);

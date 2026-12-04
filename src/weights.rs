@@ -159,16 +159,21 @@ impl<'a> Weights<'a> {
             w.built.insert(format!("blk.{il}.ssm_beta.weight"), Tensor { data: leak(b), ..half });
             w.built.insert(format!("blk.{il}.ssm_alpha.weight"), Tensor { data: leak(a), ..half });
         }
-        // Qwen4 (qwen4exp): one hyper-connection matmul `{p}down_inject` = the hc_down rows, then hc_n hc_inject rows
-        // (llama.cpp src/models/qwen4exp.cpp build_hc_mix). The MTP block carries them too, hence + n_nextn.
+        // Qwen4 (qwen4exp) converters merge the hyper-connection down and inject matmuls: hc_rank hc_down rows, then
+        // hc_n hc_inject rows (llama.cpp src/models/qwen4exp.cpp `create_merged`). The nextn block has them too.
         for il in 0..c.n_layer + c.n_nextn {
-            for p in ["hc_attn_", "hc_ffn_"] {
-                let Ok(di) = w.layer(il, &format!("{p}down_inject.weight")) else { continue };
-                let (hc, rb) = (c.hc_n, di.row_bytes());
-                anyhow::ensure!(hc > 0 && di.rows > hc, "blk.{il}.{p}down_inject: {} rows for hc_n {hc}", di.rows);
-                let split_at = (di.rows - hc) * rb;
-                w.built.insert(format!("blk.{il}.{p}down.weight"), Tensor { rows: di.rows - hc, data: &di.data[..split_at], ..di });
-                w.built.insert(format!("blk.{il}.{p}inject.weight"), Tensor { rows: hc, data: &di.data[split_at..], ..di });
+            for m in ["attn", "ffn"] {
+                // Only an absent tensor is skipped (other architectures); a type or shape error stops the load.
+                let di = match w.layer(il, &format!("hc_{m}_down_inject.weight")) {
+                    Ok(t) => t,
+                    Err(e) if e.to_string().starts_with("missing tensor ") => continue,
+                    Err(e) => return Err(e),
+                };
+                anyhow::ensure!(c.hc_n > 0 && di.rows == c.hc_rank + c.hc_n,
+                    "blk.{il}.hc_{m}_down_inject: {} rows, expected {}", di.rows, c.hc_rank + c.hc_n);
+                let split_at = c.hc_rank * di.row_bytes();
+                w.built.insert(format!("blk.{il}.hc_{m}_down.weight"), Tensor { rows: c.hc_rank, data: &di.data[..split_at], ..di });
+                w.built.insert(format!("blk.{il}.hc_{m}_inject.weight"), Tensor { rows: c.hc_n, data: &di.data[split_at..], ..di });
             }
         }
         // Standalone llama.cpp DFlash / DFlash2 GGUF (`general.architecture = "dflash"` with unprefixed tensors).

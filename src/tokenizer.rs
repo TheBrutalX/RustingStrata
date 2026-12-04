@@ -93,8 +93,7 @@ impl Tokenizer {
             .map(|m| m.split_once(' ').map(|(a, b)| (a.to_string(), b.to_string())).context("bad merge"))
             .collect::<anyhow::Result<Vec<_>>>()?;
         let vocab: HashMap<String, u32> = tokens.iter().enumerate().map(|(i, t)| (t.clone(), i as u32)).collect();
-        // qwen4 is tiktoken-encoded: a pre-token that is itself in the vocab is emitted whole, before any merge
-        // (llama.cpp src/llama-vocab.cpp: ignore_merges for "qwen4").
+        // llama.cpp `qwen4`: the QWEN35 split, and a piece already in the vocabulary is one token (`ignore_merges`).
         let bpe = BPE::builder().vocab_and_merges(vocab, merges).ignore_merges(pre == "qwen4").build().map_err(|e| anyhow!("{e}"))?;
 
         let mut inner = tokenizers::Tokenizer::new(bpe);
