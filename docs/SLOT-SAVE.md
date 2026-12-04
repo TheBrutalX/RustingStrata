@@ -205,6 +205,12 @@ saved file: a later request that continues the conversation reuses the live sequ
 rewrites the tail after a checkpoint still reuses the saved prefix. Moving the marker to the full history
 would make `restore_state()` install the wrong recurrent state (issue #73).
 
+A **file restore** differs from an in-memory checkpoint: the file carries only the live state, so the install
+sets the restored slot's marker to the saved history (prompt + generated tokens). A later request that
+continues that history reuses it; a request that repeats only the original prompt is shorter than the marker,
+and a recurrent state cannot rewind to it, so it starts over. This is the intended `/slots` contract: the
+explicit file is for continuing a conversation, not for using its prompt as a cache.
+
 ## 5. Restore algorithm
 
 File restores are two-phase. The **preflight** reads only the framing (header, token list, every per-part

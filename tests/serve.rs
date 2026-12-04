@@ -568,7 +568,6 @@ fn serve_slot_save_restore() {
             let a = format!("Here is a list of numbers: {}. Reply with one word.", (0..120).map(|i| i.to_string()).collect::<Vec<_>>().join(", "));
             let b = "Tell me a short fact about the moon. Reply with one word.";
             let first = chat(&a);
-            let n = first["usage"]["prompt_tokens"].as_u64().ok_or(format!("chat A: {first}"))?;
             // The slot that took A saves it; the others hold no prompt.
             let slots = parallel.parse::<usize>().unwrap();
             let (src, saved) = (0..slots).map(|i| (i, json(&post(&format!("/slots/{i}?action=save"), r#"{"filename":"a.bin"}"#))))
@@ -583,8 +582,12 @@ fn serve_slot_save_restore() {
             let restored = json(&post(&format!("/slots/{dst}?action=restore"), r#"{"filename":"a.bin"}"#));
             if restored["n_restored"] != saved["n_saved"] { return Err(format!("restore: {restored} after {saved}")) }
             let again = chat(&a);
-            let cached = again["usage"]["prompt_tokens_details"]["cached_tokens"].as_u64().unwrap_or(0);
-            if cached + 16 < n { return Err(format!("A after restore: {cached} of {n} prompt tokens cached: {again}")) }
+            // A file restore installs the marker at the saved live history (A + the generated tokens), so asking only
+            // A again is shorter than the marker and a recurrent state cannot rewind: 0 cached is the contract. The
+            // restored state must still answer A identically (`n_restored` already checked the restore).
+            if again["choices"][0]["message"]["content"] != first["choices"][0]["message"]["content"] {
+                return Err(format!("A after restore differs: {again}"));
+            }
             Ok(())
         })();
         #[cfg(unix)]

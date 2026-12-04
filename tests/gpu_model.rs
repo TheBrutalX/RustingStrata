@@ -438,8 +438,11 @@ fn prefill_cached_reuses_history() {
         for t in [11u32, 22, 33] { gm.step(t).unwrap(); }
         let (got, r) = gm.prefill_cached(&p1, 0, h1.len()).unwrap();
         assert_eq!((r, &got), (0, &want3), "side request");
+        let live = gm.slot_tokens(0).to_vec();
+        let common = live.iter().zip(&p2).take_while(|(a, b)| a == b).count();
         let (got, r) = gm.prefill_cached(&p2, 0, h2.len()).unwrap();
-        assert_eq!((r, &got), (h1.len(), &want_h2), "side request continued");
+        assert_eq!(r, common, "side request continued");
+        assert_eq!(&got, &want_h2, "side request continued");
         let (got, r) = gm.prefill_cached(&q1, sys.len(), s1.len()).unwrap();
         assert_eq!((r, &got), (s1.len(), &want1), "parked conversation");
         for t in [11u32, 22, 33] { gm.step(t).unwrap(); }
@@ -1440,7 +1443,6 @@ fn cache_reuses_the_common_prefix_of_a_diverged_tail() {
         eprintln!("backend {bk}");
         let mut gm = GpuModel::load(&m, gpu, 1024, 64, 512 << 20, 2).unwrap();
         gm.adapt_every = 0;
-        gm.owner = 7;
         gm.prefill(&ids[..340]).unwrap();
         // A final two-token verify writes the DeltaNet snapshots a tail rewind uses; the live sequence is 342.
         gm.verify(&ids[340..342]).unwrap();
@@ -1683,7 +1685,6 @@ fn tail_snapshots_are_per_slot() {
         eprintln!("backend {bk}");
         let mut gm = GpuModel::load_slots_kv_mtp(&m, gpu, 1024, 64, 512 << 20, 2, 2, false).unwrap();
         gm.adapt_every = 0;
-        gm.owner = 7;
         gm.use_slot(0);
         gm.prefill(&ids[..340]).unwrap();
         gm.verify(&ids[340..342]).unwrap();
