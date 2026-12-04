@@ -207,6 +207,18 @@ fn no_penalties_inside_tool_calls() {
     assert_eq!(s.hist, vec![0, 1]);
 }
 
+/// Issue #81: ordinary `pick` at `temp > 0` uses the raw logits inside a thinking block, as greedy and the
+/// speculative `accept` already do.
+#[test]
+fn no_penalties_inside_thinking_at_temperature() {
+    let l = [100.0f32, 50.0];
+    let sampler = |in_think| Sampler { temp: 1.0, rng: 7, presence: 100.0, hist: vec![0], in_think, ..Sampler::greedy() };
+    let mut inside = sampler(true);
+    assert_eq!(inside.pick(&l).unwrap(), 0, "a thinking pick applied the presence penalty");
+    let mut outside = sampler(false);
+    assert_eq!(outside.pick(&l).unwrap(), 1, "the penalty no longer applies outside thinking");
+}
+
 /// Issue #58: natural markers are tracked without any budget, including when split over several pieces, and the
 /// first close stops tracking (the existing one-block contract is preserved).
 #[test]

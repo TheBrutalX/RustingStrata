@@ -208,12 +208,12 @@ pub struct Sampler {
     /// The returned tokens in order (outside tool calls), for DRY.
     pub hist: Vec<usize>,
     pub in_tool: bool,
-    /// True while the reply is inside a `<think>` block: reasoning tokens are not penalised.
+    /// True while the reply is inside a `<think>` block: reasoning tokens are neither penalised nor constrained.
     pub in_think: bool,
     /// When present, natural reasoning boundaries are tracked per accepted token so a boundary crossed inside a
     /// speculative batch is visible to the very next `accept`/`pick` (issue #58).
     pub boundary: Option<ThinkBoundary>,
-    /// The request's `logit_bias` and grammar, applied after the penalties.
+    /// The request's `logit_bias` and grammar, applied after the penalties outside a thinking block.
     pub limit: Option<crate::grammar::Constraint>,
 }
 
@@ -316,6 +316,11 @@ impl Sampler {
             let i = argmax(logits);
             anyhow::ensure!(logits[i].is_finite(), NON_FINITE);
             i
+        } else if self.in_think {
+            // Reasoning tokens are neither penalised nor constrained, matching `adjusted` (greedy and speculative
+            // picks). `limit` stays for the answer after the block, and `note` does not advance it here.
+            let c = self.cands(logits);
+            self.draw(&c)?
         } else if let Some(c) = self.limit.take() {
             // As llama.cpp: draw without the grammar, and mask the whole vocabulary and draw again only when the
             // grammar refuses that token. The mask walks every token, so doing it each step costs ~100 ms (#162).
@@ -466,5 +471,20 @@ mod tests {
                 assert!((x - y).abs() < 1e-5, "pos {pos}: {x} vs {y}");
             }
         }
+    }
+
+    /// Issue #81: a thinking pick skips the request's `logit_bias`/grammar and keeps the constraint for the answer.
+    #[test]
+    fn thinking_pick_skips_the_request_limit() {
+        let l = [100.0f32, 50.0];
+        let mut s = Sampler {
+            temp: 1.0, rng: 7, in_think: true,
+            limit: Some(crate::grammar::Constraint::biased(vec![(0, -100.0)])),
+            ..Sampler::greedy()
+        };
+        assert_eq!(s.pick(&l).unwrap(), 0, "a thinking pick applied logit_bias");
+        assert!(s.limit.is_some(), "a thinking pick consumed the constraint");
+        s.in_think = false;
+        assert_eq!(s.pick(&l).unwrap(), 1, "the bias was lost or not applied outside thinking");
     }
 }
