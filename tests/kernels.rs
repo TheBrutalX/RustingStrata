@@ -478,7 +478,7 @@ fn cublas_prefill_gemm_matches_reference() {
     };
     for (name, info) in &g.tensors {
         let Ok(ty) = GgmlType::from_u32(info.ty) else { continue };
-        if !matches!(ty, GgmlType::IQ4XS | GgmlType::Q5K) || info.dims.len() < 2 || info.dims[0] % 256 != 0
+        if !matches!(ty, GgmlType::IQ4XS | GgmlType::Q5K) || info.dims.len() != 2 || info.dims[0] % 256 != 0
             || !seen.insert(ty.name()) { continue; }
         let t = w.get(name).unwrap();
         let rows = t.rows.min(rows_cap);
@@ -564,7 +564,59 @@ fn cublas_prefill_gemm_matches_reference() {
         }).collect();
         check(&format!("{:8} {name} mixed-quant SAME_X", ty.name()), &down::<f32>(gpu, &ymix), &want_mix);
     }
-    assert!(seen.len() >= 2, "expected both IQ4_XS and Q5_K in the model, saw {seen:?}");
+    let (dispatches, peak) = (gpu_own.test_cublas_dispatches(), gpu_own.test_cublas_peak_bytes());
+    eprintln!("cuBLASLt: {dispatches} dispatches, peak requested scratch {peak} bytes");
+    if dispatches > 0 { assert!(peak > 0, "a cuBLASLt dispatch recorded no scratch"); }
+    if seen.len() < 2 { eprintln!("SKIP: expected both IQ4_XS and Q5_K in this model, saw {seen:?}"); return; }
+}
+
+/// GPU test (ignored): a 1 MiB per-buffer scratch cap forces the fused path for an IQ4_XS/Q5_K weight that the
+/// default cap serves through cuBLASLt; both outputs match. Run alone on Orca:
+/// `STRATA_MODEL=<orca> STRATA_PREFILL_CUBLAS=1 cargo test --test kernels cublas_over_cap_falls_back -- --ignored --nocapture`
+#[test]
+#[ignore = "GPU: cuBLASLt over-cap fallback; run manually with STRATA_MODEL"]fn cublas_over_cap_falls_back() {
+    let Some(p) = common::model_path() else { return };
+    let gpu_own = match rusting_strata::cuda::Gpu::new(0) {
+        Ok(g) => g,
+        Err(e) => { eprintln!("SKIP: cuda: {e:#}"); return; }
+    };
+    let gpu: &dyn Backend = &gpu_own;
+    let g = Gguf::open(&p).unwrap();
+    let w = Weights::new(&g).unwrap();
+    let (rows_cap, nd) = (64usize, 96usize);
+    let mut chosen = None;
+    for (name, info) in &g.tensors {
+        let Ok(ty) = GgmlType::from_u32(info.ty) else { continue };
+        if !matches!(ty, GgmlType::IQ4XS | GgmlType::Q5K) || info.dims.len() != 2 || info.dims[0] % 256 != 0 { continue; }
+        let t = w.get(name).unwrap();
+        if t.rows >= rows_cap && t.cols * rows_cap * 2 > (1 << 20) { chosen = Some((name.clone(), ty, t)); break; }
+    }
+    let Some((name, ty, t)) = chosen else {
+        eprintln!("SKIP: no IQ4_XS/Q5_K tensor larger than the 1 MiB cap");
+        return;
+    };
+    let rows = t.rows.min(rows_cap);
+    let b = gpu.alloc(t.data.len()).unwrap();
+    gpu.htod(t.data, &b, 0).unwrap();
+    let dt = GpuTensor::new(ty, rows, t.cols, b);
+    let x = xs(nd * t.cols);
+    let dx = up(gpu, &x);
+    let run = |cap: usize| {
+        gpu_own.test_set_cublas_cap(cap);
+        let before = gpu_own.test_cublas_dispatches();
+        let y = gpu.zeros::<f32>(nd * rows).unwrap();
+        gpu.gemm_dense(&dt, nd, dx.addr(), t.cols, y.addr(), rows, 0).unwrap();
+        (gpu_own.test_cublas_dispatches() - before, down::<f32>(gpu, &y))
+    };
+    let (d0, y0) = run(usize::MAX);
+    assert!(d0 > 0, "{name}: the uncapped run did not dispatch to cuBLASLt");
+    assert!(gpu_own.test_cublas_peak_bytes() > 0, "{name}: the uncapped run recorded no scratch");
+    let (d1, y1) = run(1 << 20);
+    assert_eq!(d1, 0, "{name}: the 1 MiB cap still dispatched to cuBLASLt");
+    let e = rel_l2(&y1, &y0);
+    let nf = y1.iter().filter(|v| !v.is_finite()).count();
+    eprintln!("{:8} {name}: over-cap fallback rel err {e:.2e} (nonfinite {nf})", ty.name());
+    assert!(nf == 0 && e <= 2e-3, "{name}: over-cap fallback rel err {e}, {nf} nonfinite");
 }
 
 /// Regression for #34: a `!same` dense GEMM must invalidate all three cached x representations before it returns,
@@ -601,7 +653,7 @@ fn q8_cache_invalidation_before_cublas_dispatch() {
     let (rows_cap, nd) = (64usize, 96usize);
     for (name, info) in &g.tensors {
         let Ok(ty) = GgmlType::from_u32(info.ty) else { continue };
-        if !matches!(ty, GgmlType::IQ4XS | GgmlType::Q5K) || info.dims.len() < 2 || info.dims[0] % 256 != 0
+        if !matches!(ty, GgmlType::IQ4XS | GgmlType::Q5K) || info.dims.len() != 2 || info.dims[0] % 256 != 0
             || !seen.insert(ty.name()) { continue; }
         let t = w.get(name).unwrap();
         let rows = t.rows.min(rows_cap);

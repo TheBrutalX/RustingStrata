@@ -149,15 +149,17 @@ struct CublasPrefill {
     /// The algorithm the heuristic picked per (m, n, k, ld of C).
     algos: std::sync::Mutex<HashMap<[u64; 4], crate::cuda::cublas::Algo>>,
     /// Largest bytes one scratch buffer may take (`STRATA_PREFILL_CUBLAS_SCRATCH_MB`, default 256 MiB).
-    cap: usize,
+    cap: AtomicUsize,
     /// Whether the allocated scratch sizes were logged.
     logged: AtomicBool,
     /// Successful cuBLASLt GEMMs (test-only observability; a fused fallback does not count).
     dispatches: AtomicUsize,
+    /// Largest aggregate scratch requested by one cuBLASLt prefill (w + x + act=1 result + workspace), test-only.
+    peak: AtomicUsize,
 }
 
 impl CublasPrefill {
-    fn new() -> Self { Self { cap: cublas_scratch_cap(), ..Default::default() } }
+    fn new() -> Self { Self { cap: AtomicUsize::new(cublas_scratch_cap()), ..Default::default() } }
 }
 
 const RING: usize = 64 << 20;
@@ -1039,6 +1041,18 @@ impl Gpu {
         self.cb.as_ref().map_or(0, |cb| cb.dispatches.load(Relaxed))
     }
 
+    /// Test hook: the largest aggregate scratch (w + x + act=1 result + workspace) one cuBLASLt prefill asked for.
+    #[doc(hidden)]
+    pub fn test_cublas_peak_bytes(&self) -> usize {
+        self.cb.as_ref().map_or(0, |cb| cb.peak.load(Relaxed))
+    }
+
+    /// Test hook: change the per-buffer scratch cap after the `Gpu` exists, to exercise the over-cap fallback.
+    #[doc(hidden)]
+    pub fn test_set_cublas_cap(&self, cap: usize) {
+        if let Some(cb) = &self.cb { cb.cap.store(cap, Relaxed); }
+    }
+
     /// Test hook: set the int8 cache *key* without writing quantized data. Lets the invalidation regression prime a
     /// stale key on hardware without int8 MMQ (sm_70), where the real `q8_x` path is not available. Not used by the
     /// engine.
@@ -1061,10 +1075,16 @@ impl Gpu {
         // (>= 1.5 GB as f16) or a very large chunk falls back to the fused kernel rather than reserving it.
         let x_need = nd * cols;
         let r_need = if act == 1 { nd * rows } else { 0 };
-        if !cublas_scratch_fits(w_need.saturating_mul(2), cb.cap) || !cublas_scratch_fits(x_need.saturating_mul(2), cb.cap)
-            || !cublas_scratch_fits(r_need.saturating_mul(4), cb.cap) {
+        let cap = cb.cap.load(Relaxed);
+        if !cublas_scratch_fits(w_need.saturating_mul(2), cap) || !cublas_scratch_fits(x_need.saturating_mul(2), cap)
+            || !cublas_scratch_fits(r_need.saturating_mul(4), cap) {
             return Ok(false);
         }
+        cb.peak.fetch_max(
+            w_need.saturating_mul(2).saturating_add(x_need.saturating_mul(2))
+                .saturating_add(r_need.saturating_mul(4)).saturating_add(cublas::WORKSPACE_BYTES),
+            Relaxed,
+        );
         // A failed scratch allocation must not abort the request: report once, then use the fused kernel.
         static FALLBACK_WARN: std::sync::Once = std::sync::Once::new();
         let fallback = |what: &str, e: &dyn std::fmt::Display| {
