@@ -1208,13 +1208,13 @@ fn slot_kv_grows() {
 fn split_batch_matches_one_part() {
     let _gpu = common::gpu_lock();
     let Some(p) = common::model_path() else { return };
-    let g = Gguf::open(&p).unwrap();
+    let g = Gguf::open_with_moe_options(&p, rusting_strata::gguf::MoeOptions { cpu_frac: Some(0.5), ..Default::default() }).unwrap();
     let m = Model::load(&g).unwrap();
     let tok = Tokenizer::from_gguf(&g).unwrap();
     let prompts: Vec<Vec<u32>> = ["The capital of France is", "def fib(n):\n    return", "Once upon a time, in a small village by the sea, there",
                                   "2 + 2 =", "The quick brown fox", "import numpy as np\n"].iter().map(|s| tok.encode(s).unwrap()).collect();
     // SAFETY: the GPU lock serializes every test that loads a model, the only readers of these variables.
-    unsafe { std::env::set_var("STRATA_EXPERT_MB", "0"); std::env::set_var("STRATA_CPU_FRAC", "0.5") };
+    unsafe { std::env::set_var("STRATA_EXPERT_MB", "0") };
     for bk in ["cuda", "vulkan"] {
         let open = || -> Option<Box<dyn rusting_strata::backend::Backend>> {
             Some(match bk { "cuda" => Box::new(rusting_strata::cuda::Gpu::new(0).ok()?), _ => Box::new(rusting_strata::vulkan::Vk::new(0).ok()?) })
@@ -1254,7 +1254,7 @@ fn split_batch_matches_one_part() {
         let got = run(&mut sp);
         assert!(got == want, "{bk}: split step_batch differs from one part");
     }
-    unsafe { std::env::remove_var("STRATA_EXPERT_MB"); std::env::remove_var("STRATA_CPU_FRAC") };
+    unsafe { std::env::remove_var("STRATA_EXPERT_MB") };
 }
 
 /// `prefill_slots` (several prompts in shared forwards, one of them continuing a saved state) against `prefill_cached`
@@ -3153,4 +3153,41 @@ fn slot_archive_async_segmented_restore_corrupt_segment_resets_slot() {
         assert!(handle.join().is_err(), "{bk}: join must expose the reader error");
     }
     let _ = std::fs::remove_dir_all(&base);
+}
+
+fn argmaxes(gm: &mut GpuModel, ids: &[u32]) -> Vec<usize> {
+    gm.reset().unwrap();
+    ids.iter().map(|&t| ops::argmax(&gm.step(t).unwrap())).collect()
+}
+
+/// `vram_reserve` gives expert slots back and takes them again: the shrunk cache answers with its experts on the
+/// CPU, and growing back restores every slot (and, where the card held every expert, the tokens of before).
+#[test]
+fn vram_reserve_shrinks_and_regrows_the_expert_cache() {
+    let _gpu = common::gpu_lock();
+    let Some(p) = common::model_path() else { return };
+    let g = Gguf::open(&p).unwrap();
+    let m = Model::load(&g).unwrap();
+    if !m.cfg.is_moe() { return eprintln!("SKIP: not a MoE model"); }
+    let tok = Tokenizer::from_gguf(&g).unwrap();
+    let ids = tok.encode("The capital of France is").unwrap();
+    for (bk, gpu) in common::backends() {
+        let mut gm = GpuModel::load(&m, gpu, 256, 0, 512 << 20, 0).unwrap();
+        let (full, all_in) = gm.cache.as_ref().map(|c| (c.slots(), c.fully_resident())).unwrap();
+        let before = argmaxes(&mut gm, &ids);
+        let v = gm.vram_reserve(Some(usize::MAX / 2)).unwrap();
+        let small = gm.cache.as_ref().unwrap().slots();
+        assert!(small < full, "{bk}: {small} of {full} slots after the shrink: {v}");
+        let mib = |k: &str| v[k].as_u64().unwrap();
+        assert!(mib("vram_free_mib") * 10 >= (mib("expert_cache_full_mib") - mib("expert_cache_mib")) * 9, "{bk}: the freed slots are not free VRAM yet: {v}");
+        let misses = gm.misses;
+        let shrunk = argmaxes(&mut gm, &ids);
+        assert!(gm.misses > misses, "{bk}: the shrunk cache runs experts on the CPU");
+        assert_eq!(tok.decode(&[*shrunk.last().unwrap() as u32]).unwrap().trim(), "Paris", "{bk}");
+        let v = gm.vram_reserve(None).unwrap();
+        // The engine takes more VRAM after the load, out of the margin, so a full card gets a few slots less back.
+        let back = gm.cache.as_ref().unwrap().slots();
+        assert!(if all_in { back == full } else { back * 20 >= full * 19 }, "{bk}: regrown: {v}");
+        if all_in { assert_eq!(argmaxes(&mut gm, &ids), before, "{bk}: every expert back in VRAM"); }
+    }
 }

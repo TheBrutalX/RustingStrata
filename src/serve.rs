@@ -114,6 +114,17 @@ impl Read for Deadline<'_> {
     }
 }
 
+/// `POST /v1/vram`'s body, `{"reserve_mib": N}`: the VRAM to keep free in bytes, or `None` for `null` or no key (the
+/// `--vram-margin` each device loaded with). A number past what fits saturates, which shrinks the cache to its floor.
+pub fn vram_reserve_request(body: &[u8]) -> anyhow::Result<Option<usize>> {
+    let v: Value = serde_json::from_slice(body).context("the body must be JSON, as {\"reserve_mib\": 4096}")?;
+    match &v["reserve_mib"] {
+        Value::Null => Ok(None),
+        r => r.as_u64().map(|n| Some(usize::try_from(n).unwrap_or(usize::MAX).saturating_mul(1 << 20)))
+            .context("reserve_mib: a whole number of MiB, 0 or more, or null"),
+    }
+}
+
 /// A slot file name (`POST /slots/{id}`): letters, digits, `-`, `_` and `.`, not starting with `.`, so it stays
 /// inside `--slot-save-path`.
 pub fn plain_file_name(f: &str) -> bool {
@@ -301,13 +312,68 @@ pub const KATEX: &[(&str, &str, &[u8])] = &[
 ];
 
 /// What a chat of a model outside the main engine did, for the server's log and statistics.
-pub struct Done { pub prompt: usize, pub cached: usize, pub completion: usize, pub prefill_s: f64, pub finish: &'static str }
+pub struct Done {
+    pub prompt: usize,
+    pub cached: usize,
+    pub completion: usize,
+    pub prefill_s: f64,
+    pub finish: &'static str,
+    /// Speculative drafts `(kind, proposed, accepted)` for this request, when any were proposed.
+    pub drafts: Option<(&'static str, usize, usize)>,
+}
 
 impl Done {
     /// The llama-server `timings` block of this reply; `t` is when its prefill started.
     pub fn timings(&self, t: std::time::Instant) -> Value {
         let decode_ms = (t.elapsed().as_secs_f64() - self.prefill_s).max(0.0) * 1e3;
         timings(self.prompt, self.cached, self.completion, self.prefill_s * 1e3, decode_ms)
+    }
+}
+
+/// Primary model-based speculative drafter attached to a runner, paired with optional n-gram/suffix drafting.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DraftModel {
+    None,
+    Mtp,
+    DFlash,
+    External,
+    Dspark,
+}
+
+/// Whether an optional `NgramDrafter` is actively enabled.
+pub fn ngram_enabled(ng: Option<&crate::ngram::NgramDrafter>) -> bool {
+    ng.is_some_and(|n| n.cfg.is_enabled())
+}
+
+/// Label for speculative draft acceptance logs across both the main GPU engine and `Runner::Own` architectures.
+pub fn draft_kind(model: DraftModel, ngram: bool) -> &'static str {
+    match (model, ngram) {
+        (DraftModel::DFlash, true) => "FlashCascade (DFlash + suffix/ngram)",
+        (DraftModel::DFlash, false) => "DFlash",
+        (DraftModel::External, true) => "FlashCascade (external draft + suffix/ngram)",
+        (DraftModel::External, false) => "external draft",
+        (DraftModel::Dspark, true) => "DSpark + speculative ngram",
+        (DraftModel::Dspark, false) => "DSpark",
+        (DraftModel::Mtp | DraftModel::None, true) => "speculative ngram",
+        (DraftModel::Mtp, false) => "MTP",
+        (DraftModel::None, false) => "speculative",
+    }
+}
+
+/// Per-request speculative draft counts `(kind, proposed, accepted)` from cumulative `(proposed, accepted)`
+/// counters before and after one request, or `None` when no drafts were proposed.
+pub fn draft_delta(kind: &'static str, before: (usize, usize), after: (usize, usize)) -> Option<(&'static str, usize, usize)> {
+    let proposed = after.0.saturating_sub(before.0);
+    (proposed > 0).then(|| (kind, proposed, after.1.saturating_sub(before.1).min(proposed)))
+}
+
+/// Suffix appended to `serve`'s `done:` log line when speculative drafts were proposed.
+pub fn format_drafts_suffix(drafts: Option<(&str, usize, usize)>) -> String {
+    match drafts {
+        Some((kind, proposed, accepted)) if proposed > 0 => {
+            format!(", {kind} drafts accepted {accepted}/{proposed} ({:.1}%)", 100.0 * accepted as f64 / proposed as f64)
+        }
+        _ => String::new(),
     }
 }
 
@@ -774,9 +840,12 @@ pub struct Stats {
     pub vram: Option<(u64, u64)>,
     /// Host RAM cap in bytes (`total - --ram-margin`, or `--max-ram`); `None` if undetectable.
     pub ram_cap: Option<u64>,
-    /// MoE expert cache hits and misses, and MTP drafts tried and accepted, since the model loaded.
+    /// MoE expert cache hits and misses, and speculative drafts tried and accepted, since the model loaded.
     pub experts: Option<(u64, u64)>,
     pub drafts: Option<(u64, u64)>,
+    /// Label for `drafts` (used for the unload summary of `Runner::Own` models).
+    #[serde(skip)]
+    pub draft_kind: Option<&'static str>,
     /// Replies being generated, and their tokens so far.
     pub busy: usize,
     pub live_tokens: usize,
@@ -967,6 +1036,15 @@ impl Stats {
         self.completion_tokens += l.completion_tokens as u64;
         if self.recent.len() == 40 { self.recent.pop_front(); }
         self.recent.push_back(l);
+    }
+
+    /// Adds one request's speculative draft counts to the loaded model's cumulative `drafts`.
+    pub fn add_drafts(&mut self, kind: &'static str, proposed: u64, accepted: u64) {
+        if proposed == 0 { return; }
+        let accepted = accepted.min(proposed);
+        let (p, a) = self.drafts.unwrap_or((0, 0));
+        self.drafts = Some((p.saturating_add(proposed), a.saturating_add(accepted)));
+        self.draft_kind = Some(kind);
     }
 
     /// The stats in Prometheus text format, with `waiting` requests open besides the scrape.
