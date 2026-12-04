@@ -1366,6 +1366,54 @@ fn unified_kv_proactive_growth_amortizes_and_keeps_mtp() {
     }
 }
 
+/// #54: a KV reclaim drops the slot's draft tables but keeps the configured drafter; readmission reseeds it and
+/// speculation still drafts, while another slot's drafter is untouched.
+#[test]
+fn reclaim_keeps_the_configured_drafter_and_reseeds_it() {
+    use rusting_strata::ngram::{NgramConfig, NgramDrafter, SpecType};
+    let _gpu = common::gpu_lock();
+    let Some(p) = common::model_path() else { return };
+    let g = Gguf::open(&p).unwrap();
+    let m = Model::load(&g).unwrap();
+    if m.cfg.n_nextn == 0 { eprintln!("SKIP: no nextn layer"); return }
+    let tok = Tokenizer::from_gguf(&g).unwrap();
+    let cfg = || NgramConfig { types: vec![SpecType::NgramSimple], draft_max: 8, size_n: 4, size_m: 16, n_vocab: m.cfg.n_vocab, ..Default::default() };
+    let text = "Repeat verbatim: fn alpha(x: i32) -> i32 { x + 1 }\nRepeat verbatim: fn alpha(x: i32) -> i32 {";
+    for (bk, gpu) in common::backends() {
+        let mut gm = GpuModel::load_slots_kv_mtp(&m, gpu, 1024, 64, 512 << 20, 2, 2, true).unwrap();
+        gm.adapt_every = 0;
+        for s in 0..2 { gm.set_slot_ngram(s, Some(NgramDrafter::new(cfg(), Some(&tok)).unwrap())); }
+        let p = tok.encode(text).unwrap();
+        gm.use_slot(0);
+        gm.prefill(&p).unwrap();
+        gm.ngram.as_mut().unwrap().begin(&p);
+        assert_eq!(gm.slot_ngram(0).unwrap().history, p);
+        // Slot 1 grows and reclaims slot 0's inactive KV.
+        // SAFETY: the GPU lock serializes the tests that set this variable.
+        unsafe { std::env::set_var("STRATA_FIXED_EXPERTS", "1") }
+        gm.set_active(&[false, true]);
+        gm.use_slot(1);
+        let long = tok.encode(&"The quick brown fox jumps over the lazy dog. ".repeat(80)).unwrap();
+        gm.prefill(&long).unwrap();
+        gm.ngram.as_mut().unwrap().begin(&long);
+        assert!(gm.slot_tokens(0).is_empty(), "{bk}: slot 0 was not reclaimed");
+        assert!(gm.slot_ngram_any(0), "{bk}: the reclaim removed the configured drafter");
+        assert!(gm.slot_ngram(0).unwrap().history.is_empty(), "{bk}: the reclaimed drafter kept its old history");
+        assert_eq!(gm.slot_ngram(1).unwrap().history, long, "{bk}: another slot's drafter was touched");
+        // Readmission reseeds the same drafter and speculation still drafts. Slot 0 is the request now, so it may
+        // reclaim the inactive slot 1 (whose drafter stays configured, reset).
+        gm.set_active(&[true, false]);
+        gm.use_slot(0);
+        let (logits, _) = gm.prefill_cached(&p, 0, p.len() - 1).unwrap();
+        assert_eq!(gm.slot_ngram(0).unwrap().history, p, "{bk}: readmission did not reseed the drafter");
+        let t = ops::argmax(&logits) as u32;
+        gm.drafts = (0, 0);
+        let (toks, _, _) = gm.hybrid_spec_step(t, 0, &mut ops::Sampler::greedy()).unwrap();
+        assert!(gm.drafts.0 > 0, "{bk}: the readmitted slot proposed no drafts");
+        assert!(!toks.is_empty());
+    }
+}
+
 /// A failure in the staged unified resize must leave the slot usable: either the old caches are restored or the slot
 /// is reset to its base capacity. The next prefill/draft must not read a half-installed set.
 #[test]
