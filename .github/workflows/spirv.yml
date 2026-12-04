@@ -1,0 +1,31 @@
+# The committed SPIR-V and the generated GLSL tables must match the shader sources. This is a separate workflow so it
+# runs only when those files change; the regular ci.yml runs on every PR. GitHub runners have no GPU, but glslc is
+# enough for the freshness checks; the GPU procedure in docs/CI.md runs the Vulkan matrix itself.
+name: spirv
+on:
+  pull_request:
+    paths:
+      - 'src/vulkan/shaders/**'
+      - 'src/vulkan/spv/**'
+      - 'tools/gen_spirv.sh'
+      - '.github/workflows/spirv.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'src/vulkan/shaders/**'
+      - 'src/vulkan/spv/**'
+      - 'tools/gen_spirv.sh'
+      - '.github/workflows/spirv.yml'
+permissions:
+  contents: read
+jobs:
+  freshness:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: rustup update stable
+      - run: sudo apt-get update && sudo apt-get install -y glslc
+      - run: cargo test --locked --test backend spirv_is_fresh
+      - run: cargo test --locked --test backend glsl_tables_are_fresh

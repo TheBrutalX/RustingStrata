@@ -21,3 +21,20 @@ jobs:
           persist-credentials: false
       - run: rustup update stable
       - run: cargo build --release --locked
+
+  # Model-free Rust suites. The NVRTC tests need a CUDA toolkit and a device; the GPU procedure in docs/CI.md covers
+  # them (and every other GPU/backend test) on the V100. A SKIP: line is unavailable coverage, not a pass.
+  test:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: rustup update stable
+      - run: cargo test --locked --lib -- --skip cuda::tests::nvrtc
+      - run: cargo test --locked --bin rustingstrata
+      - run: cargo test --locked --test ops
+      - run: cargo test --locked --test gguf
+      - run: cargo test --locked --test quant
+      - run: cargo test --locked --test serve
+      - run: cargo test --locked --test jinja_integration
