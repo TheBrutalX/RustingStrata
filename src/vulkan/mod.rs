@@ -1880,4 +1880,3 @@ mod tests {
         assert_eq!(igpu_heaps(&m), vec![0, 1]);
     }
 }
-
