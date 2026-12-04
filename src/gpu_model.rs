@@ -2054,12 +2054,13 @@ impl<'a> GpuModel<'a> {
     /// DeltaNet snapshots and the system-prompt stash all describe rows that are about to be zeroed.
     fn drop_slot_cache(&mut self, i: usize) {
         if i == self.cur { self.snap_nt = 0; } else if let Some(q) = self.seqs.get_mut(i) { q.snap_nt = 0; }
-        // The slot's history goes with its KV rows, so its drafter (whose tables are keyed by those positions)
-        // must go too: no slot may keep a drafter for a history it no longer has.
+        // The slot's history goes with its KV rows, so its drafter's tables (keyed by those positions) are reset. The
+        // configured drafter itself stays: removing it would make `run_spec` fall back to one-token steps for every
+        // later request in this slot. `prefill_cached` reseeds the reset drafter with the next prompt.
         if i == self.ngram_cur {
-            self.ngram = None;
-        } else if let Some(entry) = self.ngrams.get_mut(i) {
-            *entry = None;
+            if let Some(ng) = self.ngram.as_mut() { ng.reset(); }
+        } else if let Some(Some(ng)) = self.ngrams.get_mut(i) {
+            ng.reset();
         }
         // Its draft-head position, pending drafts and shortlist flags describe the same rows.
         if let Some(h) = self.mtp.as_mut() {
