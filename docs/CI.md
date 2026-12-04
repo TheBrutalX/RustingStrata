@@ -8,7 +8,7 @@ window on the V100.
 
 | Job | What it runs |
 |---|---|
-| `build` | `cargo build --release --locked` on Ubuntu 22.04 and Windows (link/compile gate); retains both release binaries as artifacts named `rustingstrata-linux-x86_64-<build number>` and `rustingstrata-windows-x86_64.exe-<build number>` (GitHub default 90-day retention). |
+| `build` | `cargo build --release --locked` on Ubuntu 22.04 and Windows (link/compile gate); retains both release binaries as artifacts named `rustingstrata-linux-x86_64-<build number>` and `rustingstrata-windows-x86_64-<build number>.exe` (GitHub default 90-day retention). |
 | `test` | `cargo test --locked --lib -- --skip cuda::tests::nvrtc`, then the binary, `ops`, `gguf`, `quant`, `serve` and `jinja_integration` suites. |
 | `spirv.yml` | Runs only when shader sources, committed `.spv` files, `tools/gen_spirv.sh` or the workflow change; installs `glslc` and runs the blocking GLSL-table and committed shared-memory checks. `spirv_is_fresh` is advisory until issue #87. |
 
