@@ -351,7 +351,8 @@ impl<'a> Model<'a> {
                 let eps = f("dflash.attention.layer_norm_rms_epsilon").unwrap_or(cfg.eps);
                 let sliding_window = u("dflash.attention.sliding_window").unwrap_or(0);
                 let input_embedding_scale = f("dflash.input_embedding_scale").unwrap_or(1.0);
-                let output_multiplier = f("dflash.output_multiplier").unwrap_or(1.0);
+                // llama.cpp's converter writes the same value as `dflash.logit_scale`.
+                let output_multiplier = f("dflash.output_multiplier").or_else(|| f("dflash.logit_scale")).unwrap_or(1.0);
                 let conv_kernel_size = u("dflash.conv_kernel_size").unwrap_or(0);
                 let conv_group_size = u("dflash.conv_group_size").unwrap_or(0);
                 let selector_rank = u("dflash.selector_rank").unwrap_or(0);
@@ -677,7 +678,8 @@ impl<'a> Model<'a> {
             };
             Self::hc_write(&mut r, &mix, &inj);
             let (h, inj) = self.hc_read(&r, &format!("blk.{il}.hc_ffn_"));
-            Self::hc_write(&mut r, &self.moe(il, &h), &inj);
+            let ffn = if c.is_moe_layer(il) { self.moe(il, &h) } else { self.dense_ffn(il, &h) };
+            Self::hc_write(&mut r, &ffn, &inj);
         }
         st.pos += 1;
         st.rope_pos = [rope_pos[0] + 1; 4];
@@ -1209,7 +1211,8 @@ mod tests {
     fn dense_lora_is_baked() {
         let Some(m) = std::env::var_os("STRATA_MODEL").filter(|m| Path::new(m).exists()) else { return };
         let g = Gguf::open(Path::new(&m)).unwrap();
-        let name = "blk.0.attn_output.weight";
+        // The first block that has it: the default model's blk.0 is DeltaNet, which has ssm_out instead.
+        let name = &(0..g.tensors.len()).map(|i| format!("blk.{i}.attn_output.weight")).find(|n| g.tensors.contains_key(n)).unwrap();
         let (base, out_dim, in_dim) = { let m0 = Model::load(&g).unwrap(); let t = m0.w.get(name).unwrap(); (t.to_f32(), t.rows, t.cols) };
         let rank = 3;
         let a: Vec<f32> = (0..rank * in_dim).map(|i| ((i * 7 % 13) as f32 - 6.0) * 1e-3).collect();
@@ -2023,8 +2026,9 @@ mod tests {
             assert_eq!(base_toks, spec_toks);
 
             // Now test when external draft model has different weights (forces rejections and state rollbacks).
-            make_qwen3(&pd, 42);
-            let gd2 = Gguf::open(&pd).unwrap();
+            let rejection_draft = dir.join("draft-rejection.gguf");
+            make_qwen3(&rejection_draft, 42);
+            let gd2 = Gguf::open(&rejection_draft).unwrap();
             let m2 = Model::load_with_aux(&gt, Some(&gd2), &[]).unwrap();
             if let Ok(bk3) = crate::backend::open(None, 0) {
                 let mut gm_diff = crate::gpu_model::GpuModel::load(&m2, bk3, 64, 0, 0, 3).unwrap();

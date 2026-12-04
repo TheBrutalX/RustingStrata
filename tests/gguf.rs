@@ -190,6 +190,21 @@ fn opens_split_model() {
     }
 }
 
+/// The second shard is in another folder and `--ple` names it.
+#[test]
+fn split_shard_from_ple() {
+    let d = std::env::temp_dir().join(format!("strata-{}-split-ple", std::process::id()));
+    std::fs::create_dir_all(d.join("x")).unwrap();
+    let (p1, p2) = (d.join("m-00001-of-00002.gguf"), d.join("x/m-00002-of-00002.gguf"));
+    std::fs::write(&p1, shard("a", 1.5)).unwrap();
+    std::fs::write(&p2, shard("b", 2.5)).unwrap();
+    let e = Gguf::open_with_ple(&p1, Default::default(), None).err().unwrap();
+    let g = Gguf::open_with_ple(&p1, Default::default(), Some(p2));
+    std::fs::remove_dir_all(&d).ok();
+    assert!(format!("{e:#}").contains("--ple"), "{e:#}");
+    assert_eq!(g.unwrap().tensors.len(), 2);
+}
+
 #[test]
 fn qwen4exp_config() {
     let p = std::path::Path::new("/mnt/ollama/qwen4exp/Qwen3.8-Flash-Next-GSQ-RCO-IQ2_XS-00001-of-00002.gguf");
@@ -363,6 +378,18 @@ fn qwen4_without_down_inject_loads() {
     let g = qwen4_syn("qwen4-nodi", &[("token_embd.weight", [8, 16], 0)]);
     let w = Weights::new(&g).unwrap();
     assert!(w.get("blk.0.hc_attn_down.weight").is_err());
+}
+
+/// A standalone MTP companion file: the target has no nextn metadata, and the companion's blk.{n_layer} is split too.
+#[test]
+fn qwen4_companion_down_inject_splits() {
+    let g = qwen4_syn("qwen4-tgt", &[("token_embd.weight", [8, 16], 0)]);
+    let aux = qwen4_syn("qwen4-mtp", &[("blk.1.hc_attn_down_inject.weight", [4, 5], 0), ("blk.1.hc_ffn_down_inject.weight", [4, 5], 0)]);
+    let w = Weights::new_with_aux(&g, Some(&aux)).unwrap();
+    for m in ["attn", "ffn"] {
+        assert_eq!(w.get(&format!("blk.1.hc_{m}_down.weight")).unwrap().rows, 3, "{m}");
+        assert_eq!(w.get(&format!("blk.1.hc_{m}_inject.weight")).unwrap().rows, 2, "{m}");
+    }
 }
 
 /// A fused tensor with an unknown ggml type is an error from the load, not a silently skipped layer.

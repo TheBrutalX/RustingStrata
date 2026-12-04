@@ -39,12 +39,39 @@ fn range(lo: f32, hi: f32, open: bool) -> impl Fn(&str) -> Result<f32, String> +
 
 #[derive(Args, Clone)]
 struct Engine {
+    /// Render the inline progress panel and live metrics instead of the default timestamped speed logs.
+    #[arg(long)]
+    pretty: bool,
+    /// Inline status refresh interval (100ms..=5s; default 500ms).
+    #[arg(long, value_parser = parse_status_interval)]
+    status_interval: Option<Duration>,
+    /// Show a Braille graph of recent prefill and decode speed. Requires --pretty.
+    #[arg(long, requires = "pretty")]
+    graph: bool,
     /// Run on the GPU (experts that do not fit in VRAM run on the CPU) instead of the CPU reference.
     #[arg(long)]
     gpu: bool,
     /// Accelerate CPU generation using Q8_K activations. This can change logits and generated tokens.
     #[arg(long)]
     fast_cpu: bool,
+    /// Load model weights into anonymous RAM when they fit with 6 GiB to spare. Pin for CUDA transfers when possible.
+    #[arg(long)]
+    arena: bool,
+    /// Pin CPU expert workers to physical cores and reserve the first core for the GPU driver thread (Linux).
+    #[arg(long)]
+    pin: bool,
+    /// Compute some experts missing from VRAM on the CPU during prompt prefill. Can change prompt numerics.
+    #[arg(long)]
+    prefill_cpu: bool,
+    /// Fix the CPU share of missing prefill experts between 0 and 1. By default the share adapts.
+    #[arg(long, value_parser = parse_cpu_frac)]
+    cpu_frac: Option<f64>,
+    /// Let CUDA compute one expert from pinned host RAM when at least N experts miss VRAM. Requires --arena. Default 0 disables it.
+    #[arg(long, default_value_t = 0, value_name = "N", value_parser = parse_host_share)]
+    host_share: i32,
+    /// Use the two-pass CPU expert path for decode and prefill.
+    #[arg(long)]
+    no_fused: bool,
     /// GPU context length (KV cache size) in tokens. Inkling 2, Hy4, GLM, DeepSeek and Gemma 4: the prompt plus reply
     /// limit, the model's trained context when not given (their caches grow with the text).
     #[arg(long, default_value_t = 4096)]
@@ -158,9 +185,16 @@ struct Engine {
     /// repeat exactly.
     #[arg(long)]
     fixed_experts: bool,
+    /// Decode faster on a card that holds few experts by not running some of them: an expert outside VRAM that a token
+    /// ranks at R or lower among its picks (0-based, by routed weight; in a verify window, every token that picked
+    /// it) is neither read nor computed, and its weight is dropped. Experts in VRAM and prompts are unchanged, but the
+    /// answers differ from the model's (PolyStrata's route tail skip). 0 is off; main engine and Inkling 2 (there not
+    /// with `--fixed-experts`), not with `--parallel`.
+    #[arg(long, default_value_t = 0, value_name = "R")]
+    tail_skip: usize,
     /// Qwen3.8 Flash-Next: the GGUF that holds the n-gram table (`per_layer_token_embd`), for a model file without it
     /// (`-noPLE`) or to use another quant of the table. Without it, a model with no table takes the one file next to
-    /// it whose name has "PLE" in it (`STRATA_PLE`).
+    /// it whose name has "PLE" in it (`STRATA_PLE`). Also the shard of a split model that is in another folder.
     #[arg(long)]
     ple: Option<PathBuf>,
     /// Host RAM left free for the OS, in MB. The cap is `total RAM - margin` and bounds memory the process owns
@@ -429,31 +463,37 @@ impl Runner<'_> {
     /// Feed a chat prompt as a fresh sequence, reusing the earlier request's state for the shared message history
     /// (GPU; `history` is the prompt without the assistant header, `system` its system and tools block, kept for
     /// later requests that rewrite the history). Returns the logits and the number of tokens reused.
-    fn chat(&mut self, tok: &Tokenizer, prompt: &str, history: &str, system: &str) -> anyhow::Result<(Vec<u32>, Vec<f32>, usize)> {
+    fn chat(&mut self, tok: &Tokenizer, prompt: &str, history: &str, system: &str, live: &mut term::Live) -> anyhow::Result<(Vec<u32>, Vec<f32>, usize)> {
         let ids = tok.encode(prompt)?;
         let h = tok.encode(history)?;
         let keep = if ids.starts_with(&h) { h.len() } else { 0 };
         let s = if system.is_empty() { vec![] } else { tok.encode(system)? };
         let sys = if ids.starts_with(&s) && s.len() <= keep { s.len() } else { 0 };
+        live.prefill_total(ids.len().saturating_sub(keep));
+        live.prefill_cached(keep);
         let (logits, reused) = match self {
             Runner::Gpu(g) => g.prefill_cached(&ids, sys, keep)?,
             Runner::Slot(c) => c.chat(&ids, sys, keep)?,
             _ => { self.reset()?; (self.prefill(&ids)?, 0) }
         };
+        live.prefill_cached(reused);
         Ok((ids, logits, reused))
     }
     /// Feed a prompt that contains image embeddings as a fresh sequence; on the GPU it reuses the earlier request's
     /// state as `chat` does, by `p`'s rows and each image's hash (`hashes`), and keeps the state after `keep` rows.
     /// Returns the logits and the rows reused.
-    fn chat_image(&mut self, p: &vision::Prompt, embs: &[Vec<Vec<f32>>], hashes: &[u64], keep: usize) -> anyhow::Result<(Vec<f32>, usize)> {
-        match self {
+    fn chat_image(&mut self, p: &vision::Prompt, embs: &[Vec<Vec<f32>>], hashes: &[u64], keep: usize, live: &mut term::Live) -> anyhow::Result<(Vec<f32>, usize)> {
+        live.prefill_total(p.ids.len());
+        let (logits, reused) = match self {
             Runner::Cpu(m, st) => { *st = State::new(&m.cfg); Ok((vision::feed_prompt(m, st, p, embs)?, 0)) }
             Runner::Gpu(g) => g.prefill_image_with(p, embs, hashes, keep, &mut |_| Ok(())),
             Runner::Slot(c) => c.chat_image(p, embs, hashes, keep),
             Runner::Own(_) => anyhow::bail!("image input on a model outside the main engine"),
             #[cfg(test)]
             Runner::Scripted { .. } => anyhow::bail!("image input on a scripted test runner"),
-        }
+        }?;
+        live.prefill_cached(reused);
+        Ok((logits, reused))
     }
     /// Forget the sequence so far.
     fn reset(&mut self) -> anyhow::Result<()> {
@@ -515,21 +555,11 @@ impl Runner<'_> {
             let sum = |f: &dyn Fn(&GpuModel) -> usize| g.parts().map(f).sum::<usize>();
             let st = self.expert_stats().expect("Runner::Gpu has expert stats");
             if g.drafts.0 > 0 {
-                let kind = if g.has_dflash() && g.ngram.is_some() {
-                    "FlashCascade (DFlash + suffix/ngram)"
-                } else if g.has_dflash() {
-                    "DFlash"
-                } else if g.has_ext_draft() && g.ngram.is_some() {
-                    "FlashCascade (external draft + suffix/ngram)"
-                } else if g.has_ext_draft() {
-                    "external draft"
-                } else if g.ngram.is_some() {
-                    "speculative ngram"
-                } else {
-                    "MTP"
-                };
+                term::quality(None, Some(g.drafts));
+                let kind = gpu_draft_kind(g);
                 say!("{kind} drafts accepted {}/{} ({:.1}%)", g.drafts.1, g.drafts.0, 100.0 * g.drafts.1 as f64 / g.drafts.0 as f64);
             }
+            term::quality(Some((st.hits, st.misses)), None);
             say!("expert hit rate {:.1}% ({} misses), cache swaps {}", 100.0 * st.hits as f64 / (st.hits + st.misses).max(1) as f64, st.misses, st.swaps);
             // Issue #34 R1: printed on every run, so a fully resident run reads as a measured 0 in the log instead of
             // an absent line. `tokens` counts the token forwards the worker could have been asked about.
@@ -547,6 +577,17 @@ impl Runner<'_> {
     }
 }
 
+fn gpu_draft_kind(g: &GpuModel) -> &'static str {
+    let model = if g.has_dflash() {
+        serve::DraftModel::DFlash
+    } else if g.has_ext_draft() {
+        serve::DraftModel::External
+    } else {
+        serve::DraftModel::Mtp
+    };
+    serve::draft_kind(model, serve::ngram_enabled(g.ngram.as_ref()))
+}
+
 /// Chunk variables an `own_calib` call set, with the value each had before it. `serve` loads several models in one
 /// process; without restoring them, a model with no calibration runs with the previous model's chunk.
 static CALIB_ENV: std::sync::Mutex<Vec<(&'static str, Option<std::ffi::OsString>)>> = std::sync::Mutex::new(Vec::new());
@@ -560,7 +601,29 @@ fn restore_calib_env() {
     }
 }
 
+fn parse_cpu_frac(value: &str) -> Result<f64, String> {
+    value.parse().ok().filter(|v| (0.0..=1.0).contains(v))
+        .ok_or_else(|| "CPU fraction must be between 0 and 1".into())
+}
+
+fn parse_host_share(value: &str) -> Result<i32, String> {
+    value.parse().ok().filter(|&n| n == 0 || n >= 2)
+        .ok_or_else(|| "host share must be 0 or at least 2".into())
+}
+
 impl Engine {
+    fn status_options(&self) -> anyhow::Result<(Duration, bool, bool)> {
+        let interval = configured_status_interval(self.status_interval, std::env::var("STRATA_STATUS_INTERVAL").ok().as_deref(), self.pretty)?;
+        Ok((interval, self.pretty, self.graph))
+    }
+
+    fn open_model(&self, path: &Path) -> anyhow::Result<Gguf> {
+        Gguf::open_with_moe_options(path, rusting_strata::gguf::MoeOptions {
+            arena: self.arena, pin: self.pin, prefill_cpu: self.prefill_cpu,
+            cpu_frac: self.cpu_frac, host_share: self.host_share, no_fused: self.no_fused,
+        })
+    }
+
     /// The projector for `model`: `--mmproj`, else an `mmproj*.gguf` next to it, else the model itself when it
     /// embeds the vision tower; `--mmproj none` gives none.
     fn mmproj_for(&self, model: &Path) -> Option<PathBuf> {
@@ -597,10 +660,12 @@ impl Engine {
     /// `--vram-margin` for Inkling 2, whose forward keeps its own VRAM state outside the `dev` budget: the weights
     /// leave that much of every device free and the expert pool leaves what the K/V growth to the context still needs.
     /// Before the model opens the GPUs, so the weight budget is computed with it. The other model families never call
-    /// this and keep the budget their fraction of free VRAM gives.
+    /// this and keep the budget their fraction of free VRAM gives. Also sets `--tail-skip`, which Inkling 2's CPU
+    /// worker reads (it answers one request at a time).
     fn inkling_margin(&self) -> anyhow::Result<()> {
         let mb = vram_margins(&self.vram_margin, &self.device)?;
         rusting_strata::deepseek::mat::dev_set_margin_mb(&mb);
+        rusting_strata::cpu_worker::set_tail_skip(self.tail_skip);
         Ok(())
     }
 
@@ -657,6 +722,16 @@ impl Engine {
         if let Some(n) = num("mtp", 0, 8)? { e.mtp = Some(n); }
         if let Some(n) = num("chunk", 0, 1 << 20)? { e.chunk = Some(n); }
         if !v["kv"].is_null() { e.kv = v["kv"].as_str().filter(|k| ["f16", "q8", "q4", "q2"].contains(k)).context("kv must be f16, q8, q4 or q2")?.into(); }
+        if !v["status_interval"].is_null() {
+            e.status_interval = Some(parse_status_interval(v["status_interval"].as_str().context("status_interval must be a duration string")?).map_err(anyhow::Error::msg)?);
+        }
+        if !v["pretty"].is_null() { e.pretty = v["pretty"].as_bool().context("pretty must be true or false")?; }
+        if !v["graph"].is_null() {
+            e.graph = v["graph"].as_bool().context("graph must be true or false")?;
+        } else if !v["status_graph"].is_null() {
+            // Accept the old key in API load bodies for existing clients.
+            e.graph = v["status_graph"].as_bool().context("status_graph must be true or false")?;
+        }
         Ok(e)
     }
 
@@ -752,6 +827,11 @@ impl Engine {
         let (notes, parallel, mtp) = resolve_flags(true, self.parallel, self.mtp(), aux_heads)?;
         for n in notes { say!("{n}"); }
         (self.parallel, self.mtp) = (parallel, Some(mtp));
+        // Under --parallel the slots share a step's experts, so one request's skips would depend on the others'.
+        if self.tail_skip > 0 && parallel > 1 {
+            say!("--tail-skip {} and --parallel {parallel}: not supported together, running every expert", self.tail_skip);
+        }
+        rusting_strata::cpu_worker::set_tail_skip(if parallel > 1 { 0 } else { self.tail_skip });
         if self.fixed_experts { unsafe { std::env::set_var("STRATA_FIXED_EXPERTS", "1") } }  // read by ExpertCache::new
         // Before the first weight is uploaded: fail if a pipeline these weight types need does not fit the device's
         // shared memory (Vulkan; a no-op elsewhere). No pipeline or model buffer exists yet.
@@ -865,6 +945,47 @@ impl Engine {
         } else if mtp || self.draft_model.is_some() || self.spec_type != "none" {
             say!("warning: '{arch}' models decode without drafts: --mtp, --mtp-model, --draft-model and --spec-type are ignored");
         }
+    }
+}
+
+fn configured_status_interval(cli: Option<Duration>, env: Option<&str>, pretty: bool) -> anyhow::Result<Duration> {
+    if let Some(interval) = cli { return Ok(interval); }
+    // The plain speed lines keep the 2 s step they had before the panel.
+    let default = Duration::from_millis(if pretty { 500 } else { 2000 });
+    env.map(parse_status_interval).transpose().map(|v| v.unwrap_or(default)).map_err(anyhow::Error::msg)
+}
+
+fn parse_status_interval(s: &str) -> Result<Duration, String> {
+    let (number, unit) = if let Some(v) = s.strip_suffix("ms") { (v, "ms") }
+        else if let Some(v) = s.strip_suffix('s') { (v, "s") }
+        else { return Err(format!("invalid status interval {s:?}: use milliseconds (e.g. 250ms) or seconds (e.g. 1s)")); };
+    let n: u64 = number.parse().map_err(|_| format!("invalid status interval {s:?}: expected a positive duration"))?;
+    let ms = if unit == "s" { n.checked_mul(1000).ok_or_else(|| "status interval is too large".to_string())? } else { n };
+    if !(100..=5000).contains(&ms) { return Err(format!("status interval must be from 100ms to 5s; got {s:?}")); }
+    Ok(Duration::from_millis(ms))
+}
+
+#[cfg(test)]
+mod status_interval_tests {
+    use super::{configured_status_interval, parse_status_interval};
+    use std::time::Duration;
+
+    #[test]
+    fn parses_supported_intervals_and_rejects_out_of_range_values() {
+        for (input, ms) in [("100ms", 100), ("250ms", 250), ("500ms", 500), ("1s", 1000), ("5s", 5000)] {
+            assert_eq!(parse_status_interval(input).unwrap(), Duration::from_millis(ms));
+        }
+        for input in ["99ms", "5001ms", "", "1m", "250", "0s", "1.5s"] {
+            assert!(parse_status_interval(input).is_err(), "{input:?}");
+        }
+    }
+
+    #[test]
+    fn defaults_to_500ms_with_the_panel_and_cli_overrides_the_environment() {
+        assert_eq!(configured_status_interval(None, None, true).unwrap(), Duration::from_millis(500));
+        assert_eq!(configured_status_interval(None, None, false).unwrap(), Duration::from_secs(2));
+        assert_eq!(configured_status_interval(None, Some("1s"), false).unwrap(), Duration::from_secs(1));
+        assert_eq!(configured_status_interval(Some(Duration::from_millis(250)), Some("bad"), false).unwrap(), Duration::from_millis(250));
     }
 }
 
@@ -1342,6 +1463,15 @@ enum Cmd {
     /// Benchmark a budgeted search over prefill chunk, MTP drafts and the short-prompt threshold on this machine,
     /// and write the best point to the model's calibration file, which later runs read unless flags override.
     Calibrate {
+        /// Render the inline calibration progress and metrics instead of the default timestamped speed logs.
+        #[arg(long)]
+        pretty: bool,
+        /// Inline status refresh interval (100ms..=5s; default 500ms).
+        #[arg(long, value_parser = parse_status_interval)]
+        status_interval: Option<Duration>,
+        /// Show a Braille graph of recent calibration speeds. Requires --pretty.
+        #[arg(long, requires = "pretty")]
+        graph: bool,
         /// The GGUF to calibrate, or a folder: every model in it (and its subfolders, as the chat page lists them)
         /// is calibrated in turn. With the `spec` subcommand this may be omitted in favour of its own --model.
         #[arg(long)]
@@ -1553,7 +1683,9 @@ enum CalibrateSub {
 
 fn main() {
     no_power_throttling();
-    if let Err(e) = start() {
+    let r = start();
+    if let Some(line) = rusting_strata::cpu_worker::tail_skip_report() { say!("{line}"); }
+    if let Err(e) = r {
         say!("error: {e:#}");
         std::process::exit(1);
     }
@@ -1757,7 +1889,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             };
             let (prompt, cont) = (ids("prompt")?, ids("continuation")?);
             anyhow::ensure!(!prompt.is_empty() && !cont.is_empty(), "empty prompt or continuation");
-            let g = Gguf::open(&model)?;
+            let g = engine.open_model(&model)?;
             // Kolibri and Inkling 2 have their own forwards: the continuation goes in a token at a time.
             macro_rules! score_tokenwise { ($chat:path, $model:path) => {{
                 use $chat as chat; use $model as Fwd;
@@ -1800,13 +1932,16 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             println!("{}", serde_json::json!({"argmax": argmax, "top5": top5}));
         }
         Cmd::Generate { model, prompt, n, image, mut engine } => {
+            let (interval, pretty, graph) = engine.status_options()?;
+            term::live(false, interval, pretty, graph);
             engine.own_calib(&model);
             let _ = effective_kv(&engine.kv, engine.k.as_deref(), engine.v.as_deref())?;
             engine.ds_env()?;
-            let g = Gguf::open(&model)?;
+            let g = engine.open_model(&model)?;
             engine.own_warn(&g);
             if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some("gemma4") {
                 let prompt = if prompt == "-" { let mut s = String::new(); std::io::stdin().read_to_string(&mut s)?; s } else { prompt };
+                let _live = term::Live::start();
                 if image.is_empty() { return rusting_strata::gemma4::generate(&g, &prompt, n); }
                 let mmproj = engine.mmproj_for(&model);
                 let mmproj = mmproj.as_deref().context("--image needs --mmproj")?;
@@ -1816,37 +1951,44 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some("glm5-next") {
                 anyhow::ensure!(image.is_empty(), "--image is not supported for glm5-next");
                 let prompt = if prompt == "-" { let mut s = String::new(); std::io::stdin().read_to_string(&mut s)?; s } else { prompt };
+                let _live = term::Live::start();
                 return rusting_strata::glm::generate(&g, &prompt, n);
             }
             if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some("deepseek41") {
                 anyhow::ensure!(image.is_empty(), "--image is not supported for deepseek41");
                 let prompt = if prompt == "-" { let mut s = String::new(); std::io::stdin().read_to_string(&mut s)?; s } else { prompt };
+                let _live = term::Live::start();
                 engine.ds_threads();
                 return rusting_strata::deepseek::chat::generate(&g, &prompt, n);
             }
             if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some(rusting_strata::hy4::ARCH) {
                 anyhow::ensure!(image.is_empty(), "--image is not supported for hy_v4_flash");
                 let prompt = if prompt == "-" { let mut s = String::new(); std::io::stdin().read_to_string(&mut s)?; s } else { prompt };
+                let _live = term::Live::start();
                 return rusting_strata::hy4::chat::generate(&g, &prompt, n);
             }
             if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some(rusting_strata::gigachat4::ARCH) {
                 anyhow::ensure!(image.is_empty(), "--image is not supported for gigachat4");
                 let prompt = if prompt == "-" { let mut s = String::new(); std::io::stdin().read_to_string(&mut s)?; s } else { prompt };
+                let _live = term::Live::start();
                 return rusting_strata::gigachat4::chat::generate(&g, &prompt, n);
             }
             if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some(rusting_strata::kolibri::ARCH) {
                 anyhow::ensure!(image.is_empty(), "--image is not supported for kolibri1");
                 let prompt = if prompt == "-" { let mut s = String::new(); std::io::stdin().read_to_string(&mut s)?; s } else { prompt };
+                let _live = term::Live::start();
                 return rusting_strata::kolibri::chat::generate(&g, &prompt, n);
             }
             if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some(rusting_strata::raon::ARCH) {
                 anyhow::ensure!(image.is_empty(), "--image is not supported for raon1");
                 let prompt = if prompt == "-" { let mut s = String::new(); std::io::stdin().read_to_string(&mut s)?; s } else { prompt };
+                let _live = term::Live::start();
                 return rusting_strata::raon::chat::generate(&g, &prompt, n, engine.draft_model.as_deref());
             }
             if g.get("general.architecture").ok().and_then(|v| v.as_str()) .is_some_and(rusting_strata::inkling2::is_arch) {
                 engine.inkling_margin()?;
                 let prompt = if prompt == "-" { let mut s = String::new(); std::io::stdin().read_to_string(&mut s)?; s } else { prompt };
+                let _live = term::Live::start();
                 let max_ctx = 0;
                 let mmproj = engine.mmproj_for(&model);
                 let opts = rusting_strata::inkling2::chat::Inkling2Opts {
@@ -1887,10 +2029,12 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             let n_in = vision_prompt.as_ref().map_or(ids.len(), |(p, _)| p.ids.len());
             anyhow::ensure!(n_in <= engine.ctx, "the prompt is {n_in} tokens, more than --ctx {}; raise --ctx", engine.ctx);
             let mut r = engine.runner(&m, &model)?;
+            let mut _live = term::Live::start();
+            _live.prefill_total(vision_prompt.as_ref().map_or(ids.len(), |(p, _)| p.ids.len()));
             let t0 = Instant::now();
             let (logits, n_prompt) = match vision_prompt {
                 None => (r.prefill(&ids)?, ids.len()),
-                Some((p, input)) => (r.chat_image(&p, &input.embeddings, &[], 0)?.0, p.ids.len()),
+                Some((p, input)) => (r.chat_image(&p, &input.embeddings, &[], 0, &mut _live)?.0, p.ids.len()),
             };
             let t1 = Instant::now();
             let (cpu0, split0) = (r.cpu_secs(), r.split_secs());
@@ -1909,7 +2053,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             r.finish()?;
         }
         Cmd::Perplexity { model, file, ctx_len: n, chunks, kld_base, mut engine } => {
-            let g = Gguf::open(&model)?;
+            let g = engine.open_model(&model)?;
             let tok = Tokenizer::from_gguf(&g)?;
             // ponytail: no BOS at chunk starts (llama-perplexity adds one where the vocabulary asks for it; Qwen does not)
             let ids = tok.encode(&std::fs::read_to_string(&file).with_context(|| format!("--file {}", file.display()))?)?;
@@ -1970,7 +2114,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 anyhow::ensure!(!text.trim().is_empty(), "--prompt-file {} is empty", f.display());
                 let _ = BENCH_TEXT.set(text);
             }
-            let g = Gguf::open(&model)?;
+            let g = engine.open_model(&model)?;
             engine.own_warn(&g);
             engine.ctx = engine.ctx.max(pp.iter().max().unwrap_or(&0) + tg);
             if let Some(arch) = g.get("general.architecture").ok().and_then(|v| v.as_str()) {
@@ -2052,9 +2196,11 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 std::fs::write(&path, line).with_context(|| format!("writing the JSON record to {}", path.display()))?;
             }
         }
-        Cmd::Calibrate { model, ctx, vram_margin, backend, device, split, kv, lora, gpu: _, mtp_model, draft_model,
+        Cmd::Calibrate { status_interval, pretty, graph, model, ctx, vram_margin, backend, device, split, kv, lora, gpu: _, mtp_model, draft_model,
                          samples, reps, warmup, pp, tg, chunk_values, task, seed,
                          dry_run, timeout, minutes, out, sub } => {
+            let interval = configured_status_interval(status_interval, std::env::var("STRATA_STATUS_INTERVAL").ok().as_deref(), pretty)?;
+            term::live(false, interval, pretty, graph);
             set_kv_env_for(&kv, None, None)?;  // read by Gpu::new and Vk::new; expands turbo pair aliases
             anyhow::ensure!(PRESET.get().is_none() || !model.as_ref().is_some_and(|m| m.is_dir()), "--preset holds the tuning of one model: give --model a file, not a folder");
             if !lora.is_empty() { say!("note: --lora is ignored by calibrate; calibration uses the base model"); }
@@ -2190,10 +2336,11 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
         Cmd::Chat { model, system, n, image, mut engine } => {
             let _ = effective_kv(&engine.kv, engine.k.as_deref(), engine.v.as_deref())?;
             let think = engine.think_default;
-            term::live(false);
+            let (interval, pretty, graph) = engine.status_options()?;
+            term::live(false, interval, pretty, graph);
             engine.own_calib(&model);
             engine.ds_env()?;
-            let g = Gguf::open(&model)?;
+            let g = engine.open_model(&model)?;
             engine.own_warn(&g);
             if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some("gemma4") {
                 let input = if image.is_empty() { None } else {
@@ -2201,6 +2348,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                     let mmproj = mmproj.as_deref().context("--image needs --mmproj")?;
                     Some(load_images(mmproj, &image)?)
                 };
+                let _live = term::Live::start();
                 return match &input {
                     Some(i) => rusting_strata::gemma4::chat(&g, system, n, think, Some((&i.grids, &i.embeddings))),
                     None => rusting_strata::gemma4::chat(&g, system, n, think, None),
@@ -2208,27 +2356,33 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             }
             if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some("glm5-next") {
                 anyhow::ensure!(image.is_empty(), "--image is not supported for glm5-next");
+                let _live = term::Live::start();
                 return rusting_strata::glm::chat(&g, system, n);
             }
             if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some("deepseek41") {
                 anyhow::ensure!(image.is_empty(), "--image is not supported for deepseek41");
+                let _live = term::Live::start();
                 engine.ds_threads();
                 return rusting_strata::deepseek::chat::chat(&g, system, n, think);
             }
             if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some(rusting_strata::hy4::ARCH) {
                 anyhow::ensure!(image.is_empty(), "--image is not supported for hy_v4_flash");
+                let _live = term::Live::start();
                 return rusting_strata::hy4::chat::chat(&g, system, n, think);
             }
             if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some(rusting_strata::gigachat4::ARCH) {
                 anyhow::ensure!(image.is_empty(), "--image is not supported for gigachat4");
+                let _live = term::Live::start();
                 return rusting_strata::gigachat4::chat::chat(&g, system, n, think);
             }
             if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some(rusting_strata::kolibri::ARCH) {
                 anyhow::ensure!(image.is_empty(), "--image is not supported for kolibri1");
+                let _live = term::Live::start();
                 return rusting_strata::kolibri::chat::chat(&g, system, n, think);
             }
             if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some(rusting_strata::raon::ARCH) {
                 anyhow::ensure!(image.is_empty(), "--image is not supported for raon1");
+                let _live = term::Live::start();
                 return rusting_strata::raon::chat::chat(&g, system, n, think, engine.draft_model.as_deref());
             }
             if g.get("general.architecture").ok().and_then(|v| v.as_str()) .is_some_and(rusting_strata::inkling2::is_arch) {
@@ -2250,6 +2404,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                     let mmproj = mmproj.as_deref().context("--image needs --mmproj")?;
                     Some(load_images(mmproj, &image)?)
                 };
+                let _live = term::Live::start();
                 return match &input {
                     Some(i) => rusting_strata::inkling2::chat::chat_image_opts(&g, system, n, Some((&i.grids, &i.embeddings)), opts),
                     None => rusting_strata::inkling2::chat::chat_opts(&g, system, n, opts),
@@ -2293,7 +2448,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                     dropped += 1;
                 }
                 if dropped > 0 { eprintln!("(context: dropped the {dropped} oldest exchange(s) to stay within --ctx {})", engine.ctx); }
-                let _live = term::Live::start();
+                let mut _live = term::Live::start();
                 let prompt = match &jinja {
                     Some(j) => j.render(&serve::jinja_context(&msgs, &Value::Array(vec![]), &Default::default(), think, engine.preserve_thinking, true)?)?,
                     None => tpl.render(&msgs, &[], think, engine.preserve_thinking, true),
@@ -2302,7 +2457,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                     Some(input) => {
                         let p = build_image_prompt(&tok, input, &image, &prompt)?;
                         let ids = p.ids.clone();
-                        let logits = r.chat_image(&p, &input.embeddings, &[], 0)?.0;
+                        let logits = r.chat_image(&p, &input.embeddings, &[], 0, &mut _live)?.0;
                         (ids, logits)
                     }
                     None => {
@@ -2310,7 +2465,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                             Some(j) => j.render(&serve::jinja_context(&msgs, &Value::Array(vec![]), &Default::default(), think, engine.preserve_thinking, false)?)?,
                             None => tpl.render(&msgs, &[], think, engine.preserve_thinking, false),
                         };
-                        let (ids, logits, _) = r.chat(&tok, &prompt, &history, "")?;
+                        let (ids, logits, _) = r.chat(&tok, &prompt, &history, "", &mut _live)?;
                         (ids, logits)
                     }
                 };
@@ -2341,7 +2496,8 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
         }
         Cmd::Serve { model, models_dir, addr, api_key, mcp, open, host, mut engine } => {
             rusting_strata::update::notice();
-            term::live(true);
+            let (interval, pretty, graph) = engine.status_options()?;
+            let _server_status = term::server_status(interval, pretty, graph);
             let _ = effective_kv(&engine.kv, engine.k.as_deref(), engine.v.as_deref())?;
             engine.ds_env()?;
             anyhow::ensure!(host.auto_unload != Some(0), "--auto-unload must be at least 1 second");
@@ -2678,7 +2834,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             });
             let s = Serving { rx: rx.into(), waiting, stop, addr, allowed_hosts, keys, usage, max_tokens: host.max_tokens.unwrap_or(usize::MAX), dir, model: model.clone(), extra,
                 dl: Default::default(), stats, opts: Default::default(), idle: host.auto_unload.map(Duration::from_secs),
-                slot_save_path: host.slot_save_path.clone(), archive, pending: Default::default(), asleep: Default::default(), parked: Default::default(), alias: host.alias,
+                slot_dir: host.slot_save_path.clone(), archive, pending: Default::default(), asleep: Default::default(), parked: Default::default(), alias: host.alias,
                 shutdown_checkpoint, _gc: gc_timer };
             // The model to load next and the /api/load request waiting for the outcome (none for --model).
             let mut next = model.map(|p| (p, None));
@@ -3556,6 +3712,16 @@ fn write_spec_calibration(s: &CalibSettings, result: &calibrate::SearchResult, a
 
 /// The universal calibration workflow. Every supported architecture goes through here; the measurement is delegated
 /// to `bench`, so there is no arch-specific timing code to keep in sync.
+fn calibration_rates(samples: &[Measurement]) -> (Option<f64>, Option<f64>, Option<(usize, usize)>) {
+    let valid: Vec<_> = samples.iter().filter(|m| m.valid()).collect();
+    if valid.is_empty() { return (None, None, None); }
+    let count = valid.len() as f64;
+    let (prefill, decode, offered, accepted) = valid.iter().fold((0.0, 0.0, 0usize, 0usize), |a, m| {
+        (a.0 + m.prefill_tok_s, a.1 + m.decode_tok_s, a.2 + m.drafts_offered, a.3 + m.drafts_accepted)
+    });
+    (Some(prefill / count), Some(decode / count), (offered > 0).then_some((offered, accepted)))
+}
+
 fn calibrate_v2(s: &CalibSettings) -> anyhow::Result<()> {
     backend::check_devices(s.backend.as_deref(), &s.device)?;  // before the GGUF is read: a bad --device fails here
     check_workload_ctx(s)?;
@@ -3573,12 +3739,21 @@ fn calibrate_v2(s: &CalibSettings) -> anyhow::Result<()> {
     say!("baseline (current defaults): {}", baseline_knobs(&space, &arch).label());
     if s.dry_run { say!("dry run: no measurements taken"); return Ok(()); }
 
+    let _calibration_live = term::calibration_start(s.samples + 1);
+    term::calibration_sample_start("baseline");
+
     let backend = RefCell::new(String::new());
     let mut measure = measure_fn(s, &backend);
     let base_knobs = baseline_knobs(&space, &arch);
     say!("baseline (current defaults): {}", base_knobs.label());
     let t0 = std::time::Instant::now();
     let (baseline, ok) = baseline_samples(measure(&base_knobs, &workloads));
+    let (prefill_rate, decode_rate, draft_rates) = calibration_rates(&baseline);
+    term::calibration_sample_done("baseline", prefill_rate, decode_rate, draft_rates);
+    if let Some((p, d)) = prefill_rate.zip(decode_rate) {
+        let draft = draft_rates.map_or_else(String::new, |(n, a)| format!(" · draft {:.1}%", a as f64 * 100.0 / n as f64));
+        say!("baseline sample rates: prefill {p:.0} tok/s · decode {d:.1} tok/s{draft}");
+    }
     let each = t0.elapsed().as_secs_f64();
     let limit = if s.minutes > 0 { format!(", stopping after {} min (--minutes)", s.minutes) } else { String::new() };
     say!("baseline took {each:.0} s; up to {} more samples of about that, {:.0} min{limit}", s.samples, each * s.samples as f64 / 60.0);
@@ -3655,10 +3830,18 @@ fn calibrate_spec(s: &CalibSettings) -> anyhow::Result<()> {
     let workloads: Vec<Workload> = s.tasks.iter().map(|t| Workload::new(s.pp[0], s.tg, t)).collect();
     say!("spec sweep {arch}: {} tasks x {} types x {} drafts x {} n-grams x {} mtp", workloads.len(), s.spec_types.len(), s.draft_max.len(), s.ngram_n.len(), s.mtp_values.len());
     if s.dry_run { say!("dry run: no measurements taken"); return Ok(()); }
+    let _calibration_live = term::calibration_start(s.samples + 1);
+    term::calibration_sample_start("baseline");
     let backend = RefCell::new(String::new());
     let mut measure = measure_fn(s, &backend);
     let base = spec_baseline(s);
     let (baseline, ok) = baseline_samples(measure(&base, &workloads));
+    let (prefill_rate, decode_rate, draft_rates) = calibration_rates(&baseline);
+    term::calibration_sample_done("baseline", prefill_rate, decode_rate, draft_rates);
+    if let Some((p, d)) = prefill_rate.zip(decode_rate) {
+        let draft = draft_rates.map_or_else(String::new, |(n, a)| format!(" · draft {:.1}%", a as f64 * 100.0 / n as f64));
+        say!("baseline sample rates: prefill {p:.0} tok/s · decode {d:.1} tok/s{draft}");
+    }
     if !ok { say!("warning: baseline failed; searching from a neutral reference"); }
     say!("baseline (current defaults): {}", base.label());
     let cfg = SearchConfig { samples: s.samples, coarse: (s.samples / 3).min(8), starts: 3, patience: 2, seed: s.seed,
@@ -4041,7 +4224,7 @@ struct Serving {
     /// `--auto-unload`: the model is freed after this long without a chat request.
     idle: Option<Duration>,
     /// `--slot-save-path`: directory of explicit slot state files; the endpoints answer 501 without it.
-    slot_save_path: Option<PathBuf>,
+    slot_dir: Option<PathBuf>,
     /// `--slot-archive-dir`: the automatic conversation archive; the archive routes answer 501 without it.
     archive: Option<ArchiveHandle>,
     /// `--slot-archive-on-shutdown`: checkpoint every resident slot on a graceful stop, within this deadline.
@@ -4783,9 +4966,35 @@ enum Job {
     /// The request is done with its slot.
     Done(usize),
     /// Explicit slot save/restore/erase; answered with the JSON body of the HTTP route.
-    Slot { action: SlotAction, back: std::sync::mpsc::Sender<anyhow::Result<Value>> },
+    SlotControl { action: SlotAction, back: std::sync::mpsc::Sender<anyhow::Result<Value>> },
     /// `GET /slots`; answered on the model thread so it sees `held`/`pinned` and the slot histories.
-    Slots { back: std::sync::mpsc::Sender<anyhow::Result<Value>> },
+    SlotInfo { back: std::sync::mpsc::Sender<anyhow::Result<Value>> },
+    /// `POST /slots/{id}` (`slot_action`), refused while a request holds the slot.
+    Slot { slot: usize, action: String, file: Option<(String, PathBuf)>, owner: u64, back: std::sync::mpsc::Sender<anyhow::Result<serde_json::Value>> },
+    /// `POST /v1/vram` (`GpuModel::vram_reserve`), between two decode steps.
+    Vram { reserve: Option<usize>, back: std::sync::mpsc::Sender<anyhow::Result<serde_json::Value>> },
+}
+
+/// Save, restore or erase slot `id`'s cached prompt; answers as llama-server does.
+fn slot_action(g: &mut GpuModel, id: usize, action: &str, file: Option<(String, PathBuf)>, _owner: u64) -> anyhow::Result<serde_json::Value> {
+    let t = Instant::now();
+    let ms = || t.elapsed().as_secs_f64() * 1e3;
+    Ok(match (action, file) {
+        ("save", Some((f, p))) => {
+            // The fork's slot file stores the live state; `save_slot_file` reports the bytes written, and the
+            // token count comes from the slot being saved (upstream's `save_slot` returned both).
+            let n = g.slot_tokens(id).len();
+            let bytes = g.save_slot_file(id, &p)?;
+            say!("slot {id}: saved {n} tokens to {}", p.display());
+            json!({"id_slot": id, "filename": f, "n_saved": n, "n_written": bytes, "timings": {"save_ms": ms()}})
+        }
+        ("restore", Some((f, p))) => {
+            let n = g.restore_slot_file(id, &p, true)?;
+            say!("slot {id}: restored {n} tokens from {}", p.display());
+            json!({"id_slot": id, "filename": f, "n_restored": n, "n_read": std::fs::metadata(&p).map_or(0, |m| m.len()), "timings": {"restore_ms": ms()}})
+        }
+        _ => json!({"id_slot": id, "n_erased": g.erase_slot(id)?}),
+    })
 }
 
 /// A request's handle on the model under `--parallel`; dropping it frees the slot.
@@ -4812,19 +5021,19 @@ impl Client {
         r.recv()?
     }
     fn slot_save(&mut self, slot: usize, path: PathBuf, owner: u64) -> anyhow::Result<Value> {
-        self.control(|back| Job::Slot { action: SlotAction::Save { slot, path, owner }, back })
+        self.control(|back| Job::SlotControl { action: SlotAction::Save { slot, path, owner }, back })
     }
     fn slot_restore(&mut self, slot: usize, path: PathBuf, force: bool) -> anyhow::Result<Value> {
-        self.control(|back| Job::Slot { action: SlotAction::Restore { slot, path, force }, back })
+        self.control(|back| Job::SlotControl { action: SlotAction::Restore { slot, path, force }, back })
     }
     fn slot_erase(&mut self, slot: usize) -> anyhow::Result<Value> {
-        self.control(|back| Job::Slot { action: SlotAction::Erase { slot }, back })
+        self.control(|back| Job::SlotControl { action: SlotAction::Erase { slot }, back })
     }
     fn slot_checkpoint(&mut self, slot: usize) -> anyhow::Result<Value> {
-        self.control(|back| Job::Slot { action: SlotAction::Checkpoint { slot }, back })
+        self.control(|back| Job::SlotControl { action: SlotAction::Checkpoint { slot }, back })
     }
     fn slots_info(&mut self) -> anyhow::Result<Value> {
-        self.control(|back| Job::Slots { back })
+        self.control(|back| Job::SlotInfo { back })
     }
     /// Send a prompt job and wait for its slot.
     fn submit(&mut self, job: impl FnOnce(u64, std::sync::Arc<std::sync::atomic::AtomicBool>, std::sync::mpsc::Sender<anyhow::Result<(Vec<f32>, usize, usize, Instant)>>) -> Job)
@@ -4940,6 +5149,8 @@ struct Sched {
     /// one at a time, synchronously, before any batched forward, so a verify never interleaves with `step_rows`.
     spec: std::collections::VecDeque<Job>,
     since: Option<Instant>,
+    /// `Job::Slot`/`Job::Vram`, run before the next prefill.
+    slot_jobs: Vec<Job>,
     /// Explicit slot operations, deferred while their slot is held or prefilling.
     controls: std::collections::VecDeque<Control>,
     /// Restored slots that must not be reclaimed by `kv_grow_unified` while idle.
@@ -5003,8 +5214,9 @@ impl Sched {
                 Job::Done(s) => { self.held[s] = false; self.tick += 1; self.freed[s] = self.tick; }
                 Job::Step { slot, token, logits, back } => { self.since.get_or_insert_with(Instant::now); self.steps.push((slot, token, logits, back)); }
                 j @ (Job::Verify { .. } | Job::Rollback { .. } | Job::SpecStep { .. }) => self.spec.push_back(j),
-                Job::Slot { action, back } => self.controls.push_back(Control::Action(action, back)),
-                Job::Slots { back } => self.controls.push_back(Control::Info(back)),
+                Job::SlotControl { action, back } => self.controls.push_back(Control::Action(action, back)),
+                Job::SlotInfo { back } => self.controls.push_back(Control::Info(back)),
+                j @ (Job::Slot { .. } | Job::Vram { .. }) => self.slot_jobs.push(j),
                 c => self.chats.push_back(c),
             }
         }
@@ -5350,6 +5562,16 @@ impl Serving {
                 if live.load(Relaxed) == 0 && self.idle.is_some_and(|d| last.lock().unwrap().elapsed() >= d) { idle = true; break; }
                 s.take(&jobs, s.wait());
                 s.controls(g);
+                for j in std::mem::take(&mut s.slot_jobs) {
+                    match j {
+                        Job::Slot { slot, action, file, owner, back } => {
+                            let busy = s.held.get(slot).copied().unwrap_or(false);
+                            let _ = back.send(if busy { Err(anyhow::anyhow!("slot {slot} is busy with a request")) } else { slot_action(g, slot, &action, file, owner) });
+                        }
+                        Job::Vram { reserve, back } => { let _ = back.send(g.vram_reserve(reserve)); }
+                        _ => unreachable!("only slot and vram jobs are queued here"),
+                    }
+                }
                 // Prefill between decode steps, in the free slot whose saved state the prompt extends the furthest, else
                 // the least recently used one.
                 s.chats.retain(|j| !matches!(j, Job::Chat { gone, .. } | Job::Image { gone, .. } if gone.load(Relaxed)));
@@ -5656,7 +5878,7 @@ fn serve_model(model: &Path, mut engine: Engine, s: &Serving, w: &mut Option<Tcp
         st.ram_cap = engine.ram_cap();
     }
     engine.own_calib(model);
-    let g = Gguf::open(model)?;
+    let g = engine.open_model(model)?;
     engine.own_warn(&g);
     let arch = g.get("general.architecture")?.as_str().context("general.architecture")?;
     s.stats.lock().unwrap().ctx_train = g.meta.get(&format!("{arch}.context_length")).and_then(|v| v.as_u64());
@@ -5710,13 +5932,21 @@ fn serve_model(model: &Path, mut engine: Engine, s: &Serving, w: &mut Option<Tcp
         let _ = write!(w, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n{cors}\r\n{b}", b.len(), cors = serve::cors(&w));
     }
     let next = s.serve(Some(&mut l), &engine);
-    s.stats.lock().unwrap().unload(None);
+    let own_drafts = {
+        let mut st = s.stats.lock().unwrap();
+        let d = matches!(l.r, Runner::Own(_)).then(|| st.draft_kind.zip(st.drafts)).flatten();
+        st.unload(None);
+        d
+    };
     // A graceful stop (SIGTERM/stopped): the accepted requests have drained, so checkpoint the resident slots before
     // the expert-profile save and the model drop. The `--parallel` path does this in `serve_slots`, where the
     // scheduler's recency order is still available.
     if matches!(&next, Next::Stop) && !matches!(&l.r, Runner::Gpu(g) if g.slots() > 1)
         && let Runner::Gpu(g) = &mut l.r {
         s.checkpoint_on_shutdown(g, &[], &[]);
+    }
+    if let Some((kind, (proposed, accepted))) = own_drafts && proposed > 0 {
+        say!("{kind} drafts accepted {accepted}/{proposed} ({:.1}%)", 100.0 * accepted as f64 / proposed as f64);
     }
     // A failed profile save must not stop the server between two models.
     if let Err(e) = l.r.finish() { say!("{e:#}"); }
@@ -5847,6 +6077,20 @@ impl AnthStream {
         self.next += 1;
         Ok(())
     }
+}
+
+fn format_done_line(key_name: &str, last: &serve::Last, experts: &str, drafts: &str) -> String {
+    let decode_s = last.decode_ms / 1e3;
+    let prefill_s = last.prefill_ms / 1e3;
+    // Cached prompt tokens were not prefilled again, so they do not count toward the prefill speed.
+    let new_prompt = last.prompt_tokens.saturating_sub(last.cached_tokens);
+    let decode_tps = if decode_s > 0.0 { last.completion_tokens as f64 / decode_s } else { 0.0 };
+    let prefill_tps = if prefill_s > 0.0 { new_prompt as f64 / prefill_s } else { 0.0 };
+    format!(
+        "done: key={key_name} model={} prompt={} tok ({} cached) -> {} tok in {decode_s:.2} s, \
+        decode {decode_tps:.1} tok/s, prefill {prefill_tps:.1} tok/s{experts}{drafts}, finish={}",
+        last.model, last.prompt_tokens, last.cached_tokens, last.completion_tokens, last.finish
+    )
 }
 
 fn llama_timings(l: &serve::Last) -> serde_json::Value {
@@ -6102,7 +6346,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, mut l: Option<&mu
                     Err(err) => send(&mut w, "400 Bad Request", json!({"error": {"message": format!("{err:#}"), "type": "invalid_request_error"}})),
                 };
             }
-            let Some(dir) = s.slot_save_path.as_deref() else {
+            let Some(dir) = s.slot_dir.as_deref() else {
                 return send(&mut w, "501 Not Implemented", json!({"error": {
                     "message": "This server does not support slots action. Start it with `--slot-save-path`",
                     "type": "not_supported"}}));
@@ -6219,6 +6463,50 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, mut l: Option<&mu
                 Err(err) => send(&mut w, "502 Bad Gateway", json!({"error": {"message": format!("{err:#}"), "type": "server_error"}})),
             }
         }
+        // llama-server's slot files (`--slot-save-path`).
+        ("POST", r) if r.starts_with("/slots/") => {
+            let bad = |w: &mut TcpStream, m: String| send(w, "400 Bad Request", json!({"error": {"message": m, "type": "invalid_request_error"}}));
+            let Some(dir) = &s.slot_dir else { return send(&mut w, "501 Not Implemented", json!({"error": {"message": "slot save and restore need --slot-save-path", "type": "not_supported_error"}})) };
+            let Some(l) = l else { return send(&mut w, "503 Service Unavailable", json!({"error": {"message": "no model loaded", "type": "server_error"}})) };
+            let Ok(id) = r["/slots/".len()..].parse::<usize>() else { return bad(&mut w, format!("bad slot id in {r}")) };
+            let action = path.split_once('?').and_then(|(_, q)| q.split('&').find_map(|kv| kv.strip_prefix("action="))).unwrap_or_default().to_string();
+            let file = match action.as_str() {
+                "erase" => None,
+                "save" | "restore" => {
+                    let v = serde_json::from_slice::<serde_json::Value>(&body).unwrap_or_default();
+                    let f = v["filename"].as_str().unwrap_or_default();
+                    if !serve::plain_file_name(f) { return bad(&mut w, format!("bad filename {f:?}: a plain file name, no folders")); }
+                    Some((f.to_string(), dir.join(f)))
+                }
+                a => return bad(&mut w, format!("action must be save, restore or erase, not {a:?}")),
+            };
+            let res = match &mut l.r {
+                Runner::Gpu(g) => slot_action(g, id, &action, file, who.id),
+                Runner::Slot(c) => {
+                    let (back, rx) = std::sync::mpsc::channel();
+                    c.tx.send(Job::Slot { slot: id, action, file, owner: who.id, back }).map_err(|_| anyhow::anyhow!("model gone"))
+                        .and_then(|_| rx.recv().map_err(|_| anyhow::anyhow!("model gone"))?)
+                }
+                _ => return send(&mut w, "501 Not Implemented", json!({"error": {"message": "slot save and restore are not available for this model", "type": "not_supported_error"}})),
+            };
+            match res { Ok(v) => send(&mut w, "200 OK", v), Err(err) => bad(&mut w, format!("{err:#}")) }
+        }
+        // Give expert-cache VRAM to another program, or take it back (`GpuModel::vram_reserve`).
+        ("POST", "/v1/vram") => {
+            let bad = |w: &mut TcpStream, m: String| send(w, "400 Bad Request", json!({"error": {"message": m, "type": "invalid_request_error"}}));
+            let reserve = match serve::vram_reserve_request(&body) { Ok(r) => r, Err(e) => return bad(&mut w, format!("{e:#}")) };
+            let Some(l) = l else { return send(&mut w, "503 Service Unavailable", json!({"error": {"message": "no model loaded", "type": "server_error"}})) };
+            let res = match &mut l.r {
+                Runner::Gpu(g) => g.vram_reserve(reserve),
+                Runner::Slot(c) => {
+                    let (back, rx) = std::sync::mpsc::channel();
+                    c.tx.send(Job::Vram { reserve, back }).map_err(|_| anyhow::anyhow!("model gone"))
+                        .and_then(|_| rx.recv().map_err(|_| anyhow::anyhow!("model gone"))?)
+                }
+                _ => return send(&mut w, "501 Not Implemented", json!({"error": {"message": "only the main engine's expert cache can be resized", "type": "not_supported_error"}})),
+            };
+            match res { Ok(v) => send(&mut w, "200 OK", v), Err(err) => bad(&mut w, format!("{err:#}")) }
+        }
         ("GET", "/api/download") => send(&mut w, "200 OK", json!(*s.dl.lock().unwrap())),
         ("POST", "/api/download/cancel") => { s.dl.lock().unwrap().cancel = true; send(&mut w, "200 OK", json!(*s.dl.lock().unwrap())) }
         // Runs on its own thread so chats go on meanwhile; the page polls GET /api/download.
@@ -6305,7 +6593,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, mut l: Option<&mu
             let anth = p == "/v1/messages";
             let Some(l) = l else { return send(&mut w, "503 Service Unavailable", json!({"error": {"message": "no model loaded", "type": "server_error"}})) };
             if anth && anthropic_refused(&mut w, &l.r) { return Ok(()); }
-            let _live = term::Live::start();
+            let mut _live = term::Live::start();
             let (r, tok, tpl, jinja, name) = (&mut l.r, &l.tok, l.tpl, l.jinja.as_deref(), l.name.as_str());
             match r { Runner::Gpu(g) => g.owner = who.id, Runner::Slot(c) => (c.owner, c.conn) = (who.id, w.try_clone().ok()), _ => {} }
             let mut req = match if anth { serve::messages_body(&body) } else { Ok(body.clone()) }.and_then(|b| serve::chat_request(&b)) {
@@ -6325,16 +6613,10 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, mut l: Option<&mu
             }
             let key_name = if who.name.is_empty() { "open" } else { who.name.as_str() };
             // The `done:` line of a chat request, and its line in the usage log.
-            let log = |last: &serve::Last, experts: &str| {
-                let decode_s = last.decode_ms / 1e3;
-                let prefill_s = last.prefill_ms / 1e3;
+            let log = |last: &serve::Last, experts: &str, drafts: &str| {
                 // Cached prompt tokens were not prefilled again, so they do not count toward the prefill speed.
-                let new_prompt = last.prompt_tokens.saturating_sub(last.cached_tokens);
-                let decode_tps = if decode_s > 0.0 { last.completion_tokens as f64 / decode_s } else { 0.0 };
-                let prefill_tps = if prefill_s > 0.0 { new_prompt as f64 / prefill_s } else { 0.0 };
-                say!("done: key={key_name} model={} prompt={} tok ({} cached) -> {} tok in {decode_s:.2} s, \
-                    decode {decode_tps:.1} tok/s, prefill {prefill_tps:.1} tok/s{experts}, finish={}",
-                    last.model, last.prompt_tokens, last.cached_tokens, last.completion_tokens, last.finish);
+                term::server_sample(last.prompt_tokens.saturating_sub(last.cached_tokens), last.cached_tokens, last.prefill_ms / 1e3, last.completion_tokens, last.decode_ms / 1e3);
+                say!("{}", format_done_line(key_name, last, experts, drafts));
                 if let Some(f) = &s.usage {
                     let mut v = json!(last);
                     v["key"] = who.name.clone().into();
@@ -6357,9 +6639,13 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, mut l: Option<&mu
                 gpu_stats(r, &mut st);
                 return match res {
                     Ok(d) => {
+                        if let Some((kind, proposed, accepted)) = d.drafts {
+                            st.add_drafts(kind, proposed as u64, accepted as u64);
+                        }
+                        let drafts = serve::format_drafts_suffix(d.drafts);
                         let last = serve::Last { at: created, model: name.into(), system_tokens: 0, cached_tokens: d.cached, prompt_tokens: d.prompt,
                             completion_tokens: d.completion, prefill_ms: d.prefill_s * 1e3, decode_ms: (total_ms - d.prefill_s * 1e3).max(0.0), finish: d.finish.into() };
-                        log(&last, "");
+                        log(&last, "", &drafts);
                         st.record(last);
                         Ok(())
                     }
@@ -6404,6 +6690,9 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, mut l: Option<&mu
             // The request's own expert hit rate, from the cache counters before and after it.
             let hits = |r: &Runner| r.expert_summary().map(|s| (s.hits, s.misses));
             let h0 = hits(r);
+            // The request's own draft acceptance, from the counters before and after it.
+            let drafts_of = |r: &Runner| match r { Runner::Gpu(g) => Some((gpu_draft_kind(g), g.drafts)), _ => None };
+            let d0 = drafts_of(r);
             let mut smp = e.sampler();
             smp.temp = req.temperature.unwrap_or(smp.temp);
             smp.top_k = req.top_k.unwrap_or(smp.top_k);
@@ -6480,12 +6769,13 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, mut l: Option<&mu
                         let first = ImageInput { grids: input.grids[..n_img].to_vec(), embeddings: vec![], hashes: vec![] };
                         let keep = build_image_prompt(tok, &first, &images[..n_img], &render_history).ok()
                             .filter(|h| p.ids.starts_with(&h.ids)).map_or(0, |h| h.ids.len());
-                        let (logits, reused) = r.chat_image(p, &input.embeddings, &input.hashes, keep)?;
+                        let (logits, reused) = r.chat_image(p, &input.embeddings, &input.hashes, keep, &mut _live)?;
                         (p.ids.clone(), logits, reused)
                     }
-                    None => r.chat(tok, &prompt, &chat_history, &system)?,
+                    None => r.chat(tok, &prompt, &chat_history, &system, &mut _live)?,
                 }))?;
                 (_, logits, cached) = (chat_ids, chat_logits, chat_cached);
+                _live.prefill_cached(cached);
                 if let Runner::Slot(c) = &*r && let Some(t) = c.started { t0 = t; start(&mut busy); }
                 prefilled = true;
                 t1 = Instant::now();
@@ -6525,6 +6815,8 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, mut l: Option<&mu
                     Ok(hold.stopped)
                 })
             })();
+            let draft_counts = match r { Runner::Gpu(g) => Some(g.drafts), _ => None };
+            term::server_quality(hits(r), draft_counts);
             {
                 let mut st = s.stats.lock().unwrap();
                 if busy { st.busy -= 1; }
@@ -6532,6 +6824,10 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, mut l: Option<&mu
             }
             let experts = match (h0, hits(r)) {
                 (Some((h0, m0)), Some((h1, m1))) if h1 + m1 > h0 + m0 => format!(", expert hit rate {:.1}%", 100.0 * (h1 - h0) as f64 / (h1 + m1 - h0 - m0) as f64),
+                _ => String::new(),
+            };
+            let drafts = match (d0, drafts_of(r)) {
+                (Some((_, before)), Some((kind, after))) => serve::format_drafts_suffix(serve::draft_delta(kind, before, after)),
                 _ => String::new(),
             };
             let decoded = t1.elapsed();
@@ -6547,7 +6843,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, mut l: Option<&mu
                     last.finish = if gone { "cut" } else { "error" }.into();
                     // A request that failed before its prefill ended measured no prefill speed (t1 is still t0).
                     if !prefilled { last.prefill_ms = 0.0; }
-                    if prefilled || !gone { log(&last, &experts); }
+                    if prefilled || !gone { log(&last, &experts, &drafts); }
                     if !req.stream && !gone {
                         let sent = send(&mut w, "500 Internal Server Error", json!({"error": {"message": format!("{err:#}"), "type": "server_error"}}));
                         serve::exit_if_gpu_dead(&err);
@@ -6566,7 +6862,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, mut l: Option<&mu
             last.completion_tokens = out.len();
             last.finish = if called { "tool_calls" } else if stop { "stop" } else { "length" }.into();
             let timings = llama_timings(&last);
-            log(&last, &experts);
+            log(&last, &experts, &drafts);
             s.stats.lock().unwrap().record(last);
             let calls_json = |(content, calls): &(String, Vec<(String, String)>), stream: bool| {
                 let c: Vec<_> = calls.iter().enumerate().map(|(k, (f, a))| {
@@ -7402,6 +7698,34 @@ mod calibrate_cli_tests {
         assert_eq!((b.i("spec_type"), b.i("draft_max"), b.i("ngram_n"), b.i("mtp")),
                    (Some(1), Some(2), Some(2), Some(0)));
     }
+
+    #[test]
+    fn done_line_includes_per_request_draft_acceptance() {
+        let last = serve::Last {
+            at: 0,
+            model: "Inkling-2-Mini".into(),
+            system_tokens: 0,
+            cached_tokens: 0,
+            prompt_tokens: 185,
+            completion_tokens: 318,
+            prefill_ms: 204.06,
+            decode_ms: 3750.0,
+            finish: "stop".into(),
+        };
+        let plain = format_done_line("open", &last, "", "");
+        assert!(!plain.contains("drafts accepted"), "{plain}");
+        assert!(plain.ends_with(", finish=stop"), "{plain}");
+
+        let suffix = serve::format_drafts_suffix(serve::draft_delta("speculative ngram", (10, 4), (130, 88)));
+        let with_drafts = format_done_line("open", &last, "", &suffix);
+        assert!(with_drafts.contains(", speculative ngram drafts accepted 84/120 (70.0%), finish=stop"), "{with_drafts}");
+        assert_eq!(parse_drafts(&serde_json::Value::Null, &with_drafts), (120, 84));
+
+        let mtp_suffix = serve::format_drafts_suffix(serve::draft_delta("MTP", (0, 0), (300, 210)));
+        let with_both = format_done_line("open", &last, ", expert hit rate 92.5%", &mtp_suffix);
+        assert!(with_both.contains(", expert hit rate 92.5%, MTP drafts accepted 210/300 (70.0%), finish=stop"), "{with_both}");
+        assert_eq!(parse_drafts(&serde_json::Value::Null, &with_both), (300, 210));
+    }
 }
 
 #[cfg(test)]
@@ -7920,5 +8244,47 @@ mod reasoning_boundary_tests {
         assert_eq!(text.matches("</think>").count(), 1, "forced close was not injected exactly once: {text:?}");
         assert!(!smp.in_think, "forced close left the sampler inside thinking");
         assert_eq!(smp.hist, [32], "reply token did not use outside-thinking history: {:?}", smp.hist);
+    }
+}
+
+#[cfg(test)]
+mod pretty_cli_tests {
+    use super::{Cli, Cmd};
+    use clap::Parser;
+
+    #[test]
+    fn serve_defaults_to_timestamped_logs_and_pretty_is_opt_in() {
+        let cli = Cli::try_parse_from(["rustingstrata", "serve"]).unwrap();
+        let Some(Cmd::Serve { engine, .. }) = cli.cmd else { panic!("expected serve") };
+        assert!(!engine.pretty);
+        assert!(!engine.graph);
+
+        assert!(Cli::try_parse_from(["rustingstrata", "serve", "--graph"]).is_err());
+        assert!(Cli::try_parse_from(["rustingstrata", "serve", "--status-graph"]).is_err());
+        assert!(Cli::try_parse_from(["rustingstrata", "serve", "--ugly"]).is_err());
+
+        let cli = Cli::try_parse_from(["rustingstrata", "serve", "--pretty", "--graph"]).unwrap();
+        let Some(Cmd::Serve { engine, .. }) = cli.cmd else { panic!("expected serve") };
+        assert!(engine.pretty);
+        assert!(engine.graph);
+    }
+
+    #[test]
+    fn calibrate_defaults_to_timestamped_logs_and_pretty_is_opt_in() {
+        let cli = Cli::try_parse_from(["rustingstrata", "calibrate", "--model", "m.gguf"]).unwrap();
+        let Some(Cmd::Calibrate { pretty, graph, .. }) = cli.cmd else { panic!("expected calibrate") };
+        assert!(!pretty);
+        assert!(!graph);
+
+        assert!(Cli::try_parse_from(["rustingstrata", "calibrate", "--model", "m.gguf", "--graph"]).is_err());
+        assert!(Cli::try_parse_from(["rustingstrata", "calibrate", "--model", "m.gguf", "--status-graph"]).is_err());
+        assert!(Cli::try_parse_from(["rustingstrata", "calibrate", "--model", "m.gguf", "--ugly"]).is_err());
+
+        let cli = Cli::try_parse_from([
+            "rustingstrata", "calibrate", "--model", "m.gguf", "--pretty", "--graph",
+        ]).unwrap();
+        let Some(Cmd::Calibrate { pretty, graph, .. }) = cli.cmd else { panic!("expected calibrate") };
+        assert!(pretty);
+        assert!(graph);
     }
 }

@@ -17,6 +17,16 @@ On a terminal the engine's notes on stderr are dim, `warning` and `error` are co
 the prompt in colour and the reasoning dim. Output that goes to a pipe or a file has no escape codes; `NO_COLOR=1`
 turns them off on a terminal too. A failed command prints one `error: ...` line and exits with status 1.
 
+Inference and calibration keep timestamped speed logs by default. Pass `--pretty` to opt into the inline status and progress panel on a terminal. The panel is written to stderr, so generated model text on stdout is unchanged.
+
+For inference, `--graph` (requires `--pretty`) adds side-by-side, four-row Braille graphs for prefill and decode speed. Each Braille character encodes two adjacent time samples. The history keeps up to 100 recent rates, with each graph capped at 50 characters wide and reduced to fit narrower terminals. Average and last-request text uses the full available terminal width independently of the graph width, and is shortened only when the terminal is too narrow to fit it.
+
+The panel reports prefill and decode progress, sampled throughput and elapsed time. Prefill excludes cached prompt tokens and shows an ETA only when the amount of remaining work is known. Decode reports generated-token throughput without an ETA. Calibration uses a completion bar with percent, remaining sample count and ETA, then shows measured prefill/decode rates and draft acceptance for each sample.
+
+Set `--status-interval` from `100ms` through `5s` (default `500ms` with `--pretty`, `2s` for the plain speed logs), or set `STRATA_STATUS_INTERVAL`; a command-line value takes precedence. Engine config objects accept `status_interval`, `pretty`, and `graph` keys.
+
+Interactive chat and `generate` show live prefill while generated text streams to stdout; their completed decode rate is printed after the response. `serve` shows both phases live. With `serve --parallel`, the single panel reports aggregate rates and the number of active requests. When the server is idle, it stays visible with weighted average and last-request prefill/decode rates and available draft-acceptance and expert-hit summaries. The inline panel is disabled when stderr is not a terminal or `TERM=dumb`; the default timestamped logs remain available unless `--pretty` was selected.
+
 `rustingstrata update` downloads the newest release from GitHub for Linux or Windows x86_64 and puts it in place of
 the running binary; the old binary stays next to it as `rustingstrata.old` until the next update. `update --check`
 only says whether a newer release is out. At start `serve` (and a double-clicked binary) asks GitHub once, with a
@@ -213,6 +223,49 @@ other MCP clients use, and pass it with `--mcp <file>` (or `STRATA_MCP`; the def
 - `STRATA_AVX512=1` uses the AVX-512 kernels for experts that run on the CPU, in a build for a CPU that has
   AVX-512 VNNI and VBMI (a `target-cpu=native` build on such a machine; the release binaries do not have them). Their
   results differ from the default kernels in the last bits, so greedy output can change at a near tie.
+- On a CPU with AVX-512 VNNI and BMI2 (checked at run time, so the release binaries use them too), IQ2_XXS, IQ2_XS
+  and IQ3_XXS experts on the CPU use AVX-512 kernels: two sub-blocks a step, the signs as a byte mask instead of a
+  table load per 8 weights. They give the bits of the AVX2 kernels and run 1.3-1.5x faster on one thread; prompts
+  that run experts on the CPU (`--prefill-cpu`, batch steps) read each weight row once for eight tokens in these
+  three and in IQ2_S, IQ3_S, Q2_0 and IQ4_NL; sixteen at a time where a prompt routes that many tokens to one expert,
+  the grid types then with the signs in the weights and 128 added to the activations (one instruction fewer a token,
+  same bits). For leftover tails, single-token tails use a single dot, 2-9 tokens use
+  eight-token calls (plus a single dot for 9), and 10-15 tokens use a padded sixteen-token call (bit-identical to
+  individual dots).
+- A decode step's CPU experts run in one dispatch a layer: the threads take gate/up rows from one counter, and the
+  thread that finishes an expert's gate/up opens its down rows, so workers can claim ready down-projection chunks from
+  any finished expert instead of waiting in expert order or at a barrier between passes (keeping the same accumulation
+  order and bits). Decode reuses the worker's scratch buffers across MoE layers. The CPU expert time a token went
+  down 13-15% on Qwen3.8-Flash-Next IQ3_XXS (16 threads). Set `--no-fused` to use the two-pass CPU path for decode
+  and prefill.
+- `--pin` pins the CPU expert pool to one logical CPU on each physical core but the first (one thread a core,
+  so one fewer than the cores), and the thread that drives the GPU to the first core and its SMT sibling. With
+  `--arena` it was the fastest decode measured on Qwen3.8-Flash-Next IQ3_XXS (see
+  [BENCHMARKS.md](BENCHMARKS.md#qwen38-flash-next-gsq-rco-iq3_xxs-vs-strata)); off by default, measured on one
+  machine only.
+- `--arena` reads eligible model shards into anonymous memory at load instead of mapping it (64 MB pieces on one
+  thread a CPU, ~7-11 s for 45 GB from the page cache), if it fits with 6 GB of RAM to spare, and pins it for the GPU.
+  The CPU experts then read anonymous memory (about 3% less CPU expert time a token in the Qwen3.8-Flash-Next
+  measurement in [BENCHMARKS.md](BENCHMARKS.md#qwen38-flash-next-gsq-rco-iq3_xxs-vs-strata)). The
+  copy takes the RAM of the file and drops the file from the page cache as it goes, so a later run of a mapped model
+  reads it from the drive again (`cat` the file to `/dev/null` first). Prompt staging copies from it with one DMA each,
+  skips `madvise` read-ahead for arena-backed weights, and can begin staging the next layer's likely cold experts before
+  the current layer's combine finishes.
+- `--host-share N` (needs `--arena`, CUDA):
+  in a layer where a token misses at least N experts in VRAM, the GPU computes the last of them from the pinned host
+  copy over PCIe, beside the CPU's. Off by default (0): with the pinned CPU pool it was slower in every measurement.
+- `--prefill-cpu`: prompt chunks run a share of the experts that missed VRAM on the CPU, beside the staging
+  copies. The split adapts to measured CPU and GPU completion times (using CUDA events where available) and weighs each
+  expert by both transfer savings and routed row count. On CUDA, pinned activation downloads overlap routing and CPU
+  expert outputs are packed into one contiguous upload on the copy stream while GPU work finishes. `--cpu-frac`
+  fixes the share to a value from 0 to 1 when CPU prefill is active. Prompt output can differ slightly from the GPU-only path. With
+  `--arena` and `--pin` on Qwen3.8-Flash-Next IQ3_XXS, prompt speed reached ~646 tok/s (up from
+  ~450-470 tok/s earlier; see [BENCHMARKS.md](BENCHMARKS.md#qwen38-flash-next-gsq-rco-iq3_xxs-vs-strata)).
+- A sufficiently long prompt chunk (tokens x experts used >= 4 x experts) stages some experts outside VRAM at the
+  start of each layer so the copies overlap attention or DeltaNet; when the next layer's weights are pinned
+  (`--arena`), prefill also starts staging the next layer's likely cold experts before the current combine.
+  The window adapts to how many of the early copies the GPU uses and leaves room for the planned CPU share.
+  The staging area holds three groups of 16 experts. Without the arena the copies stage through host memory first.
 - `STRATA_TQ_F32=1` runs the CPU experts of trellis files (Gyro TQ2_T, TQK6, TQK7) with the f32 kernel. By default
   they use an int16 codebook against int8 activations, as the original Strata does. On a Ryzen 5 7600X with the
   RTX 3060 at `--vram-margin 4096` (about 8 GB free) and `--fixed-experts`, Gyro-S decodes at 12.3-12.6 tok/s with the
@@ -220,6 +273,17 @@ other MCP clients use, and pass it with `--mcp <file>` (or `STRATA_MCP`; the def
 - `--vram-margin` MB of VRAM left free. One value applies to every device; `512,256` gives one per device in
   `--device` order, and `0:512,1:256` gives one per GPU index. On a GPU that drives no display, `--vram-margin 256` keeps more experts
   resident (+1-2% prefill); 128 runs out of memory.
+- `--tail-skip R` (off by default) trades answer quality for decode speed on a card that holds few experts: an expert
+  outside VRAM that a token ranks at R or lower among its picks (0-based, by routed weight) is neither read nor
+  computed, and its weight is dropped without rescaling the others. In a verify window (MTP or other drafts) an
+  expert is skipped only when every token that picked it ranks it that low. Experts in VRAM and prompt processing are
+  unchanged; the answers differ from the model's, so greedy output changes. With Qwen3.6's 8 picks a token,
+  `--tail-skip 6` drops at most the last two. On a GTX 1660 SUPER with 1.7 GB of Qwen3.6-35B-A3B's experts in VRAM, 6
+  decodes 6% faster than off and 4 decodes 10% faster, and the most likely next token changes at 5% and 7% of
+  positions; with 3 GB in VRAM the gain is 2% and 5%. The expert hit rate still counts skipped experts as misses, and
+  the run ends with a `tail skip: N of M CPU expert picks dropped` line. Main engine and Inkling 2; not with
+  `--parallel`, and on Inkling 2 not with `--fixed-experts`, which turns off the expert pool it works on. The idea is
+  PolyStrata's route tail skip.
 - `--kv q8` halves the KV cache (345 instead of 650 MB at 32K) at about 6% slower 32K decode and 14% slower 32K prefill.
   `--kv q4` and `--kv q2` store it in 4-bit and 2-bit form (about 28% and 19% of the f16 size) for very long
   contexts. Attention then reads rounded keys and values, so the output can differ from f16; q2 differs most.
@@ -291,7 +355,9 @@ other MCP clients use, and pass it with `--mcp <file>` (or `STRATA_MCP`; the def
 - `--ple FILE` (or `STRATA_PLE`) is for Qwen3.8 Flash-Next: the GGUF with the n-gram table
   (`per_layer_token_embd.weight`), for a model file without it (a `-noPLE` file) or to take the table from another
   file. Without `--ple`, a model file with no table takes the one `.gguf` next to it whose name has `PLE` in it and
-  that holds the table; if there are none or several, the load stops and asks for `--ple`.
+  that holds the table; if there are none or several, the load stops and asks for `--ple`. It also names the shard
+  of a split model that is not in the first shard's folder (unsloth's Qwen4 files keep the table alone in the last
+  shard, so it can be on another drive).
 - `--lora PATH:SCALE` applies a LoRA adapter at runtime, see [LORA.md](LORA.md).
 - `--mcp FILE` (`serve` only, or `STRATA_MCP`) lists the MCP servers whose tools the chat page may call, see
   [Tools (MCP)](#tools-mcp).
@@ -422,10 +488,7 @@ other MCP clients use, and pass it with `--mcp <file>` (or `STRATA_MCP`; the def
   "with_pieces": false}` gives `{"tokens": [...]}` (with pieces each entry is `{"id", "piece"}`, and a piece that is
   not whole UTF-8 is its list of bytes), and `{"tokens": [...]}` gives `{"content": "text"}`. `add_special` puts the
   BOS token in front when the model asks for one.
-- Each status line on stderr starts with the local time (`[23:41:07]`). While a prompt runs or a reply is
-  generated, a line about every 2 s gives the speed: `prefill: X tok/s, N tok` (the prompt tokens so far over their
-  time), then `decode: X tok/s, N tok` (over the last 2 s). The terminal chat prints only the prefill line, so the
-  reply text is not broken up. Nothing is printed while the server is idle.
+- The inline status panel is opt-in with `--pretty`; timestamped status logs are the default. The panel uses stderr, so model text remains on stdout. Chat and `generate` show live prefill while streaming and print the completed decode rate after each response. `serve` shows prefill and decode live; `serve --parallel` reports aggregate rates and active request count. The idle server panel retains average/last-request rates and available draft/expert summaries. See [Terminal](#terminal) for the graph, width and refresh-interval options.
 
 `POST /v1/messages` speaks the Anthropic Messages API (text, `tool_use` and `tool_result` blocks, streamed or not, the
 key in `x-api-key`, and `POST /v1/messages/count_tokens`), so Claude Code can use the server:
@@ -680,6 +743,17 @@ Without `--slot-archive-dir`, the archive routes answer `501` and the server beh
   server's `--kv` type and is only read by the same model, `--kv` and device split. A file name is letters, digits,
   `-`, `_` and `.`, with no folder. Under `--parallel` the slot ids are 0 to N-1, and a slot that is answering a
   request is refused. Without the flag, and for the models outside the main engine, the endpoints answer 501.
+- `POST /v1/vram` with `{"reserve_mib": N}` (admin key only, main engine) lends expert-cache VRAM to another program
+  on the same GPU, or takes it back. The cache shrinks or grows until N MiB of the card are free, counting what every
+  program holds, between one slot a pool and the size it loaded with; `null` (or `{}`) keeps the `--vram-margin` the
+  model loaded with, which grows it back (to a few percent short of its loaded size). The experts that lose their
+  slot run on the CPU, so answers go on, slower; growing back fills the slots with the experts routed most lately.
+  With `--parallel` it runs between two decode steps, otherwise after the reply being written. It answers `status`,
+  `reserve_mib`, `expert_slots`, `expert_slots_full`, `expert_cache_mib`, `expert_cache_full_mib`, `vram_free_mib`
+  and a `devices` list (one entry per GPU of a split), or 400 with the reason; check `vram_free_mib` against the
+  reserve, since the cache never goes below its floor. The old slots are freed before the new ones are taken, and an
+  error after that leaves the cache unusable: load the model again. Models outside the main engine answer 501. The
+  request follows PolyStrata's `POST /v1/vram`.
 
 ## Several GPUs
 
@@ -711,18 +785,18 @@ where), a layer's FFN runs on the card that holds it, and the attention and tail
 
 - `auto` (default): the tiled controllers, the 128-key decode attention (`ink_attn_128`, with `--kv q4`
   `ink_attn_128_q4`) and the 16-query prefill (`kp16`, f16 cache) only when the run has more than one device. One card
-  keeps the `main` kernels, so the greedy output does not change.
+  keeps those fast kernels off. CUDA Q8 attention has its own switches below.
 - `1`: force them on one card (the one-card kernel numbers in the PR).
 - `0`: force the old kernels on two cards (the A/B).
 
 Per-kernel overrides: `STRATA_CTRL_TILE=0` (per-token controllers), `STRATA_DS_ATTN_OLD=1` (scalar decode and
 one-query-a-warp prefill), `STRATA_DS_ATTN_KP4=1` (four-query prefill).
 
-The two-card plan uses these knobs:
+Inkling 2 uses these settings:
 
 | variable | default | effect |
 |---|---|---|
-| `STRATA_DS_FAST_KERNELS` | `auto` | as above; one card keeps the old kernels unless forced |
+| `STRATA_DS_FAST_KERNELS` | `auto` | enable the fast kernels listed above on multi-GPU runs |
 | `STRATA_DS_PLAIN_FIRST` | unset; `chat`/`serve`/`bench` set `1` | keep the plain weights on GPU 0, where the decode state lives |
 | `STRATA_DS_PF_TOKENS` | 2048 one card, 512 two | tokens of one prompt chunk (at most 2048) |
 | `STRATA_DS_KV_TOKENS` | `--ctx` | KV rows GPU 0 must still be able to take before it gives up a slab |
@@ -732,6 +806,10 @@ The two-card plan uses these knobs:
 | `STRATA_CTRL_TILE` | follows `FAST_KERNELS` | `0` forces the per-token controllers |
 | `STRATA_DS_ATTN_OLD` | off | `1` keeps the scalar decode and one-query-a-warp prefill |
 | `STRATA_DS_ATTN_KP4` | off | `1` selects the four-query 128-key prefill for the A/B |
+| `STRATA_DS_ATTN_Q8_SHARED` | on | CUDA full-attention prefill reuses each Q8 K/V tile across 1–4 query heads per KV head when the head dimension is 128. Set `0` to disable. |
+| `STRATA_DS_ATTN_Q8_HD128` | on | CUDA single-token decode uses the specialized kernel for Q8 keys and values with head dimension 128, including CUDA graph replay. Set `0` to disable. |
+
+Both Q8 settings apply on one or more GPUs. `STRATA_DS_ATTN_OLD=1` takes precedence.
 
 `STRATA_INKLING2_MODEL` (path to the GGUF) only selects the model for `tests/inkling2_forward.rs`.
 
@@ -748,7 +826,12 @@ file in, or onto another file system.
 against 115 tok/s, many more major faults in the same report), so leave it off there.
 
 When the model files fit in RAM with 4 GiB to spare, they are read into the page cache in the background from the
-start and nothing is dropped, so experts that run on the CPU do not wait for the drive on their first use.
+start and nothing is dropped, so experts that run on the CPU do not wait for the drive on their first use. A file that
+holds only the Qwen3.8 Flash-Next n-gram table (`per_layer_token_embd`, 27 GB, a few rows read a token) does not count
+toward that size: with it, a model whose weights fit was taken for one that does not, and the experts placed in VRAM
+were dropped from the page cache (CPU expert time ~8% higher on IQ3_XXS). When the model fits, the CPU expert worker
+also starts no read-ahead thread (and prefill skips its read-ahead thread once the model is preloaded or when weights
+are in the pinned arena): its `madvise` calls then only took CPU time from the expert threads.
 `STRATA_PRELOAD=1` forces that, `STRATA_PRELOAD=0` turns it off. On Linux the RAM is the cgroup's memory limit when
 that is lower than the machine's RAM (a container or a systemd unit with `MemoryMax`), since the page cache counts
 toward the limit. A limit set outside the container's own cgroup namespace is not visible: Docker inside an LXC
