@@ -1,0 +1,45 @@
+# The committed SPIR-V and the generated GLSL tables must match the shader sources. This is a separate workflow so it
+# runs only when those files change; the regular ci.yml runs on every PR. GitHub runners have no GPU, but glslc is
+# enough for the freshness checks; the GPU procedure in docs/CI.md runs the Vulkan matrix itself.
+#
+# Debian 13 ships glslc 2025.2-1. The committed SPIR-V predates every available toolchain and regenerating it with
+# 2025.2 regresses the Vulkan type matrix, so the byte-exact `spirv_is_fresh` check is advisory until issue #87; the
+# generated GLSL tables and the committed shared-memory accounting are blocking.
+name: spirv
+on:
+  pull_request:
+    paths:
+      - 'src/vulkan/shaders/**'
+      - 'src/vulkan/spv/**'
+      - 'tools/gen_spirv.sh'
+      - '.github/workflows/spirv.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'src/vulkan/shaders/**'
+      - 'src/vulkan/spv/**'
+      - 'tools/gen_spirv.sh'
+      - '.github/workflows/spirv.yml'
+permissions:
+  contents: read
+jobs:
+  freshness:
+    runs-on: ubuntu-24.04
+    container: debian:trixie
+    steps:
+      - name: Install the pinned toolchain and build prerequisites
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends git curl ca-certificates build-essential pkg-config glslc
+          glslc --version
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
+      - run: . "$HOME/.cargo/env" && cargo test --locked --test backend glsl_tables_are_fresh
+      - run: . "$HOME/.cargo/env" && cargo test --locked --test backend shared_memory_matches_the_committed_spirv
+      # Advisory until issue #87: the committed SPIR-V predates this toolchain and every available compiler produces
+      # different bytes; regenerating with 2025.2 regresses the Vulkan type matrix. The step runs and reports the
+      # drift, but cannot be the merge gate yet.
+      - continue-on-error: true
+        run: . "$HOME/.cargo/env" && cargo test --locked --test backend spirv_is_fresh
