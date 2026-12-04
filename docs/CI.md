@@ -9,24 +9,37 @@ workflow runs the model-free suites; GPU/backend validation is a documented wind
 
 | Job | When it runs | What it runs |
 |---|---|---|
-| `classify` | Every trigger | Cheap policy decision, no compilation. A PR requests full checks and no artifacts; a main-branch dispatch also requests artifacts; a push to `main` checks the merge shape and tree (below). |
+| `classify` | Every trigger | Cheap policy decision, no compilation and one API call on pushes only. A PR requests full checks and no artifacts; a main-branch dispatch also requests artifacts; a push to `main` verifies the merged-PR association and compares the tree (below). |
 | `build` | Only when `classify` requests checks | `cargo build --release --locked` on Ubuntu 22.04 and Windows (link/compile gate). Uploads binaries only for a main-branch dispatch. |
-| `test` | Only when `classify` requests checks | `cargo test --locked --lib -- --skip cuda::tests::nvrtc`, then the binary, `ops`, `gguf`, `quant`, `serve`, `backend` and `jinja_integration` suites. |
+| `test` | Only when `classify` requests checks | `cargo test --locked --lib -- --skip cuda::tests::nvrtc`, then the binary, `ops`, `gguf`, `quant`, `serve`, `backend -- --nocapture --skip spirv_is_fresh` and `jinja_integration` suites. |
 | `spirv.yml` / `freshness` | PRs only, when shader sources, committed `.spv` files, `tools/gen_spirv.sh` or the workflow change | Installs `glslc` and runs a single advisory `spirv_is_fresh` report. The blocking GLSL-table and shared-memory checks now run in the full `backend` target in `ci.yml`. |
 
 ### Main-push classification
 
 A push to `main` is expected to be the merge commit of a PR that was already tested on its head.
-`classify` checks out the history and fails the job with a clear error if the subject is not
-`Merge pull request #N from ...`, if the commit has fewer than two parents, or if the second parent
-cannot be read. It then compares `HEAD^{tree}` with `HEAD^2^{tree}`:
+The decision lives in `tools/ci_merge_decision.sh`, called by `classify` with `contents: read`,
+`pull-requests: read` and `GH_TOKEN` from `github.token`; PR and dispatch cases need no API call. For a push
+the script:
+
+1. Requires a `Merge pull request #N from ...` subject, two parents and a readable second parent.
+2. Calls `GET /repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/pulls` and requires at least one PR with
+   `merged_at != null` **and** `merge_commit_sha == $GITHUB_SHA`. The subject is forgeable in a local merge, and
+   the endpoint also returns PR-head commits, so both conditions are mandatory. A missing `gh`, a failed API
+   call, an empty/malformed response or zero matches fails the job with a clear `::error::` message.
+3. Only after that association is proven compares `HEAD^{tree}` with `HEAD^2^{tree}`:
 
 - **Identical tree** (the common case): `build` and `test` are skipped; the PR run already tested those bytes.
 - **Changed tree** (for example PR #106, merge `34866e37`, which added 72 lines and removed 11 in `tests/kernels.rs` while merging): `build` and `test` run on the final tree.
-- **No merged-PR association**: `classify` fails. This detects a direct push after it lands; the repository has
-  no branch-protection rule, so it cannot prevent one (a ruleset is a separate decision).
+- **No merged-PR association**: `classify` fails, including a locally forged merge with a standard subject. This
+  detects a direct push after it lands; the repository has no branch-protection rule, so it cannot prevent one
+  (a ruleset is a separate decision).
 
 No merge run uploads binaries. When a merge tree differs, only the build/test jobs rerun; nothing is published.
+
+`tools/test_ci_merge_decision.sh` makes this regression permanent offline with a stub `gh`: it asserts that a
+forged merge with an empty API result fails, that a PR whose `merge_commit_sha` differs from the pushed SHA fails,
+that API errors/malformed responses fail, that a non-merge push fails, that identical/changed trees yield the
+expected checks, and that PR/dispatch outputs are unchanged. Run it from the repository root.
 
 ### Skips are not passes
 
@@ -35,7 +48,9 @@ The `backend` target calls the helpers in `tests/common/mod.rs`: when a GPU devi
 assertions (`shared_memory_matches_the_committed_spirv`,
 `shared_memory_refusal_names_kernel_spec_bytes_and_limit`, `glsl_tables_are_fresh`) do run on the GitHub
 runner. **A `SKIP:` line is unavailable coverage, not a pass**: the PR body and the reviewer must say what
-actually ran. The `gemm_speed` case is `#[ignore]` and stays out of CI.
+actually ran. The `gemm_speed` case is `#[ignore]` and stays out of CI. The blocking command is
+`cargo test --locked --test backend -- --nocapture --skip spirv_is_fresh`: `spirv_is_fresh` is never part of
+the merge gate.
 
 ### Artifacts
 
@@ -49,9 +64,10 @@ The SPIR-V check is byte-exact and therefore sensitive to the `glslc`/shaderc ve
 Debian 13 (trixie) with glslc 2025.2-1, which compiles the current shaders, but the committed `.spv` predate that
 toolchain and byte-differ; regenerating with 2025.2 regresses `vulkan_type_matrix` (F32, IQ2_XS, IQ2_S, BF16,
 F8_E4M3 and TQ2_T fail in addition to the known TQK6/TQK7 issue #29). The committed artifacts therefore stay, and
-`spirv_is_fresh` is **advisory** (it runs and reports, `continue-on-error`) until the original toolchain or a
-semantic check is chosen in issue #87. `glsl_tables_are_fresh` and
-`shared_memory_matches_the_committed_spirv` are blocking assertions in the full `backend` target in `ci.yml`.
+`spirv_is_fresh` is **advisory**: only `spirv.yml` runs it, with `continue-on-error`, until the original toolchain
+or a semantic check is chosen in issue #87. `ci.yml` skips it structurally, so the known drift can never fail the
+blocking `test` job. `glsl_tables_are_fresh` and `shared_memory_matches_the_committed_spirv` remain blocking
+assertions in the `backend` target in `ci.yml`.
 
 If a fork PR shows no checks, Actions is not enabled for the fork (or the workflow is not on `main` yet).
 Until that is fixed, the merge gate is the same local commands plus the independent reviewer; do not treat an
