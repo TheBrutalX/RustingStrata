@@ -1,5 +1,7 @@
 //! Scalar f32 reference math.
 
+use crate::rope::RopeParams;
+
 pub fn rms_norm(x: &[f32], w: &[f32], eps: f32, out: &mut [f32]) {
     let ms = x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32;
     let s = 1.0 / (ms + eps).sqrt();
@@ -80,18 +82,28 @@ pub fn rope_vision(x: &mut [f32], y: i32, x_pos: i32, base: f32) {
     }
 }
 
-/// Text-model M-RoPE: pairs `(i, i + n_rot/2)`, the section only selects the position; the theta exponent is
-/// global `i`, matching `ggml_rope_multi` for `GGML_ROPE_TYPE_MROPE`.
-pub fn rope_mrope(x: &mut [f32], n_rot: usize, pos: [i32; 4], sections: [usize; 4], base: f32) {
+/// Text-model M-RoPE: pairs `(i, i + n_rot/2)`, the section only selects the position; the pair index `i` is
+/// global, matching `ggml_rope_multi` for `GGML_ROPE_TYPE_MROPE`. A scaled plan (linear/YaRN) supplies the
+/// effective per-pair frequency, as it already does on GPU (`rope_pairs(..., lo, hi)`); unscaled keeps the
+/// original f32 calculation verbatim so plain M-RoPE stays bit-identical.
+pub fn rope_mrope(x: &mut [f32], n_rot: usize, pos: [i32; 4], sections: [usize; 4], rope: &RopeParams) {
     let half = n_rot / 2;
-    let theta_scale = base.powf(-2.0 / n_rot as f32);
+    let theta_scale = rope.base.powf(-2.0 / n_rot as f32);
+    let freqs = rope.freqs();
+    let scaled = rope.is_scaled();
     let mut ends = [0usize; 4];
     let mut acc = 0;
     for i in 0..4 { acc += sections[i]; ends[i] = acc; }
     for i in 0..half {
         let sec = if i < ends[0] { 0 } else if i < ends[1] { 1 } else if i < ends[2] { 2 } else { 3 };
-        let theta = pos[sec] as f32 * theta_scale.powi(i as i32);
-        let (s, c) = (theta.sin(), theta.cos());
+        let (s, c) = if scaled {
+            // Keep the position signed: casting to usize would wrap negative multimodal positions.
+            let theta = pos[sec] as f64 * freqs.get(i).copied().unwrap_or(0.0);
+            (theta.sin() as f32, theta.cos() as f32)
+        } else {
+            let theta = pos[sec] as f32 * theta_scale.powi(i as i32);
+            (theta.sin(), theta.cos())
+        };
         let (a, b) = (x[i], x[i + half]);
         x[i] = a * c - b * s;
         x[i + half] = a * s + b * c;
@@ -466,11 +478,86 @@ mod tests {
             let a: Vec<f32> = (0..n_rot).map(|i| (i as f32 * 0.13).sin()).collect();
             let (mut neox, mut mrope) = (a.clone(), a);
             rope_neox(&mut neox, n_rot, pos, base);
-            rope_mrope(&mut mrope, n_rot, [pos as i32; 4], sections, base);
+            rope_mrope(&mut mrope, n_rot, [pos as i32; 4], sections, &RopeParams::plain(base, n_rot));
             for (x, y) in neox.iter().zip(&mrope) {
                 assert!((x - y).abs() < 1e-5, "pos {pos}: {x} vs {y}");
             }
         }
+    }
+
+    /// Independent ggml-style per-pair frequency: recompute the scaled theta instead of reading the
+    /// production frequency table (`RopeParams::freqs()` / `cs()`), so the reference cannot share a bug.
+    fn scaled_mrope_ref(x: &mut [f32], n_rot: usize, pos: [i32; 4], sections: [usize; 4], rope: &crate::rope::RopeParams) {
+        let half = n_rot / 2;
+        let mut ends = [0usize; 4];
+        let mut acc = 0;
+        for i in 0..4 { acc += sections[i]; ends[i] = acc; }
+        for i in 0..half {
+            let sec = if i < ends[0] { 0 } else if i < ends[1] { 1 } else if i < ends[2] { 2 } else { 3 };
+            let f = (rope.base as f64).powf(-2.0 * i as f64 / n_rot as f64);
+            let mix = if rope.ext_factor != 0.0 {
+                let y = (i as f32 - rope.corr[0]) / (rope.corr[1] - rope.corr[0]).max(0.001);
+                (1.0 - y.clamp(0.0, 1.0)) * rope.ext_factor
+            } else { 0.0 };
+            let freq = f * (rope.freq_scale as f64 * (1.0 - mix as f64) + mix as f64);
+            let theta = pos[sec] as f64 * freq;
+            let (s, c) = (theta.sin() as f32, theta.cos() as f32);
+            let (a, b) = (x[i], x[i + half]);
+            x[i] = a * c - b * s;
+            x[i + half] = a * s + b * c;
+        }
+    }
+
+    /// Issue #43: scaled M-RoPE must use the full plan, with each section at its own position but a
+    /// global pair index. `[-3, ..]` also checks that a signed position is not wrapped via `usize`.
+    #[test]
+    fn scaled_mrope_matches_per_pair_reference() {
+        let (n_rot, base, sections) = (64, 1e7f32, [11, 11, 10, 0]);
+        let input: Vec<f32> = (0..n_rot).map(|i| (i as f32 * 0.13).sin()).collect();
+        let linear = crate::rope::RopeParams::linear(base, n_rot, 2.0).unwrap();
+        let yarn = crate::rope::RopeParams::yarn(base, n_rot, 262_144, 2.0, 32.0, 1.0).unwrap();
+        let cases: &[(&str, &crate::rope::RopeParams, [[i32; 4]; 3])] = &[
+            ("linear", &linear, [[40, 7, 13, 5], [-3, 7, 13, 5], [500_000, 7, 13, 5]]),
+            ("yarn", &yarn, [[40, 7, 13, 5], [500_000, 499_993, 500_013, 500_005], [500_000, 499_993, 500_013, -7]]),
+        ];
+        for (name, rope, positions) in cases {
+            for pos in positions {
+                let mut got = input.clone();
+                rope_mrope(&mut got, n_rot, *pos, sections, rope);
+                let mut want = input.clone();
+                scaled_mrope_ref(&mut want, n_rot, *pos, sections, rope);
+                for (i, (a, b)) in got.iter().zip(&want).enumerate() {
+                    assert!((a - b).abs() < 1e-5, "{name} pos {pos:?} pair {i}: got {a}, want {b}");
+                }
+            }
+        }
+    }
+
+    /// Issue #43: the unscaled CPU path must stay bit-for-bit what it was before the plan was passed in.
+    #[test]
+    fn plain_mrope_stays_bit_identical() {
+        let (n_rot, base, sections) = (64, 1e7f32, [11, 11, 10, 0]);
+        let pos = [40, 7, 13, 5];
+        let input: Vec<f32> = (0..n_rot).map(|i| (i as f32 * 0.13).sin()).collect();
+        let mut got = input.clone();
+        rope_mrope(&mut got, n_rot, pos, sections, &RopeParams::plain(base, n_rot));
+        // The original calculation, kept verbatim (f32 theta_scale, global `powi(i)`).
+        let half = n_rot / 2;
+        let theta_scale = base.powf(-2.0 / n_rot as f32);
+        let mut ends = [0usize; 4];
+        let mut acc = 0;
+        for i in 0..4 { acc += sections[i]; ends[i] = acc; }
+        let mut want = vec![0f32; n_rot];
+        for i in 0..half {
+            let sec = if i < ends[0] { 0 } else if i < ends[1] { 1 } else if i < ends[2] { 2 } else { 3 };
+            let theta = pos[sec] as f32 * theta_scale.powi(i as i32);
+            let (s, c) = (theta.sin(), theta.cos());
+            let (a, b) = (input[i], input[i + half]);
+            want[i] = a * c - b * s;
+            want[i + half] = a * s + b * c;
+        }
+        let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        assert_eq!(bits(&got), bits(&want), "plain M-RoPE changed its numeric path");
     }
 
     /// Issue #81: a thinking pick skips the request's `logit_bias`/grammar and keeps the constraint for the answer.
