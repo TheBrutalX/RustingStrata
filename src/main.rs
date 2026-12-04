@@ -7862,11 +7862,15 @@ mod reasoning_boundary_tests {
         assert!(!smp.hist.iter().any(|t| [510, 337, 741, 29].contains(t)), "structural close tokens entered penalty history");
         assert_eq!(pieces.concat(), "</think>A");
 
-        // Known outside-reply history (A) with a nonzero presence penalty: the next pick must avoid A.
-        // On the stale base the history is empty and A still wins, so this assertion fails before the fix.
-        let l = [2.0f32, 1.6, -50.0]; // token 0 = A (penalized), token 1 = B, rest irrelevant
+        // The answer token A (32) is now in `hist` with outside-thinking penalties, so presence + frequency
+        // subtract 1.0 + 0.5 from its logit and the close competitor B (33) must win the greedy pick. Index the
+        // logits by real token ids: on the stale base `hist` is still empty (no penalty) and A wins unchanged.
+        smp.temp = 0.0; // argmax, no RNG: the outcome is fully deterministic
+        let mut l = vec![-50.0f32; 34];
+        l[32] = 2.0;
+        l[33] = 1.9;
         let pick = smp.pick(&l).unwrap();
-        assert_eq!(pick, 1, "answer token was sampled without the outside-thinking penalty: picked {pick}");
+        assert_eq!(pick, 33, "answer token was sampled without the outside-thinking penalty: picked {pick}");
     }
 
     /// Reverse transition from an initially closed prompt: a model-written `<think>` and `</think>` split over
