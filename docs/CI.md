@@ -8,9 +8,12 @@ window on the V100.
 
 | Job | What it runs |
 |---|---|
-| `build` | `cargo build --release --locked` on Ubuntu 22.04 and Windows (link/compile gate). |
+| `build` | `cargo build --release --locked` on Ubuntu 22.04 and Windows (link/compile gate); retains both release binaries as artifacts named `rustingstrata-linux-x86_64-<build number>` and `rustingstrata-windows-x86_64.exe-<build number>` (GitHub default 90-day retention). |
 | `test` | `cargo test --locked --lib -- --skip cuda::tests::nvrtc`, then the binary, `ops`, `gguf`, `quant`, `serve` and `jinja_integration` suites. |
 | `spirv.yml` | Runs only when shader sources, committed `.spv` files, `tools/gen_spirv.sh` or the workflow change; installs `glslc` and runs the blocking GLSL-table and committed shared-memory checks. `spirv_is_fresh` is advisory until issue #87. |
+
+The `build` artifacts use the platform asset name plus the run number and are kept for 90 days by default;
+tag releases still attach both binaries to the release through `release.yml`.
 
 The NVRTC tests compile the CUDA source and need the toolkit/device; they run in the GPU window below. Other
 GPU/model tests skip themselves when `STRATA_MODEL` or a device is absent. **A `SKIP:` line is unavailable
