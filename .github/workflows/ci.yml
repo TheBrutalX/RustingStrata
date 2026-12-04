@@ -1,13 +1,78 @@
 # Catches platform link errors before a release tag: the Windows build only ran on tags (issue #21).
+# PRs are the normal gate. A push to main only classifies the merge (issue #107): build/test run when the final
+# merge tree differs from the tested PR head, an identical tree skips them, and a direct push without a PR-merge
+# association fails. Release binaries are built on demand (workflow_dispatch on main) or at version tags
+# (release.yml); PR, merge and off-main dispatch runs upload nothing.
 name: ci
 on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
 permissions:
   contents: read
 jobs:
+  # Cheap policy decision: no compilation, just the merge shape and tree comparison.
+  classify:
+    runs-on: ubuntu-22.04
+    outputs:
+      checks: ${{ steps.decide.outputs.checks }}
+      artifacts: ${{ steps.decide.outputs.artifacts }}
+    steps:
+      - name: Fetch history for the push classifier
+        if: github.event_name == 'push'
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Decide what the trigger needs
+        id: decide
+        env:
+          EVENT: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT" = "pull_request" ]; then
+            echo "checks=true" >> "$GITHUB_OUTPUT"
+            echo "artifacts=false" >> "$GITHUB_OUTPUT"
+            echo "PR run: full checks, no artifacts"
+            exit 0
+          fi
+          if [ "$EVENT" = "workflow_dispatch" ]; then
+            echo "checks=true" >> "$GITHUB_OUTPUT"
+            if [ "$REF" = "refs/heads/main" ]; then
+              echo "artifacts=true" >> "$GITHUB_OUTPUT"
+              echo "On-demand dispatch on main: full checks and two release artifacts"
+            else
+              echo "artifacts=false" >> "$GITHUB_OUTPUT"
+              echo "On-demand dispatch off main: full checks, no artifacts"
+            fi
+            exit 0
+          fi
+          # push to main: the commit must be a PR merge with a readable second parent.
+          subject="$(git log -1 --format=%s HEAD)"
+          if ! printf '%s' "$subject" | grep -Eq '^Merge pull request #[0-9]+ from '; then
+            echo "::error::Push to main is not a merge of a pull request ('$subject'). Direct pushes must go through a reviewed PR." >&2
+            exit 1
+          fi
+          if [ "$(git rev-list --parents -n 1 HEAD | awk '{print NF}')" -lt 3 ] || ! git cat-file -e 'HEAD^2^{commit}' 2>/dev/null; then
+            echo "::error::PR-merge subject but the second parent is unavailable; failing closed." >&2
+            exit 1
+          fi
+          tree="$(git rev-parse 'HEAD^{tree}')"
+          pr_tree="$(git rev-parse 'HEAD^2^{tree}')"
+          echo "artifacts=false" >> "$GITHUB_OUTPUT"
+          if [ "$tree" = "$pr_tree" ]; then
+            echo "checks=false" >> "$GITHUB_OUTPUT"
+            echo "Merge $(git rev-parse --short HEAD) tree equals tested PR head $(git rev-parse --short 'HEAD^2'); skipping build/test."
+          else
+            echo "checks=true" >> "$GITHUB_OUTPUT"
+            echo "Merge $(git rev-parse --short HEAD) tree differs from PR head $(git rev-parse --short 'HEAD^2'): $(git diff --shortstat 'HEAD^2' HEAD). Running full checks."
+          fi
+
   build:
+    needs: classify
+    if: needs.classify.outputs.checks == 'true'
     strategy:
       matrix:
         include:
@@ -29,15 +94,21 @@ jobs:
           persist-credentials: false
       - run: rustup update stable
       - run: cargo build --release --locked
-      - uses: actions/upload-artifact@v4
+      # Only an explicit on-demand main-branch build produces downloadable binaries.
+      - name: Upload the requested main-branch binary
+        if: needs.classify.outputs.artifacts == 'true'
+        uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.asset }}-${{ github.run_number }}${{ matrix.ext }}
           path: target/release/${{ matrix.bin }}
           if-no-files-found: error
 
   # Model-free Rust suites. The NVRTC tests need a CUDA toolkit and a device; the GPU procedure in docs/CI.md covers
-  # them (and every other GPU/backend test) on the V100. A SKIP: line is unavailable coverage, not a pass.
+  # them (and every other GPU/backend test) on the V100. The backend target prints SKIP: for unavailable GPU/model/
+  # toolchain cases; a SKIP: line is unavailable coverage, not a pass.
   test:
+    needs: classify
+    if: needs.classify.outputs.checks == 'true'
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
@@ -50,4 +121,5 @@ jobs:
       - run: cargo test --locked --test gguf
       - run: cargo test --locked --test quant
       - run: cargo test --locked --test serve
+      - run: cargo test --locked --test backend -- --nocapture
       - run: cargo test --locked --test jinja_integration
