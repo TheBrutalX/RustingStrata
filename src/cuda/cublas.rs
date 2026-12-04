@@ -316,6 +316,12 @@ mod tests {
         assert_eq!(v, vec![PathBuf::from("/opt/cuda/lib64/libcublasLt.so")]);
     }
 
+    /// Issue #36: a library path that does not load is simply no cuBLASLt (the fused path), not a panic.
+    #[test]
+    fn missing_library_is_not_a_handle() {
+        assert!(open(Path::new("/nonexistent/strata-cublaslt.so")).is_none());
+    }
+
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     static CREATED: AtomicUsize = AtomicUsize::new(0);
