@@ -101,7 +101,10 @@ other MCP clients use, and pass it with `--mcp <file>` (or `STRATA_MCP`; the def
 - `--ctx` KV cache size in tokens (default 4096). For Inkling 2, Hy4, GLM, DeepSeek, Kolibri and Gemma 4 it is the prompt plus reply limit instead, and the default is the context the model was trained on; their caches grow with the text.
 - `--kv-unified` (`serve`): with `--parallel N`, `--ctx` is the total KV budget shared by the slots, not per slot.
   Each slot starts at `ctx / N`; a slot that needs more reclaims the KV of idle slots down to one token each, so a
-  1M budget gives four 256k slots or lets one slot grow to ~1M. `--ctx` must be at least `256 * N`; a smaller budget
+  1M budget gives four 256k slots or lets one slot grow to ~1M. Growth is proactive: once a slot passes 90% of its
+  current capacity it grows to at least `cap + 2% of --ctx` (minimum 2K, rounded to 1 KiB) and enough for 10%
+  headroom, so a long prompt pays the whole-KV staging copy once per step instead of every 1K tokens. A restore is
+  exact and grows only to the restored token count. `--ctx` must be at least `256 * N`; a smaller budget
   is rejected with an error naming `--ctx` and `--parallel`. The reclaimed slot loses its VRAM prefix cache and
   its saved state. One GPU only; a 1M budget needs `--kv q8` on a 32 GB card. A slot's saved prefix is reused when
   the next prompt continues it (also after a restore); a diverging prompt clears the slot instead of parking its KV
@@ -490,7 +493,8 @@ curl -s -X POST -H 'Content-Type: application/json' \
   This server does not support slots action. Start it with `--slot-save-path`
   ```
 
-- `--kv-unified`: a restore grows the slot the way a prompt would and reclaims only inactive slots. If the growth
+- `--kv-unified`: a restore grows the slot exactly to the restored token count (not by the proactive prefill step)
+  and reclaims only inactive slots. If the growth
   needs a non-empty victim, the restore answers `409` unless the request has `&force=1`; with force those idle
   victims are erased. A restored slot is pinned until a request uses it or `action=erase` clears it, so another
   slot's growth cannot take the restored KV. The next prompt from the same key that starts with the restored tokens

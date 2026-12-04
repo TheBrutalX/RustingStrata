@@ -4666,7 +4666,7 @@ fn archive_before_single(archive: &ArchiveHandle, g: &mut GpuModel, owner: u64, 
         let ram = saved.max(if usable_full { full } else { live });
         if hit.n_tokens > ram {
             // Automatic restore never evicts a non-empty slot (under a unified budget). An infeasible plan is blocked too.
-            let blocked = g.kv_plan(0, hit.n_tokens).map_or(true,
+            let blocked = g.kv_plan_exact(0, hit.n_tokens).map_or(true,
                 |p| p.victims.iter().any(|&v| v != 0 && !g.slot_tokens(v).is_empty()));
             if !blocked {
                 let slot_conv = g.slot_conversation(0).map(str::to_string);
@@ -5401,7 +5401,7 @@ impl Serving {
                                 .min_by_key(|&i| (if g.slot_tokens(i).is_empty() { 0u8 } else { 1 }, s.freed[i])) {
                             // Under a unified KV budget, never evict a non-empty slot for an automatic restore.
                             g.set_active(&s.active());
-                            let blocked = g.kv_plan(rs, hit.n_tokens).map_or(true,
+                            let blocked = g.kv_plan_exact(rs, hit.n_tokens).map_or(true,
                                 |p| p.victims.iter().any(|&v| v != rs && !g.slot_tokens(v).is_empty()));
                             if !blocked {
                                 // The target's old conversation is lost by the restore: checkpoint it first. The slot
