@@ -380,6 +380,11 @@ progress { width: 100%; height: 6px; accent-color: var(--accent); margin-top: 10
       <div><label for="emargin">VRAM left free, MB</label><input id="emargin" type="number" min="0" step="64"></div>
       <div><label for="echunk">prefill chunk, tokens</label><input id="echunk" type="number" min="0" step="256"></div>
     </div>
+    <div class="row">
+      <div><label for="eparallel">parallel slots</label><input id="eparallel" type="number" min="1" max="255" step="1"></div>
+      <div><label for="edevice">GPUs (such as 0 or 0,1)</label><input id="edevice" type="text" inputmode="numeric"></div>
+      <div><label for="eunload">auto unload, seconds (0: never)</label><input id="eunload" type="number" min="0" step="60"></div>
+    </div>
     <div class="row" id="ecal" hidden style="margin-top:8px;align-items:center"><p class="note" style="flex:1">This model is not calibrated on this computer. Calibration measures the best prefill chunk and MTP drafts once (a few minutes) and later loads use them.</p><button id="ecalb" class="primary" type="button">calibrate</button></div>
     <div class="row" style="margin-top:8px;align-items:center"><p class="note" id="enote" style="flex:1">Changes apply when a model loads and stay until the server restarts.</p><button id="eapply" class="primary" type="button" data-ic="check">apply and reload</button></div>
   </div>
@@ -1073,9 +1078,36 @@ $('input').onkeydown = e => { if (e.key === 'Enter' && !e.shiftKey && !e.isCompo
 $('input').oninput = () => { $('input').style.height = ''; $('input').style.height = $('input').scrollHeight + 'px'; };
 
 // Models: the server's models folder; picking one loads it (the request returns once loaded).
+// A model file's name as the page shows it: without `.gguf` and without a split model's first-shard suffix (issue #210).
+// Non-first shards (e.g. loaded manually by path) keep their suffix so they never collide with shard 1.
+const stripShard = id => id.replace(/(?:-00001-of-\d{5})?\.gguf$/i, '');
+const modelName = id => stripShard(id.split(/[\\/]/).pop());
+const tail = (s, k) => s.split(/[\\/]/).slice(-k).join('/');
+// Shortest trailing path suffix that distinguishes `id` from every other entry in `list` (whether or not `id` is in `list`).
+const modelLabel = (id, list) => {
+  const s = stripShard(id), parts = s.split(/[\\/]/);
+  if (!list) return parts.at(-1);
+  const others = list.filter(x => x !== id);
+  for (let k = 1; k <= parts.length; k++) {
+    const l = parts.slice(-k).join('/');
+    if (!others.some(x => tail(stripShard(x), k) === l)) return l;
+  }
+  if (!others.some(x => stripShard(x) === s)) return s;
+  const raw = id.split(/[\\/]/);
+  for (let k = 1; k <= raw.length; k++) {
+    const l = raw.slice(-k).join('/');
+    if (!others.some(x => tail(x, k) === l)) return l;
+  }
+  return id;
+};
+// Hugging Face picker keeps folder paths (e.g. `Q6_K/model`) while stripping the first-shard suffix.
+const hfLabel = (file, list) => {
+  const p = stripShard(file);
+  return !list || !list.some(x => x !== file && stripShard(x) === p) ? p : file;
+};
 // What a model file name says: parameter count, mixture of experts, quantization.
 function tags(m, rec) {
-  const n = m.id.split('/').pop().replace(/\.gguf$/i, ''), t = [];
+  const n = modelName(m.id), t = [];
   const size = n.match(/(?:^|[-_.])(\d+(?:\.\d+)?)[bB](?=$|[-_.])/), quant = n.match(/(?:^|[-_.])((?:I?Q\d|TQ\d)[A-Za-z0-9_]*|BF16|F16|F32)(?=$|[-.])/i);
   if (rec) t.push('<i class="rec">recommended</i>');
   if (size) t.push(`<i>${size[1]}B</i>`);
@@ -1093,9 +1125,9 @@ function fit(bytes) {
   if (bytes <= v + r * .8) return ['mid', v ? 'gpu + ram' : 'fits ram'];
   return ['no', 'larger than memory: slow'];
 }
-function modelRow(m, rec) {
+function modelRow(m, rec, label = modelName(m.id)) {
   const [cls, text] = fit(m.bytes);
-  return `<span class="mrow" title="${esc(m.id)}"><b>${esc(m.id.split('/').pop().replace(/\.gguf$/i, ''))}</b><span class="sz">${gb(m.bytes)}</span>`
+  return `<span class="mrow" title="${esc(m.id)}"><b>${esc(label)}</b><span class="sz">${gb(m.bytes)}</span>`
     + `<span class="tags">${tags(m, rec)}</span><span class="fit ${cls}" title="Estimate from the file size">${text}</span></span>`;
 }
 // The largest model that fits the graphics card, else the smallest that fits in memory (least spill to RAM).
@@ -1104,15 +1136,15 @@ function best(list) {
   return of('ok', -1) || of('mid', 1);
 }
 let known = [], hfFiles = [];   // models on this computer; files of the Hugging Face repo that was looked up
-drop($('model'), o => { const m = known.find(m => m.id === o.value); return m ? modelRow(m, m === best(known)) : esc(o.textContent); });
-drop($('files'), o => { const f = hfFiles.find(f => f.file === o.value); return f ? modelRow({ id: f.file, bytes: f.bytes }, f === best(hfFiles)) : esc(o.textContent); });
+drop($('model'), o => { const m = known.find(m => m.id === o.value); return m ? modelRow(m, m === best(known), modelLabel(m.id, known.map(x => x.id))) : esc(o.textContent); });
+drop($('files'), o => { const f = hfFiles.find(f => f.file === o.value); return f ? modelRow({ id: f.file, bytes: f.bytes }, f === best(hfFiles), hfLabel(f.file, hfFiles.map(x => x.file))) : esc(o.textContent); });
 // Server load options (/api/load `options`): only the fields changed here are sent, the server keeps the rest.
-const EO = { ectx: 'ctx', emtp: 'mtp', ekv: 'kv', ecache: 'cache_ram', emargin: 'vram_margin', echunk: 'chunk' };
+const EO = { ectx: 'ctx', emtp: 'mtp', ekv: 'kv', ecache: 'cache_ram', emargin: 'vram_margin', echunk: 'chunk', eparallel: 'parallel', edevice: 'device', eunload: 'auto_unload' };
 drop($('ekv'));
 for (const id in EO) for (const ev of ['input', 'change']) $(id).addEventListener(ev, () => { $(id).dataset.dirty = 1; setv(id, $(id).value); });
 function engineOpts() {
   const o = {};
-  for (const id in EO) if ($(id).dataset.dirty && $(id).value !== '') o[EO[id]] = id === 'ekv' ? $(id).value : Number($(id).value);
+  for (const id in EO) if ($(id).dataset.dirty && $(id).value !== '') o[EO[id]] = id === 'ekv' || id === 'edevice' ? $(id).value : Number($(id).value);
   return o;
 }
 function showOpts(o) {
@@ -1129,7 +1161,7 @@ $('eapply').onclick = () => {
 };
 $('ecalb').onclick = () => { const m = known.find(m => m.loaded); if (m) { $('dlg').close(); load(m.id, true); } };
 // The accent colour: by hand, or from the loaded model's family (green when it is not a known one).
-const family = id => { const n = id.split('/').pop().toLowerCase(); return /qwen/.test(n) ? 'purple' : /deepseek/.test(n) ? 'blue' : /gemma/.test(n) ? 'gemma' : /flint|glm/.test(n) ? 'gray' : 'green'; };
+const family = id => { const n = modelName(id).toLowerCase(); return /qwen/.test(n) ? 'purple' : /deepseek/.test(n) ? 'blue' : /gemma/.test(n) ? 'gemma' : /flint|glm/.test(n) ? 'gray' : 'green'; };
 function tint() {
   // Until the model list arrives, the last colour stays (no green flash on every page load).
   const m = known.find(m => m.loaded), t = $('tint').value !== 'auto' ? $('tint').value : m ? family(m.id) : listed ? 'green' : store.get('tintnow', 'green');
@@ -1146,12 +1178,12 @@ async function models() {
   known = j.models;
   listed = true; showOpts(j.options); tint();
   thinkOpts(j.reasoning_effort);
-  const loaded = j.models.find(m => m.loaded), top = best(known);
+  const loaded = j.models.find(m => m.loaded), top = best(known), ids = j.models.map(m => m.id);
   $('model').replaceChildren(...(loaded ? [] : [opt('', j.models.length ? 'choose a model' : 'no models yet')]),
-    ...j.models.map(m => opt(m.id, `${m.id.split(/[\\/]/).pop().replace(/\.gguf$/i, '')}  ${gb(m.bytes)}`)));
+    ...j.models.map(m => opt(m.id, `${modelLabel(m.id, ids)}  ${gb(m.bytes)}`)));
   $('model').value = loaded ? loaded.id : '';
   $('local').replaceChildren(...j.models.map(m => {
-    const d = el('div', '', modelRow(m, m === top));
+    const d = el('div', '', modelRow(m, m === top, modelLabel(m.id, ids)));
     const b = el('button', m.loaded ? '' : 'primary', m.loaded ? ic('check') + 'loaded' : 'load'); b.type = 'button'; b.disabled = m.loaded;
     b.onclick = () => { $('dlg').close(); load(m.id); };
     d.append(b);
@@ -1166,7 +1198,8 @@ async function models() {
 async function load(id, calibrate, path) {
   $('model').value = id;
   $('model').disabled = $('send').disabled = true; $('model').sync();
-  status(calibrate ? 'Calibrating ' + id + '… a few minutes' : 'Loading ' + id + '… large models take a minute');
+  const label = modelLabel(id, known.map(x => x.id));
+  status(calibrate ? 'Calibrating ' + label + '… a few minutes' : 'Loading ' + label + '… large models take a minute');
   stats();
   try {
     // Calibration replaces chunk and MTP, so the page's values for them are not sent with it.
@@ -1196,7 +1229,8 @@ $('lookup').onclick = async () => {
   try {
     const j = await api('/api/hf/files', { repo: repo() });
     hfFiles = j.files;
-    $('files').replaceChildren(...j.files.map(f => opt(f.file, `${f.file}  ${gb(f.bytes)}`)));
+    const files = j.files.map(f => f.file);
+    $('files').replaceChildren(...j.files.map(f => opt(f.file, `${hfLabel(f.file, files)}  ${gb(f.bytes)}`)));
     $('pick').hidden = !j.files.length;
     dlnote(j.files.length ? 'Smaller files run faster, larger ones answer better. Q4_K_M is a good start.' : 'No .gguf files in ' + repo(), !j.files.length);
   } catch (e) { dlnote(e.message, true); }
@@ -1361,6 +1395,22 @@ function selftest() {
     ['hash is a comment only where it is one', () => !hl('#include <x>', 'c').includes('class="c"') && hl('# x', 'python').includes('class="c"')],
     ['plain block untouched', () => md('```\nif x\n```').includes('<code>if x</code>')],
     ['theme by model', () => ['Qwen3.6-35B-A3B-UD-Q2_K_XL.gguf', '/m/DeepSeek-V4.1-Flash.gguf', 'gemma-4-12b.gguf', 'flint-UD-Q5_K_XL.gguf', 'GLM-5.3-Flash.gguf', 'llama-3.gguf'].map(family).join() === 'purple,blue,gemma,gray,gray,green'],
+    ['split model name hides shard suffix without collisions', () => {
+      const absPair = ['/home/u/models/Q4_K/model-00001-of-00002.gguf', '/home/u/models/Q6_K/model-00001-of-00002.gguf'];
+      const sameDir = ['Q6_K/model-00001-of-00002.gguf', 'Q6_K/model.gguf'];
+      return modelName('hf/AtomicChat/Qwen4-GGUF/Q6_K/Qwen4-35B-A3B-Uncensored-AD-Q6_K-00001-of-00002.gguf') === 'Qwen4-35B-A3B-Uncensored-AD-Q6_K'
+        && modelName('C:\\models\\Big-Q4_K_M-00001-of-00002.gguf') === 'Big-Q4_K_M'
+        && modelName('Qwen-00002-of-00002.gguf') === 'Qwen-00002-of-00002'
+        && modelName('small.Q4.gguf') === 'small.Q4'
+        && modelLabel(absPair[0], absPair) === 'Q4_K/model' && modelLabel(absPair[1], absPair) === 'Q6_K/model'
+        && modelLabel('a/model-00001-of-00002.gguf', ['a/model.gguf']) === 'model-00001-of-00002.gguf'
+        && modelLabel('/other/Q6_K/model.gguf', ['Q4_K/model.gguf']) === 'Q6_K/model'
+        && modelLabel(sameDir[0], sameDir) === 'model-00001-of-00002.gguf' && modelLabel(sameDir[1], sameDir) === 'model.gguf'
+        && hfLabel('Q6_K/model-00001-of-00002.gguf', ['Q4_K/model.gguf']) === 'Q6_K/model'
+        && hfLabel('Q6_K/model-00001-of-00002.gguf', ['Q6_K/model.gguf']) === 'Q6_K/model-00001-of-00002.gguf'
+        && modelRow({ id: 'Q6_K/Qwen4-35B-A3B-Q6_K-00001-of-00002.gguf', bytes: 1e9 }, false).includes('<b>Qwen4-35B-A3B-Q6_K</b>')
+        && modelRow({ id: absPair[1], bytes: 1e9 }, false, modelLabel(absPair[1], absPair)).includes('<b>Q6_K/model</b>');
+    }],
     ['export round trip', () => swap([], () => merge(pack([{ id: 'x', title: 't', at: 2, msgs: [{ role: 'user', content: 'q' }] }])) === 1 && chats[0].msgs[0].content === 'q')],
     ['import keeps the newer chat', () => swap([{ id: 'x', title: 'new', at: 5, msgs: [] }], () => merge(pack([{ id: 'x', title: 'old', at: 1, msgs: [] }])) === 0 && chats[0].title === 'new')],
     ['import rejects other files', () => { try { merge('{"chats":[{"id":1}]}'); return false; } catch { return true; } }],
