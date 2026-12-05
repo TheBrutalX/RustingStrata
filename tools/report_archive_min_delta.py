@@ -93,9 +93,12 @@ def main(path):
           "the former is measured (prompt_tokens - cached_tokens), the latter is the request wall "
           "time and **includes up to 96 decoded tokens**. The driver records `requests[].wall_ms` "
           "and `prompt_tokens` but not `timings.prompt_ms`, so this is a labelled wall proxy, not "
-          "isolated prefill time; both are identical across policies at a given ctx. No `skipped` "
-          "column is published because `n_opportunities` is not a complete save-opportunity count "
-          "(it omits seed/probe/conversation switches); use `saves.total` and `saves.by_reason`.")
+          "isolated prefill time. `prefill tok` is measured and identical across policies at a "
+          "given ctx; `rstr-wall ms*` is a request-level wall proxy that varies across policies "
+          "and runs (e.g. 65,536: 1223.4 / 1986.9 / 1186.8 ms for 1k / 2% / 16k), so it is not "
+          "used in the decision. No `skipped` column is published because `n_opportunities` is "
+          "not a complete save-opportunity count (it omits seed/probe/conversation switches); "
+          "use `saves.total` and `saves.by_reason`.")
     print()
 
     for workload in ("diverge", "reclaim"):
