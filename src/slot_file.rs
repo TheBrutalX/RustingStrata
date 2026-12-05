@@ -288,6 +288,52 @@ mod tests {
     }
 
     #[test]
+    fn literal_fork_v1_header_is_accepted() {
+        // Hand-written `STRATASLOT` v1 header, without using the writer helper,
+        // to pin the exact bytes the explicit fork reader accepts.
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"STRATASL");
+        buf.extend_from_slice(&1u32.to_le_bytes()); // version
+        buf.extend_from_slice(&0u32.to_le_bytes()); // flags
+        buf.extend_from_slice(&0x0123_4567_89ab_cdefu64.to_le_bytes()); // fingerprint
+        buf.extend_from_slice(&1u64.to_le_bytes()); // n_tokens
+        buf.extend_from_slice(&(-42i32).to_le_bytes()); // rope_offset
+        buf.extend_from_slice(&0u32.to_le_bytes()); // reserved
+        buf.extend_from_slice(&7u64.to_le_bytes()); // owner
+        buf.extend_from_slice(&3u32.to_le_bytes()); // n_parts
+        buf.extend_from_slice(&0u32.to_le_bytes()); // reserved
+        buf.extend_from_slice(&1234u32.to_le_bytes()); // token id
+
+        let (got, tokens) = read_header(&mut &buf[..]).unwrap();
+        assert_eq!(got, sample_header(0, 1));
+        assert_eq!(tokens, [1234]);
+    }
+
+    #[test]
+    fn upstream_stratapc_header_is_rejected_with_bad_magic() {
+        // Minimal upstream prompt-cache file: magic, version 2, fingerprint and
+        // zero entries. The explicit fork reader must reject it at the magic
+        // check, before interpreting any of the remaining bytes.
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"STRATAPC");
+        buf.extend_from_slice(&2u32.to_le_bytes());
+        buf.extend_from_slice(&0xaabb_ccdd_eeff_0011u64.to_le_bytes());
+        buf.extend_from_slice(&0u32.to_le_bytes());
+
+        let err = read_header(&mut &buf[..]).unwrap_err();
+        let msg = err.to_string();
+        // The diagnostic prints raw magic bytes: STRATAPC vs STRATASL.
+        assert!(
+            msg.contains("bad slot magic [53, 54, 52, 41, 54, 41, 50, 43]"),
+            "{msg}"
+        );
+        assert!(
+            msg.contains("expected [53, 54, 52, 41, 54, 41, 53, 4c]"),
+            "{msg}"
+        );
+    }
+
+    #[test]
     fn bad_version_is_rejected() {
         let buf = raw_header(2, 0, 0);
         let err = read_header(&mut &buf[..]).unwrap_err();
