@@ -48,3 +48,7 @@ pub mod kv_turbo;
 pub mod slot_file;
 pub mod slot_archive;
 pub mod slot_segments;
+
+/// Fixtures shared by the unit tests (a tiny GGUF built in a temp file).
+#[cfg(test)]
+mod testutil;
