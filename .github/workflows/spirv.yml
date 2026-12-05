@@ -1,10 +1,8 @@
-# The committed SPIR-V and the generated GLSL tables must match the shader sources. This path-filtered workflow is
-# PR-only (issue #107): ci.yml now runs the full `backend` target on every PR, which covers the blocking GLSL-table
-# and committed shared-memory checks. GitHub runners have no GPU, but glslc is enough for the freshness report;
-# the GPU procedure in docs/CI.md runs the Vulkan matrix itself.
-#
-# Debian 13 ships glslc 2025.2-1. The committed SPIR-V predates every available toolchain and regenerating it with
-# 2025.2 regresses the Vulkan type matrix, so the byte-exact `spirv_is_fresh` check stays advisory until issue #87.
+# The committed SPIR-V must match the shader sources. This path-filtered workflow is PR-only (issue #107):
+# ci.yml runs the full `backend` target on every PR. Since issue #87 the freshness check is a CPU-only
+# manifest verification (`src/vulkan/spv/manifest.json`), not byte-exact regeneration: no glslc, no
+# compiler-version pin and no GPU are involved. The advisory report and continue-on-error are gone;
+# this check is a blocking part of the merge gate.
 name: spirv
 on:
   pull_request:
@@ -12,6 +10,9 @@ on:
       - 'src/vulkan/shaders/**'
       - 'src/vulkan/spv/**'
       - 'tools/gen_spirv.sh'
+      - 'tools/spirv_manifest.py'
+      - 'tools/test_spirv_manifest.py'
+      - 'tests/backend.rs'
       - '.github/workflows/spirv.yml'
 permissions:
   contents: read
@@ -20,18 +21,16 @@ jobs:
     runs-on: ubuntu-24.04
     container: debian:trixie
     steps:
-      - name: Install the pinned toolchain and build prerequisites
+      - name: Install build prerequisites
         run: |
           apt-get update
-          apt-get install -y --no-install-recommends git curl ca-certificates build-essential pkg-config glslc
-          glslc --version
+          apt-get install -y --no-install-recommends git curl ca-certificates build-essential pkg-config python3
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
       - run: curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
-      # Advisory until issue #87: the committed SPIR-V predates this toolchain and every available compiler produces
-      # different bytes; regenerating with 2025.2 regresses the Vulkan type matrix. The step runs and reports the
-      # drift, but cannot be the merge gate yet. The blocking assertions run in ci.yml's full `backend` target.
-      - name: Report SPIR-V freshness (advisory)
-        continue-on-error: true
-        run: . "$HOME/.cargo/env" && cargo test --locked --test backend spirv_is_fresh
+      - name: Check SPIR-V manifest (blocking, no glslc or GPU)
+        run: |
+          . "$HOME/.cargo/env"
+          python3 tools/test_spirv_manifest.py
+          cargo test --locked --test backend spirv_is_fresh

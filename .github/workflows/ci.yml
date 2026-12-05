@@ -86,6 +86,6 @@ jobs:
       - run: cargo test --locked --test gguf
       - run: cargo test --locked --test quant
       - run: cargo test --locked --test serve
-      # spirv_is_fresh stays advisory (issue #87): only spirv.yml runs it, with continue-on-error.
-      - run: cargo test --locked --test backend -- --nocapture --skip spirv_is_fresh
+      # spirv_is_fresh and its fixtures are CPU-only manifest checks (issue #87): no glslc or GPU.
+      - run: cargo test --locked --test backend -- --nocapture
       - run: cargo test --locked --test jinja_integration
