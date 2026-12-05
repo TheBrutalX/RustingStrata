@@ -364,9 +364,9 @@ Body: `{"filename": "slot1.bin"}`
 - wrong fingerprint / truncated file / bad footer / trailing bytes / wrong part or buffer length: `400` with
   a specific message, leaving the target slot and every other slot unchanged (the preflight runs first);
 - unified restore that would evict a non-empty slot: `409` with a message containing `evict`, unless
-  `?force=1`;
-- other I/O and read/write errors: `400` with the OS error (the route maps every error without `evict`
-  to `400`).
+  `?force=1`; the route keys the status on the typed eviction error, never on the message text;
+- other I/O and read/write errors: `400` with the OS error, and any slot-file failure is `400` even when the
+  file path (or the `--slot-save-path` directory) contains `evict`.
 - A busy slot is **deferred**, not rejected: the request waits until the slot is idle, as llama.cpp does.
 
 `n_written` and `n_read` are total file bytes; `n_saved`, `n_restored` and `n_erased` are token counts.
