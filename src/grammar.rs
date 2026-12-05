@@ -616,7 +616,7 @@ impl Constraint {
     /// A bias-only constraint for tests in other modules of the library (no grammar, so no tokenizer is needed).
     #[cfg(test)]
     pub(crate) fn biased(bias: Vec<(u32, f32)>) -> Constraint {
-        Constraint { bias, gram: None, eos: vec![] }
+        Constraint { bias, gram: None, eos: vec![], wait: None }
     }
 
     /// None when the request has neither.

@@ -1427,6 +1427,7 @@ mod tests {
     use crate::gguf::Gguf;
     use crate::model::Model;
     use crate::quant::GgmlType;
+    use crate::rope::RopeParams;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     struct StubBackend {
@@ -1462,7 +1463,7 @@ mod tests {
         }
         fn kv_words(&self, n: usize) -> usize { n }
         fn kv_rows(&self) -> bool { true }
-        fn rms_norm_rope_qk_rows(&self, _q: u64, _qs: usize, _qw: u64, _qo: u64, _nh: usize, _k: u64, _kw: u64, _ko: u64, _nkv: usize, _hd: usize, _eps: f32, _nr: usize, _step: u64, _base: f32, _v: u64, _kvt: u64, _nt: usize) -> anyhow::Result<()> { Ok(()) }
+        fn rms_norm_rope_qk_rows(&self, _q: u64, _qs: usize, _qw: u64, _qo: u64, _nh: usize, _k: u64, _kw: u64, _ko: u64, _nkv: usize, _hd: usize, _eps: f32, _nr: usize, _step: u64, _rope: &RopeParams, _v: u64, _kvt: u64, _nt: usize) -> anyhow::Result<()> { Ok(()) }
         fn attn_rows(&self, _q: u64, _qg: u64, _out: u64, _part: u64, _step: u64, _nh: usize, _nkv: usize, _hd: usize, _scale: f32, _nt: usize, _sink: u64, _win: usize, _kvt: u64, _splits: usize) -> anyhow::Result<()> { Ok(()) }
         fn gemm(&self, _ty: GgmlType, _r: usize, _c: usize, _t: u64, _nt: usize, _x: u64, _xs: usize, _nx: usize, _xr: u64, _y: u64, _ys: usize, _act: i32) -> anyhow::Result<()> { Ok(()) }
         fn int8_gemm(&self, _ty: GgmlType) -> bool { false }
@@ -1477,8 +1478,8 @@ mod tests {
         fn rms_norm_q(&self, _x: u64, _xs: usize, _w: u64, _out: u64, _os: usize, _n: usize, _r: usize, _eps: f32, _xq: u64, _res: u64) -> anyhow::Result<()> { Ok(()) }
         fn argmax_rows(&self, _x: u64, _n: usize, _r: usize, _out: u64) -> anyhow::Result<()> { Ok(()) }
         fn l2_norm(&self, _x: u64, _n: usize, _p: usize, _s: usize, _r: usize, _eps: f32) -> anyhow::Result<()> { Ok(()) }
-        fn rope_pairs(&self, _x: u64, _s: usize, _h: usize, _p: usize, _nr: usize, _step: u64, _base: f32, _lo: usize, _hi: usize) -> anyhow::Result<()> { Ok(()) }
-        fn rms_norm_rope_kv(&self, _x: u64, _xs: usize, _w: u64, _out: u64, _n: usize, _r: usize, _eps: f32, _p: usize, _nr: usize, _step: u64, _base: f32, _v: u64, _kc: u64, _vc: u64) -> anyhow::Result<()> { Ok(()) }
+        fn rope_pairs(&self, _x: u64, _s: usize, _h: usize, _p: usize, _nr: usize, _step: u64, _rope: &RopeParams, _lo: usize, _hi: usize) -> anyhow::Result<()> { Ok(()) }
+        fn rms_norm_rope_kv(&self, _x: u64, _xs: usize, _w: u64, _out: u64, _n: usize, _r: usize, _eps: f32, _p: usize, _nr: usize, _step: u64, _rope: &RopeParams, _v: u64, _kc: u64, _vc: u64) -> anyhow::Result<()> { Ok(()) }
         fn add(&self, _x: u64, _y: u64, _n: usize) -> anyhow::Result<()> { Ok(()) }
         fn swiglu(&self, _g: u64, _u: u64, _n: usize) -> anyhow::Result<()> { Ok(()) }
         fn ssm_gates(&self, _b: u64, _g: u64, _d: u64, _a: u64, _n: usize, _nv: usize) -> anyhow::Result<()> { Ok(()) }
@@ -1609,16 +1610,16 @@ mod tests {
         }).unwrap();
         assert_eq!(out.len(), 2);
         assert_eq!(between_calls, 2);
-        assert_eq!(*gm.slot_pos(1), p1.len());
-        assert_eq!(*gm.slot_pos(2), p2.len());
-        assert_eq!(*gm.slot_pos(0), 0);
+        assert_eq!(gm.slot_pos(1), p1.len());
+        assert_eq!(gm.slot_pos(2), p2.len());
+        assert_eq!(gm.slot_pos(0), 0);
         assert!(gm.slot_shifted(0), "slot 0's rope_offset must remain intact");
         assert!(!gm.slot_shifted(gm.cur), "prefill_slots must leave an unshifted slot current");
 
         // Follow-up batched decode on the prefilled slots must also succeed.
         let dec = gm.step_batch(&[(1, 11, true), (2, 12, true)]).unwrap();
         assert_eq!(dec.len(), 2);
-        assert_eq!(*gm.slot_pos(1), p1.len() + 1);
-        assert_eq!(*gm.slot_pos(2), p2.len() + 1);
+        assert_eq!(gm.slot_pos(1), p1.len() + 1);
+        assert_eq!(gm.slot_pos(2), p2.len() + 1);
     }
 }
