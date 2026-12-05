@@ -619,6 +619,13 @@ impl Constraint {
         Constraint { bias, gram: None, eos: vec![], wait: None }
     }
 
+    /// A grammar constraint over explicit token bytes, for sampler tests that drive `note()` / `after_think`.
+    #[cfg(test)]
+    pub(crate) fn with_bytes(g: Arc<Grammar>, bytes: Vec<Vec<u8>>, eos: Vec<u32>) -> Constraint {
+        let stacks = g.start();
+        Constraint { bias: vec![], gram: Some(Matcher { stacks, g, part: vec![], bytes: Arc::new(bytes) }), eos, wait: None }
+    }
+
     /// None when the request has neither.
     pub fn new(q: &crate::serve::ChatRequest, tok: &crate::tokenizer::Tokenizer) -> anyhow::Result<Option<Constraint>> {
         Constraint::of(&q.logit_bias, q.grammar.clone(), tok)
