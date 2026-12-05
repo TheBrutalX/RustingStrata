@@ -215,7 +215,9 @@ The tokenizer was compared with the official `tokenizer-compat/tokenizer.json` o
 every vocabulary entry (`tests/qwen4_tokenizer.rs`; set `STRATA_QWEN4_MODEL` and `STRATA_QWEN4_TOKENIZER`). Without
 `ignore_merges`, 201 entries tokenize differently. The template renders five cases byte for byte as jinja2 renders
 the GGUF's template (`tools/qwen4_ref/render_template.py`, tests in `chat.rs`). `serve` with thinking on returned a
-tool call, answered from the tool result, and streamed the call as argument deltas.
+tool call, answered from the tool result, and streamed the call as argument deltas. The built-in `Template::Qwen4`
+renderer remains the default; the MiniJinja shim for the GGUF template's `generation` block only enables the optional
+`--jinja` path and does not change the default prompt.
 
 ### How close it is to llama.cpp
 
