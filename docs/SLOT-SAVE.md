@@ -172,6 +172,39 @@ The current `prompt_cache_fingerprint` hashes only part of this and includes the
 changes under `--kv-unified`. Slot files must use the new stable fingerprint. A file with a different
 fingerprint is rejected with `400` and the slot is not touched.
 
+### Upstream `STRATAPC` files are a different format
+
+Upstream RustingStrata's explicit `/slots/...?action=save` writes a `STRATAPC` prompt-cache file, not a
+`STRATASLOT` v1 file. The two formats share only the idea of storing KV state: `STRATAPC` starts with the
+magic `STRATAPC`, then a `u32` version, a `u64` fingerprint and a list of token entries. It does not carry
+the fork's slot header fields (owner, flags, `rope_offset`, `n_parts`, token-history framing) or the
+`STRATEND` footer. An upstream explicit file therefore cannot be restored through this fork's explicit
+`/slots` route, and this fork's explicit file cannot be restored by upstream's route.
+
+This fork also writes and reads `STRATAPC` for its own **automatic** prompt-cache warm start
+(`write_states` / `read_states` in `src/gpu_model.rs`). That is a separate internal path: the runtime
+manages those files itself; they are never produced or consumed by the explicit `/slots` save/restore
+API. The explicit route accepts only `STRATASLOT` v1.
+
+Restoring an upstream `STRATAPC` file with `POST /slots/{id}?action=restore` stops at the first header
+check and returns `400 Bad Request` with an `invalid_request_error` message of the form
+`bad slot magic <hex bytes>, expected <hex bytes>`:
+
+```
+bad slot magic [53, 54, 52, 41, 54, 41, 50, 43], expected [53, 54, 52, 41, 54, 41, 53, 4c]
+```
+
+The first sequence is `STRATAPC`, the second is `STRATASL`; the diagnostic prints raw magic bytes rather
+than format names. The same error applies to any other file whose first eight bytes are not `STRATASL`,
+including this fork's own automatic prompt-cache files.
+
+There is no importer and no conversion: renaming the file or rewriting its magic does not turn its
+payload into a valid `STRATASLOT` stream. To rebuild the state, replay the conversation (the messages
+that produced the prompt) through this fork with a matching model/GGUF, KV type and relevant flags, then
+call `POST /slots/{id}?action=save` to write a fresh `STRATASLOT` v1 file from the live slot. The prompt
+has to be prefilled again, and the new file holds the replayed token history (prompt plus any generated
+tokens) rather than the upstream file's state. See section 5 for the restore contract.
+
 ## 4. Save algorithm
 
 ```
@@ -325,6 +358,9 @@ Body: `{"filename": "slot1.bin"}`
 - invalid slot id: `400 "Invalid slot ID"`;
 - invalid filename: `400 "Invalid filename: ..."`;
 - save of an empty slot: `400 "slot N has no token history to save"`;
+- wrong magic, including an upstream `STRATAPC` file: `400` with
+  `bad slot magic <hex bytes>, expected <hex bytes>` (see section 3); there is no explicit importer, so
+  rebuild the state by replaying the conversation and saving a fresh `STRATASLOT` file;
 - wrong fingerprint / truncated file / bad footer / trailing bytes / wrong part or buffer length: `400` with
   a specific message, leaving the target slot and every other slot unchanged (the preflight runs first);
 - unified restore that would evict a non-empty slot: `409` with a message containing `evict`, unless
@@ -450,9 +486,11 @@ save/restore/erase call the `GpuModel` methods directly. `GET /slots` reports th
 
 ## 10. Tests
 
-### Unit / format (`src/slot_file.rs`, 13 tests)
+### Unit / format (`src/slot_file.rs`, 15 tests)
 
 - header/tokens/footer round-trip, including an empty token list;
+- a literal `STRATASL` v1 header is accepted; a synthetic upstream `STRATAPC` header is rejected with the
+  existing bad-magic diagnostic (both formats stay compatible with their own readers);
 - wrong magic, version, flag, footer magic;
 - footer payload-length mismatch and truncated footer;
 - truncated token list and `n_tokens` over the rows before allocating;
