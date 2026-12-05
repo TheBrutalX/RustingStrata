@@ -706,11 +706,22 @@ fn serve_cache_scope_by_owner_and_conversation() {
     std::fs::write(dir.join("keys.txt"), "acme acme-0123456789abcdef\n").unwrap();
     let (root, acme) = ("root-0123456789abcdef", "acme-0123456789abcdef");
     for parallel in ["1", "2"] {
+        // Separate slot-file and archive directories per mode, empty at the start of each iteration. The archive's
+        // thresholds are lowered so a small synthetic conversation crosses them deterministically.
+        let saves = dir.join(format!("saves-{parallel}"));
+        let archive = dir.join(format!("archive-{parallel}"));
+        for d in [&saves, &archive] { let _ = std::fs::remove_dir_all(d); }
+        std::fs::create_dir_all(&saves).unwrap();
+        std::fs::create_dir_all(&archive).unwrap();
         let addr = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().to_string();
         let mut p = std::process::Command::new(env!("CARGO_BIN_EXE_rustingstrata"))
             .args(["serve", "--model"]).arg(&model)
             .args(["--gpu", "--backend", "cuda", "--ctx", "1024", "--parallel", parallel, "--fixed-experts", "--cache-ram", "0",
                    "--addr", &addr, "--api-key", root, "--api-keys"]).arg(dir.join("keys.txt"))
+            .arg("--slot-save-path").arg(&saves)
+            .arg("--slot-archive-dir").arg(&archive)
+            .args(["--slot-archive-gb", "8", "--slot-archive-min-tokens", "1", "--slot-archive-min-delta", "1",
+                   "--slot-archive-versions", "4"])
             .spawn().unwrap();
         let post = |path: &str, body: &str, key: &str| -> String {
             let mut c = std::net::TcpStream::connect(&addr).unwrap();
@@ -720,6 +731,43 @@ fn serve_cache_scope_by_owner_and_conversation() {
             s
         };
         let json = |r: &str| -> serde_json::Value { serde_json::from_str(r.split_once("\r\n\r\n").map_or("", |x| x.1)).unwrap_or_default() };
+        // Read-only admin routes expose the slot histories and the archive; `slot_file::read_header` is the library's
+        // own decoder, so the exact token vector comes from the same format the server writes.
+        let get = |path: &str| -> String {
+            let mut c = std::net::TcpStream::connect(&addr).unwrap();
+            write!(c, "GET {path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {root}\r\nConnection: close\r\n\r\n").unwrap();
+            let mut s = String::new();
+            c.read_to_string(&mut s).unwrap();
+            s
+        };
+        let get_json = |path: &str| -> serde_json::Value { json(&get(path)) };
+        let npast = |id: usize| -> Result<usize, String> {
+            get_json("/slots")["slots"][id]["n_past"].as_u64().map(|n| n as usize)
+                .ok_or_else(|| format!("no n_past for slot {id}"))
+        };
+        let save_tokens = |id: usize, name: &str| -> Result<Vec<u32>, String> {
+            let body = serde_json::json!({"filename": name}).to_string();
+            let r = json(&post(&format!("/slots/{id}?action=save"), &body, root));
+            let n = r["n_saved"].as_u64().ok_or_else(|| format!("slot {id} was not saved: {r}"))?;
+            let mut f = std::fs::File::open(saves.join(name)).map_err(|e| format!("open {name}: {e}"))?;
+            let (h, tokens) = rusting_strata::slot_file::read_header(&mut f).map_err(|e| format!("read {name}: {e:#}"))?;
+            if h.n_tokens as usize != tokens.len() || n as usize != tokens.len() {
+                return Err(format!("slot {id}: n_saved {n}, header {} but {} tokens", h.n_tokens, tokens.len()));
+            }
+            Ok(tokens)
+        };
+        let archive_entries = || -> Result<Vec<serde_json::Value>, String> {
+            get_json("/slots/archive")["entries"].as_array().cloned()
+                .ok_or_else(|| "no archive entries".into())
+        };
+        let reply_text = |v: &serde_json::Value| -> Result<String, String> {
+            let t = v["choices"][0]["message"]["content"].as_str().unwrap_or_default().trim().to_string();
+            if t.is_empty() { Err(format!("no reply text: {v}")) } else { Ok(t) }
+        };
+        let detokenize = |ids: &[u32]| -> Result<String, String> {
+            let body = serde_json::json!({"tokens": ids}).to_string();
+            Ok(json(&post("/detokenize", &body, root))["content"].as_str().unwrap_or_default().to_string())
+        };
         let result = (|| -> Result<(), String> {
             let mut up = false;
             for _ in 0..3000 {
@@ -770,9 +818,7 @@ fn serve_cache_scope_by_owner_and_conversation() {
             let filler_prompt = format!("Filler cache scope: {}. Reply with one short word.", (0..60).map(|i| i.to_string()).collect::<Vec<_>>().join(" "));
             let install = |key: &str, conversation: Option<&str>| -> Result<String, String> {
                 let v = send(key, conversation, serde_json::json!([{"role": "user", "content": &live_prompt}]));
-                let text = v["choices"][0]["message"]["content"].as_str().unwrap_or_default();
-                if text.trim().is_empty() { return Err(format!("live baseline returned no text: {v}")) }
-                Ok(text.to_string())
+                reply_text(&v).map_err(|e| format!("live baseline: {e}"))
             };
             let follow = |key: &str, conversation: Option<&str>, reply: &str| -> serde_json::Value {
                 send(key, conversation, serde_json::json!([
@@ -802,6 +848,111 @@ fn serve_cache_scope_by_owner_and_conversation() {
             let reply = install(acme, None)?;
             let legacy_live = follow(acme, None, &reply);
             if cached(&legacy_live) == 0 { return Err(format!("legacy no-id did not reuse its full live history: {legacy_live}")) }
+
+            // #56: the full two-turn contract. The admin save route plus `slot_file::read_header` give the exact
+            // stored token vector, and `/slots` reports its length as `n_past`.
+            let nslots = parallel.parse::<usize>().unwrap();
+            let probe = format!("Memory probe {parallel}: the code word is ZEBRA. Reply with exactly OK.");
+            let interleave = format!("Two-turn filler {parallel}: {}. Reply with exactly OK.",
+                (0..32).map(|i| (i * 3).to_string()).collect::<Vec<_>>().join(" "));
+            let scope_a = format!("history-a-{parallel}");
+            let scope_b = format!("history-b-{parallel}");
+            let scope_filler = format!("history-filler-{parallel}");
+            let before: Vec<Vec<u32>> = (0..nslots)
+                .map(|i| save_tokens(i, &format!("probe-before-{i}.bin"))).collect::<Result<_, _>>()?;
+            let first = send(acme, Some(&scope_a), serde_json::json!([{"role": "user", "content": &probe}]));
+            let first_reply = reply_text(&first)?;
+            if cached(&first) != 0 { return Err(format!("probe first turn reused a prefix: {first}")) }
+            let first_prompt = first["usage"]["prompt_tokens"].as_u64().ok_or_else(|| format!("first turn usage: {first}"))? as usize;
+            let first_completion = first["usage"]["completion_tokens"].as_u64().unwrap_or(0) as usize;
+            let after: Vec<Vec<u32>> = (0..nslots)
+                .map(|i| save_tokens(i, &format!("probe-first-{i}.bin"))).collect::<Result<_, _>>()?;
+            let a = (0..nslots).find(|&i| after[i] != before[i])
+                .ok_or("the first turn did not change any slot's token history")?;
+            let first_tokens = &after[a];
+            let first_npast = npast(a)?;
+            if first_tokens.len() <= first_prompt || first_npast != first_tokens.len() {
+                return Err(format!("first turn: n_past {first_npast}, {} saved tokens for a {first_prompt}-token prompt", first_tokens.len()));
+            }
+            let tail = detokenize(&first_tokens[first_tokens.len() - first_completion..])?;
+            if !tail.contains(first_reply.trim()) {
+                return Err(format!("the saved first-turn history does not end with the generated reply: {tail:?} vs {first_reply:?}"));
+            }
+            let other = (0..nslots).find(|&i| i != a).unwrap_or(a);
+            // A request in another slot must leave scope A's exact history and position untouched.
+            if parallel == "2" {
+                send(acme, Some(&scope_filler), serde_json::json!([{"role": "user", "content": &interleave}]));
+                if save_tokens(a, "probe-interleaved.bin")?.as_slice() != first_tokens.as_slice() {
+                    return Err("the interleaved request changed scope A's token history".into());
+                }
+                if npast(a)? != first_npast { return Err("the interleaved request changed scope A's n_past".into()) }
+                if save_tokens(other, "probe-filler.bin")? == before[other] {
+                    return Err("the interleaved request did not use the other slot".into());
+                }
+            }
+            // The continuation carries the generated first reply as assistant history: the whole live prefix must be
+            // reused, not just the saved prompt boundary.
+            let continuation = serde_json::json!([
+                {"role": "user", "content": &probe},
+                {"role": "assistant", "content": &first_reply},
+                {"role": "user", "content": "What is the code word? Reply with exactly the code word and nothing else."}
+            ]);
+            let second = send(acme, Some(&scope_a), continuation.clone());
+            let second_reply = reply_text(&second)?;
+            let second_prompt = second["usage"]["prompt_tokens"].as_u64().ok_or_else(|| format!("second turn usage: {second}"))? as usize;
+            let second_completion = second["usage"]["completion_tokens"].as_u64().unwrap_or(0) as usize;
+            let second_tokens = save_tokens(a, "probe-second.bin")?;
+            // Reuse is the saved prompt boundary: on a recurrent model the live tail past it cannot be rewound, so
+            // the exact count is model-dependent, but it must come from this slot's first-turn history and never
+            // exceed it. The exact stored histories below are the regression guard for the generated reply.
+            let reused = cached(&second) as usize;
+            if reused == 0 || reused > first_tokens.len() {
+                return Err(format!("continuation reused {reused} tokens outside the saved first-turn history of {}: {second}",
+                    first_tokens.len()));
+            }
+            // The saved live history extends past the prompt with the generated reply, not just the saved boundary.
+            if second_tokens.len() <= second_prompt || second_tokens.len() <= first_tokens.len() {
+                return Err(format!("second turn: {} saved tokens for a {second_prompt}-token prompt (first turn {})",
+                    second_tokens.len(), first_tokens.len()));
+            }
+            let tail = detokenize(&second_tokens[second_tokens.len() - second_completion..])?;
+            if !tail.contains(second_reply.trim()) {
+                return Err(format!("the saved second-turn history does not end with the generated reply: {tail:?} vs {second_reply:?}"));
+            }
+            let second_npast = npast(a)?;
+            if second_npast != second_tokens.len() {
+                return Err(format!("second turn: n_past {second_npast} but {} saved tokens", second_tokens.len()));
+            }
+            let entries_before = archive_entries()?;
+            let before_ids: Vec<&str> = entries_before.iter().filter_map(|e| e["id"].as_str()).collect();
+            // In the two-slot run the filler goes last, so the scope switch picks A as the least recently used free
+            // slot. `/slots` confirms the selection instead of assuming it.
+            let other_before = if parallel == "2" {
+                send(acme, Some(&scope_filler), serde_json::json!([{"role": "user", "content": &interleave}]));
+                if npast(a)? != second_npast { return Err("the second filler changed scope A's n_past".into()) }
+                Some(save_tokens(other, "probe-other-before.bin")?)
+            } else { None };
+            let fresh = send(acme, Some(&scope_b), continuation);
+            if cached(&fresh) != 0 { return Err(format!("a different conversation reused the live history: {fresh}")) }
+            let fresh_reply = reply_text(&fresh)?;
+            if fresh_reply != second_reply {
+                return Err(format!("fresh response differs from the cached continuation: {fresh_reply:?} vs {second_reply:?}"));
+            }
+            // The identical messages can produce an identical token vector in A, so selection is confirmed by the
+            // other slot staying untouched (and by the divergence entry from A below).
+            if let Some(before) = other_before && save_tokens(other, "probe-other-after.bin")? != before {
+                return Err(format!("the scope switch did not select slot {a}"));
+            }
+            let entered = archive_entries()?.into_iter().find(|e| {
+                !before_ids.contains(&e["id"].as_str().unwrap_or_default())
+                    && e["reason"] == "divergence"
+                    && e["n_tokens"].as_u64() == Some(second_tokens.len() as u64)
+            });
+            if entered.is_none() {
+                return Err(format!("no divergence archive entry with {} tokens; before {}, after {}",
+                    second_tokens.len(), serde_json::to_string(&entries_before).unwrap_or_default(),
+                    serde_json::to_string(&archive_entries()?).unwrap_or_default()));
+            }
             Ok(())
         })();
         #[cfg(unix)]
