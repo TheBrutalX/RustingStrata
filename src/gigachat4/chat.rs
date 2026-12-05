@@ -14,8 +14,9 @@ pub use crate::deepseek::chat::gpu_defaults;
 
 /// The GGUF's chat template with `add_generation_prompt`; `think` is its `reasoning` (off: every think block is empty
 /// and the reply starts after an empty one).
-// ponytail: tool results are matched to the calls by position (the template re-sorts them by tool_call_id; Msg keeps
-// no ids); a tool's `return_parameters` and `few_shot_examples` are dropped by `chat::tool_def`.
+// ponytail: tool results are matched to the calls by position (the template re-sorts them by tool_call_id; Msg
+// carries the IDs but this renderer ignores them); a tool's `return_parameters` and `few_shot_examples` are
+// dropped by `chat::tool_def`.
 pub fn render(msgs: &[Msg], tools: &[Json], think: bool) -> String {
     let mut s = String::from("<s>");
     let sys = msgs.first().filter(|m| m.role == "system");
