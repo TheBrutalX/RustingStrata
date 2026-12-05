@@ -463,7 +463,7 @@ ANTHROPIC_BASE_URL=http://127.0.0.1:8080 ANTHROPIC_API_KEY=secret ANTHROPIC_MODE
 The server answers one request at a time. `serve --parallel N` (GPU) decodes up to N together. Measured speeds are in
 [HOSTING.md](HOSTING.md).
 
-- MTP drafts are off with `--parallel`. `--parallel` is lowered to the slots that fit in VRAM.
+- `--spec-type` and `--mtp` still work with `--parallel > 1`; `--parallel` is lowered to the slots that fit in VRAM.
 - For a model without experts each slot's KV cache starts at 512 tokens and doubles when needed, up to `--ctx`. A
   request whose cache cannot grow for lack of VRAM fails alone.
 - From 4 requests decoding at once (16 for a model with experts), one batched forward runs them. Greedy output under
