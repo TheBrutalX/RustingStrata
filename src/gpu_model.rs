@@ -210,9 +210,14 @@ impl Scope {
 
 /// A saved conversation state in host memory: its tokens, the PLE tokens before it, the `slot` buffers and the KV
 /// rows of its positions in each attention layer.
-struct Parked { ids: Vec<u32>, scope: Scope, parts: Vec<PartCopy> }
+/// `sys`: the state right after a system prompt (`stash`). It is kept when a conversation that starts with it is parked,
+/// and copied, not taken, when a prompt starts from it, so several system prompts stay reusable across conversations.
+/// `scope` keeps the API-key owner and the optional conversation id, so a cached state cannot cross conversations.
+#[derive(Clone)]
+struct Parked { ids: Vec<u32>, scope: Scope, parts: Vec<PartCopy>, sys: bool }
 
 /// One part's share of a parked state: its history ring position, saved slot buffers and KV rows.
+#[derive(Clone)]
 struct PartCopy { ple_prev: [i64; 2], slot: Vec<Vec<u8>>, kv: Vec<Vec<u8>> }
 
 impl Parked {
@@ -1334,7 +1339,7 @@ impl<'a> GpuModel<'a> {
                 let conv_dyn_len = if dc.conv_kernel_size > 0 && dc.conv_group_size > 0 {
                     TMAX * 2 * dc.conv_kernel_size * (dc.n_embd / dc.conv_group_size)
                 } else { 1 };
-                crate::say!(
+                crate::detail!(
                     "DFlash{} block-diffusion drafter loaded: {} layers (SWA={swa_cnt}, full={}), block_size={}, k={k}, w={}, target_layers={:?}",
                     if selector.is_some() { "2" } else { "" },
                     dc.n_layer,
@@ -1626,6 +1631,25 @@ impl<'a> GpuModel<'a> {
             };
             Some(ExpertCache::new(m, &*gpu, budget, range.start..range.end + (mtp && c.eagle3.is_none()) as usize)?)
         } else { None };
+        // STRATA_MLOCK_EXPERTS has locked the experts' pages already; registering them with the device (`pin_host`,
+        // HIP only) lets a prompt's staging copies DMA from the mapped file instead of a host copy through the pinned
+        // ring, which held the copies under the link's rate. Qwen3.8-Flash-Next UD-IQ4_XS: 57.6 GB in 7 s at load.
+        // Not when the model exceeds RAM: `weights::cold` drops each staged run's pages there, under the device.
+        if cache.is_some() && std::env::var_os("STRATA_MLOCK_EXPERTS").is_some_and(|v| v != "0") && crate::weights::fits_ram() {
+            let t0 = std::time::Instant::now();
+            let mut bytes = 0usize;
+            'pin: for il in range.clone().filter(|&il| c.is_moe_layer(il)) {
+                for name in crate::expert_cache::MATS {
+                    let Ok(w) = m.w.layer(il, name) else { continue };
+                    match gpu.pin_host(w.data) {
+                        Ok(true) => bytes += w.data.len(),
+                        Ok(false) => break 'pin,
+                        Err(e) => { crate::say!("warning: registering the expert pages failed at layer {il} ({e:#}); the rest stage through the ring"); break 'pin; }
+                    }
+                }
+            }
+            if bytes > 0 { crate::say!("expert pages: registered {} MB with the device in {:.1} s (staging copies DMA from them)", bytes >> 20, t0.elapsed().as_secs_f64()); }
+        }
         let moe_layers: Vec<usize> = range.clone().filter(|&il| c.is_moe_layer(il)).collect();
         let hc_cnt = if c.hc_n > 0 { Some(gpu.zeros::<u32>(HC_CNT)?) } else { None };
         let host_exp = if cache.is_some() && !moe_layers.is_empty() { HostShare::new(m, &*gpu, &moe_layers)? } else { None };
@@ -1647,7 +1671,7 @@ impl<'a> GpuModel<'a> {
              if grow { format!(", growing to {ctx} on demand") } else { String::new() })
         };
         crate::say!(
-            "plan: weights+state+scratch {:.0} MB (KV {:.0} MB for {kv_tokens} tokens{}{}, prefill {:.0} MB), expert slots {:.0} MB, resident experts {}/{}",
+            "GPU memory: {:.0} MB for weights and state (KV {:.0} MB for {kv_tokens} tokens{}{}, prefill {:.0} MB), expert slots {:.0} MB, resident experts {}/{}",
             mb(free0.saturating_sub(free1)), kv_mb, kv_note, grow_note, mb(pf.as_ref().map_or(0, |p| p.bytes())),
             mb(cache.as_ref().map_or(0, |x| x.slot_bytes_total())),
             cache.as_ref().map_or(0, |x| x.resident_count()), cache.as_ref().map_or(0, |x| x.total_experts()),
@@ -1657,7 +1681,7 @@ impl<'a> GpuModel<'a> {
         if let Some(ca) = &cache {
             let k = c.n_expert_used;
             let per = (0..ca.layers_len()).map(|il| ca.active_set_bytes(il, k)).max().unwrap_or(0);
-            crate::say!("expert traffic: {:.1} MB per layer active set (top-{k}), {:.1} MB per token over {} MoE layers{}",
+            crate::detail!("expert traffic: {:.1} MB per layer active set (top-{k}), {:.1} MB per token over {} MoE layers{}",
                 mb(per), mb(ca.token_bytes(k)), ca.total_experts() / c.n_expert.max(1),
                 if prefetch { ", next-layer L2 prefetch on (STRATA_MOE_PREFETCH)" } else { "" });
         }
@@ -2736,7 +2760,7 @@ impl<'a> GpuModel<'a> {
     pub fn stash(&mut self, ids: &[u32]) -> anyhow::Result<()> {
         self.save_state()?;
         let scope = self.request_scope();
-        let mut p = Some(self);
+        let mut p = Some(&mut *self);
         while let Some(q) = p {
             let data = q.slot().iter().map(|b| q.gpu.get::<u8>(b, 0, b.len())).collect::<anyhow::Result<_>>()?;
             q.saved_ids = ids.to_vec();
@@ -2747,6 +2771,12 @@ impl<'a> GpuModel<'a> {
             q.saved_owner = scope.owner;
             q.sys_owner = scope.owner;
             p = q.next.as_deref_mut();
+        }
+        // Also keep it among the parked states: the per-slot stash holds one system prompt, a caller that alternates
+        // two would otherwise read each from scratch.
+        if let Some(mut pk) = self.snapshot_saved(self.cache_ram)? {
+            pk.sys = true;
+            self.insert_parked(pk);
         }
         Ok(())
     }
@@ -2784,11 +2814,14 @@ impl<'a> GpuModel<'a> {
             parts.push(PartCopy { ple_prev: q.saved_ple_prev, slot, kv });
             p = q.next.as_deref();
         }
-        Ok(Some(Parked { ids: self.saved_ids.clone(), scope: self.saved_scope.clone(), parts }))
+        Ok(Some(Parked { ids: self.saved_ids.clone(), scope: self.saved_scope.clone(), parts, sys: false }))
     }
 
-    fn insert_parked(&mut self, pk: Parked) {
-        self.parked.retain(|old| !(old.scope == pk.scope && (pk.ids.starts_with(&old.ids) || old.ids == pk.ids)));
+    fn insert_parked(&mut self, mut pk: Parked) {
+        // A system-prompt state stays when a longer conversation that starts with it is parked. The scope keeps it
+        // within the API-key owner and the conversation that created it.
+        pk.sys |= self.parked.iter().any(|old| old.sys && old.scope == pk.scope && old.ids == pk.ids);
+        self.parked.retain(|old| !(old.scope == pk.scope && (old.ids == pk.ids || (!old.sys && pk.ids.starts_with(&old.ids)))));
         self.parked.insert(0, pk);
         while self.parked.iter().map(Parked::bytes).sum::<usize>() > self.cache_ram { self.parked.pop(); }
     }
@@ -3011,7 +3044,7 @@ impl<'a> GpuModel<'a> {
                 }
                 parts.push(PartCopy { ple_prev: [p0, p1], slot, kv });
             }
-            loaded.push(Parked { ids, scope: Scope { owner, conversation }, parts });
+            loaded.push(Parked { ids, scope: Scope { owner, conversation }, parts, sys: false });
         }
         Ok(loaded)
     }

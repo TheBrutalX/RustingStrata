@@ -35,6 +35,15 @@ impl<'a> Tensor<'a> {
         }
     }
 
+    /// Borrow the native F32 values when the mapped tensor needs no conversion.
+    pub(crate) fn as_f32(&self) -> Option<&'a [f32]> {
+        if self.ty != GgmlType::F32 || self.scale != 1.0 || !cfg!(target_endian = "little") { return None; }
+        // Safety: every bit pattern is a valid f32 and align_to checks the alignment of the middle slice.
+        let (prefix, values, _) = unsafe { self.data.align_to::<f32>() };
+        if !prefix.is_empty() { return None; }
+        values.get(..self.rows.checked_mul(self.cols)?)
+    }
+
     /// y[r] = row_r · x for all rows.
     pub fn matvec(&self, x: &[f32], y: &mut [f32]) {
         self.matvec_with(x, y, |w, x| w.iter().zip(x).map(|(a, b)| a * b).sum());
@@ -42,6 +51,14 @@ impl<'a> Tensor<'a> {
 
     fn matvec_with(&self, x: &[f32], y: &mut [f32], dot: fn(&[f32], &[f32]) -> f32) {
         assert_eq!((x.len(), y.len()), (self.cols, self.rows));
+        if let Some(w) = self.as_f32() {
+            return y.par_chunks_mut(16).enumerate().for_each(|(ci, ys)| {
+                for (k, yv) in ys.iter_mut().enumerate() {
+                    let r = ci * 16 + k;
+                    *yv = dot(&w[r * self.cols..(r + 1) * self.cols], x);
+                }
+            });
+        }
         y.par_chunks_mut(16).enumerate().for_each_init(|| vec![0f32; self.cols], |buf, (ci, ys)| {
             for (k, yv) in ys.iter_mut().enumerate() {
                 self.row(ci * 16 + k, buf);
@@ -400,6 +417,27 @@ fn madvise(p: usize, n: usize, advice: i32) {
 #[cfg(not(target_os = "linux"))]
 fn madvise(_: usize, _: usize, _: i32) {}
 
+/// Pins mapped pages in RAM (`mlock`): the kernel cannot reclaim them, so memory pressure leaves them in place and a
+/// prompt that streams them does not fault them back in. Returns 0, or -1 with the errno in
+/// `std::io::Error::last_os_error()` (`ENOMEM` when the pages would exceed the `ulimit -l` locked-memory limit). The
+/// lock lasts until the process exits or `munlock` releases it. A no-op elsewhere.
+#[cfg(target_os = "linux")]
+pub fn mlock(p: usize, n: usize) -> i32 {
+    unsafe extern "C" { fn mlock(addr: *mut std::ffi::c_void, len: usize) -> i32; }
+    unsafe { mlock(p as *mut _, n) }
+}
+#[cfg(not(target_os = "linux"))]
+pub fn mlock(_: usize, _: usize) -> i32 { 0 }
+
+/// Releases an `mlock`.
+#[cfg(target_os = "linux")]
+pub fn munlock(p: usize, n: usize) {
+    unsafe extern "C" { fn munlock(addr: *const std::ffi::c_void, len: usize) -> i32; }
+    unsafe { munlock(p as *const _, n); }
+}
+#[cfg(not(target_os = "linux"))]
+pub fn munlock(_: usize, _: usize) {}
+
 /// Windows counts the file pages a process has touched as its memory, so a model on the card looked loaded twice in
 /// Task Manager. Emptying the working set after the upload leaves the pages in the file cache; the ones the CPU still
 /// reads come back on use (issue #100).
@@ -503,9 +541,8 @@ pub fn warn_compressed_fs(path: &std::path::Path) {
     if fits_ram() || ONCE.is_completed() { return; }
     let (Ok(p), Ok(m)) = (path.canonicalize(), std::fs::read_to_string("/proc/self/mountinfo")) else { return };
     if btrfs_compressed_in(&p, &m) && !uncompressed_file(&p) {
-        ONCE.call_once(|| crate::say!("note: {} is on a btrfs mount with compression and the model does not fit in RAM, so \
-            every page read again from the drive is decompressed first (about 2x the CPU expert time in issue #168). Copy it into a \
-            folder with `chattr +m` (no compression) or `chattr +C` (no copy-on-write), or onto another file system.", path.display()));
+        ONCE.call_once(|| crate::say!("note: {} is on a btrfs mount with compression and does not fit in RAM, so reading it from the drive is slow. \
+            Copy it into a folder with `chattr +m` or `chattr +C`, or onto another file system.", path.display()));
     }
 }
 
