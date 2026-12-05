@@ -11,8 +11,8 @@ workflow runs the model-free suites; GPU/backend validation is a documented wind
 |---|---|---|
 | `classify` | Every trigger | Cheap policy decision, no compilation and one API call on pushes only. A PR requests full checks and no artifacts; a main-branch dispatch also requests artifacts; a push to `main` verifies the merged-PR association and compares the tree (below). |
 | `build` | Only when `classify` requests checks | `cargo build --release --locked` on Ubuntu 22.04 and Windows (link/compile gate). Uploads binaries only for a main-branch dispatch. |
-| `test` | Only when `classify` requests checks | `cargo test --locked --lib -- --skip cuda::tests::nvrtc`, then the binary, `ops`, `gguf`, `quant`, `serve`, `backend -- --nocapture --skip spirv_is_fresh` and `jinja_integration` suites. |
-| `spirv.yml` / `freshness` | PRs only, when shader sources, committed `.spv` files, `tools/gen_spirv.sh` or the workflow change | Installs `glslc` and runs a single advisory `spirv_is_fresh` report. The blocking GLSL-table and shared-memory checks now run in the full `backend` target in `ci.yml`. |
+| `test` | Only when `classify` requests checks | `cargo test --locked --lib -- --skip cuda::tests::nvrtc`, then the binary, `ops`, `gguf`, `quant`, `serve`, `backend -- --nocapture` (including the CPU-only SPIR-V manifest check and its fixtures) and `jinja_integration` suites. |
+| `spirv.yml` / `freshness` | PRs only, when shader sources, committed `.spv` files, the manifest, its checker/tests, `tests/backend.rs`, `tools/gen_spirv.sh` or the workflow change | Runs the manifest fixture tests and `spirv_is_fresh` on CPU only, with no `glslc` and no GPU. Blocking. The GLSL-table and shared-memory checks remain blocking in the full `backend` target in `ci.yml`. |
 
 ### Main-push classification
 
@@ -43,14 +43,13 @@ expected checks, and that PR/dispatch outputs are unchanged. Run it from the rep
 
 ### Skips are not passes
 
-The `backend` target calls the helpers in `tests/common/mod.rs`: when a GPU device, `STRATA_MODEL` file or
-`glslc` is unavailable, the affected cases print `SKIP: ...` and do not assert anything. The CPU-only
-assertions (`shared_memory_matches_the_committed_spirv`,
-`shared_memory_refusal_names_kernel_spec_bytes_and_limit`, `glsl_tables_are_fresh`) do run on the GitHub
-runner. **A `SKIP:` line is unavailable coverage, not a pass**: the PR body and the reviewer must say what
-actually ran. The `gemm_speed` case is `#[ignore]` and stays out of CI. The blocking command is
-`cargo test --locked --test backend -- --nocapture --skip spirv_is_fresh`: `spirv_is_fresh` is never part of
-the merge gate.
+The `backend` target calls the helpers in `tests/common/mod.rs`: when a GPU device or `STRATA_MODEL` file is
+unavailable, the affected cases print `SKIP: ...` and do not assert anything. The CPU-only assertions
+(`shared_memory_matches_the_committed_spirv`, `shared_memory_refusal_names_kernel_spec_bytes_and_limit`,
+`glsl_tables_are_fresh`, `spirv_is_fresh` and `spirv_manifest_fixtures`) do run on the GitHub runner and never
+SKIP for a missing toolchain. **A `SKIP:` line is unavailable coverage, not a pass**: the PR body and the
+reviewer must say what actually ran. The `gemm_speed` case is `#[ignore]` and stays out of CI. The blocking
+command is `cargo test --locked --test backend -- --nocapture`.
 
 ### Artifacts
 
@@ -60,14 +59,21 @@ GitHub's default 90-day retention and `if-no-files-found: error`. Ordinary PR ru
 dispatches off `main` upload nothing. `release.yml` still attaches both binaries to draft releases on
 `v*` tags.
 
-The SPIR-V check is byte-exact and therefore sensitive to the `glslc`/shaderc version. `spirv.yml` runs in
-Debian 13 (trixie) with glslc 2025.2-1, which compiles the current shaders, but the committed `.spv` predate that
-toolchain and byte-differ; regenerating with 2025.2 regresses `vulkan_type_matrix` (F32, IQ2_XS, IQ2_S, BF16,
-F8_E4M3 and TQ2_T fail in addition to the known TQK6/TQK7 issue #29). The committed artifacts therefore stay, and
-`spirv_is_fresh` is **advisory**: only `spirv.yml` runs it, with `continue-on-error`, until the original toolchain
-or a semantic check is chosen in issue #87. `ci.yml` skips it structurally, so the known drift can never fail the
-blocking `test` job. `glsl_tables_are_fresh` and `shared_memory_matches_the_committed_spirv` remain blocking
-assertions in the `backend` target in `ci.yml`.
+The committed `.spv` predate every available `glslc`/shaderc toolchain and are not byte-reproducible;
+regenerating with 2025.2 regresses `vulkan_type_matrix` (F32, IQ2_XS, IQ2_S, BF16, F8_E4M3 and TQ2_T fail
+in addition to the known TQK6/TQK7 issue #29). The artifacts are therefore retained as committed and
+`spirv_is_fresh` no longer compiles anything (issue #87). Instead, `src/vulkan/spv/manifest.json` records
+the raw SHA-256 of every direct `*.comp` root and its full recursive literal-include closure, the SHA-256
+of the matching committed `.spv`, and the hash of `tools/gen_spirv.sh` as generation-recipe metadata.
+Check it with `python3 tools/spirv_manifest.py check`; no `glslc`, GPU or network access is needed. Root,
+include, artifact, recipe and inventory drift all fail closed, as do missing/out-of-tree/dynamic includes;
+`python3 tools/test_spirv_manifest.py` proves the positive and negative cases in temporary trees. A
+manifest refresh is an explicit, reviewed change (`python3 tools/spirv_manifest.py update`) made beside the
+source/artifact change it records: never an automatic CI step. This is a provenance contract, not a claim
+that any current compiler reproduces the artifacts or that `spirv-val` proves source correspondence.
+`spirv.yml` and the `backend` target in `ci.yml` both run the check as a blocking gate;
+`glsl_tables_are_fresh` and `shared_memory_matches_the_committed_spirv` remain independent blocking
+assertions.
 
 If a fork PR shows no checks, Actions is not enabled for the fork (or the workflow is not on `main` yet).
 Until that is fixed, the merge gate is the same local commands plus the independent reviewer; do not treat an
@@ -120,7 +126,7 @@ Requirements:
 | Slot/cache/model regressions | `cargo test --locked --test gpu_model <test-name> -- --nocapture` |
 | Serving/slot HTTP | `cargo test --locked --test serve <test-name> -- --nocapture` |
 | Vulkan type matrix | `STRATA_TEST_BACKENDS=vulkan cargo test --locked --test kernels vulkan_type_matrix -- --nocapture` (the test opens the Vulkan device directly) |
-| SPIR-V freshness | `cargo test --locked --test backend spirv_is_fresh` with `glslc` on `PATH` |
+| SPIR-V freshness | `python3 tools/spirv_manifest.py check` and `python3 tools/test_spirv_manifest.py` (or `cargo test --locked --test backend spirv_is_fresh`); no `glslc` or GPU |
 
 HIP/ROCm has no device on this host: record it as unavailable, do not run it, and do not claim coverage.
 

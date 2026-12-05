@@ -293,8 +293,12 @@ Kernels that actually executed (`nsys profile --trace=cuda --cuda-graph-trace=no
 `STRATA_MODEL=$M cargo test --release --no-fail-fast`: 121 passed, 2 failed, 5 ignored,
 `grep -c "SKIP: cuda"` = 0 (the CUDA backend opens in every GPU test binary). Failures:
 
-- `backend::spirv_is_fresh` — the known pre-existing Vulkan/toolchain drift (40 of 47 committed
-  `.spv` byte-differ with shaderc 2025.2-1); untouched by this task.
+- `backend::spirv_is_fresh` — **historical** (this window predates issue #87): the old byte-exact
+  check reported 40 of 47 committed `.spv` byte-differing with shaderc 2025.2-1. That count belongs
+  to that run and to the 47-module tree then, not to the current 76-module inventory. The committed
+  artifacts were retained; `spirv_is_fresh` is now a CPU-only source/include/artifact manifest check
+  (`src/vulkan/spv/manifest.json`), so no new GPU or `vulkan_type_matrix` result is claimed here.
+  The TQK6/TQK7 Vulkan numerics issue #29 stays separate and blocked.
 - `gpu_model::prefill_matches_reference` — fails on **Vulkan only**: at the step after a 73-token
   prefill the Vulkan argmax is 15019 where CPU and CUDA give 4938 (`max |dlogit|` 1.4263 prefill
   vs 1.4200 decode). Reproduced identically on the base commit `f295a6c` with
