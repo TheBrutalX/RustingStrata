@@ -712,8 +712,9 @@ pub fn chat_request(body: &[u8]) -> anyhow::Result<ChatRequest> {
         Some(_) => bail!("grammar and response_format do not go together"),
         None => grammar,
     };
-    // A grammar request defaults thinking off unless the request turns it on; the grammar itself matches only the
-    // reply outside the thinking block.
+    // A grammar request defaults thinking off unless the request turns it on; then the model thinks freely and the
+    // grammar holds from `</think>` on (`Constraint::after_think`), while the grammar itself matches only the reply
+    // outside the thinking block.
     let think = v["chat_template_kwargs"]["enable_thinking"].as_bool().or(grammar.as_ref().map(|_| false));
     let include_usage = v["stream_options"]["include_usage"].as_bool().unwrap_or(false);
     let raw_effort = if !v["reasoning_effort"].is_null() {
@@ -723,7 +724,8 @@ pub fn chat_request(body: &[u8]) -> anyhow::Result<ChatRequest> {
     };
     let reasoning_effort = match raw_effort {
         Value::Null => None,
-        Value::String(s) => Some(s.trim().to_string()),
+        // "off" is Qwen4's name for "none"; the other families know only "none".
+        Value::String(s) => Some(match s.trim() { "off" => "none", t => t }.to_string()),
         Value::Number(n) => {
             let f = n.as_f64().context("reasoning_effort must be a finite number")?;
             Some(if f == 0.0 { "0".into() } else { format!("{f}") })
@@ -805,6 +807,16 @@ impl ChatRequest {
 }
 
 impl ChatRequest {
+    /// `serve --reasoning-effort`: the effort of a request that names none; "none" turns its thinking off, as it does
+    /// in a request.
+    pub fn default_effort(&mut self, effort: Option<&str>) {
+        if self.reasoning_effort.is_some() { return; }
+        let Some(e) = effort else { return };
+        let e = if e == "off" { "none" } else { e };
+        self.reasoning_effort = Some(e.to_string());
+        if e == "none" { self.think = self.think.or(Some(false)); }
+    }
+
     /// `serve --force-sampling`: forget the request's sampling fields, so the server's flags hold for clients (many
     /// agent apps) that send their own temperature or top_p and cannot be told not to.
     pub fn drop_sampling(&mut self) {
@@ -836,6 +848,10 @@ pub struct Stats {
     /// The loaded model answers one request at a time outside the main engine (`Queued` applies).
     #[serde(skip)]
     pub own: bool,
+    /// The `reasoning_effort` levels the loaded model honours, for `/v1/models`' meta and the page's think dropdown;
+    /// empty while a model loads or none is loaded.
+    #[serde(skip)]
+    pub efforts: Vec<String>,
     /// Device memory in use and in total, measured after the load and after each request.
     pub vram: Option<(u64, u64)>,
     /// Host RAM cap in bytes (`total - --ram-margin`, or `--max-ram`); `None` if undetectable.
@@ -1256,6 +1272,30 @@ pub fn messages_body(body: &[u8]) -> anyhow::Result<Vec<u8>> {
 mod messages_tests {
     use super::messages_body;
 
+    /// `serve --reasoning-effort` fills only a request that names no effort; "none" also turns thinking off.
+    #[test]
+    fn server_default_effort() {
+        let req = |b: &str| super::chat_request(b.as_bytes()).unwrap();
+        let mut q = req(r#"{"messages":[{"role":"user","content":"hi"}]}"#);
+        q.default_effort(Some("xhigh"));
+        assert_eq!((q.reasoning_effort.as_deref(), q.think), (Some("xhigh"), None));
+        let mut q = req(r#"{"messages":[{"role":"user","content":"hi"}],"reasoning_effort":"low"}"#);
+        q.default_effort(Some("xhigh"));
+        assert_eq!(q.reasoning_effort.as_deref(), Some("low"));
+        let mut q = req(r#"{"messages":[{"role":"user","content":"hi"}]}"#);
+        q.default_effort(Some("none"));
+        assert_eq!(q.think, Some(false));
+        // "off" is "none", from the flag and from a request (Inkling 2 and Kolibri know only "none").
+        let mut q = req(r#"{"messages":[{"role":"user","content":"hi"}]}"#);
+        q.default_effort(Some("off"));
+        assert_eq!((q.reasoning_effort.as_deref(), q.think), (Some("none"), Some(false)));
+        let q = req(r#"{"messages":[{"role":"user","content":"hi"}],"reasoning_effort":"off"}"#);
+        assert_eq!((q.reasoning_effort.as_deref(), q.think), (Some("none"), Some(false)));
+        let mut q = req(r#"{"messages":[{"role":"user","content":"hi"}]}"#);
+        q.default_effort(None);
+        assert_eq!((q.reasoning_effort, q.think), (None, None));
+    }
+
     /// `thinking` maps to the template's `enable_thinking`, both ways, and its budget to `thinking_budget`.
     #[test]
     fn thinking_turns_thinking_on_and_off() {
@@ -1267,5 +1307,27 @@ mod messages_tests {
         assert_eq!(mapped(r#","thinking":{"type":"enabled","budget_tokens":512}"#), (serde_json::json!(true), serde_json::json!(512)));
         assert_eq!(mapped(r#","thinking":{"type":"disabled"}"#), (serde_json::json!(false), serde_json::Value::Null));
         assert_eq!(mapped(""), (serde_json::Value::Null, serde_json::Value::Null));  // the server default
+    }
+}
+
+#[cfg(test)]
+mod stats_tests {
+    use super::Stats;
+
+    /// `efforts` starts empty and stays out of the `GET /api/stats` JSON, so the page's panel is unchanged.
+    #[test]
+    fn efforts_stay_out_of_the_stats_json() {
+        let s = Stats::default();
+        assert!(s.efforts.is_empty());
+        assert!(serde_json::to_value(&s).unwrap().get("efforts").is_none());
+    }
+
+    /// `unload` rebuilds the stats from defaults: a freed model takes its `reasoning_effort` levels with it.
+    #[test]
+    fn unload_clears_efforts() {
+        let mut s = Stats::default();
+        s.efforts = vec!["none".into(), "low".into()];
+        s.unload(None);
+        assert!(s.efforts.is_empty());
     }
 }
