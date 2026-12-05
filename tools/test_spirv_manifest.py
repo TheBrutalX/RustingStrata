@@ -17,6 +17,7 @@ sys.dont_write_bytecode = True  # importing the sibling tool must not litter the
 from spirv_manifest import (
     MANIFEST,
     SPV_DIR,
+    ManifestError,
     check,
     main,
     write_manifest,
@@ -106,6 +107,51 @@ class SpirvManifestTest(unittest.TestCase):
     def test_dynamic_include_fails(self):
         write(self.shaders / "a.comp", b'#version 320 es\n#include SOME_MACRO\n')
         self.assertFailsContaining("unsupported dynamic include")
+
+    def test_include_cycle_fails_closed_without_partial_output(self):
+        # a.comp -> b.glsl -> a.comp: the back edge is a real cycle on the active
+        # path, not a repeated include from a different branch, so it must fail.
+        manifest_before = self.manifest.read_bytes()
+        artifact_before = (self.artifacts / "a.spv").read_bytes()
+        write(self.shaders / "a.comp", b'#version 320 es\n#include "b.glsl"\n')
+        write(self.shaders / "b.glsl", b'// back edge\n#include "a.comp"\n')
+
+        # check() is pure: it reports the cycle on the root module and writes nothing.
+        problems = self.assertFailsContaining("include cycle")
+        self.assertTrue(
+            any("a.comp" in p for p in problems),
+            f"cycle problem must name the root module, got {problems!r}",
+        )
+        self.assertEqual(self.manifest.read_bytes(), manifest_before)
+        self.assertEqual((self.artifacts / "a.spv").read_bytes(), artifact_before)
+
+        # write_manifest() builds fully before writing: a failed build must not
+        # overwrite an existing manifest with a partial one.
+        with self.assertRaises(ManifestError) as ctx:
+            write_manifest(self.root)
+        self.assertIn("include cycle", str(ctx.exception))
+        self.assertEqual(self.manifest.read_bytes(), manifest_before)
+
+        # On a fresh tree that never had a manifest, a failed update leaves none.
+        fresh = self.root / "fresh-cycle"
+        write(fresh / "src/vulkan/shaders/a.comp", b'#include "b.glsl"\n')
+        write(fresh / "src/vulkan/shaders/b.glsl", b'#include "a.comp"\n')
+        write(fresh / SPV_DIR / "a.spv", ARTIFACT)
+        write(fresh / "tools/gen_spirv.sh", GENERATOR)
+        with self.assertRaises(ManifestError):
+            write_manifest(fresh)
+        self.assertFalse((fresh / MANIFEST).exists())
+
+    def test_repeated_include_dag_is_fresh(self):
+        # a.comp includes common.glsl and tq.glsl directly; common.glsl also includes
+        # tq.glsl. Reaching tq.glsl twice via different branches is a DAG, not a cycle.
+        write(self.shaders / "a.comp", b'#include "common.glsl"\n#include "tq.glsl"\n')
+        write_manifest(self.root)
+        self.assertEqual(self.errors(), [])
+        data = json.loads(self.manifest.read_text(encoding="utf-8"))
+        self.assertEqual(
+            set(data["modules"]["a"]["sources"]), {"a.comp", "common.glsl", "tq.glsl"}
+        )
 
     def test_changed_artifact_fails(self):
         write(self.artifacts / "a.spv", ARTIFACT + b"stale")

@@ -93,10 +93,14 @@ def source_closure(source_path, shader_base):
         if not _within(resolved, base):
             raise ManifestError(f"out-of-tree source {resolved}")
         rel = resolved.relative_to(base).as_posix()
-        if rel in result:
-            return
+        # Check the active chain first: a file already in `result` via a different
+        # branch is a legitimate repeated include (DAG), but a file in `chain` is a
+        # real cycle on the current path. Reversing these two turns the cycle error
+        # into an unreachable dedupe return.
         if rel in chain:
             raise ManifestError(f"include cycle: {' -> '.join(chain + [rel])}")
+        if rel in result:
+            return
         data = resolved.read_bytes()
         result[rel] = hashlib.sha256(data).hexdigest()
         for line in data.decode("utf-8", errors="replace").splitlines():
