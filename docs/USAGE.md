@@ -309,6 +309,10 @@ other MCP clients use, and pass it with `--mcp <file>` (or `STRATA_MCP`; the def
   natural `<think>` / `</think>` markers written by the model are always tracked, even with an unlimited budget,
   so reply penalties follow the current phase (including markers split across output pieces). A request overrides
   the budget with `thinking_budget` or `chat_template_kwargs.thinking_budget` (Anthropic: `thinking.budget_tokens`).
+- `--reasoning-effort LEVEL` (`serve`) is the `reasoning_effort` of a request that sends none: `none`, `off`,
+  `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, or a number from 0 to 0.99 (Inkling 2). Any other value stops
+  the start. A request's own `reasoning_effort` wins; `none` turns thinking off as it does in a request. It acts on
+  the models whose template reads an effort level (Qwen4 takes `xhigh`, `high` and `low`), as the request field does.
 - `--jinja` (`chat` and `serve`; off by default) renders prompts with the model's own `tokenizer.chat_template`
   from the GGUF, like llama.cpp's `--jinja`. Without it the built-in renderer picks a format from markers in the
   template text and produces exactly the prompts it did before. With it every `chat_template_kwargs` key is put
@@ -425,9 +429,10 @@ other MCP clients use, and pass it with `--mcp <file>` (or `STRATA_MCP`; the def
   -100 and `false` ban the token. A token id that is not in the vocabulary is a `400`.
 - `grammar` (llama.cpp's GBNF, as a string) limits the reply to the text the grammar allows, for example
   `root ::= "yes" | "no"` or llama.cpp's `grammars/json.gbnf`. The reply ends only once the grammar is complete.
-  Thinking is off for a grammar request unless `chat_template_kwargs.enable_thinking` turns it on; the grammar
-  and `logit_bias` match the reply outside a `<think>` block, and reasoning tokens are neither penalised nor
-  constrained. A grammar that does not parse is a `400` with the reason. With a grammar or a
+  Thinking is off for a grammar request unless `chat_template_kwargs.enable_thinking` turns it on; then the model
+  thinks freely and the grammar holds from `</think>` on, as in llama.cpp, so the answer is `content` and not reasoning.
+  The grammar and `logit_bias` match the reply outside a `<think>` block, and reasoning tokens are neither penalised
+  nor constrained. A grammar that does not parse is a `400` with the reason. With a grammar or a
   bias the GPU drafts (`--mtp`, `--spec-type`) are off for that request. When the grammar refuses the token the
   model picked, the whole vocabulary is checked against it (10 to 200 ms for a 150K vocabulary, more for grammars
   that let free text through). `/v1/messages` takes neither field.

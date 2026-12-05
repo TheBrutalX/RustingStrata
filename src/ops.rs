@@ -302,7 +302,15 @@ impl Sampler {
             b.observe(t);
             self.in_think = b.in_think;
         }
-        if in_think_before { return; }
+        if in_think_before {
+            // Reasoning tokens stay outside the grammar (#81/#58). The one exception is the close token of an
+            // `after_think` gate: `Constraint::accept` clears `wait` only on that exact token, and without it the
+            // grammar would remain disabled for the whole answer (review finding 5 on PR #113).
+            if let Some(c) = &mut self.limit {
+                if c.waiting() { c.accept(t as u32); }
+            }
+            return;
+        }
         if let Some(c) = &mut self.limit { c.accept(t as u32); }
         if let Some((open, close)) = self.tool_tags {
             if t == open { self.in_tool = true; return; }
@@ -573,5 +581,34 @@ mod tests {
         assert!(s.limit.is_some(), "a thinking pick consumed the constraint");
         s.in_think = false;
         assert_eq!(s.pick(&l).unwrap(), 1, "the bias was lost or not applied outside thinking");
+    }
+
+    /// Review finding 5 on PR #113: `after_think` must be cleared by a *natural* `</think>` that reaches `note()`.
+    /// Calling `Constraint::accept()` directly would not cover the #58 early return this guards.
+    #[test]
+    fn natural_think_close_releases_the_grammar() {
+        use crate::grammar::{Constraint, Grammar, JSON_GBNF};
+        // tokens: 0 "{", 1 "}", 2 "hello", 3 `</think>` (close, no bytes), 4 end of turn
+        let bytes = vec![b"{".to_vec(), b"}".to_vec(), b"hello".to_vec(), vec![], vec![]];
+        let mut c = Constraint::with_bytes(std::sync::Arc::new(Grammar::parse(JSON_GBNF).unwrap()), bytes, vec![4]);
+        c.after_think(3);
+        assert!(c.waiting());
+        let texts = std::sync::Arc::new(vec![
+            "{".to_string(), "}".to_string(), "hello".to_string(), "</think>".to_string(), String::new(),
+        ]);
+        let mut s = Sampler {
+            in_think: true,
+            boundary: Some(ThinkBoundary::new(true).with_texts(texts)),
+            limit: Some(c),
+            ..Sampler::greedy()
+        };
+        s.note(0); // a reasoning token neither clears the gate nor enters the grammar
+        assert!(s.limit.as_ref().unwrap().waiting(), "a reasoning token cleared the gate");
+        s.note(3); // the model's own close: boundary observes it and only the close token reaches the grammar
+        assert!(s.boundary.as_ref().unwrap().saw_close && !s.in_think);
+        assert!(!s.limit.as_ref().unwrap().waiting(), "natural close left the grammar disabled");
+        // The answer is constrained now: "hello" has the best logit but the JSON grammar forbids it.
+        let answer = [0.0f32, 0.0, 5.0, -100.0, -100.0];
+        assert_eq!(s.pick(&answer).unwrap(), 0, "the grammar was ignored after the natural close");
     }
 }

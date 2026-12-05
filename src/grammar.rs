@@ -603,6 +603,9 @@ pub struct Constraint {
     gram: Option<Matcher>,
     /// The tokens that end the reply, which the grammar allows once it is complete.
     pub eos: Vec<u32>,
+    /// `</think>` while the reply is still reasoning: the grammar holds for the answer after it (as llama.cpp's), so
+    /// a thinking model can think before a constrained answer and the answer is not read as reasoning.
+    wait: Option<u32>,
 }
 
 impl std::fmt::Debug for Constraint {
@@ -613,7 +616,14 @@ impl Constraint {
     /// A bias-only constraint for tests in other modules of the library (no grammar, so no tokenizer is needed).
     #[cfg(test)]
     pub(crate) fn biased(bias: Vec<(u32, f32)>) -> Constraint {
-        Constraint { bias, gram: None, eos: vec![] }
+        Constraint { bias, gram: None, eos: vec![], wait: None }
+    }
+
+    /// A grammar constraint over explicit token bytes, for sampler tests that drive `note()` / `after_think`.
+    #[cfg(test)]
+    pub(crate) fn with_bytes(g: Arc<Grammar>, bytes: Vec<Vec<u8>>, eos: Vec<u32>) -> Constraint {
+        let stacks = g.start();
+        Constraint { bias: vec![], gram: Some(Matcher { stacks, g, part: vec![], bytes: Arc::new(bytes) }), eos, wait: None }
     }
 
     /// None when the request has neither.
@@ -637,8 +647,16 @@ impl Constraint {
             let stacks = g.start();
             Matcher { g, stacks, part: vec![], bytes: tok.grammar_bytes() }
         });
-        Ok(Some(Constraint { bias: b, gram, eos: tok.eos_ids() }))
+        Ok(Some(Constraint { bias: b, gram, eos: tok.eos_ids(), wait: None }))
     }
+
+    /// The reply starts inside a think block that `close` ends: the grammar waits for it.
+    pub fn after_think(&mut self, close: u32) {
+        if self.gram.is_some() { self.wait = Some(close); }
+    }
+
+    /// Whether the grammar still waits for the end of the think block.
+    pub fn waiting(&self) -> bool { self.wait.is_some() }
 
     pub fn add_bias(&self, l: &mut [f32]) {
         for &(t, b) in &self.bias { if let Some(x) = l.get_mut(t as usize) { *x += b; } }
@@ -650,6 +668,7 @@ impl Constraint {
 
     fn allows_in(&self, t: u32, steps: &mut usize) -> bool {
         let Some(m) = &self.gram else { return true };
+        if self.wait.is_some() { return true; }
         if self.eos.contains(&t) { return m.part.is_empty() && m.stacks.iter().any(Vec::is_empty); }
         let b = m.bytes.get(t as usize).map_or(&[][..], Vec::as_slice);
         !b.is_empty() && m.g.feed(&m.stacks, &m.part, b, steps).is_some()
@@ -658,7 +677,7 @@ impl Constraint {
     /// Sets the logits of the tokens the grammar does not allow to -inf.
     /// ponytail: one walk of the whole vocabulary (about 10 ms for 150K tokens); a token trie if that matters.
     pub fn mask(&self, l: &mut [f32]) {
-        if self.gram.is_none() { return; }
+        if self.gram.is_none() || self.wait.is_some() { return; }
         let mut steps = MASK_STEPS;
         for (t, x) in l.iter_mut().enumerate() {
             // Each token gets at most its own budget, taken from what the mask has left.
@@ -677,6 +696,10 @@ impl Constraint {
 
     /// The reply got token `t`.
     pub fn accept(&mut self, t: u32) {
+        if let Some(close) = self.wait {
+            if t == close { self.wait = None; }
+            return;
+        }
         let Some(m) = &mut self.gram else { return };
         if self.eos.contains(&t) { return; }
         let b = m.bytes.get(t as usize).map_or(&[][..], Vec::as_slice);
@@ -699,6 +722,26 @@ pub fn greedy(lim: &mut Option<Constraint>, logits: &mut [f32]) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `after_think`: inside the think block every token goes; from `</think>` on the grammar holds.
+    #[test]
+    fn grammar_waits_for_think_close() {
+        let g = Arc::new(Grammar::parse(JSON_GBNF).unwrap());
+        // tokens: 0 "{", 1 "}", 2 "hello", 3 `</think>` (special: no bytes), 4 end of turn
+        let bytes = Arc::new(vec![b"{".to_vec(), b"}".to_vec(), b"hello".to_vec(), vec![], vec![]]);
+        let mut c = Constraint { bias: vec![], gram: Some(Matcher { stacks: g.start(), g, part: vec![], bytes }), eos: vec![4], wait: None };
+        c.after_think(3);
+        assert!(c.allows(2) && c.allows(3));
+        c.accept(2);
+        c.accept(3);
+        assert!(!c.allows(2) && c.allows(0) && !c.allows(4));
+        let mut l = vec![0.0; 5];
+        c.mask(&mut l);
+        assert!(l[2] == f32::NEG_INFINITY && l[0] == 0.0);
+        c.accept(0);
+        c.accept(1);
+        assert!(c.allows(4));
+    }
 
     /// Whether the grammar takes `s` whole.
     fn full(g: &Grammar, s: &str) -> bool {
