@@ -116,8 +116,9 @@ Notes on the template:
   thinking off (`--think false`, `enable_thinking: false`) renders `off`.
 - The template itself raises an error for an unknown level and for a level that contradicts `enable_thinking`. The
   engine answers such a request: thinking is off when either of the two says so.
-- Tool results keep the order of the request. The template sorts them by `tool_call_id` when every id resolves; the
-  engine's messages carry no ids.
+- Tool results are ordered by the assistant call their `tool_call_id` resolves to, when every id in a text-only run
+  resolves (an unnamed call uses its `call_{i}` position). If any id is missing or unmatched, or a result carries
+  media, the whole run keeps the order of the request — the same all-or-nothing fallback as the reference template.
 - The first token of the `gpu_forward_matches_cpu_reference` prompt is a near-tie on the UD-Q4_K_XL file (the CPU
   scores two tokens 0.0004 apart, and HIP and Vulkan on an RX 9070 XT pick different ones), so the test accepts a GPU
   choice that the CPU scores within twice the GPU's largest logit error of its own.
@@ -262,8 +263,9 @@ The CPU reference runs at about 2 tok/s.
   (`gpu_forward_matches_cpu_reference`).
 - A request's `reasoning_effort` of `low` or `xhigh` is not passed to the template; thinking on renders `high`,
   thinking off renders `off`.
-- Tool results keep the order of the request. The template sorts them by `tool_call_id` when every id resolves; the
-  engine's messages carry no ids.
+- Tool results are ordered by the assistant call their `tool_call_id` resolves to, when every id in a text-only run
+  resolves (an unnamed call uses its `call_{i}` position). If any id is missing or unmatched, or a result carries
+  media, the whole run keeps the order of the request — the same all-or-nothing fallback as the reference template.
 
 ## Gemma 4 (26B-A4B UD-Q4_K_XL, 17 GB)
 
