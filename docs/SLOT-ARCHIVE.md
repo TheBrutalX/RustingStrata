@@ -247,6 +247,7 @@ is, how much disk it may use or which slot to pick. Triggers and matching belong
 <archive-dir>/segments.json.tmp.<pid>.<nanos>
 <archive-dir>/<2 hex>/<id>.slot        format 1 (legacy entries)
 <archive-dir>/<2 hex>/<id>.state       format 2 state file
+<archive-dir>/<2 hex>/<id>.meta.json   optional per-entry recovery metadata (parent, pinned)
 <archive-dir>/<2 hex>/.<id>.<pid>.<nanos>.tmp
 <archive-dir>/segments/<2 hex>/<id>.seg
 <archive-dir>/segments/<2 hex>/.<id>.*.tmp
@@ -259,6 +260,9 @@ is, how much disk it may use or which slot to pick. Triggers and matching belong
   content-addressed KV segments.
 - New entries are format 2: an `id.state` file with the token list and recurrent snapshot, plus segment refs in
   the manifest. v1 `.slot` files remain listed and restorable.
+- Each committed entry also gets a small `id.meta.json` sidecar in the same shard. It is additive: the payload
+  bytes, their versions and the `manifest.json` row schema are unchanged. The sidecar is written on commit, on
+  pin/unpin and backfilled/healed from the manifest at open; it is removed when its entry is deleted or evicted.
 - A format-2 entry can no longer be copied into `--slot-save-path` as one file, because its KV lives in segments.
   The explicit v1 files and their restore route are unchanged.
 - Temp files are created `0600`; the directory and segment store are created `0700` if missing.
@@ -318,6 +322,18 @@ Fields:
   a manifest rebuild records `recovered`.
 - `format`: `1` or `2`.
 
+**Recovery metadata sidecar.** `<2 hex>/<id>.meta.json` is a versioned, per-entry JSON file:
+
+```json
+{"v": 1, "id": "<entry id>", "parent": null, "pinned": false}
+```
+
+It stores only `parent` and `pinned`: the two fields a payload rebuild cannot infer. `manifest.json` remains the
+authoritative index; the sidecar exists so a file-only rebuild can restore those two fields after the manifest is
+lost. A missing, unreadable, corrupt, wrong-version or wrong-id sidecar is ignored: the entry stays readable and
+falls back to the legacy defaults. Because the sidecar is keyed by the stable entry id, a v1 `.slot` entry whose
+scoped id cannot be reconstructed from its payload (§7.3) keeps that pre-existing recovery limit.
+
 `used_bytes` is derived by summing `bytes`; it is not stored, to avoid a second source of truth. Segment rows in
 `segments.json` carry their own `bytes`, `n_tokens`, `parent`, `refs` and timestamps.
 
@@ -333,7 +349,9 @@ Fields:
   `manifest.json` is loaded and the journal replayed over it; the journal is compacted into the snapshot when it
   reaches the snapshot's size or 4096 records, and eagerly for archives with at most 256 entries. If the snapshot is
   missing or corrupt, the journal is discarded (preserved as `manifest.log.bad.<ts>`) and the index is rebuilt from
-  the files.
+  the files. The journal is a delta since compaction: its `pin` records and `add` rows depend on the snapshot they
+  were applied to, so it is not a complete recovery log. With a valid snapshot the replayed rows are authoritative
+  and per-entry sidecars are refreshed from them; a file-only rebuild uses the sidecars instead.
 - Crash windows:
   - file renamed, manifest not updated: the file is an orphan. At startup a v1 `.slot` orphan is adopted by
     reading its header and token list, or deleted if invalid; a segment orphan is adopted with `refs = 1` and
@@ -351,6 +369,15 @@ Fields:
   is left on disk. A version-3 state file also carries the conversation scope, so a rebuilt entry keeps its id and
   answers only scoped lookups. Legacy version-1/2 state files have no scope and rebuild unscoped, with their
   original unscoped id — no scope is guessed.
+- **Recovery limits.** A rebuilt entry reads `pinned`/`parent` from its `.meta.json` sidecar. Without one (a legacy
+  archive predating the sidecar, or a corrupt sidecar) it is explicitly reported and defaults to unpinned/no
+  parent; the log names the entry and states that file mtimes are used for `created_ms`/`last_used_ms` and the
+  reason is `recovered`. Payload bytes, formats and versions are never changed. A recovered `parent` is accepted
+  only when the parent entry survived and has the same fingerprint, owner and conversation scope and an exact,
+  strict token-history prefix; a missing or incompatible parent is logged and its link cleared. Orphan sidecars
+  (entries that did not survive validation) are removed. After such a recovery the normal TTL/LRU/lineage GC
+  applies: a legacy entry is unpinned and may be evicted when idle or over budget, and without a parent link it
+  cannot be lineage-pruned. A recovered pin behaves exactly like a manifest pin (§11).
 - `STRSTATE` versions: version 1 (read-only, no segment refs), version 2 (unscoped checkpoints, still written so
   older binaries can read them) and version 3 (a length-prefixed optional conversation id, `None` distinct from
   `Some("")`, stored before the segment refs). Only scoped entries use version 3; downgrading a binary cannot read
@@ -622,8 +649,9 @@ A checkpoint that would exceed `budget - 1 GiB` (`commit_save`) evicts in this o
 2. entries with a foreign fingerprint;
 3. least recently used, oldest first.
 
-It never evicts a pinned entry or the entry being written. Deleting a file is best-effort; if unlink fails, keep
-the entry and try the next candidate, then rewrite the manifest after the batch.
+It never evicts a pinned entry or the entry being written, and the lineage walk stops at a pinned ancestor rather
+than evicting it or pruning the chain above it. Deleting a file is best-effort; if unlink fails, keep the entry and
+try the next candidate, then rewrite the manifest after the batch.
 
 `POST /slots/archive/gc` first drops unpinned entries older than `--slot-archive-ttl`, then rows whose file (or v2
 segment) is missing, then, when the archive is still over the target, applies the same lineage pruning and LRU
@@ -641,8 +669,9 @@ is a disk/rollback trade-off:
   earlier points. Pruning is lazy: it runs only under budget pressure or in GC, so a parent and its continuation
   coexist while there is room;
 - `--slot-archive-versions N`: keep up to N entries per lineage, pruned the same way;
-- the `pinned` field protects a specific entry from GC and TTL; `POST /slots/archive/{id}?action=pin|unpin`
-  sets it (admin-only, persisted in the manifest);
+- the `pinned` field protects a specific entry from GC and TTL, including lineage pruning when it is an ancestor;
+  `POST /slots/archive/{id}?action=pin|unpin` sets it (admin-only, persisted in the manifest and its sidecar, so it
+  also survives a manifest rebuild);
 - explicit branch ids and multi-version management are still open; the pin route covers a pre-compact or branch
   point in the meantime.
 
@@ -815,7 +844,10 @@ the reason but never the prompt text.
 - segment `put`/`get` dedupe, refcounts, parent-chain ids, corrupt/truncated rejection, temp cleanup and manifest
   rebuild;
 - deleting a v2 entry releases only its own segment refs; a shared segment survives until its last entry; a
-  manifest rebuild reconciles refs.
+  manifest rebuild reconciles refs;
+- recovery metadata: journal replay versus sidecar-backed file-only rebuild for pinned/unpinned v1 and v2 entries,
+  missing and incompatible parents, corrupt/legacy sidecars, payload byte round-trip, sidecar cleanup on
+  delete/GC, and a recovered pin surviving the next TTL/budget/lineage GC pass.
 
 ### GPU helpers and integration
 
