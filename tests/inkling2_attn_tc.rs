@@ -65,6 +65,21 @@ fn tc_matches_the_decode_attention() {
 /// kp16 (the two backends differ only in `STRATA_DS_ATTN_TC`), for one, two and three query heads a K/V head and chunks
 /// that are not a multiple of 32.
 fn tc_matches_kp16_with_rings() {
+    // `ink_attn_prefill_128_tc` is dispatched only when the CUDA device has int8 tensor cores
+    // (sm_80+). `Backend::volta()` is the existing inverse of that gate on the trait object, so on a
+    // device without int8 MMA both flag variants below take the same kp16 fallback and the
+    // bit-difference assertion would fail for missing hardware capability. Skip only this A/B; the
+    // decode comparison above still runs on every CUDA device.
+    // The reason is printed on stdout so it stays visible when the test runs under `strata-gpu-lock`,
+    // which discards stderr (`exec 9>"$LOCK" 2>/dev/null`).
+    match common::backend("cuda") {
+        Some(gpu) if gpu.volta() => {
+            println!("SKIP: tensor-core vs kp16 A/B requires CUDA sm_80+ int8 MMA (ink_attn_prefill_128_tc); this device is sm_70/sm_75 without int8 tensor cores");
+            return;
+        }
+        None => return, // no CUDA device opened (missing or filtered); the A/B below would have no output
+        Some(_) => {}
+    }
     let run = |tc: bool| -> Vec<(String, Vec<f32>)> {
         unsafe {
             std::env::set_var("STRATA_DS_FAST_KERNELS", "1");
