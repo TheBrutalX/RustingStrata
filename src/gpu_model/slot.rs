@@ -753,6 +753,24 @@ fn spawn_reader<R: Read + Send + 'static>(
     })
 }
 
+/// A restore that cannot fit under `--kv-unified` without reclaiming non-empty slots. `force=1` allows it.
+///
+/// The `/slots/{id}` route keys `409 Conflict` on this type, not on the message: a slot-file error whose path
+/// happens to contain `evict` stays `400 Bad Request`. The `Display` text is the message clients already match.
+#[derive(Debug)]
+pub struct EvictionConflict {
+    /// The non-empty slots the restore would reclaim.
+    pub victims: Vec<usize>,
+}
+
+impl std::fmt::Display for EvictionConflict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "restore needs to evict non-empty slot(s) {:?}; pass force=1 to allow it", self.victims)
+    }
+}
+
+impl std::error::Error for EvictionConflict {}
+
 impl GpuModel<'_> {
     /// Seconds of a slot's state file. The file contains plaintext KV: prompt, system prompt, tools and reply.
     pub fn save_slot_file(&mut self, slot: usize, path: &Path) -> Result<u64> {
@@ -1970,7 +1988,7 @@ impl GpuModel<'_> {
                 let victims: Vec<usize> = plan.victims.iter().copied()
                     .filter(|&i| !self.slot_empty(i)).collect();
                 if !victims.is_empty() && !allow_evict {
-                    bail!("restore needs to evict non-empty slot(s) {:?}; pass force=1 to allow it", victims);
+                    return Err(EvictionConflict { victims }.into());
                 }
                 // The target is not a victim of its own growth.
                 let mut active = self.active.clone();

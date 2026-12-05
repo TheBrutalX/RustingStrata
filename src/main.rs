@@ -6192,6 +6192,42 @@ impl Drop for OwnState {
     }
 }
 
+/// HTTP status for a failed `/slots/{id}` action. Only a unified restore that would evict non-empty slots is a
+/// conflict (the typed [`rusting_strata::gpu_model::EvictionConflict`]); every other failure, including a slot file
+/// whose path contains `evict`, is a bad request. Kept out of the route so the mapping is testable without a GPU.
+fn slot_action_status(err: &anyhow::Error) -> &'static str {
+    let evict = err.chain().any(|e| e.downcast_ref::<rusting_strata::gpu_model::EvictionConflict>().is_some());
+    if evict { "409 Conflict" } else { "400 Bad Request" }
+}
+
+#[cfg(test)]
+mod slot_action_status_tests {
+    use super::slot_action_status;
+    use anyhow::Context;
+    use rusting_strata::gpu_model::EvictionConflict;
+
+    #[test]
+    fn a_genuine_eviction_conflict_is_409() {
+        // The context `GpuModel::restore_slot_file` adds around an install failure.
+        let err = anyhow::Error::new(EvictionConflict { victims: vec![1, 2] })
+            .context("restoring /mnt/slots/slot-0.bin");
+        assert!(format!("{err:#}").contains("evict"));
+        assert_eq!(slot_action_status(&err), "409 Conflict");
+    }
+
+    #[test]
+    fn a_slot_file_error_under_an_evict_path_is_400() {
+        // The same context `GpuModel::restore_slot_file` adds; `read_header` produces the real bad-magic failure.
+        let mut bad = std::io::Cursor::new(b"not a STRATASLOT file".to_vec());
+        let err = rusting_strata::slot_file::read_header(&mut bad)
+            .map(|_| ())
+            .with_context(|| format!("validating {}", std::path::Path::new("/mnt/slots/evict/slot-evict.bin").display()))
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("evict"), "the fixture must exercise the old substring: {err:#}");
+        assert_eq!(slot_action_status(&err), "400 Bad Request");
+    }
+}
+
 fn gpu_model_stats(g: &GpuModel, s: &mut serve::Stats) {
     // Over every device of a layer split (issue #205).
     s.vram = g.parts().try_fold((0, 0), |a, p| p.gpu.mem_info().ok().map(|(f, t)| (a.0 + (t - f) as u64, a.1 + t as u64)));
@@ -6629,7 +6665,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, mut l: Option<&mu
                 Ok(v) => send(&mut w, "200 OK", v),
                 Err(err) => {
                     let msg = format!("{err:#}");
-                    let status = if msg.contains("evict") { "409 Conflict" } else { "400 Bad Request" };
+                    let status = slot_action_status(&err);
                     send(&mut w, status, json!({"error": {"message": msg, "type": "invalid_request_error"}}))
                 }
             }
