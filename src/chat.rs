@@ -149,9 +149,11 @@ pub struct Msg {
     pub tool_call_id: Option<String>,
 }
 
-/// A tool call in an assistant message; `args` is the parsed arguments object.
+/// A tool call in an assistant message; `args` is the parsed arguments object. `id` is the client's
+/// `tool_calls[].id`, kept byte-for-byte; only a genuinely absent ID gets a stable `call_{i}` fallback
+/// in the Jinja context (the position in this assistant message).
 #[derive(Clone, Debug, PartialEq)]
-pub struct Call { pub name: String, pub args: Json }
+pub struct Call { pub id: Option<String>, pub name: String, pub args: Json }
 
 impl Msg {
     pub fn new(role: &str, content: &str) -> Msg { Msg { role: role.into(), content: content.into(), reasoning: None, calls: vec![], images: vec![], tool_call_id: None } }
@@ -216,7 +218,7 @@ impl Msg {
                     Json::Null => bail!("tool call without arguments"),
                     a => a.clone(),
                 };
-                Ok(Call { name, args })
+                Ok(Call { id: c.get("id").as_str().map(Into::into), name, args })
             }).collect::<anyhow::Result<_>>()?,
             _ => bail!("tool_calls must be an array on an assistant message"),
         };
@@ -1062,7 +1064,7 @@ mod qwen4_tests {
         let tool: Json = serde_json::from_str(r#"{"type":"function","function":{"name":"get_weather","description":"Get the weather for a city.","parameters":{"type":"object","properties":{"city":{"type":"string","description":"City name"},"days":{"type":"integer","description":"Days ahead"}},"required":["city"]}}}"#).unwrap();
         let tool = tool_def(&tool).unwrap();
         let mut a = Msg::new("assistant", "");
-        a.calls.push(Call { name: "get_weather".into(), args: serde_json::from_str(r#"{"city":"Paris","days":3}"#).unwrap() });
+        a.calls.push(Call { id: None, name: "get_weather".into(), args: serde_json::from_str(r#"{"city":"Paris","days":3}"#).unwrap() });
         let m = [Msg::new("user", "Weather in Paris?"), a, Msg::new("tool", "Sunny, 21C")];
         assert_eq!(Template::Qwen4 { effort: None }.render(&m, &[tool], true, false, true), "<|im_start|>system\nReasoning effort is set to high.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Get the weather for a city.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\", \"description\": \"City name\"}, \"days\": {\"type\": \"integer\", \"description\": \"Days ahead\"}}, \"required\": [\"city\"]}}}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\nWeather in Paris?<|im_end|>\n<|im_start|>assistant\n<think></think><tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n<parameter=days>\n3\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>tool\nSunny, 21C\n<|im_end|>\n<|im_start|>assistant\n<think>");
     }

@@ -324,7 +324,10 @@ other MCP clients use, and pass it with `--mcp <file>` (or `STRATA_MCP`; the def
   `/apply-template`; other model families still use the built-in renderer unless the flag is given. Tool calls
   in replies are parsed from `<tool_call>` XML on both paths. Prefix reuse works with the flag too: the reusable
   system and history prefixes are the shared prefixes of renders with and without the generation prompt, so
-  `usage.prompt_tokens_details.cached_tokens` keeps working.
+  `usage.prompt_tokens_details.cached_tokens` keeps working. Assistant `tool_calls` keep the client's `id`
+  byte-for-byte, so every `tool` message's `tool_call_id` matches the call it answers; a call sent without an `id`
+  gets the stable fallback `call_{i}` (zero-based position in that assistant message). The fallback is never used
+  to rename a supplied ID.
 - `--chat-template-file PATH` (`chat` and `serve`) reads the Jinja template from a file instead of the GGUF's
   `tokenizer.chat_template`, like llama.cpp's `--chat-template-file`. It implies `--jinja`, and `serve` serves that
   template from `/apply-template` too; use it for a model whose GGUF embeds an outdated or unwanted template.

@@ -1221,6 +1221,44 @@ fn call_deltas(calls: &[(String, String)], sent: &mut Vec<String>, i: impl std::
     v
 }
 
+#[cfg(test)]
+mod call_id_tests {
+    use super::*;
+
+    #[test]
+    fn streamed_call_delta_ids_survive_history_sent_back_after_a_tool_call() {
+        // The server emits call_{request}_{index} on the first delta of each streamed call.
+        let mut sent = vec![];
+        let deltas = call_deltas(&[("calc".into(), r#"{"x":1}"#.into()), ("noop".into(), "{}".into())], &mut sent, 7);
+        let ids: Vec<_> = deltas.iter().filter_map(|d| d["id"].as_str().map(str::to_owned)).collect();
+        assert_eq!(ids, ["call_7_0", "call_7_1"]);
+        for (k, want) in [r#"{"x":1}"#, "{}"].into_iter().enumerate() {
+            let joined: String = deltas.iter()
+                .filter(|d| d["index"].as_u64() == Some(k as u64))
+                .filter_map(|d| d["function"]["arguments"].as_str())
+                .collect();
+            assert_eq!(joined, want);
+        }
+        // The client rebuilds the assistant message from those deltas and sends it back with both results.
+        let body = json!({"messages": [
+            {"role": "user", "content": "do it"},
+            {"role": "assistant", "content": "", "tool_calls": [
+                {"id": ids[0], "type": "function", "function": {"name": "calc", "arguments": r#"{"x":1}"#}},
+                {"id": ids[1], "type": "function", "function": {"name": "noop", "arguments": "{}"}}
+            ]},
+            {"role": "tool", "tool_call_id": ids[0], "content": "a"},
+            {"role": "tool", "tool_call_id": ids[1], "content": "b"}
+        ]});
+        let req = serve::chat_request(body.to_string().as_bytes()).unwrap();
+        let ctx = req.jinja_context(true, true, true).unwrap();
+        let out = ctx["messages"].as_array().unwrap();
+        assert_eq!(out[1]["tool_calls"][0]["id"], "call_7_0");
+        assert_eq!(out[1]["tool_calls"][1]["id"], "call_7_1");
+        assert_eq!(out[2]["tool_call_id"], "call_7_0");
+        assert_eq!(out[3]["tool_call_id"], "call_7_1");
+    }
+}
+
 fn chunk_env_updates(n: usize, present: impl Fn(&str) -> bool) -> Vec<(&'static str, String)> {
     if !(1..=(1 << 20)).contains(&n) { return vec![]; }
     ["STRATA_DS_CHUNK", "STRATA_GLM_CHUNK", "STRATA_G4_CHUNK"].into_iter()

@@ -638,7 +638,7 @@ fn template_and_calls() {
     let tool = obj(r#"{"type":"function","function":{"name":"get","description":"weather","parameters":{"type":"object","properties":{}}}}"#);
     let mut call = Msg::new("assistant", "");
     call.reasoning = Some("plan".into());
-    call.calls = vec![Call { name: "get".into(), args: obj(r#"{"n":3,"city":"Kyiv"}"#) }];
+    call.calls = vec![Call { id: None, name: "get".into(), args: obj(r#"{"n":3,"city":"Kyiv"}"#) }];
     assert_eq!(render(&[Msg::new("user", "hi"), call, Msg::new("tool", "sun")], &[tool], false),
         "<|message_system|>tool_declare<|content_xml|>[{\"description\":\"weather\",\"name\":\"get\",\"parameters\":{\"type\":\"object\",\"properties\":{}},\"type\":\"function\"}]<|end_message|>\
          <|message_system|><|content_text|>Thinking effort level: 0<|end_message|>\

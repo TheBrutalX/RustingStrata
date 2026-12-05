@@ -129,6 +129,12 @@ fn messages_api_request() {
     let m: Vec<_> = r.messages.iter().map(|m| (m.role.as_str(), m.content.as_str(), m.calls.len())).collect();
     assert_eq!(m, [("system", "Be brief.", 0), ("user", "Fix it", 0), ("assistant", "Reading.", 1), ("tool", "fn a() {}", 0), ("user", "go on", 0)]);
     assert_eq!(r.messages[2].calls[0].args.dump(), r#"{"path": "a.rs"}"#);
+    // Issue #41: the Anthropic conversion keeps tool_use.id and tool_use_id, and Jinja renders them unchanged.
+    assert_eq!(r.messages[2].calls[0].id.as_deref(), Some("t1"));
+    assert_eq!(r.messages[3].tool_call_id.as_deref(), Some("t1"));
+    let ctx = r.jinja_context(true, true, true).unwrap();
+    assert_eq!(ctx["messages"][2]["tool_calls"][0]["id"], "t1");
+    assert_eq!(ctx["messages"][3]["tool_call_id"], "t1");
     assert_eq!(r.tools.len(), 1);
     assert_eq!((r.max_tokens, r.stream), (Some(50), true));
     // The Anthropic key header counts as the bearer key.
