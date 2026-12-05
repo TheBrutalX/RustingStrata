@@ -237,7 +237,7 @@ fn template_and_calls() {
     let r = render(&msgs, &[], "low", false);
     assert!(r.starts_with("<|im_start|>system\nS\n\n# Reasoning effort\n\nReasoning effort is set to low."), "{r}");
     assert!(r.ends_with("<|im_start|>user\nq<|im_end|>\n<|im_start|>assistant\nok<|im_end|>\n<|im_start|>user\nq2<|im_end|>\n<|im_start|>assistant\n"), "{r}");
-    a.calls = vec![crate::chat::Call { name: "get".into(), args: serde_json::from_str(r#"{"city": "Kyiv"}"#).unwrap() }];
+    a.calls = vec![crate::chat::Call { id: None, name: "get".into(), args: serde_json::from_str(r#"{"city": "Kyiv"}"#).unwrap() }];
     msgs.extend([a, Msg::new("tool", "sun"), Msg::new("tool", "rain")]);
     assert!(render(&msgs, &[], "high", false).ends_with("<|im_start|>assistant\n<think>\nplan\n</think>\n\nok\n<tool_call>\n{\"name\": \"get\", \"arguments\": {\"city\": \"Kyiv\"}}\n</tool_call><|im_end|>\n\
          <|im_start|>user\n<tool_response>\nsun\n</tool_response>\n<tool_response>\nrain\n</tool_response><|im_end|>\n<|im_start|>assistant\n"));

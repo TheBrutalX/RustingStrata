@@ -417,7 +417,7 @@ fn tools() {
     let args = |s: &str| serde_json::from_str::<Json>(s).unwrap();
     let mut a = Msg::new("assistant", "");
     a.reasoning = Some("plan".into());
-    a.calls = vec![Call { name: "get_weather".into(), args: args(r#"{"city": "Kyiv", "days": 3, "opts": {"deep": true}}"#) }, Call { name: "ping".into(), args: args("{}") }];
+    a.calls = vec![Call { id: None, name: "get_weather".into(), args: args(r#"{"city": "Kyiv", "days": 3, "opts": {"deep": true}}"#) }, Call { id: None, name: "ping".into(), args: args("{}") }];
     let msgs = [Msg::new("system", "S"), Msg::new("user", "weather?"), a, Msg::new("tool", "sun"), Msg::new("tool", r#"{"ok": true}"#)];
     assert_eq!(render(&msgs, &tools, true), r#"<s>system<|role_sep|>
 S<|message_sep|>

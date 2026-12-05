@@ -2,6 +2,7 @@
 
 use rusting_strata::jinja::JinjaTemplate;
 use rusting_strata::serve::chat_request;
+use serde_json::json;
 
 const BODY: &str = r#"{
   "messages": [
@@ -50,7 +51,9 @@ fn context_flattens_kwargs_tools_and_generation_prompt() {
         msgs[2]["tool_calls"][0]["function"]["arguments"],
         serde_json::json!({"x": 1})
     );
-    assert_eq!(msgs[3]["tool_call_id"], "call_1");
+    // Issue #41: the assistant call ID reaches the template unchanged and matches its tool result.
+    assert_eq!(msgs[2]["tool_calls"][0]["id"], "call_1");
+    assert_eq!(msgs[2]["tool_calls"][0]["id"], msgs[3]["tool_call_id"]);
     assert_eq!(ctx["tools"][0]["function"]["name"], "calc");
     // The GGUF template receives the tools as the client sent them, not the built-in renderer's normalized copy.
     assert_eq!(ctx["tools"][1]["strict"], serde_json::json!(true));
@@ -82,4 +85,79 @@ fn template_sees_the_flattened_context() {
             .unwrap(),
         "False|xhigh|4|True|calc|True"
     );
+}
+
+/// A follow-up request body: an assistant message with the given call IDs and one matching tool result each.
+fn history_body(calls: &[(&str, &str, &str)], results: &[(&str, &str)]) -> Vec<u8> {
+    let calls = calls.iter().map(|(id, name, args)| json!({
+        "id": id,
+        "type": "function",
+        "function": {"name": name, "arguments": args},
+    })).collect::<Vec<_>>();
+    let mut messages = vec![
+        json!({"role": "user", "content": "do the work"}),
+        json!({"role": "assistant", "content": "", "tool_calls": calls}),
+    ];
+    for (id, content) in results {
+        messages.push(json!({"role": "tool", "tool_call_id": id, "content": content}));
+    }
+    serde_json::to_vec(&json!({"messages": messages})).unwrap()
+}
+
+/// Every supplied ID must reach Jinja byte-for-byte and match the tool result that answers it.
+fn assert_call_ids(body: &[u8], expected: &[&str]) {
+    let ctx = chat_request(body).unwrap().jinja_context(true, true, true).unwrap();
+    let msgs = ctx["messages"].as_array().unwrap();
+    let calls = msgs[1]["tool_calls"].as_array().unwrap();
+    assert_eq!(calls.len(), expected.len());
+    for (i, id) in expected.iter().enumerate() {
+        assert_eq!(calls[i]["id"].as_str().unwrap(), *id, "assistant call {i}");
+        assert_eq!(msgs[2 + i]["role"], "tool");
+        assert_eq!(msgs[2 + i]["tool_call_id"].as_str().unwrap(), *id, "tool result {i}");
+    }
+}
+
+#[test]
+fn supplied_non_index_call_ids_survive_follow_up_requests() {
+    // A normal (non-streamed) completion returned three calls whose IDs do not match their positions.
+    let normal = history_body(
+        &[("alpha-7", "calc", r#"{"x":1}"#), ("beta-42", "noop", "{}"), ("call_1", "lookup", r#"{"q":"k"}"#)],
+        &[("alpha-7", "a"), ("beta-42", "b"), ("call_1", "c")],
+    );
+    assert_call_ids(&normal, &["alpha-7", "beta-42", "call_1"]);
+
+    // A streamed completion emits `call_{request}_{index}` IDs; the client rebuilds the assistant message
+    // from the deltas and sends it back with one matching tool result per call.
+    let streamed = history_body(
+        &[("call_914_0", "calc", r#"{"x":2}"#), ("call_914_1", "noop", "{}")],
+        &[("call_914_0", "a"), ("call_914_1", "b")],
+    );
+    assert_call_ids(&streamed, &["call_914_0", "call_914_1"]);
+}
+
+#[test]
+fn absent_call_ids_use_the_stable_zero_based_fallback() {
+    let body = r#"{"messages":[
+        {"role":"user","content":"hi"},
+        {"role":"assistant","content":"","tool_calls":[
+          {"type":"function","function":{"name":"a","arguments":"{}"}},
+          {"type":"function","function":{"name":"b","arguments":"{}"}}]},
+        {"role":"tool","tool_call_id":"call_0","content":"a"},
+        {"role":"tool","tool_call_id":"call_1","content":"b"}
+      ]}"#;
+    let ctx = chat_request(body.as_bytes()).unwrap().jinja_context(true, true, true).unwrap();
+    let msgs = ctx["messages"].as_array().unwrap();
+    assert_eq!(msgs[1]["tool_calls"][0]["id"], "call_0");
+    assert_eq!(msgs[1]["tool_calls"][1]["id"], "call_1");
+
+    // A supplied ID is never renamed, even when a later call has none: the fallback is by position.
+    let mixed = r#"{"messages":[
+        {"role":"user","content":"hi"},
+        {"role":"assistant","content":"","tool_calls":[
+          {"id":"keep-me","type":"function","function":{"name":"a","arguments":"{}"}},
+          {"type":"function","function":{"name":"b","arguments":"{}"}}]}]}"#;
+    let ctx = chat_request(mixed.as_bytes()).unwrap().jinja_context(true, true, true).unwrap();
+    let calls = ctx["messages"][1]["tool_calls"].as_array().unwrap();
+    assert_eq!(calls[0]["id"], "keep-me");
+    assert_eq!(calls[1]["id"], "call_1");
 }

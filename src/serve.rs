@@ -783,8 +783,11 @@ pub fn jinja_context(messages: &[Msg], tools: &Value, kwargs: &serde_json::Map<S
         if let Some(id) = &m.tool_call_id { o["tool_call_id"] = Value::String(id.clone()); }
         if !m.calls.is_empty() {
             let calls = m.calls.iter().enumerate().map(|(i, c)| {
+                // A supplied ID is preserved byte-for-byte so a tool result can refer back to it. The
+                // stable, zero-based `call_{i}` fallback applies only when the client supplied none.
+                let id = c.id.clone().unwrap_or_else(|| format!("call_{i}"));
                 Ok(serde_json::json!({
-                    "id": format!("call_{i}"),
+                    "id": id,
                     "type": "function",
                     "function": {"name": c.name, "arguments": serde_json::to_value(&c.args)?},
                 }))
