@@ -12,6 +12,7 @@
 - [LORA.md](LORA.md): runtime LoRA / abliteration adapters.
 - [SUPPORTED_GPUS.md](SUPPORTED_GPUS.md): every GPU tried so far.
 - [AMD.md](AMD.md): known AMD issues and what to send in a report.
+- [FORK-WORKFLOW.md](FORK-WORKFLOW.md): fork `main` as the integration point, the historical `feat/prefill-gemm` branch, the fork-only review checklist and issue/PR linking.
 
 ## Benchmark history
 

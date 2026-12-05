@@ -131,4 +131,5 @@ HIP/ROCm has no device on this host: record it as unavailable, do not run it, an
 2. For a change touching CUDA/HIP/Vulkan, the model, serving or the KV/slot paths: a completed GPU window with
    the expected model/backend, the commands and the results in the PR body.
 3. Upstream merges go through fork `main` (the integration point); run the same tests before merging upstream
-   into the fork, and keep `docs/CI.md` and the workflow in sync with the test names.
+   into the fork, and keep `docs/CI.md` and the workflow in sync with the test names. The fork-only review
+   checklist, linking convention and historical PR mapping are in [FORK-WORKFLOW.md](FORK-WORKFLOW.md).
