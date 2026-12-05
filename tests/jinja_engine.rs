@@ -90,3 +90,39 @@ fn compile_errors_name_the_template() {
         "unexpected error: {err:#}"
     );
 }
+
+/// Compile and render the full Qwen4 GGUF reference template through MiniJinja.
+///
+/// `{%- generation -%}` / `{%- endgeneration -%}` are a transformers extension. The shim keeps the
+/// block body verbatim, so the rendered prompt is byte-identical to jinja2's output for the same
+/// context (expected bytes recorded in `src/chat.rs` qwen4_tests, from `render_template.py`).
+#[test]
+fn qwen4_reference_template_renders_generation_block() {
+    let tpl = JinjaTemplate::new(include_str!("../tools/qwen4_ref/template.jinja"))
+        .expect("full Qwen4 reference template should compile");
+    let ctx = json!({
+        "messages": [
+            {"role": "system", "content": "Be brief."},
+            {"role": "user", "content": "Hi"},
+            {"role": "assistant", "content": "Hello.", "reasoning_content": "greet"},
+            {"role": "user", "content": "Bye"},
+        ],
+        "enable_thinking": true,
+        "preserve_thinking": true,
+        "add_generation_prompt": true,
+    });
+    let expected = concat!(
+        "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n",
+        "<|im_start|>system\nBe brief.<|im_end|>\n",
+        "<|im_start|>user\nHi<|im_end|>\n",
+        "<|im_start|>assistant\n<think>greet</think>Hello.<|im_end|>\n",
+        "<|im_start|>user\nBye<|im_end|>\n",
+        "<|im_start|>assistant\n<think>",
+    );
+
+    let rendered = tpl.render(&ctx).expect("Qwen4 reference template should render");
+    assert_eq!(rendered, expected);
+    // The generation delimiters are not emitted and the block body appears exactly once.
+    assert!(!rendered.contains("generation"), "{rendered}");
+    assert_eq!(rendered.matches("<think>greet</think>Hello.").count(), 1);
+}

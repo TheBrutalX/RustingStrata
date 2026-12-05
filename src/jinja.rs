@@ -62,10 +62,19 @@ fn environment() -> Environment<'static> {
         },
     );
     // Qwen3.8 templates call `.items()` on tool-call argument maps; MiniJinja exposes `|items` instead.
+    // Qwen4's reference template also calls Python's `.get(key)` on maps; MiniJinja's `get_item`
+    // returns undefined for a missing key, which is what the template's `default`/falsy checks want.
     env.set_unknown_method_callback(|state, value, method, args| {
         if value.kind() == ValueKind::Map && method == "items" {
             let _: () = from_args(args)?;
             state.apply_filter("items", &[value.clone()])
+        } else if value.kind() == ValueKind::Map && method == "get" && (1..=2).contains(&args.len()) {
+            let item = value.get_item(&args[0])?;
+            if args.len() == 2 && item.is_undefined() {
+                Ok(args[1].clone())
+            } else {
+                Ok(item)
+            }
         } else {
             Err(Error::from(ErrorKind::UnknownMethod))
         }
@@ -120,7 +129,45 @@ fn slice_from_expr(start: &str) -> String {
     }
 }
 
+/// Rewrite transformers' `generation` / `endgeneration` block tags into a transparent MiniJinja
+/// `if true` / `endif` pair. Only the tag name changes: the `{%-` / `-%}` markers and any whitespace
+/// around them are kept byte for byte, so whitespace control is unchanged. The body is rendered
+/// verbatim, matching jinja2's generation extension (whose `_run` returns `caller()`).
+fn rewrite_generation_blocks(src: &str) -> String {
+    let mut out = String::with_capacity(src.len());
+    let mut pos = 0;
+    while let Some(rel) = src[pos..].find("{%") {
+        let start = pos + rel;
+        let Some(rel_end) = src[start + 2..].find("%}") else {
+            break; // unclosed statement: leave the remainder untouched
+        };
+        let end = start + 2 + rel_end + 2;
+        let inner = &src[start + 2..end - 2];
+        let tag = inner.trim().trim_start_matches('-').trim_end_matches('-').trim();
+        let replacement = match tag {
+            "generation" => Some("if true"),
+            "endgeneration" => Some("endif"),
+            _ => None,
+        };
+        if let Some(replacement) = replacement {
+            let at = inner.find(tag).expect("tag is inside the statement");
+            out.push_str(&src[pos..start + 2]); // "{%"
+            out.push_str(&inner[..at]);
+            out.push_str(replacement);
+            out.push_str(&inner[at + tag.len()..]);
+            out.push_str(&src[end - 2..end]); // "%}"
+        } else {
+            out.push_str(&src[pos..end]);
+        }
+        pos = end;
+    }
+    out.push_str(&src[pos..]);
+    out
+}
+
 fn preprocess(src: &str) -> String {
+    let src = rewrite_generation_blocks(src);
+
     const PYTHON_METHODS: [&str; 5] = [
         ".startswith(",
         ".endswith(",
@@ -129,7 +176,7 @@ fn preprocess(src: &str) -> String {
         ".rstrip(",
     ];
     if !PYTHON_METHODS.iter().any(|method| src.contains(method)) {
-        return src.to_string();
+        return src;
     }
     let mut s = src
         .replace(".startswith(", " is startingwith(")
@@ -258,9 +305,24 @@ mod tests {
     }
 
     #[test]
+    fn map_get_method_works_with_and_without_default() {
+        let tpl = JinjaTemplate::new("{{ a.get('x') }}|{{ a.get('y', 'd') }}|{{ a.get('x', 'd') }}")
+            .unwrap();
+        let ctx = serde_json::json!({"a": {"x": 1}});
+        assert_eq!(tpl.render(&ctx).unwrap(), "1|d|1");
+    }
+
+    #[test]
     fn renders_context_with_compatibility_filters() {
         let tpl = JinjaTemplate::new("{{ text.startswith('a') }} {{ text.endswith('z') }} {{ text.split('-')[1] }} {{ text.split('-')[:2]|join('+') }}").unwrap();
         let ctx = serde_json::json!({"text": "abc-def-z"});
         assert_eq!(tpl.render(&ctx).unwrap(), "True True def abc+def");
+    }
+
+    #[test]
+    fn generation_block_is_transparent_and_preserves_whitespace_control() {
+        let src = "a \n {%- generation -%} \n {{ body }} \n {%- endgeneration -%} \n z";
+        let tpl = JinjaTemplate::new(src).unwrap();
+        assert_eq!(tpl.render(&serde_json::json!({"body": "B"})).unwrap(), "aBz");
     }
 }
