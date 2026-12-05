@@ -5,16 +5,21 @@ archived conversation. This is the next layer above [SLOT-SAVE.md](SLOT-SAVE.md)
 `STRATASLOT` v1 file and the explicit save/restore API; this one defines the **policy, index, budget and matching**
 that make those files a cache the server manages on its own.
 
-**Status: implemented (phase 1, plus the phase-2 subset).** New archive entries are format-2 segmented entries
-with content-addressed KV segments; leases, TTL, per-key quota and pin/unpin are implemented. v1 entries remain
-readable. The remaining phase-2 work (asynchronous v2 save/restore, shutdown checkpoint, manifest journal) is
-listed below and analysed in [SLOT-ARCHIVE-PHASE2.md](SLOT-ARCHIVE-PHASE2.md). The phase-1 decisions still hold:
+**Status: implemented (phase 1, the phase-2 subset, and the operational follow-ups described below).** New archive
+entries are format-2 segmented entries with content-addressed KV segments; leases, TTL, per-key quota, pin/unpin,
+the `manifest.log` journal, v2 rebuild after manifest loss and an opt-in shutdown checkpoint are implemented.
+v1 entries remain readable. Automatic v2 saves/restores use a background writer/reader with scheduler yields;
+request-level `saving`/`restoring` states and multi-version branching remain open. The original phase-2 design is
+kept for history in [SLOT-ARCHIVE-PHASE2.md](SLOT-ARCHIVE-PHASE2.md); this document records the implemented status.
+The phase-1 decisions still hold:
 
 - restore is automatic, by **exact token-prefix match**, optionally scoped by a request's `conversation_id`; without
   that field no client change is needed;
-- checkpoint triggers are **before a slot is freed** and **before a prompt diverges from the slot history**
-  (which covers switching conversation and compacting);
-- a checkpoint on server shutdown is **not** in phase 1; it is a phase-2 follow-up (see §9.6).
+- checkpoint triggers are **before a slot is freed**, **before a prompt diverges from the slot history**
+  (which covers switching conversation and compacting), and, when `--slot-archive-on-shutdown` is set, on a graceful
+  stop;
+- a checkpoint on server shutdown was a phase-2 follow-up at design time and is now implemented as an opt-in flag
+  (off by default; see §9.6).
 
 The existing explicit `--slot-save-path` files remain unchanged. The archive is a second, opt-in directory.
 
@@ -39,13 +44,24 @@ Phase-2 subset added:
   payloads, per-entry `SegmentRef` lists, `Lease`, TTL, per-key quota, pin/unpin and `pinned_bytes`.
 - `src/gpu_model/slot.rs`: `save_kv_segment` / `restore_kv_segment`, `save_recurrent_to` /
   `restore_recurrent_from`, `save_slot_to` / `restore_slot_from`, and the bounded async writer/reader
-  (`save_slot_file_async_as`). The v1 async path is used for v1-format restores; v2 saves are synchronous.
+  (`save_slot_file_async_as`). The v1 async path is used for v1-format restores; the phase-2 v2 saves were
+  synchronous (the current automatic path is described below).
 - `src/main.rs`: `--slot-archive-ttl`, `--slot-archive-per-key-gb`, `--slot-archive-pin-gb`,
   `POST /slots/archive/{id}?action=pin|unpin`, `pinned_bytes`/`expired` output, the lease-aware `DELETE` `409`,
   and the v2 checkpoint/restore path.
 - `tools/test_slot_archive_dedup.sh`: end-to-end cross-conversation segment sharing, delete-refcount and restart.
 
-Verified on the integration branch:
+Implemented after the phase-2 subset:
+
+- `src/main.rs`: `--slot-archive-on-shutdown` (off by default), `--slot-archive-shutdown-timeout` (default `30s`)
+  and `--slot-archive-gc-interval` (default `5m`); `checkpoint_slots_on_shutdown` on a graceful stop
+  (`reason = "shutdown"`, most recently used first, within the deadline) and the periodic GC timer.
+- `src/slot_archive.rs`: `JOURNAL = "manifest.log"` with append/compact and journal replay at open; `rebuild_manifest`
+  reconstructs v2 entries from `.state` files, including the version-3 conversation scope, after manifest loss.
+- Automatic v2 saves/restores use `start_async_segmented_save_conv` / `start_async_segmented_restore` with bounded
+  channels and scheduler yields between GPU copies; the explicit `action=checkpoint` route stays synchronous.
+
+Historical results from the phase-2 integration branch (not re-run for this documentation update):
 
 - `tools/test_slot_archive.sh`: **106/106** checks (28 single + 10 restart + 21 parallel + 15 parallel-restart +
   30 lifecycle + 2 no-flag). The parallel run confirms A/B in two slots, C evicting one conversation, the archive
@@ -60,11 +76,11 @@ Verified on the integration branch:
   `prefill_cached_reuses_history`, `prefill_matches_reference`.
 - `STRATASLOT` flags are stable across saves (the AUX flag no longer depends on whether `saved` was allocated).
 
-Not in the phase-2 subset (see §17 and [SLOT-ARCHIVE-PHASE2.md](SLOT-ARCHIVE-PHASE2.md)): asynchronous/chunked
-v2 save and restore, request-level `saving`/`restoring` states and scheduler interleaving, a shutdown checkpoint,
-manifest journal/batching, v2 rebuild after manifest loss, multi-version branching, and checkpointing parked host
-state on LRU eviction. The v1 async writer/reader API exists, but an automatic v2 checkpoint still holds the
-archive mutex and the model thread.
+Not implemented at this revision (the original phase-2 list was wider — see §17 and
+[SLOT-ARCHIVE-PHASE2.md](SLOT-ARCHIVE-PHASE2.md) for the historical wording): request-level `saving`/`restoring`
+states and fuller scheduler interleaving (the current yield services decode steps of other held slots only, not
+admission or prefill), multi-version branching, and checkpointing parked host state on LRU eviction. The background
+v2 save/restore path and the shutdown/journal/rebuild work listed as future in that design are now implemented.
 
 ## 1. Goal
 
@@ -86,9 +102,9 @@ context, or stopping work for the night should not throw away a prefill that too
   remain readable.
 - Encryption or compression in v1. Files are plaintext, like the explicit slot files.
 - Saving a slot in the middle of a generation. A checkpoint requires an idle slot whose `pos == history.len()`.
-- Moving a live slot to disk asynchronously in this wave. The v1 async writer/reader exists, but an automatic v2
-  checkpoint is synchronous and blocks the model thread; the chunked v2 path is the remaining phase-2 work
-  (§10.3).
+- Moving a live slot to disk asynchronously **in the original wave** (historical). Automatic v2 checkpoints/restores
+  now use a background writer/reader: the model thread copies one segment at a time and yields to the scheduler
+  between copies (§10.3). The explicit `action=checkpoint` route is still synchronous.
 - Cross-model or cross-KV restore. The fingerprint still decides compatibility.
 - A UI for browsing or editing archive entries. The HTTP metadata/delete API is enough for v1.
 - Sharing entries between API keys by default. Entries are owner-scoped (§15).
@@ -116,9 +132,10 @@ What phase 1 added:
 - best-effort restore: a missing, corrupt, foreign or owner-mismatched entry falls back to normal prefill.
 
 What the phase-2 subset added: format-2 segmented entries with content-addressed KV segments and shared prefixes
-(§7.4), entry leases/refcounts, TTL, per-key quota, and the admin pin/unpin route. Still phase 2 (or later): a
-chunked/asynchronous v2 save and restore with scheduler interleaving, a shutdown checkpoint, manifest
-journal/batching, v2 rebuild after manifest loss, and multi-version branching.
+(§7.4), entry leases/refcounts, TTL, per-key quota, and the admin pin/unpin route. Implemented later: the background
+v2 save/restore path with bounded channels and scheduler yields, the manifest journal, v2 rebuild after manifest
+loss, and the opt-in shutdown checkpoint. Still open: request-level `saving`/`restoring` states and multi-version
+branching.
 
 ## 4. Terms
 
@@ -188,7 +205,7 @@ document does not pretend otherwise.
                         |
                  generation starts
 
-  slot idle and about to be reused / prompt diverges / unified reclaim
+  slot idle and about to be reused / prompt diverges / unified reclaim / graceful stop (opt-in)
                         |
               archive.checkpoint(slot, reason)
                         |
@@ -208,8 +225,10 @@ Components:
 - **`GpuModel`**: exposes `slot_tokens`, `saved_owner`, `slot_fingerprint`; performs the GPU copies in
   `save_slot_file`/`restore_slot_file` (v1) and `save_kv_segment`/`restore_kv_segment` plus
   `save_recurrent_to`/`restore_recurrent_from` (v2).
-- **Writer thread**: used by the v1 async save/restore API. Automatic v2 checkpoints are synchronous in this wave;
-  the server's `pending` list and 10 s drain remain for the v1 API.
+- **Writer/reader threads**: used by the v1 async save/restore API and by automatic v2 saves/restores
+  (`start_async_segmented_save_conv` / `start_async_segmented_restore`). The model thread performs bounded GPU
+  copies with scheduler yields between them; the explicit v2 checkpoint route is synchronous. The server's
+  `pending` list and 10 s drain remain for the v1 API.
 
 The archive must not live inside `GpuModel`: the GPU code knows how to copy a slot, not where the cache directory
 is, how much disk it may use or which slot to pick. Triggers and matching belong to the scheduler.
@@ -221,6 +240,9 @@ is, how much disk it may use or which slot to pick. Triggers and matching belong
 ```
 <archive-dir>/manifest.json
 <archive-dir>/manifest.json.tmp.<pid>.<nanos>
+<archive-dir>/manifest.log             append-only manifest journal
+<archive-dir>/manifest.json.bad.<ts>   corrupt manifest moved aside at open
+<archive-dir>/manifest.log.bad.<ts>    unusable journal moved aside at open
 <archive-dir>/segments.json
 <archive-dir>/segments.json.tmp.<pid>.<nanos>
 <archive-dir>/<2 hex>/<id>.slot        format 1 (legacy entries)
@@ -292,8 +314,8 @@ Fields:
 - `created_ms`, `last_used_ms`: wall-clock milliseconds; LRU uses `last_used_ms`.
 - `parent`: the longest entry whose history is a prefix of this one, if known; used for lineage pruning.
 - `pinned`: admin protection from GC; set by `POST /slots/archive/{id}?action=pin|unpin`.
-- `reason`: `divergence`, `evict` or `checkpoint`; a manifest rebuild records `recovered`. `shutdown` is not
-  emitted because there is no shutdown checkpoint.
+- `reason`: `divergence`, `evict`, `checkpoint` or `shutdown` (the last only from `--slot-archive-on-shutdown`);
+  a manifest rebuild records `recovered`.
 - `format`: `1` or `2`.
 
 `used_bytes` is derived by summing `bytes`; it is not stored, to avoid a second source of truth. Segment rows in
@@ -306,6 +328,12 @@ Fields:
   `segments/`.
 - Manifest: write `manifest.json.tmp.<pid>.<nanos>`, fsync, rename over `manifest.json`, fsync the directory on Unix
   (best effort elsewhere). `segments.json` uses the same temp+fsync+rename sequence.
+- Journal: additions, deletions, pins and batched LRU touches are appended as fsynced JSON lines to `manifest.log`.
+  A failed append is rolled back to the previous length; a truncated tail record is ignored on open. At open a valid
+  `manifest.json` is loaded and the journal replayed over it; the journal is compacted into the snapshot when it
+  reaches the snapshot's size or 4096 records, and eagerly for archives with at most 256 entries. If the snapshot is
+  missing or corrupt, the journal is discarded (preserved as `manifest.log.bad.<ts>`) and the index is rebuilt from
+  the files.
 - Crash windows:
   - file renamed, manifest not updated: the file is an orphan. At startup a v1 `.slot` orphan is adopted by
     reading its header and token list, or deleted if invalid; a segment orphan is adopted with `refs = 1` and
@@ -490,22 +518,26 @@ when the triggering request belongs to another key. Matching still compares the 
 If the server runs without API keys, every request has owner 0 and the archive is effectively server-wide; document
 this in HOSTING.
 
-### 9.6 Shutdown (still open)
+### 9.6 Shutdown (opt-in, implemented)
 
-Phase 1 selected divergence and eviction, not shutdown, and the phase-2 subset did not add it. Consequence: if the
-**server process** stops, states that were not checkpointed earlier are lost; only the last checkpoint per
-conversation survives. The overnight case works without this trigger if the server stays up and the slot is later
-reused or diverges.
+Phase 1 selected divergence and eviction, not shutdown; a checkpoint on a graceful stop was a phase-2 follow-up and
+is now implemented. `--slot-archive-on-shutdown` is **off by default**; enable it for the overnight workflow so that
+a stop does not lose a conversation which has not diverged or been evicted. The paired
+`--slot-archive-shutdown-timeout DURATION` sets the deadline (default `30s`; units `d`, `h`, `m`, `s`, a bare number
+is seconds; it must be at least 1 s when the flag is on).
 
-A later phase-2 option can cover it:
+On a graceful stop the server checkpoints every non-empty resident slot, most recently used first, before the model
+is freed. Partial or image states are skipped; `--slot-archive-min-tokens` still applies, but the shutdown save
+ignores `--slot-archive-min-delta` because it is the last chance for that conversation. The deadline is checked
+between slots, not inside a save: a save already running finishes, later slots are logged and skipped, and failures
+are counted rather than making shutdown fatal. Each entry keeps the slot's recorded conversation scope (§5), and
+the save logs `reason=shutdown`.
 
-- `--slot-archive-on-shutdown` (does not exist yet; recommended on for the overnight workflow when added);
-- on graceful `SIGTERM`, after the queue drains and before the model is dropped, checkpoint every non-empty slot;
-- `SIGKILL`/crash cannot be covered; the last periodic/triggered checkpoint is the recovery point.
+`SIGKILL`/crash cannot be covered; the last triggered checkpoint remains the recovery point.
 
 ## 10. Save pipeline
 
-### 10.1 Synchronous (phase 1 and the current v2 path)
+### 10.1 Synchronous (phase 1 and the explicit v2 checkpoint)
 
 1. The scheduler/model thread verifies the slot is idle, not partial and `n_tokens >= min`; an image prompt
    (`rope_offset != 0`) is skipped.
@@ -523,10 +555,11 @@ The model thread is blocked for the disk copy, as with the explicit save. At 0.5
 a 10.9 GB 1M-token state costs 10-20 s. That is acceptable for an admin-style trigger but noticeable on every
 conversation switch.
 
-The phase-2 v2 save (`save_segmented`) keeps this synchronous shape: it writes a `STRSTATE` state file and the new
-segments, then rewrites the manifest. It walks every 1024-token chunk and reuses an existing segment instead of
-rewriting it, so disk writes are limited to new segment files, but the GPU copy still covers the whole history.
-The chunked async writer is not used by v2.
+The explicit `POST /slots/{id}?action=checkpoint` v2 save (`save_segmented`) keeps this synchronous shape so its
+response is deterministic: it writes the `STRSTATE` state file and the new segments under the archive lock. It walks
+every 1024-token chunk and reuses an existing segment instead of rewriting it, so disk writes are limited to new
+segment files, but the GPU copy still covers the whole history. Automatic v2 checkpoints use the background writer
+instead (§10.3).
 
 ### 10.2 Dirty tracking and dedupe
 
@@ -548,10 +581,13 @@ buffers are owned by `GpuModel`. The disk write does not:
 4. On restore, read the file on a request/writer thread, then hand the bytes to the model thread for the H2D copy
    and state install.
 
-**Status:** this is implemented as the v1 async save/restore API (`save_slot_to`/`restore_slot_from`, a
-four-chunk 64 MiB ring, `save_slot_file_async_as`). v1-format archive entries restore through the async reader. The
-v2 segmented path does not use it yet: automatic v2 saves and restores are synchronous, and there is no scheduler
-interleaving.
+**Status:** the v1 async save/restore API (`save_slot_to`/`restore_slot_from`, a four-chunk 64 MiB ring,
+`save_slot_file_async_as`) is used for v1-format archive entries. The v2 path has its own bounded background
+writer/reader: `start_async_segmented_save_conv` / `start_async_segmented_restore` own the disk work and take the
+archive lock for their own phases, while the model thread copies one 1024-token segment at a time and yields between
+copies (`Sched::yield_between` services decode steps of other held slots; it does not admit new requests or prefill). The
+explicit `action=checkpoint` route remains synchronous. Request-level `saving`/`restoring` states are still not
+exposed; `restoring` in the HTTP metadata is only a lease-derived approximation.
 
 ### 10.4 Failure and disk-full
 
@@ -648,12 +684,16 @@ With q8 KV on the 35B-A3B layout, SLOT-SAVE measures about 10.9 GB per 1M tokens
 --slot-archive-ttl DURATION   expire unpinned entries idle longer than this (default 0, off)
 --slot-archive-per-key-gb N   per-owner quota in GiB (default 0, off)
 --slot-archive-pin-gb N       cap on pinned bytes (default 10% of the budget; 0 = no cap)
+--slot-archive-on-shutdown    checkpoint every non-empty resident slot on a graceful stop (off by default)
+--slot-archive-shutdown-timeout DURATION
+                              deadline for the shutdown checkpoint (default 30s; at least 1s when enabled)
+--slot-archive-gc-interval DURATION
+                              run archive GC periodically (default 5m; 0 disables the timer)
 ```
 
-`--slot-archive-on-shutdown` does **not** exist yet; there is no shutdown checkpoint and no `--slot-archive-stage-mb`
-flag (the async ring size is fixed). The archive and `--slot-save-path` must be different directories; the server
-refuses to start when they resolve to the same directory. Shard names are server-controlled; no client-supplied
-filename reaches the archive.
+There is no `--slot-archive-stage-mb` flag (the async ring size is fixed). The archive and `--slot-save-path` must
+be different directories; the server refuses to start when they resolve to the same directory. Shard names are
+server-controlled; no client-supplied filename reaches the archive.
 
 ### 12.2 Routes
 
@@ -751,7 +791,8 @@ the reason but never the prompt text.
 3. Never fail an HTTP request because the archive missed, broke, is full or is unmounted.
 4. Never checkpoint a busy slot, a partial state (`pos != history.len()`) or an empty slot.
 5. Never evict a pinned or leased entry. A lease protects an entry between lookup and the end of its restore; the
-   v2 save also holds the archive lock across its I/O.
+   explicit v2 save holds the archive lock across its I/O, while the automatic one takes it only for each writer
+   phase, never across a GPU copy.
 6. File and manifest updates are atomic (temp + fsync + rename); a crash leaves the old entry usable.
 7. A failed restore resets the target slot (existing behavior) and falls back to prefill.
 8. Automatic restore never uses `force` and never takes a slot that a request holds. A non-empty free slot is
@@ -843,7 +884,7 @@ Done: matching rule, triggers, budget and owner semantics agreed.
 
 Detailed analysis, status and measured results: [SLOT-ARCHIVE-PHASE2.md](SLOT-ARCHIVE-PHASE2.md).
 
-Done in this wave:
+Done in the original phase-2 wave (historical):
 
 - segment-level deduplication of shared prefixes (content-addressed KV segments, format-2 entries, v1 readable);
 - entry leases/refcounts, `DELETE` 409 and GC skipping leased entries;
@@ -852,11 +893,13 @@ Done in this wave:
   the async reader;
 - lifecycle/dedup E2E tests and docs.
 
-Still open:
+Also implemented after this wave: the `manifest.log` journal, v2 rebuild after manifest loss, the opt-in shutdown
+checkpoint (§9.6), and background v2 saves/restores with bounded channels and scheduler yields (§10.3).
 
-- chunked/asynchronous v2 save and restore, request-level `saving`/`restoring`, scheduler interleaving;
-- a shutdown checkpoint (`--slot-archive-on-shutdown`);
-- manifest journal/batching and v2 rebuild after `manifest.json` loss;
+Still open at this revision:
+
+- request-level `saving`/`restoring` states and fuller scheduler interleaving (only decode steps of other held slots
+  are serviced during a copy);
 - multi-version branching and explicit branch ids;
 - park/LRU eviction checkpoints; prompt-cache interaction on restart;
 - dashboard/alerting beyond the existing metrics.
@@ -875,13 +918,14 @@ Still open:
    skipped and the prompt prefills normally.
 3. **Chosen: keep 1 entry per lineage by default, pruned lazily.** Raise `--slot-archive-versions` for more
    rollback points. The admin pin route is implemented.
-4. **Chosen: rewritten JSON manifest.** It is still a full rewrite, now alongside `segments.json`; an append-only
-   journal or SQLite at 10k+ entries remains open.
+4. **Chosen: JSON snapshot plus an append-only journal.** Structural changes are appended to `manifest.log` and
+   folded into `manifest.json` on compaction; `segments.json` is a second full rewrite. SQLite at 10k+ entries
+   remains open.
 5. **Chosen: an optional `conversation_id` on the chat request.** It scopes archive entries and slot reuse like a
    session id (useful for listing/deletion UX and for keeping shared-prefix clients apart), but it is not required:
    token-prefix matching stays the default when the field is omitted.
-6. **Chosen: no shutdown checkpoint.** `--slot-archive-on-shutdown` does not exist; it remains recommended for the
-   overnight workflow when added.
+6. **Chosen: opt-in shutdown checkpoint.** `--slot-archive-on-shutdown` exists but is off by default; it is
+   recommended for the overnight workflow, with `--slot-archive-shutdown-timeout` (default `30s`) bounding the stop.
 7. **Chosen: skip image/M-RoPE archive.** The explicit save path already handles image slots; archive support
    needs an image key.
 8. **Chosen: owner-scoped entries with global segment sharing.** An owner-namespaced dedup mode could tighten
@@ -904,7 +948,9 @@ Still open:
   hits, misses, restores, evictions, expiries and failures.
 - Restart keeps the manifest and entries usable; a missing or corrupt manifest is rebuilt from the surviving `.slot`
   and `.state` files. A rebuilt v2 entry keeps the conversation scope recorded in its version-3 state header;
-  legacy unscoped state files rebuild unscoped.
+  legacy unscoped state files rebuild unscoped. A valid manifest is updated by replaying `manifest.log`.
+- With `--slot-archive-on-shutdown`, a graceful stop checkpoints non-empty resident slots with `reason=shutdown`
+  and keeps their conversation scope; a save already running is not interrupted by the deadline.
 - Without `--slot-archive-dir`, the server behaves as before (the archive routes answer `501`).
 - The slot and prefill regressions listed in §16 stay green, and the server behaves as before without
   `--slot-archive-dir`.
