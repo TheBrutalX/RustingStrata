@@ -132,10 +132,10 @@ What phase 1 added:
 - best-effort restore: a missing, corrupt, foreign or owner-mismatched entry falls back to normal prefill.
 
 What the phase-2 subset added: format-2 segmented entries with content-addressed KV segments and shared prefixes
-(§7.4), entry leases/refcounts, TTL, per-key quota, and the admin pin/unpin route. Implemented later: the background
-v2 save/restore path with bounded channels and scheduler yields, the manifest journal, v2 rebuild after manifest
-loss, and the opt-in shutdown checkpoint. Still open: request-level `saving`/`restoring` states and multi-version
-branching.
+(§7.1, §7.2), entry leases/refcounts, TTL, per-key quota, and the admin pin/unpin route. Implemented later: the
+background v2 save/restore path with bounded channels and scheduler yields, the manifest journal, v2 rebuild after
+manifest loss, and the opt-in shutdown checkpoint. Still open: request-level `saving`/`restoring` states and
+multi-version branching.
 
 ## 4. Terms
 
