@@ -194,6 +194,34 @@ fn shard_meta(name: &str, v: f32, count: Option<u16>, no: Option<u16>) -> Vec<u8
 /// A two-shard file carrying `split.no`; `shard()` itself emits no `split.no`.
 fn shard_no(name: &str, v: f32, no: u16) -> Vec<u8> { shard_meta(name, v, Some(2), Some(no)) }
 
+/// One 4-float F32 tensor `name` holding `v`, with `split.count` / `split.no` (u16) plus `general.architecture`
+/// and `<arch>.ple.heads_per_ngram`, so `add_ple` passes its architecture guard and reaches the path filter.
+/// Use `per_layer_token_embd.weight` as `name` for the n-gram tensor itself.
+fn shard_ple_meta(name: &str, v: f32, count: Option<u16>, no: Option<u16>) -> Vec<u8> {
+    const ARCH: &str = "qwen4exp";
+    let mut b = Vec::new();
+    b.extend(b"GGUF");
+    b.extend(3u32.to_le_bytes());
+    b.extend(1u64.to_le_bytes()); // tensors
+    b.extend(((count.is_some() as u64) + (no.is_some() as u64) + 2).to_le_bytes()); // kv
+    if let Some(count) = count { w_str(&mut b, "split.count"); b.extend(2u32.to_le_bytes()); b.extend(count.to_le_bytes()); }
+    if let Some(no) = no { w_str(&mut b, "split.no"); b.extend(2u32.to_le_bytes()); b.extend(no.to_le_bytes()); }
+    w_str(&mut b, "general.architecture");
+    b.extend(8u32.to_le_bytes());
+    w_str(&mut b, ARCH);
+    w_str(&mut b, &format!("{ARCH}.ple.heads_per_ngram"));
+    b.extend(4u32.to_le_bytes());
+    b.extend(8u32.to_le_bytes());
+    w_str(&mut b, name);
+    b.extend(1u32.to_le_bytes());
+    b.extend(4u64.to_le_bytes());
+    b.extend(0u32.to_le_bytes());
+    b.extend(0u64.to_le_bytes());
+    while b.len() % 32 != 0 { b.push(0); }
+    for _ in 0..4 { b.extend(v.to_le_bytes()); }
+    b
+}
+
 #[test]
 fn opens_split_model() {
     let d = std::env::temp_dir().join(format!("strata-{}-split", std::process::id()));
@@ -254,6 +282,42 @@ fn split_shard_from_ple_standalone_ngram() {
     assert_eq!(f32::from_le_bytes(g.bytes(&g.tensors["a"])[12..16].try_into().unwrap()), 1.5);
     assert_eq!(f32::from_le_bytes(g.bytes(&g.tensors["per_layer_token_embd.weight"])[12..16].try_into().unwrap()), 2.5);
     assert_eq!(g.file_of(&g.tensors["per_layer_token_embd.weight"]).0, ple.as_path());
+}
+
+/// All shards are discoverable, so `--ple` stays available: `add_ple` must filter out the PLE shard that is
+/// already open instead of opening it a second time. Its tensor keeps the shard's original file index.
+#[test]
+fn add_ple_skips_shard_already_opened() {
+    let d = std::env::temp_dir().join(format!("strata-{}-split-ple-dedup", std::process::id()));
+    std::fs::create_dir_all(&d).unwrap();
+    let (p1, p2) = (d.join("m-00001-of-00002.gguf"), d.join("m-00002-of-00002.gguf"));
+    std::fs::write(&p1, shard_ple_meta("a", 1.5, Some(2), Some(0))).unwrap();
+    std::fs::write(&p2, shard_ple_meta("per_layer_token_embd.weight", 2.5, Some(2), Some(1))).unwrap();
+    let g = Gguf::open_with_ple(&p1, Default::default(), Some(p2.clone())).unwrap();
+    std::fs::remove_dir_all(&d).ok();
+    assert_eq!(g.tensors.keys().map(String::as_str).collect::<Vec<_>>(), ["a", "per_layer_token_embd.weight"]);
+    let t = &g.tensors["per_layer_token_embd.weight"];
+    assert_eq!(t.file, 1, "PLE tensor must keep its original shard index");
+    assert_eq!(g.file_of(t).0, p2.as_path());
+    assert_eq!(f32::from_le_bytes(g.bytes(t)[12..16].try_into().unwrap()), 2.5);
+    assert_eq!(f32::from_le_bytes(g.bytes(&g.tensors["a"])[12..16].try_into().unwrap()), 1.5);
+}
+
+/// A standalone `split.no = 0` n-gram GGUF named as both the model and `--ple`: the same path is already open,
+/// so its tensor must stay at file index 0 rather than being replaced by a second open of that file.
+#[test]
+fn add_ple_skips_standalone_ngram_already_opened() {
+    let d = std::env::temp_dir().join(format!("strata-{}-ple-dedup-standalone", std::process::id()));
+    std::fs::create_dir_all(&d).unwrap();
+    let p = d.join("standalone-q8-ngram.gguf");
+    std::fs::write(&p, shard_ple_meta("per_layer_token_embd.weight", 2.5, None, Some(0))).unwrap();
+    let g = Gguf::open_with_ple(&p, Default::default(), Some(p.clone())).unwrap();
+    std::fs::remove_dir_all(&d).ok();
+    assert_eq!(g.tensors.keys().map(String::as_str).collect::<Vec<_>>(), ["per_layer_token_embd.weight"]);
+    let t = &g.tensors["per_layer_token_embd.weight"];
+    assert_eq!(t.file, 0, "PLE tensor must keep its original file index");
+    assert_eq!(g.file_of(t).0, p.as_path());
+    assert_eq!(f32::from_le_bytes(g.bytes(t)[12..16].try_into().unwrap()), 2.5);
 }
 
 /// The standalone exemption is for the last shard only: a middle shard cannot be an n-gram file.
