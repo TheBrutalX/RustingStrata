@@ -545,8 +545,10 @@ divergence trace, 16,384 wrote 888 / 1,008 / 1,136 MiB against 1,006 / 1,123 / 1
 tokens). Restore cost (16,384 minus 2%) was +14.5 / -0.1 / -2.8 ms and decode p95 stayed within
 1.2 ms. Under unified-KV reclaim all three policies wrote the same bytes and reproduced the same
 prefix, with `reason=evict` checkpoints confirmed in every run. A percentage threshold therefore
-does not combine 16k's write behaviour with 1k's recovery: at 32,768 and 65,536 the increments are
-larger than both small thresholds, so 2% writes as much as 1k. The incumbent absolute 16,384 is
+does not combine 16k's write behaviour with 1k's recovery: the divergence trace grows a lineage by
+768 tokens per turn, below the 1,311-token 2% threshold at 65,536, so it is the cumulative growth at
+each checkpoint opportunity (not one increment) that crosses the small thresholds and 2% writes as
+much as 1,024 at every context. The incumbent absolute 16,384 is
 kept; the full per-cell table and the decision rule are recorded on issue #59. A deliberate
 smaller threshold is still available per deployment via `--slot-archive-min-delta`.
 
