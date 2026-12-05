@@ -312,6 +312,10 @@ def run_diverge(base, ctx, cpt, timeout, errors):
     convs = ["bench-A", "bench-B"]
     histories = {}
     reqs = []
+    # Counts only the 10 growth-turn switches below, not the two seed switches,
+    # the restore-probe switch or the final stream restore. It is a progress
+    # counter, NOT a complete save-opportunity count: never subtract it from
+    # saves.total to derive a skip count.
     opportunities = 0
     seed = max(2048, ctx // 4)
     for conv in convs:
@@ -381,6 +385,10 @@ def run_reclaim(base, ctx, cpt, timeout, errors):
     time.sleep(1.0)
 
     reqs = []
+    # Counts only the 8 grow/victim stages below, not the victim seed or the
+    # conversation switches. It is a progress counter, NOT a complete
+    # save-opportunity count: never subtract it from saves.total to derive a
+    # skip count.
     opportunities = 0
     victim = build_prompt("victim", max(2048, ctx // 5), cpt)
     code, body, wall, _, usage = chat(base, [{"role": "user", "content": victim}], timeout, "victim")
