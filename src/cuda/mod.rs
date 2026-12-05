@@ -2530,31 +2530,60 @@ mod tests {
             }
         }
         let src = super::source(0, 0, true);
-        super::nvrtc::cubin(&src, "sm_70").unwrap_or_else(|e| panic!("sm_70 must compile: M1-T4 removed the last blocker: {e:#}"));
-        super::nvrtc::cubin(&src, "sm_80").expect("the sm_80 path must keep compiling (cubin for sm_80)");
+        super::ptx(&src, "sm_70", (7, 0)).unwrap_or_else(|e| panic!("sm_70 must compile: M1-T4 removed the last blocker: {e:#}"));
+        super::ptx(&src, "sm_80", (8, 0)).expect("the sm_80 path must keep compiling (cubin for sm_80)");
         // Same sm_70 source with the FMA fallback selected: both variants must produce a cubin (M2-T1).
-        super::nvrtc::cubin(&super::source(0, 0, false), "sm_70").expect("the STRATA_GEMM_FMA sm_70 source must compile");
+        super::ptx(&super::source(0, 0, false), "sm_70", (7, 0)).expect("the STRATA_GEMM_FMA sm_70 source must compile");
         // M2-T3 candidates C2 (`__launch_bounds__(·, 2)`) and C3 (`GEMM_BK = 32`) must compile before the window.
         let c23 = super::source_with(0, 0, true, super::Tune { gemm_bk: 32, gemm_min_blocks: 2, ..super::Tune::def() });
-        super::nvrtc::cubin(&c23, "sm_70").expect("the C2/C3 candidate tiles must compile for sm_70");
+        super::ptx(&c23, "sm_70", (7, 0)).expect("the C2/C3 candidate tiles must compile for sm_70");
         // M2-T5 load-width candidate: one 16-byte Q4_K header load in the GEMV path must compile for both arches.
         let lw = super::source_with(0, 0, true, super::Tune { gemv_loadw: 1, ..super::Tune::def() });
-        super::nvrtc::cubin(&lw, "sm_70").expect("the GEMV_LOADW candidate must compile for sm_70");
-        super::nvrtc::cubin(&lw, "sm_80").expect("the GEMV_LOADW candidate must compile for sm_80");
+        super::ptx(&lw, "sm_70", (7, 0)).expect("the GEMV_LOADW candidate must compile for sm_70");
+        super::ptx(&lw, "sm_80", (8, 0)).expect("the GEMV_LOADW candidate must compile for sm_80");
     }
 
     /// Compile-only check of the Turing (sm_75) source: m16n8k8 `mma16816`, 16-key head_dim 256 prefill tile, no m8n8k4.
     #[test]
     fn nvrtc_compiles_full_source_for_sm75() {
         if !super::nvrtc::present() { return; }
-        super::nvrtc::cubin(&super::source(0, 0, false), "sm_75").unwrap_or_else(|e| panic!("sm_75 must compile: {e:#}"));
-        super::nvrtc::cubin(&super::source(1, 1, false), "sm_75").unwrap_or_else(|e| panic!("sm_75 kv_q8 must compile: {e:#}"));
-        super::nvrtc::cubin(&super::source(2, 2, false), "sm_75").unwrap_or_else(|e| panic!("sm_75 kv_q4 must compile: {e:#}"));
-        super::nvrtc::cubin(&super::source(3, 3, false), "sm_75").unwrap_or_else(|e| panic!("sm_75 kv_q2 must compile: {e:#}"));
-        super::nvrtc::cubin(&super::source(4, 4, false), "sm_75").unwrap_or_else(|e| panic!("sm_75 kv_turbo4 must compile: {e:#}"));
+        super::ptx(&super::source(0, 0, false), "sm_75", (7, 5)).unwrap_or_else(|e| panic!("sm_75 must compile: {e:#}"));
+        super::ptx(&super::source(1, 1, false), "sm_75", (7, 5)).unwrap_or_else(|e| panic!("sm_75 kv_q8 must compile: {e:#}"));
+        super::ptx(&super::source(2, 2, false), "sm_75", (7, 5)).unwrap_or_else(|e| panic!("sm_75 kv_q4 must compile: {e:#}"));
+        super::ptx(&super::source(3, 3, false), "sm_75", (7, 5)).unwrap_or_else(|e| panic!("sm_75 kv_q2 must compile: {e:#}"));
+        super::ptx(&super::source(4, 4, false), "sm_75", (7, 5)).unwrap_or_else(|e| panic!("sm_75 kv_turbo4 must compile: {e:#}"));
         // The GTX 16 build: the CUDA-core branch of mma16816 on sm_75 (see `turing_fma`).
         let fma = super::device_source(0, 0, false, true);
-        super::nvrtc::cubin(&fma, "sm_75").unwrap_or_else(|e| panic!("sm_75 MMA_FMA (GTX 16) must compile: {e:#}"));
+        super::ptx(&fma, "sm_75", (7, 5)).unwrap_or_else(|e| panic!("sm_75 MMA_FMA (GTX 16) must compile: {e:#}"));
+    }
+
+    /// CPU-only: the 12 (source, arch) pairs compiled by the two full-source tests must map to distinct cubin
+    /// cache keys, or a warm run could silently reuse another variant's cubin. Explicit `Tune::def()` and a fixed
+    /// tag keep this independent of the caller's environment; no NVRTC compile or device is involved.
+    #[test]
+    fn full_source_variants_have_distinct_cubin_cache_keys() {
+        let def = super::Tune::def();
+        let c23 = super::Tune { gemm_bk: 32, gemm_min_blocks: 2, ..def };
+        let lw = super::Tune { gemv_loadw: 1, ..def };
+        let pairs = [
+            (super::source_with(0, 0, true, def), "sm_70"),
+            (super::source_with(0, 0, true, def), "sm_80"),
+            (super::source_with(0, 0, false, def), "sm_70"),
+            (super::source_with(0, 0, true, c23), "sm_70"),
+            (super::source_with(0, 0, true, lw), "sm_70"),
+            (super::source_with(0, 0, true, lw), "sm_80"),
+            (super::source_with(0, 0, false, def), "sm_75"),
+            (super::source_with(1, 1, false, def), "sm_75"),
+            (super::source_with(2, 2, false, def), "sm_75"),
+            (super::source_with(3, 3, false, def), "sm_75"),
+            (super::source_with(4, 4, false, def), "sm_75"),
+            (format!("#define MMA_FMA 1\n{}", super::source_with(0, 0, false, def)), "sm_75"),
+        ];
+        let mut keys = std::collections::HashSet::new();
+        for (src, arch) in &pairs {
+            assert!(keys.insert(super::cache_key(src, arch, "12.9")), "duplicate cubin key for {arch}");
+        }
+        assert_eq!(keys.len(), 12);
     }
 
     #[test]
