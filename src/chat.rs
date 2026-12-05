@@ -145,7 +145,8 @@ pub struct Msg {
     pub reasoning: Option<String>,
     pub calls: Vec<Call>,
     pub images: Vec<String>,
-    /// `tool_call_id` of a tool result; handed to a GGUF template (the built-in renderers do not use it).
+    /// `tool_call_id` of a tool result; handed to a GGUF template, and used by the built-in Qwen4
+    /// renderer to order a result run by its matching assistant call (other built-ins ignore it).
     pub tool_call_id: Option<String>,
 }
 
@@ -258,8 +259,9 @@ pub enum Template {
     /// Qwen4: a system turn with `Reasoning effort is set to xhigh|high|low|off.` (and the tools) before every
     /// conversation, an always-present `<think>..</think>` in each assistant turn, `<function=name>` calls as in
     /// Qwen3.6. `effort` is a request's `reasoning_effort` (see `with_effort`); without one, think on renders high.
-    // ponytail: tool results print in message order; the template re-sorts them by tool_call_id (Msg keeps no ids).
-    // Clients send results in call order, so add ids to Msg only if one does not.
+    // ponytail: like the reference, the built-in renderer sorts text-only tool results by the
+    // assistant call their tool_call_id resolves to (call_{i} when the call has no client ID),
+    // falling back to request order when an id is missing or unmatched.
     Qwen4 { effort: Option<&'static str> },
 }
 
@@ -274,7 +276,8 @@ const DS_CALLS: &str = "<｜DSML｜ calls>";
 
 /// DeepSeek-V4.1 (Unsloth template): tool results merge into the user turn, the tools go after the system text
 /// (a new empty system message when there is none), and tools anywhere keep the reasoning of earlier turns.
-// ponytail: tool results print in message order; the template re-sorts them by tool_call_id (Msg keeps no ids).
+// ponytail: tool results print in message order; a GGUF template may re-sort them by tool_call_id,
+// which the fork's Msg does carry, but DeepSeek rendering here deliberately keeps request order.
 fn render_ds(msgs: &[Msg], tools: &[Json], think: bool, preserve: bool, generate: bool) -> String {
     enum It<'a> { Sys(&'a str), User(Vec<String>, bool), Asst(&'a Msg) }
     let mut items: Vec<It> = vec![];
@@ -341,6 +344,49 @@ fn render_ds(msgs: &[Msg], tools: &[Json], think: bool, preserve: bool, generate
     s
 }
 
+/// Qwen4-only ordering of tool results. Maps each message position to the source message rendered
+/// there: a contiguous run of text-only results is stably sorted by the position of the assistant call
+/// its `tool_call_id` resolves to, but only when every result in the run resolves; otherwise the run
+/// keeps request order. This mirrors the GGUF reference template without involving Jinja.
+fn qwen4_tool_order(msgs: &[Msg]) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..msgs.len()).collect();
+    // Effective IDs of the most recent assistant message, using the documented `call_{i}` fallback
+    // for calls the client did not name. Reset on each assistant message only, as in the reference.
+    let mut call_ids: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < msgs.len() {
+        match msgs[i].role.as_str() {
+            "assistant" => {
+                call_ids = msgs[i].calls.iter().enumerate()
+                    .map(|(j, c)| c.id.clone().unwrap_or_else(|| format!("call_{j}")))
+                    .collect();
+                i += 1;
+            }
+            "tool" => {
+                let start = i;
+                while i < msgs.len() && msgs[i].role == "tool" { i += 1; }
+                let end = i;
+                let mut positions = Vec::with_capacity(end - start);
+                let mut resolved = true;
+                for m in &msgs[start..end] {
+                    // Media results must stay with the processor's already-collected inputs.
+                    if !m.images.is_empty() { resolved = false; }
+                    let pos = m.tool_call_id.as_ref().and_then(|id| call_ids.iter().position(|c| c == id));
+                    if pos.is_none() { resolved = false; }
+                    positions.push(pos);
+                }
+                if resolved {
+                    let mut sorted: Vec<usize> = (start..end).collect();
+                    sorted.sort_by_key(|&k| positions[k - start].unwrap());
+                    for (slot, src) in (start..end).zip(sorted) { order[slot] = src; }
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    order
+}
+
 /// Qwen4's chat template (the GGUF's `tokenizer.chat_template`): see `Template::Qwen4`.
 fn render_qwen4(msgs: &[Msg], tools: &[Json], effort: Option<&str>, think: bool, preserve: bool, generate: bool) -> String {
     let effort = effort.unwrap_or(if think { "high" } else { "off" });
@@ -352,8 +398,10 @@ fn render_qwen4(msgs: &[Msg], tools: &[Json], effort: Option<&str>, think: bool,
         s += "</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call>";
     }
     s += "<|im_end|>\n";
+    let order = qwen4_tool_order(msgs);
     let last_user = if preserve { None } else { msgs.iter().rposition(|m| m.role == "user") };
-    for (i, m) in msgs.iter().enumerate() {
+    for i in 0..msgs.len() {
+        let m = &msgs[order[i]];
         match m.role.as_str() {
             "system" | "user" => s += &format!("<|im_start|>{}\n{}<|im_end|>\n", m.role, m.content),
             "assistant" => {
@@ -1067,6 +1115,62 @@ mod qwen4_tests {
         a.calls.push(Call { id: None, name: "get_weather".into(), args: serde_json::from_str(r#"{"city":"Paris","days":3}"#).unwrap() });
         let m = [Msg::new("user", "Weather in Paris?"), a, Msg::new("tool", "Sunny, 21C")];
         assert_eq!(Template::Qwen4 { effort: None }.render(&m, &[tool], true, false, true), "<|im_start|>system\nReasoning effort is set to high.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Get the weather for a city.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\", \"description\": \"City name\"}, \"days\": {\"type\": \"integer\", \"description\": \"Days ahead\"}}, \"required\": [\"city\"]}}}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\nWeather in Paris?<|im_end|>\n<|im_start|>assistant\n<think></think><tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n<parameter=days>\n3\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>tool\nSunny, 21C\n<|im_end|>\n<|im_start|>assistant\n<think>");
+    }
+
+    /// Two identified calls whose IDs are deliberately not in lexical order: results must follow
+    /// the assistant call order, not the request order (the Qwen4 reference sorts by resolved position).
+    #[test]
+    fn qwen4_tool_results_sorted_by_call_position() {
+        let mut a = Msg::new("assistant", "");
+        a.calls.push(Call { id: Some("zulu".into()), name: "f".into(), args: serde_json::from_str("{}").unwrap() });
+        a.calls.push(Call { id: Some("alpha".into()), name: "g".into(), args: serde_json::from_str("{}").unwrap() });
+        let mut r1 = Msg::new("tool", "alpha-result");
+        r1.tool_call_id = Some("alpha".into());
+        let mut r2 = Msg::new("tool", "zulu-result");
+        r2.tool_call_id = Some("zulu".into());
+        let m = [Msg::new("user", "go"), a, r1, r2];
+        let out = Template::Qwen4 { effort: None }.render(&m, &[], false, false, false);
+        let z = out.find("zulu-result").expect("zulu result rendered");
+        let al = out.find("alpha-result").expect("alpha result rendered");
+        assert!(z < al, "results must follow assistant call order (zulu, alpha), got: {out}");
+    }
+
+    /// An absent or unmatched tool_call_id leaves the whole text-only run in request order,
+    /// exactly like the Qwen4 reference template's all-or-nothing fallback.
+    #[test]
+    fn qwen4_tool_results_unresolved_id_keeps_request_order() {
+        let mut a = Msg::new("assistant", "");
+        a.calls.push(Call { id: Some("zulu".into()), name: "f".into(), args: serde_json::from_str("{}").unwrap() });
+        a.calls.push(Call { id: Some("alpha".into()), name: "g".into(), args: serde_json::from_str("{}").unwrap() });
+        for (label, first_id) in [("missing", None), ("unmatched", Some("bogus".to_string()))] {
+            let mut r1 = Msg::new("tool", "first-result");
+            r1.tool_call_id = first_id;
+            let mut r2 = Msg::new("tool", "second-result");
+            r2.tool_call_id = Some("zulu".into());
+            let m = [Msg::new("user", "go"), a.clone(), r1, r2];
+            let out = Template::Qwen4 { effort: None }.render(&m, &[], false, false, false);
+            let first = out.find("first-result").expect("first result rendered");
+            let second = out.find("second-result").expect("second result rendered");
+            assert!(first < second, "{label} id must keep request order, got: {out}");
+        }
+    }
+
+    /// A call without a client ID resolves through the documented `call_{i}` fallback, keeping the
+    /// built-in renderer consistent with the #41 Jinja context.
+    #[test]
+    fn qwen4_tool_results_use_call_index_fallback() {
+        let mut a = Msg::new("assistant", "");
+        a.calls.push(Call { id: None, name: "f".into(), args: serde_json::from_str("{}").unwrap() });
+        a.calls.push(Call { id: None, name: "g".into(), args: serde_json::from_str("{}").unwrap() });
+        let mut r1 = Msg::new("tool", "second-result");
+        r1.tool_call_id = Some("call_1".into());
+        let mut r2 = Msg::new("tool", "first-result");
+        r2.tool_call_id = Some("call_0".into());
+        let m = [Msg::new("user", "go"), a, r1, r2];
+        let out = Template::Qwen4 { effort: None }.render(&m, &[], false, false, false);
+        let first = out.find("first-result").expect("first result rendered");
+        let second = out.find("second-result").expect("second result rendered");
+        assert!(first < second, "call_{{i}} fallback must order by call position, got: {out}");
     }
 
     #[test]
