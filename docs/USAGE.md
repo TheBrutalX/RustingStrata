@@ -689,14 +689,21 @@ curl -s -X POST -H 'Content-Type: application/json' -d '{}' \
   prompt is prefilled once and checkpointed as a new lineage, and that entry is the fast resume afterwards.
 - **Storage and dedup.** A format-2 entry references its ordered segment chain; deleting the entry unrefs those
   segments, and a segment still referenced by another entry survives. `segments.json`, `segments/`, `manifest.log`
-  and `segments.log` are managed by the server: do not edit them by hand. `touch` updates are batched and
+  and `segments.log` and the per-entry `<id>.meta.json` sidecars are managed by the server: do not edit them by hand. `touch` updates are batched and
   journaled, with adaptive compaction; `Archive::flush`/`compact` are the explicit forms. The budget counts a
   shared segment once; `bytes` for a new entry is its state file plus the segments it actually created.
 - **Restart.** The manifest, `segments.json`, segment files and entries (including each `pinned` flag) survive a
   restart, and a continuation restores from disk without the old process. With `--slot-archive-on-shutdown` a
   graceful stop checkpoints the resident slots within the deadline; without it, only states checkpointed earlier
   survive, and `SIGKILL` cannot be covered. A lost `manifest.json` rebuilds v1 `.slot` entries and v2 entries from
-  `STRSTATE` v2 + the segment chain; a legacy v1 `STRSTATE` (no refs) is left in place rather than guessed.
+  `STRSTATE` v2 + the segment chain; a legacy v1 `STRSTATE` (no refs) is left in place rather than guessed. A valid
+  manifest plus `manifest.log` stays authoritative; for a file-only rebuild, each entry's `parent` and `pinned`
+  come from its additive `<id>.meta.json` sidecar, which the server writes on commit/pin and heals from the
+  manifest at open. An entry without one (an old archive, or a corrupt sidecar) is reported and recovers as
+  unpinned with no parent, with times estimated from file mtime and `reason: recovered`; normal TTL/LRU/lineage GC
+  may then evict it, and no lineage pruning is possible without a parent link. A recovered parent is kept only if
+  its surviving payload has a matching owner, fingerprint and conversation and an exact strict token prefix;
+  otherwise the link is logged and cleared. See `docs/SLOT-ARCHIVE.md` §7.3 for the full contract.
 - **Privacy.** An entry is plaintext: a `STRSTATE` file plus `STRKVSEG` segment files (or a v1 `STRATASLOT` file),
   all created `0600` in a directory created `0700`. It holds the full token history (prompt, system prompt, tools
   and generated tokens) and the KV/recurrent state, not a compressed transcript. Segments are shared globally

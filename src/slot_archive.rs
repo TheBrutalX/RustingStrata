@@ -34,6 +34,11 @@ pub const RESERVE_BYTES: u64 = 1 << 30;
 const MANIFEST_VERSION: u32 = 1;
 /// Journal record schema version.
 const JOURNAL_VERSION: u32 = 1;
+/// Version of the optional per-entry recovery-metadata sidecar. Additive only: `STRATASLOT`/`STRSTATE`
+/// payloads and `manifest.json` keep their existing formats and versions.
+const RECOVERY_META_VERSION: u32 = 1;
+/// Suffix of the per-entry sidecar used to recover `parent`/`pinned` after manifest loss.
+const RECOVERY_META_SUFFIX: &str = ".meta.json";
 /// Maximum number of pending LRU touches before they are appended to the journal.
 const TOUCH_FLUSH_MAX: usize = 256;
 /// Maximum interval between two forced touch flushes (60 s).
@@ -702,7 +707,12 @@ impl Archive {
     ///    ignored and the journal is compacted);
     /// 2. a missing/corrupt manifest is rebuilt from the surviving v1 `.slot` files and v2 `.state` files, using
     ///    `segments.json` (itself rebuilt from `.seg` files) to validate every v2 segment reference. The journal is
-    ///    discarded in this case because the files, not the lost snapshot, are the source of truth.
+    ///    discarded in this case because the files, not the lost snapshot, are the source of truth. Entry `pinned`
+    ///    and `parent` are recovered from the optional per-entry `.meta.json` sidecar; without one the documented
+    ///    safe defaults (unpinned, no parent, mtime-based times, `reason: recovered`) apply.
+    ///
+    /// With a valid manifest the resolved rows are authoritative: per-entry sidecars are backfilled/healed from
+    /// them so a later manifest loss stays recoverable, and orphan sidecars are removed.
     pub fn open(cfg: ArchiveConfig) -> Result<Self> {
         let mut cfg = cfg;
         if !cfg.dir.is_absolute() {
@@ -771,6 +781,11 @@ impl Archive {
                 changed = true;
             }
         }
+
+        // Recovery metadata is refreshed from the authoritative rows: journal replay keeps the snapshot's
+        // parent/pin values, and a file-only rebuild keeps the validated values read from the sidecars. Missing
+        // sidecars are backfilled and stale ones healed, so a later manifest loss is still recoverable.
+        reconcile_recovery_metadata(&cfg.dir, &entries);
 
         // The surviving v2 entries are the source of truth for segment refcounts: a rebuilt manifest adopts orphan
         // files with `refs = 1`, and a dropped entry may have released or lost references. Reconciling makes a
@@ -865,6 +880,10 @@ impl Archive {
             }
             return Err(err);
         }
+        let parent = self.entries.get(id).and_then(|e| e.parent.clone());
+        if let Err(err) = write_recovery_meta(&self.cfg.dir, id, parent.as_deref(), pinned) {
+            crate::say!("slot archive: writing recovery metadata for {id}: {err:#}");
+        }
         self.maybe_compact();
         Ok(())
     }
@@ -943,6 +962,7 @@ impl Archive {
             self.release_segments(&ids);
             let missing = stale.state_file.as_deref().unwrap_or(&stale.file).to_path_buf();
             let _ = fs::remove_file(missing);
+            remove_recovery_meta(&self.cfg.dir, &id);
         }
 
         let shard = id.get(..2).context("archive entry id is too short")?;
@@ -1062,6 +1082,9 @@ impl Archive {
             self.entries.remove(id);
             let _ = fs::remove_file(path);
             return Err(err);
+        }
+        if let Err(err) = write_recovery_meta(&self.cfg.dir, id, entry.parent.as_deref(), entry.pinned) {
+            crate::say!("slot archive: writing recovery metadata for {id}: {err:#}");
         }
         self.maybe_compact();
         Ok(entry)
@@ -1506,6 +1529,11 @@ impl Archive {
             self.entries.remove(&save.id);
             self.abort_segmented(save);
             return Err(err);
+        }
+        if let Err(err) =
+            write_recovery_meta(&self.cfg.dir, &save.id, entry.parent.as_deref(), entry.pinned)
+        {
+            crate::say!("slot archive: writing recovery metadata for {}: {err:#}", save.id);
         }
         self.maybe_compact();
         save.finished = true;
@@ -2182,6 +2210,9 @@ impl Archive {
     /// already released its segment references and must not survive pointing at them. A v1 unlink error in `strict`
     /// mode (explicit DELETE) keeps the entry, as before.
     fn remove_entry_data(&mut self, entry: &ArchiveEntry, strict: bool) -> Result<()> {
+        // The sidecar belongs to the entry, not to the payload: both explicit delete and GC must remove it so a
+        // later rebuild cannot resurrect a pin/lineage for a file that is gone.
+        remove_recovery_meta(&self.cfg.dir, &entry.id);
         if entry.format == 2 {
             for segment in entry.segments.iter().rev() {
                 if let Err(err) = self.segments.unref(&segment.id) {
@@ -2222,7 +2253,8 @@ impl Archive {
     /// `versions <= 1` keeps only the leaf: walk up the parent chain and delete every ancestor that has no
     /// other child. For `versions > 1`, the newest `versions` entries of the lineage are kept and the chain
     /// above them is pruned the same way. The walk stops at the first ancestor that is shared with another
-    /// branch, because deleting it would corrupt that branch's lineage.
+    /// branch, because deleting it would corrupt that branch's lineage, and at a pinned ancestor, which must
+    /// never be evicted by any GC path.
     ///
     /// This is the lazy lineage policy: it runs only from [`Archive::gc`] and the budget-pressure branch of
     /// [`Archive::commit_save`], never from a normal commit. Returns the number of entries removed and their
@@ -2236,6 +2268,11 @@ impl Archive {
         let mut depth = 1usize;
         while let Some(parent_id) = next {
             let Some(parent) = self.entries.get(&parent_id) else { break };
+            // A pin protects an entry from every GC path, including lineage pruning. Do not evict a pinned
+            // ancestor and do not walk past it into its own ancestors: that would leave its lineage broken.
+            if parent.pinned {
+                break;
+            }
             next = parent.parent.clone();
             let shared = self
                 .entries
@@ -3503,6 +3540,122 @@ fn load_manifest(dir: &Path) -> Result<BTreeMap<String, ArchiveEntry>> {
 }
 
 // ---------------------------------------------------------------------------------------------------------
+// Per-entry recovery metadata sidecar
+// ---------------------------------------------------------------------------------------------------------
+//
+// `manifest.json` plus `manifest.log` is the authoritative index, but the journal is only a delta since the
+// last compaction and its `pin` records are meaningless without their base snapshot. A file-only rebuild after
+// manifest loss therefore cannot recover `parent`/`pinned` from the journal. Each committed entry carries a
+// small, versioned JSON sidecar next to its payload holding exactly those two fields. The sidecar is additive:
+// `STRATASLOT`/`STRSTATE` bytes, their versions, and the manifest row schema are unchanged. A missing, corrupt
+// or version-mismatched sidecar is treated exactly like a legacy entry (unpinned, no parent).
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+struct RecoveryMeta {
+    v: u32,
+    id: String,
+    parent: Option<String>,
+    pinned: bool,
+}
+
+impl RecoveryMeta {
+    fn for_entry(entry: &ArchiveEntry) -> Self {
+        Self { v: RECOVERY_META_VERSION, id: entry.id.clone(), parent: entry.parent.clone(), pinned: entry.pinned }
+    }
+}
+
+/// Path of the sidecar for `id`: `<dir>/<2 hex>/<id>.meta.json`, in the same shard as the payload.
+fn recovery_meta_path(dir: &Path, id: &str) -> Result<PathBuf> {
+    let shard = id.get(..2).context("archive entry id is too short")?;
+    let rel = Path::new(shard).join(format!("{id}{RECOVERY_META_SUFFIX}"));
+    if rel.components().any(|c| !matches!(c, Component::Normal(_))) {
+        bail!("archive recovery metadata contains an invalid entry id: {id}");
+    }
+    Ok(dir.join(rel))
+}
+
+/// Read a sidecar, returning `None` for a missing, unreadable, corrupt, wrong-version or wrong-id file. Such a
+/// file never invalidates a readable payload: recovery simply falls back to the legacy defaults.
+fn load_recovery_meta(dir: &Path, id: &str) -> Option<RecoveryMeta> {
+    let path = recovery_meta_path(dir, id).ok()?;
+    let data = fs::read(&path).ok()?;
+    let meta: RecoveryMeta = serde_json::from_slice(&data).ok()?;
+    if meta.v != RECOVERY_META_VERSION || meta.id != id {
+        return None;
+    }
+    Some(meta)
+}
+
+/// Atomically write a sidecar (temp file + fsync + rename + directory fsync, mode 0600 on Unix). A failure is
+/// logged by the caller: the manifest/journal still hold the authoritative row, so a commit is never failed by
+/// the best-effort sidecar.
+fn write_recovery_meta(dir: &Path, id: &str, parent: Option<&str>, pinned: bool) -> Result<()> {
+    let path = recovery_meta_path(dir, id)?;
+    let shard = path.parent().context("recovery metadata path has no parent directory")?;
+    ensure_dir(shard)?;
+    let meta = RecoveryMeta {
+        v: RECOVERY_META_VERSION,
+        id: id.to_string(),
+        parent: parent.map(str::to_string),
+        pinned,
+    };
+    let mut data = serde_json::to_vec(&meta).context("serializing recovery metadata")?;
+    data.push(b'\n');
+    let (tmp, mut file) = create_temp(shard, "meta")?;
+    let write = (|| -> Result<()> {
+        file.write_all(&data).context("writing recovery metadata")?;
+        file.sync_all().context("syncing recovery metadata")?;
+        Ok(())
+    })();
+    if let Err(err) = write {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+    drop(file);
+    if let Err(err) = fs::rename(&tmp, &path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err).with_context(|| format!("renaming {} to {}", tmp.display(), path.display()));
+    }
+    fsync_dir(shard);
+    Ok(())
+}
+
+/// Remove the sidecar of an entry being deleted or evicted. Best effort, like payload cleanup.
+fn remove_recovery_meta(dir: &Path, id: &str) {
+    if let Ok(path) = recovery_meta_path(dir, id) {
+        let _ = fs::remove_file(path);
+    }
+}
+
+/// Reconcile sidecars with the resolved entries: missing or stale files are rewritten from the authoritative
+/// rows (journal replay or validated rebuild), and sidecars whose entry no longer survives are removed. Called
+/// from `Archive::open` after startup validation, so a dropped entry never keeps a stale pin/lineage behind.
+fn reconcile_recovery_metadata(dir: &Path, entries: &BTreeMap<String, ArchiveEntry>) {
+    for entry in entries.values() {
+        let wanted = RecoveryMeta::for_entry(entry);
+        if load_recovery_meta(dir, &entry.id) != Some(wanted.clone()) {
+            if let Err(err) = write_recovery_meta(dir, &entry.id, wanted.parent.as_deref(), wanted.pinned) {
+                crate::say!("slot archive: writing recovery metadata for {}: {err:#}", entry.id);
+            }
+        }
+    }
+    let Ok(root) = fs::read_dir(dir) else { return };
+    for shard in root.flatten() {
+        if !shard.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+            continue;
+        }
+        let Ok(files) = fs::read_dir(shard.path()) else { continue };
+        for file in files.flatten() {
+            let name = file.file_name().to_string_lossy().into_owned();
+            let Some(id) = name.strip_suffix(RECOVERY_META_SUFFIX) else { continue };
+            if !entries.contains_key(id) {
+                let _ = fs::remove_file(file.path());
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------
 // Manifest journal
 // ---------------------------------------------------------------------------------------------------------
 //
@@ -3729,10 +3882,15 @@ fn validate_entry(entry: &ArchiveEntry, segments: &SegmentStore) -> Result<()> {
 ///   dropped, never invented.
 ///
 /// Segment bytes are charged to the first (by id) entry that references them, so the reconstructed logical total
-/// counts each segment once. Pin/lineage state is not recoverable from the files and defaults to unpinned/no
-/// parent, as with the v1 rebuild.
+/// counts each segment once. `pinned` and `parent` come from the optional per-entry `.meta.json` sidecar when it
+/// exists; without one (a legacy entry) they keep the safe defaults `false`/`None` and recovery reports the loss.
+/// A recovered parent is accepted only when its surviving payload has the same owner, fingerprint and
+/// conversation and its exact token history is a strict prefix of the child's; otherwise the link is cleared and
+/// reported. Times always fall back to file mtime (`reason: recovered`) because the payloads carry no clocks.
 fn rebuild_manifest(dir: &Path, segments: &SegmentStore) -> Result<BTreeMap<String, ArchiveEntry>> {
     let mut candidates: Vec<ArchiveEntry> = Vec::new();
+    // Token lists read from the payloads, retained for post-recovery parent validation.
+    let mut tokens_by_id: BTreeMap<String, Vec<u32>> = BTreeMap::new();
     let root = fs::read_dir(dir).with_context(|| format!("reading {}", dir.display()))?;
     for shard in root.flatten() {
         let shard_path = shard.path();
@@ -3771,25 +3929,30 @@ fn rebuild_manifest(dir: &Path, segments: &SegmentStore) -> Result<BTreeMap<Stri
                     }
                 };
                 let id = id_for(header.fingerprint, header.owner, tokens.len(), prefix_hash(&tokens));
-                candidates.push(ArchiveEntry {
+                let n_tokens = tokens.len();
+                let hash = prefix_hash(&tokens);
+                tokens_by_id.insert(id.clone(), tokens);
+                let mut entry = ArchiveEntry {
                     id,
                     file: path,
                     state_file: None,
                     segments: Vec::new(),
                     bytes: meta.len(),
-                    n_tokens: tokens.len(),
+                    n_tokens,
                     owner: header.owner,
                     // The slot file carries no conversation id; a rebuild is necessarily unscoped.
                     conversation: None,
                     fingerprint: header.fingerprint,
-                    prefix_hash: prefix_hash(&tokens),
+                    prefix_hash: hash,
                     created_ms: used,
                     last_used_ms: used,
                     parent: None,
                     pinned: false,
                     reason: "recovered".to_string(),
                     format: crate::slot_file::VERSION,
-                });
+                };
+                apply_recovery_sidecar(dir, &mut entry);
+                candidates.push(entry);
                 continue;
             }
 
@@ -3832,7 +3995,8 @@ fn rebuild_manifest(dir: &Path, segments: &SegmentStore) -> Result<BTreeMap<Stri
                 );
                 continue;
             }
-            let entry = ArchiveEntry {
+            tokens_by_id.insert(id.clone(), tokens.clone());
+            let mut entry = ArchiveEntry {
                 id,
                 file: path.clone(),
                 state_file: Some(path.clone()),
@@ -3851,6 +4015,7 @@ fn rebuild_manifest(dir: &Path, segments: &SegmentStore) -> Result<BTreeMap<Stri
                 reason: "recovered".to_string(),
                 format: 2,
             };
+            apply_recovery_sidecar(dir, &mut entry);
             if let Err(err) = validate_entry(&entry, segments) {
                 crate::say!("slot archive: dropping rebuilt v2 entry {}: {err:#}", entry.id);
                 continue;
@@ -3882,7 +4047,61 @@ fn rebuild_manifest(dir: &Path, segments: &SegmentStore) -> Result<BTreeMap<Stri
         }
         entries.insert(entry.id.clone(), entry);
     }
+
+    // A sidecar can be stale (the parent file was deleted, or the entry was repinned after a crash). Validate
+    // each recovered link against the surviving payloads: same fingerprint, owner and conversation, and an exact
+    // strict token prefix. Anything else is repaired to `None` and reported; it is never restored silently wrong.
+    let links: Vec<(String, Option<String>)> =
+        entries.iter().map(|(id, entry)| (id.clone(), entry.parent.clone())).collect();
+    for (id, parent_id) in links {
+        let Some(parent_id) = parent_id else { continue };
+        let problem = match entries.get(&parent_id) {
+            None => Some("parent entry did not survive".to_string()),
+            Some(parent) => {
+                let child = &entries[&id];
+                if parent.fingerprint != child.fingerprint {
+                    Some("different fingerprint".to_string())
+                } else if parent.owner != child.owner {
+                    Some("different owner".to_string())
+                } else if parent.conversation != child.conversation {
+                    Some("different conversation scope".to_string())
+                } else {
+                    match (tokens_by_id.get(&parent_id), tokens_by_id.get(&id)) {
+                        (Some(parent_tokens), Some(child_tokens))
+                            if parent_tokens.len() < child_tokens.len()
+                                && child_tokens.starts_with(parent_tokens) =>
+                        {
+                            None
+                        }
+                        _ => Some("token history is not an exact strict prefix".to_string()),
+                    }
+                }
+            }
+        };
+        if let Some(problem) = problem {
+            crate::say!(
+                "slot archive: dropping recovered parent {parent_id} of {id}: {problem}; clearing the link"
+            );
+            if let Some(entry) = entries.get_mut(&id) {
+                entry.parent = None;
+            }
+        }
+    }
     Ok(entries)
+}
+
+/// Fill `entry` from its recovery sidecar. Legacy entries without one keep the documented safe defaults.
+fn apply_recovery_sidecar(dir: &Path, entry: &mut ArchiveEntry) {
+    match load_recovery_meta(dir, &entry.id) {
+        Some(meta) => {
+            entry.pinned = meta.pinned;
+            entry.parent = meta.parent;
+        }
+        None => crate::say!(
+            "slot archive: {} has no recovery metadata; pin and parent are unavailable (defaults: unpinned, no parent; times from file mtime)",
+            entry.id
+        ),
+    }
 }
 
 fn mtime_ms(meta: &fs::Metadata) -> u64 {
@@ -4239,11 +4458,14 @@ mod tests {
             SaveSlot::New { .. } => panic!("expected Existing"),
         }
         assert_eq!(archive.stats().entries, 1);
-        let files = fs::read_dir(entry.file.parent().unwrap())
+        // One payload plus its additive recovery-metadata sidecar; no second slot payload was written.
+        let files: Vec<String> = fs::read_dir(entry.file.parent().unwrap())
             .unwrap()
             .flatten()
-            .count();
-        assert_eq!(files, 1);
+            .map(|f| f.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(files.iter().filter(|name| name.ends_with(".slot")).count(), 1, "{files:?}");
+        assert_eq!(files.iter().filter(|name| name.ends_with(RECOVERY_META_SUFFIX)).count(), 1, "{files:?}");
     }
 
     #[test]
@@ -6151,5 +6373,274 @@ mod tests {
         assert!(source.next().unwrap().is_some());
         drop(source);
         handle.join().expect("a dropped receiver aborts the reader cleanly");
+    }
+
+    // --- Issue #49: recovery metadata sidecar ------------------------------------------------------------
+
+    fn meta_json(dir: &Path, id: &str) -> Option<serde_json::Value> {
+        let path = recovery_meta_path(dir, id).unwrap();
+        fs::read(&path).ok().and_then(|data| serde_json::from_slice(&data).ok())
+    }
+
+    fn remove_all_sidecars(dir: &Path) {
+        let Ok(root) = fs::read_dir(dir) else { return };
+        for shard in root.flatten() {
+            let Ok(files) = fs::read_dir(shard.path()) else { continue };
+            for file in files.flatten() {
+                if file.file_name().to_string_lossy().ends_with(RECOVERY_META_SUFFIX) {
+                    let _ = fs::remove_file(file.path());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn recovery_sidecars_preserve_pin_and_lineage_after_manifest_loss() {
+        let tmp = TempDir::new("meta-rebuild");
+        let dir = tmp.path();
+        let mut archive = Archive::open(config(dir)).unwrap();
+        let a = save(&mut archive, 1, &(1..=10).collect::<Vec<_>>());
+        let b = save(&mut archive, 1, &(1..=20).collect::<Vec<_>>());
+        let c = v2_entry_conv(&mut archive, 1, None, &(1..=24).collect::<Vec<_>>(), "checkpoint");
+        assert_eq!(b.parent.as_deref(), Some(a.id.as_str()));
+        assert_eq!(c.parent.as_deref(), Some(b.id.as_str()));
+        archive.set_pinned(&a.id, true).unwrap();
+        archive.set_pinned(&c.id, true).unwrap();
+
+        // v1 commit, v2 commit and pin each write a sidecar; the manifest row schema is unchanged.
+        for (id, parent, pinned) in [
+            (a.id.clone(), None, true),
+            (b.id.clone(), Some(a.id.clone()), false),
+            (c.id.clone(), Some(b.id.clone()), true),
+        ] {
+            let meta = meta_json(dir, &id).unwrap();
+            assert_eq!(meta["v"], 1);
+            assert_eq!(meta["id"], serde_json::json!(id));
+            assert_eq!(meta["pinned"], pinned);
+            assert_eq!(meta["parent"].is_null(), parent.is_none());
+        }
+        let row = manifest_json(dir)["entries"][0].as_object().unwrap().clone();
+        assert!(!row.contains_key("meta") && !row.contains_key("sidecar"), "{row:?}");
+        let known = [
+            "id", "file", "state_file", "segments", "bytes", "n_tokens", "owner", "conversation",
+            "fingerprint", "prefix_hash", "created_ms", "last_used_ms", "parent", "pinned", "reason", "format",
+        ];
+        assert!(row.keys().all(|key| known.contains(&key.as_str())), "manifest schema changed: {row:?}");
+
+        // A rebuild must not rewrite payload bytes: only the index is reconstructed.
+        let slot_bytes = fs::read(&b.file).unwrap();
+        let state_bytes = fs::read(c.state_file.as_ref().unwrap()).unwrap();
+        drop(archive);
+        fs::remove_file(dir.join(MANIFEST)).unwrap();
+        let mut archive = Archive::open(config(dir)).unwrap();
+        let entries = archive.list(None, 0);
+        assert_eq!(entries.len(), 3, "{entries:?}");
+        assert!(entries.iter().all(|e| e.reason == "recovered"));
+        let a2 = entries.iter().find(|e| e.id == a.id).unwrap();
+        let b2 = entries.iter().find(|e| e.id == b.id).unwrap();
+        let c2 = entries.iter().find(|e| e.id == c.id).unwrap();
+        assert!(a2.pinned);
+        assert_eq!(a2.parent, None);
+        assert!(!b2.pinned);
+        assert_eq!(b2.parent.as_deref(), Some(a.id.as_str()));
+        assert!(c2.pinned);
+        assert_eq!(c2.parent.as_deref(), Some(b.id.as_str()));
+        assert_eq!(fs::read(&b2.file).unwrap(), slot_bytes);
+        assert_eq!(fs::read(c2.state_file.as_ref().unwrap()).unwrap(), state_bytes);
+
+        // A later pin/unpin keeps the sidecar in step with the manifest.
+        archive.set_pinned(&b.id, true).unwrap();
+        assert_eq!(meta_json(dir, &b.id).unwrap()["pinned"], true);
+        archive.set_pinned(&b.id, false).unwrap();
+        assert_eq!(meta_json(dir, &b.id).unwrap()["pinned"], false);
+    }
+
+    #[test]
+    fn journal_replay_preserves_parent_and_pin_then_sidecars_recover_after_manifest_loss() {
+        let tmp = TempDir::new("meta-journal");
+        let dir = tmp.path();
+        let mut archive = Archive::open(config(dir)).unwrap();
+        let a = save(&mut archive, 1, &(1..=10).collect::<Vec<_>>());
+        let b = save(&mut archive, 1, &(1..=20).collect::<Vec<_>>());
+        let added = orphan_v1_entry(dir, 1, &(1..=26).collect::<Vec<_>>(), "journal-add");
+        // An Add row and a Pin row are journal deltas over the compacted snapshot, not a complete recovery log.
+        let mut row = archive.manifest_row(&added);
+        row.parent = Some(b.id.clone());
+        row.pinned = true;
+        archive.append_journal(&JournalOp::Add { v: JOURNAL_VERSION, entry: row }).unwrap();
+        archive.append_journal(&JournalOp::Pin { v: JOURNAL_VERSION, id: a.id.clone(), pinned: true }).unwrap();
+        drop(archive);
+
+        // With a valid snapshot the journal is authoritative; the sidecars are healed from the replayed rows.
+        let archive = Archive::open(config(dir)).unwrap();
+        let got = archive.list(None, 0);
+        assert!(got.iter().find(|e| e.id == a.id).unwrap().pinned);
+        let added_got = got.iter().find(|e| e.id == added.id).unwrap();
+        assert!(added_got.pinned);
+        assert_eq!(added_got.parent.as_deref(), Some(b.id.as_str()));
+        assert_ne!(added_got.reason, "recovered");
+        assert_eq!(meta_json(dir, &a.id).unwrap()["pinned"], true);
+        assert_eq!(meta_json(dir, &added.id).unwrap()["parent"], serde_json::json!(b.id));
+        drop(archive);
+
+        // Lose the manifest: the discarded journal cannot help, so the same values must come from the sidecars.
+        fs::remove_file(dir.join(MANIFEST)).unwrap();
+        let archive = Archive::open(config(dir)).unwrap();
+        let got = archive.list(None, 0);
+        assert!(got.iter().all(|e| e.reason == "recovered"));
+        assert!(got.iter().find(|e| e.id == a.id).unwrap().pinned);
+        let added_got = got.iter().find(|e| e.id == added.id).unwrap();
+        assert!(added_got.pinned);
+        assert_eq!(added_got.parent.as_deref(), Some(b.id.as_str()));
+    }
+
+    #[test]
+    fn file_only_rebuild_repairs_a_missing_parent_but_keeps_the_pin() {
+        let tmp = TempDir::new("meta-missing-parent");
+        let dir = tmp.path();
+        let mut archive = Archive::open(config(dir)).unwrap();
+        let a = save(&mut archive, 1, &(1..=10).collect::<Vec<_>>());
+        let b = save(&mut archive, 1, &(1..=20).collect::<Vec<_>>());
+        assert_eq!(b.parent.as_deref(), Some(a.id.as_str()));
+        archive.set_pinned(&b.id, true).unwrap();
+        drop(archive);
+
+        fs::remove_file(&a.file).unwrap();
+        fs::remove_file(recovery_meta_path(dir, &a.id).unwrap()).unwrap();
+        fs::remove_file(dir.join(MANIFEST)).unwrap();
+        let archive = Archive::open(config(dir)).unwrap();
+        let entries = archive.list(None, 0);
+        assert_eq!(entries.len(), 1, "{entries:?}");
+        assert_eq!(entries[0].id, b.id);
+        assert!(entries[0].pinned, "a missing parent must not drop the child's pin");
+        assert_eq!(entries[0].parent, None, "a missing parent link must be cleared, not guessed");
+        assert!(meta_json(dir, &b.id).unwrap()["parent"].is_null(), "the stale link is healed on disk");
+    }
+
+    #[test]
+    fn file_only_rebuild_rejects_incompatible_parents() {
+        let tmp = TempDir::new("meta-bad-parent");
+        let dir = tmp.path();
+        let mut archive = Archive::open(config(dir)).unwrap();
+        let a = save(&mut archive, 1, &(1..=10).collect::<Vec<_>>());
+        let b = save(&mut archive, 1, &(1..=20).collect::<Vec<_>>());
+        let other_owner = save(&mut archive, 2, &(1..=20).collect::<Vec<_>>());
+        let longer = save(&mut archive, 1, &(1..=30).collect::<Vec<_>>());
+        assert_eq!(b.parent.as_deref(), Some(a.id.as_str()));
+        assert_eq!(longer.parent.as_deref(), Some(b.id.as_str()));
+        drop(archive);
+
+        // Forge two stale sidecars: b points at a different owner, a points at a longer (non-prefix) history.
+        write_recovery_meta(dir, &b.id, Some(&other_owner.id), false).unwrap();
+        write_recovery_meta(dir, &a.id, Some(&longer.id), false).unwrap();
+        fs::remove_file(dir.join(MANIFEST)).unwrap();
+        let archive = Archive::open(config(dir)).unwrap();
+        let entries = archive.list(None, 0);
+        assert_eq!(entries.len(), 4, "{entries:?}");
+        assert_eq!(entries.iter().find(|e| e.id == b.id).unwrap().parent, None, "owner mismatch");
+        assert_eq!(entries.iter().find(|e| e.id == a.id).unwrap().parent, None, "not a strict prefix");
+        assert_eq!(
+            entries.iter().find(|e| e.id == longer.id).unwrap().parent.as_deref(),
+            Some(b.id.as_str()),
+            "a compatible link is still restored"
+        );
+    }
+
+    #[test]
+    fn legacy_payloads_without_sidecars_rebuild_with_documented_defaults() {
+        let tmp = TempDir::new("meta-legacy");
+        let dir = tmp.path();
+        let mut archive = Archive::open(config(dir)).unwrap();
+        let a = save(&mut archive, 1, &(1..=10).collect::<Vec<_>>());
+        let b = save(&mut archive, 1, &(1..=20).collect::<Vec<_>>());
+        archive.set_pinned(&a.id, true).unwrap();
+        let v2 = v2_entry(&mut archive, 1, &(30..=45).collect::<Vec<_>>(), "legacy");
+        // A historical orphan v1 file, never committed, with no sidecar at all.
+        let orphan_tokens: Vec<u32> = (500..=510).collect();
+        let orphan_path = dir.join("fe").join("orphan.slot");
+        write_slot(&orphan_path, 3, FP, &orphan_tokens);
+        drop(archive);
+
+        remove_all_sidecars(dir);
+        fs::remove_file(dir.join(MANIFEST)).unwrap();
+        let mut archive = Archive::open(config(dir)).unwrap();
+        let entries = archive.list(None, 0);
+        assert_eq!(entries.len(), 4, "{entries:?}");
+        assert!(entries.iter().all(|e| e.reason == "recovered"));
+        assert!(entries.iter().all(|e| !e.pinned && e.parent.is_none()));
+        // Payloads remain readable: the legacy fallback did not corrupt the index.
+        assert_eq!(
+            archive.lookup(1, &(1..=20).collect::<Vec<_>>(), 20, FP, 100).unwrap().unwrap().id,
+            b.id
+        );
+        assert_eq!(
+            archive.lookup(1, &(30..=45).collect::<Vec<_>>(), 16, FP, 100).unwrap().unwrap().id,
+            v2.id
+        );
+        // Sidecars are backfilled with the safe defaults so a *later* loss is at least consistent.
+        assert_eq!(meta_json(dir, &a.id).unwrap()["pinned"], false);
+    }
+
+    #[test]
+    fn recovered_pin_blocks_lineage_pruning_and_ttl() {
+        let tmp = TempDir::new("meta-gc");
+        let dir = tmp.path();
+        let mut archive = Archive::open(config(dir)).unwrap();
+        let a = save(&mut archive, 1, &(1..=10).collect::<Vec<_>>());
+        let b = save(&mut archive, 1, &(1..=20).collect::<Vec<_>>());
+        let c = save(&mut archive, 1, &(1..=30).collect::<Vec<_>>());
+        archive.set_pinned(&a.id, true).unwrap();
+        let (a_bytes, c_bytes) = (a.bytes, c.bytes);
+        drop(archive);
+
+        fs::remove_file(dir.join(MANIFEST)).unwrap();
+        let archive = Archive::open(config(dir)).unwrap();
+        assert!(
+            archive.list(None, 0).iter().find(|e| e.id == a.id).unwrap().pinned,
+            "the pin must survive a file-only rebuild"
+        );
+        drop(archive);
+
+        let mut cfg = config(dir);
+        cfg.budget_bytes = RESERVE_BYTES + a_bytes + c_bytes;
+        let mut archive = Archive::open(cfg).unwrap();
+        let report = archive.gc().unwrap();
+        assert_eq!(report.evicted, 1, "only the unpinned ancestor may be pruned: {report:?}");
+        let left = archive.list(None, 0);
+        assert_eq!(left.len(), 2, "{left:?}");
+        assert!(left.iter().any(|e| e.id == a.id && e.pinned));
+        assert!(left.iter().any(|e| e.id == c.id));
+        assert!(!left.iter().any(|e| e.id == b.id));
+        assert!(!recovery_meta_path(dir, &b.id).unwrap().exists(), "eviction removes the sidecar");
+        assert!(recovery_meta_path(dir, &a.id).unwrap().exists());
+
+        // TTL honours the recovered pin too, even with an ancient last-used timestamp. Use a wide TTL so the
+        // unpinned leaf stays fresh while the ancient pinned ancestor would otherwise have expired.
+        archive.set_policy(60_000, 0, 0);
+        set_last_used(&mut archive, &a.id, 0);
+        assert_eq!(archive.gc().unwrap().evicted, 0);
+        assert!(a.file.exists());
+    }
+
+    #[test]
+    fn delete_and_corrupt_sidecar_behaviour() {
+        let tmp = TempDir::new("meta-delete");
+        let dir = tmp.path();
+        let mut archive = Archive::open(config(dir)).unwrap();
+        let a = save(&mut archive, 1, &(1..=10).collect::<Vec<_>>());
+        let b = save(&mut archive, 1, &(20..=26).collect::<Vec<_>>());
+        assert!(recovery_meta_path(dir, &a.id).unwrap().exists());
+        archive.delete(&a.id).unwrap();
+        assert!(!recovery_meta_path(dir, &a.id).unwrap().exists(), "delete removes the sidecar");
+        assert!(recovery_meta_path(dir, &b.id).unwrap().exists());
+
+        // A corrupt sidecar is treated exactly like a legacy one, then healed with the safe defaults.
+        fs::write(recovery_meta_path(dir, &b.id).unwrap(), b"{ not json").unwrap();
+        fs::remove_file(dir.join(MANIFEST)).unwrap();
+        let archive = Archive::open(config(dir)).unwrap();
+        let entries = archive.list(None, 0);
+        assert_eq!(entries.len(), 1);
+        assert!(!entries[0].pinned && entries[0].parent.is_none());
+        assert_eq!(meta_json(dir, &b.id).unwrap()["pinned"], false);
     }
 }
