@@ -8609,3 +8609,173 @@ mod effort_levels_tests {
         assert_eq!(e("raon1", Template::Xml, None), ["none", "high"]);
     }
 }
+
+// ---------------------------------------------------------------------------------------------------------
+// Issue #53 measurement-only scheduler harness. Drives the real multi-slot scheduler (`Sched::yield_between`)
+// while the automatic async save commits one slot, and reports the decode gaps observed by the other two slots.
+// It is gated behind `#[ignore]`; production paths are untouched.
+// ---------------------------------------------------------------------------------------------------------
+#[cfg(test)]
+mod archive_gap_profile_tests {
+    use super::*;
+    use rusting_strata::backend::Backend;
+    use rusting_strata::slot_archive::{start_async_segmented_save_profiled, IoDelay, SaveProfile};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc::{channel, Receiver, Sender};
+    use std::sync::Mutex;
+
+    fn percentile(values: &[f64], p: f64) -> f64 {
+        if values.is_empty() { return 0.0; }
+        let mut v = values.to_vec();
+        v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let idx = ((p * (v.len() - 1) as f64).round() as usize).min(v.len() - 1);
+        v[idx]
+    }
+
+    fn pump(g: &mut GpuModel<'_>, s: &mut Sched, rx: &Receiver<Job>, until: Instant) {
+        while Instant::now() < until {
+            s.take(rx, s.wait());
+            s.run(g);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_case(
+        g: &mut GpuModel<'_>, s: &mut Sched, root: &Path, label: &str, delay: IoDelay, checkpoint: bool,
+    ) {
+        let (tx, rx): (Sender<Job>, Receiver<Job>) = channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let steps: Arc<Mutex<Vec<(usize, Instant)>>> = Arc::new(Mutex::new(Vec::new()));
+        let mut profile: Option<SaveProfile> = None;
+        let mut total = Duration::ZERO;
+
+        std::thread::scope(|sc| {
+            for sl in [1usize, 2] {
+                let tx = tx.clone();
+                let stop = Arc::clone(&stop);
+                let steps = Arc::clone(&steps);
+                sc.spawn(move || {
+                    let mut token = 1000u32 + sl as u32;
+                    while !stop.load(Ordering::Relaxed) {
+                        let (back, ack) = channel();
+                        if tx.send(Job::Step { slot: sl, token, logits: false, back }).is_err() { break; }
+                        if ack.recv_timeout(Duration::from_secs(2)).is_err() { break; }
+                        steps.lock().unwrap_or_else(|e| e.into_inner()).push((sl, Instant::now()));
+                        token = token.wrapping_add(1);
+                    }
+                });
+            }
+
+            // Let both decoding slots reach a steady cadence before the measured window.
+            pump(g, s, &rx, Instant::now() + Duration::from_millis(300));
+
+            if checkpoint {
+                let dir = root.join(label);
+                std::fs::create_dir_all(&dir).unwrap();
+                let archive = Arc::new(std::sync::Mutex::new(
+                    Archive::open_with_io_delay(ArchiveConfig {
+                        dir, budget_bytes: 16 << 30, min_tokens: 64, min_delta: 1, versions: 1,
+                    }, delay).unwrap(),
+                ));
+                let owner = g.slot_owner(0);
+                let t = Instant::now();
+                let (mut sink, writer, pf) =
+                    start_async_segmented_save_profiled(archive, owner, None, label).unwrap();
+                let saved = g.save_segmented_to(0, owner, &mut sink, &mut |gm| s.yield_between(&rx, gm, 0));
+                drop(sink);
+                let entry = writer.join();
+                total = t.elapsed();
+                profile = Some(pf.lock().unwrap_or_else(|e| e.into_inner()).clone());
+                if saved.is_err() || entry.is_err() {
+                    eprintln!("GAP case={label} SAVE_ERROR saved={:?} join={:?}", saved.err().map(|e| e.to_string()), entry.err().map(|e| e.to_string()));
+                }
+            } else {
+                pump(g, s, &rx, Instant::now() + Duration::from_millis(1500));
+            }
+
+            stop.store(true, Ordering::Relaxed);
+            pump(g, s, &rx, Instant::now() + Duration::from_millis(200));
+        });
+
+        let mut by_slot: BTreeMap<usize, Vec<Instant>> = BTreeMap::new();
+        for (sl, t) in steps.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+            by_slot.entry(*sl).or_default().push(*t);
+        }
+        let commit_at = profile.as_ref().and_then(|p| p.commit_sent_at);
+        for (sl, mut ts) in by_slot {
+            ts.sort();
+            let gaps: Vec<f64> = ts.windows(2).map(|w| w[1].duration_since(w[0]).as_secs_f64() * 1e3).collect();
+            let during = commit_at.map_or(0, |c| ts.iter().filter(|&&t| t >= c).count());
+            eprintln!(
+                "GAP case={label} slot={sl} steps={} gaps={} p50_ms={:.3} p95_ms={:.3} max_ms={:.3} steps_during_commit={during}",
+                ts.len(), gaps.len(), percentile(&gaps, 0.5), percentile(&gaps, 0.95), percentile(&gaps, 1.0),
+            );
+        }
+        match profile {
+            Some(p) => eprintln!(
+                "PROFILE case={label} total_ms={:.3} ack_ms={:.3} finish_hold_ms={:.3} seg_hold_ms={:.3} high_water={} ch_seg_full={} ch_seg_block_ms={:.3}",
+                total.as_secs_f64() * 1e3, p.ack_wait_ns as f64 / 1e6, p.finish.hold_ns as f64 / 1e6,
+                p.segment.hold_ns as f64 / 1e6, p.high_water, p.ch_segment.full_events,
+                p.ch_segment.blocked_ns as f64 / 1e6,
+            ),
+            None => eprintln!("PROFILE case={label} control=1"),
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn archive_commit_gap_profile() {
+        let Some(path) = std::env::var_os("STRATA_MODEL")
+            .map(PathBuf::from).filter(|p| p.exists()) else {
+            eprintln!("SKIP: set STRATA_MODEL to the Ornith 19G GGUF"); return;
+        };
+        if !std::env::var("STRATA_TEST_BACKENDS").is_ok_and(|v| v.split(',').any(|n| n.trim() == "cuda")) {
+            eprintln!("SKIP: STRATA_TEST_BACKENDS does not select cuda"); return;
+        }
+        let g = Gguf::open(&path).unwrap();
+        let m = Model::load(&g).unwrap();
+        let gpu: Box<dyn Backend> = Box::new(rusting_strata::cuda::Gpu::new(0).unwrap());
+        let mut gm = GpuModel::load_slots_kv(&m, gpu, 524288, 2048, 512 << 20, 3, true).unwrap();
+        eprintln!("MODEL {} slots={}", path.display(), gm.slots());
+
+        let n: usize = std::env::var("STRATA_BENCH_TOKENS")
+            .ok().and_then(|s| s.parse().ok()).unwrap_or(220_075);
+        let ids: Vec<u32> = (0..n).map(|i| (i.wrapping_mul(7919) % 32000) as u32 + 1).collect();
+        gm.use_slot(0);
+        gm.prefill(&ids).unwrap();
+        for sl in [1usize, 2] {
+            gm.use_slot(sl);
+            gm.prefill(&[1000u32 + sl as u32; 64]).unwrap();
+        }
+        eprintln!("PREFILL saved_slot_tokens={}", gm.slot_tokens(0).len());
+
+        // /mnt is the archive filesystem; /tmp is a 24 GB tmpfs too small for 220k-token archives.
+        let root = PathBuf::from("/mnt/rustingstrata/bench-53-tmp")
+            .join(format!("gap-profile-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let sched = || Sched {
+            held: vec![false, true, true], prefill: vec![false; 3], freed: vec![0; 3],
+            who: vec![0; 3], conversation: vec![None; 3], pinned: vec![true, false, false],
+            ..Default::default()
+        };
+        let slow = IoDelay { segment_ms: 10, state_ms: 50, commit_ms: 50 };
+
+        // No-checkpoint decode control first, then the two automatic-save conditions.
+        let mut s = sched();
+        run_case(&mut gm, &mut s, &root, "control", IoDelay::ZERO, false);
+        drop(s);
+
+        let mut s = sched();
+        run_case(&mut gm, &mut s, &root, "checkpoint-real", IoDelay::ZERO, true);
+        drop(s);
+
+        let mut s = sched();
+        run_case(&mut gm, &mut s, &root, "checkpoint-slow", slow, true);
+        drop(s);
+
+        drop(gm);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}

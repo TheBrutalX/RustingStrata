@@ -22,7 +22,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// File name of the compacted manifest inside [`ArchiveConfig::dir`].
 pub const MANIFEST: &str = "manifest.json";
@@ -92,6 +92,32 @@ pub struct ArchiveConfig {
     pub min_tokens: usize,
     pub min_delta: usize,
     pub versions: usize,
+}
+
+/// Deterministic latency injection at the archive I/O boundary, used only by the measurement fixtures in
+/// `tests/archive_phase_bench.rs` and `src/main.rs` (`archive_commit_gap_profile`). Production code always uses
+/// [`IoDelay::ZERO`], so a normal `Archive::open` has no injected sleep and no behavior change.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct IoDelay {
+    /// Added to each new KV segment write, inside the archive lock.
+    pub segment_ms: u64,
+    /// Added to the per-entry state-file write, inside the archive lock.
+    pub state_ms: u64,
+    /// Added to the journal/manifest commit, inside the archive lock.
+    pub commit_ms: u64,
+}
+
+impl IoDelay {
+    pub const ZERO: Self = Self { segment_ms: 0, state_ms: 0, commit_ms: 0 };
+
+    fn apply(self, ms: u64) {
+        if ms != 0 {
+            std::thread::sleep(Duration::from_millis(ms));
+        }
+    }
+    fn segment(self) { self.apply(self.segment_ms); }
+    fn state(self) { self.apply(self.state_ms); }
+    fn commit(self) { self.apply(self.commit_ms); }
 }
 
 /// One ordered KV segment of a v2 entry: the content-addressed segment id and the token range it covers.
@@ -211,6 +237,8 @@ pub struct Archive {
     manifest_bytes: u64,
     /// When the pending touches were last flushed.
     last_touch_flush_ms: u64,
+    /// Test-only deterministic I/O latency; `IoDelay::ZERO` for every production archive.
+    io_delay: IoDelay,
 }
 
 /// A transient reference to an archive entry, held while a restore or save is in flight.
@@ -714,6 +742,12 @@ impl Archive {
     /// With a valid manifest the resolved rows are authoritative: per-entry sidecars are backfilled/healed from
     /// them so a later manifest loss stays recoverable, and orphan sidecars are removed.
     pub fn open(cfg: ArchiveConfig) -> Result<Self> {
+        Self::open_with_io_delay(cfg, IoDelay::ZERO)
+    }
+
+    /// Open an archive with deterministic latency injected at the I/O boundary. This is a measurement fixture
+    /// hook: production code only calls [`Archive::open`], which passes [`IoDelay::ZERO`] and is unchanged.
+    pub fn open_with_io_delay(cfg: ArchiveConfig, io_delay: IoDelay) -> Result<Self> {
         let mut cfg = cfg;
         if !cfg.dir.is_absolute() {
             cfg.dir = std::env::current_dir()
@@ -819,6 +853,7 @@ impl Archive {
             journal_records,
             manifest_bytes,
             last_touch_flush_ms: now_ms(),
+            io_delay,
         };
         if changed {
             archive.compact()?;
@@ -1345,6 +1380,9 @@ impl Archive {
             expected_id
         } else {
             let existed = self.segments.contains(&expected_id);
+            if !existed {
+                self.io_delay.segment();
+            }
             let segment = match self.segments.put(save.fingerprint, parent, tokens, payload) {
                 Ok(segment) => segment,
                 Err(err) => {
@@ -1424,6 +1462,7 @@ impl Archive {
             n_tokens: tokens.len(),
             conversation: save.conversation.clone(),
         };
+        self.io_delay.state();
         if let Err(err) =
             write_state_file_atomic(&path, &header, &save.refs, &save.tokens, payload)
         {
@@ -1525,6 +1564,7 @@ impl Archive {
         };
         self.entries.insert(save.id.clone(), entry.clone());
         let record = JournalOp::Add { v: JOURNAL_VERSION, entry: self.manifest_row(&entry) };
+        self.io_delay.commit();
         if let Err(err) = self.append_journal(&record) {
             self.entries.remove(&save.id);
             self.abort_segmented(save);
@@ -2525,6 +2565,142 @@ fn shared_error(shared: &SharedError) -> Option<anyhow::Error> {
         .map(|message| anyhow::anyhow!("{message}"))
 }
 
+// ---------------------------------------------------------------------------------------------------------
+// Measurement-only profile of the automatic async segmented save. All of this lives behind an optional
+// `Arc<Mutex<SaveProfile>>`: the production constructors pass `None`, so no timer or counter is allocated and
+// the save path is byte-for-byte unchanged. Only `start_async_segmented_save_profiled` opts in.
+// ---------------------------------------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug)]
+enum SavePhase { Begin, Segment, State, Finish, Abort }
+
+#[derive(Clone, Copy, Debug)]
+enum CmdKind { Begin, Segment, State, Finish }
+
+/// Accumulated lock-acquire wait and lock-hold time for one phase.
+#[derive(Clone, Debug, Default)]
+pub struct PhaseStat {
+    pub count: usize,
+    pub wait_ns: u64,
+    pub hold_ns: u64,
+    pub wait_max_ns: u64,
+    pub hold_max_ns: u64,
+}
+
+/// Accumulated producer-send time for one command type, including time blocked on a full ring.
+#[derive(Clone, Debug, Default)]
+pub struct SendStat {
+    pub count: usize,
+    pub send_ns: u64,
+    pub blocked_ns: u64,
+    pub full_events: usize,
+    pub max_ns: u64,
+    pub bytes: u64,
+}
+
+/// A snapshot of the measurement counters for one async save. Every field is zero unless the save was started
+/// with `start_async_segmented_save_profiled`.
+#[derive(Clone, Debug, Default)]
+pub struct SaveProfile {
+    pub begin: PhaseStat,
+    pub segment: PhaseStat,
+    pub state: PhaseStat,
+    pub finish: PhaseStat,
+    pub abort: PhaseStat,
+    pub ch_begin: SendStat,
+    pub ch_segment: SendStat,
+    pub ch_state: SendStat,
+    pub ch_finish: SendStat,
+    /// Largest number of unprocessed commands observed in the four-message ring.
+    pub high_water: usize,
+    /// Number of commands currently staged (sends minus receives).
+    pub in_flight: usize,
+    /// Time from the start of `SegmentSink::finish` to the Finish command being queued.
+    pub finish_send_ns: u64,
+    /// Time blocked in `finish` waiting for the commit acknowledgement.
+    pub ack_wait_ns: u64,
+    /// Bytes and segment count of the committed entry.
+    pub entry_bytes: u64,
+    pub entry_segments: usize,
+    /// Wall-clock instant when the Finish command was queued; paired with scheduler decode timestamps.
+    pub commit_sent_at: Option<Instant>,
+}
+
+impl PhaseStat {
+    fn add(&mut self, wait: Duration, hold: Duration) {
+        let wait = wait.as_nanos() as u64;
+        let hold = hold.as_nanos() as u64;
+        self.count += 1;
+        self.wait_ns = self.wait_ns.saturating_add(wait);
+        self.hold_ns = self.hold_ns.saturating_add(hold);
+        self.wait_max_ns = self.wait_max_ns.max(wait);
+        self.hold_max_ns = self.hold_max_ns.max(hold);
+    }
+}
+
+impl SendStat {
+    fn add(&mut self, send: Duration, blocked: Duration, full: bool, bytes: usize) {
+        let send = send.as_nanos() as u64;
+        self.count += 1;
+        self.send_ns = self.send_ns.saturating_add(send);
+        self.blocked_ns = self.blocked_ns.saturating_add(blocked.as_nanos() as u64);
+        self.full_events += usize::from(full);
+        self.max_ns = self.max_ns.max(send);
+        self.bytes = self.bytes.saturating_add(bytes as u64);
+    }
+}
+
+type SharedProfile = Option<Arc<Mutex<SaveProfile>>>;
+
+impl SaveProfile {
+    fn phase(&mut self, phase: SavePhase, wait: Duration, hold: Duration) {
+        match phase {
+            SavePhase::Begin => self.begin.add(wait, hold),
+            SavePhase::Segment => self.segment.add(wait, hold),
+            SavePhase::State => self.state.add(wait, hold),
+            SavePhase::Finish => self.finish.add(wait, hold),
+            SavePhase::Abort => self.abort.add(wait, hold),
+        }
+    }
+    fn send(&mut self, kind: CmdKind, send: Duration, blocked: Duration, full: bool, bytes: usize) {
+        match kind {
+            CmdKind::Begin => self.ch_begin.add(send, blocked, full, bytes),
+            CmdKind::Segment => self.ch_segment.add(send, blocked, full, bytes),
+            CmdKind::State => self.ch_state.add(send, blocked, full, bytes),
+            CmdKind::Finish => self.ch_finish.add(send, blocked, full, bytes),
+        }
+        self.in_flight = self.in_flight.saturating_add(1);
+        self.high_water = self.high_water.max(self.in_flight);
+    }
+    fn recv(&mut self) {
+        self.in_flight = self.in_flight.saturating_sub(1);
+    }
+}
+
+fn record_phase(profile: &SharedProfile, phase: SavePhase, wait: Duration, hold: Duration) {
+    if let Some(p) = profile {
+        p.lock().unwrap_or_else(|e| e.into_inner()).phase(phase, wait, hold);
+    }
+}
+
+/// Take the archive lock, time how long that took and how long `f` held it, then record both under `profile`.
+fn run_phase<T>(
+    archive: &Arc<Mutex<Archive>>,
+    profile: &SharedProfile,
+    phase: SavePhase,
+    f: impl FnOnce(&mut Archive) -> T,
+) -> T {
+    let t0 = Instant::now();
+    let mut guard = lock_archive(archive);
+    let wait = t0.elapsed();
+    let t1 = Instant::now();
+    let result = f(&mut *guard);
+    let hold = t1.elapsed();
+    drop(guard);
+    record_phase(profile, phase, wait, hold);
+    result
+}
+
 /// One command from the model thread to the segmented archive writer.
 enum SaveCmd {
     Begin {
@@ -2549,6 +2725,18 @@ enum SaveCmd {
     Abort,
 }
 
+impl SaveCmd {
+    /// Command class and payload bytes, used only by the profiled sink.
+    fn measure(&self) -> (CmdKind, usize) {
+        match self {
+            SaveCmd::Begin { tokens, .. } => (CmdKind::Begin, tokens.len() * 4),
+            SaveCmd::Segment { tokens, payload, .. } => (CmdKind::Segment, payload.len() + tokens.len() * 4),
+            SaveCmd::State { tokens, payload } => (CmdKind::State, payload.len() + tokens.len() * 4),
+            SaveCmd::Finish { .. } | SaveCmd::Abort => (CmdKind::Finish, 0),
+        }
+    }
+}
+
 /// The model-side [`SegmentSink`] for an async segmented save.
 ///
 /// It only serializes the payload into the bounded channel and computes the content id of each segment (the same
@@ -2565,6 +2753,8 @@ pub struct ChannelSegmentSink {
     fingerprint: u64,
     started: bool,
     finished: bool,
+    /// Measurement-only; `None` for every production save.
+    profile: SharedProfile,
 }
 
 impl ChannelSegmentSink {
@@ -2577,12 +2767,46 @@ impl ChannelSegmentSink {
 
     fn send(&mut self, cmd: SaveCmd) -> Result<()> {
         self.check()?;
-        if self.tx.send(cmd).is_err() {
-            return Err(shared_error(&self.shared).unwrap_or_else(|| {
-                anyhow::anyhow!("segmented archive writer stopped")
-            }));
+        if self.profile.is_none() {
+            if self.tx.send(cmd).is_err() {
+                return Err(shared_error(&self.shared).unwrap_or_else(|| {
+                    anyhow::anyhow!("segmented archive writer stopped")
+                }));
+            }
+            return Ok(());
         }
-        Ok(())
+        // Profiled path: detect a full ring with `try_send`, then fall back to the same blocking `send`.
+        // Timing is taken at the sink only; it never touches the archive mutex.
+        let (kind, bytes) = cmd.measure();
+        let t0 = Instant::now();
+        let mut blocked = Duration::ZERO;
+        let mut full = false;
+        let sent = match self.tx.try_send(cmd) {
+            Ok(()) => true,
+            Err(TrySendError::Full(cmd)) => {
+                full = true;
+                let tb = Instant::now();
+                match self.tx.send(cmd) {
+                    Ok(()) => {
+                        blocked = tb.elapsed();
+                        true
+                    }
+                    Err(_) => false,
+                }
+            }
+            Err(TrySendError::Disconnected(_)) => false,
+        };
+        let send = t0.elapsed();
+        if let Some(p) = &self.profile {
+            p.lock().unwrap_or_else(|e| e.into_inner()).send(kind, send, blocked, full, bytes);
+        }
+        if sent {
+            Ok(())
+        } else {
+            Err(shared_error(&self.shared).unwrap_or_else(|| {
+                anyhow::anyhow!("segmented archive writer stopped")
+            }))
+        }
     }
 }
 
@@ -2665,14 +2889,32 @@ impl SegmentSink for ChannelSegmentSink {
         let (reply, ack) = sync_channel(1);
         // Set `finished` before waiting: an error means the writer aborted, so Drop must not send another Abort.
         self.finished = true;
-        self.send(SaveCmd::Finish { reply })?;
-        match ack.recv() {
+        let t = Instant::now();
+        if let Some(p) = &self.profile {
+            p.lock().unwrap_or_else(|e| e.into_inner()).commit_sent_at = Some(t);
+        }
+        let sent = self.send(SaveCmd::Finish { reply });
+        let send = t.elapsed();
+        if let Err(err) = sent {
+            if let Some(p) = &self.profile {
+                p.lock().unwrap_or_else(|e| e.into_inner()).finish_send_ns = send.as_nanos() as u64;
+            }
+            return Err(err);
+        }
+        let t = Instant::now();
+        let result = match ack.recv() {
             Ok(Ok(())) => Ok(()),
             Ok(Err(err)) => Err(anyhow::anyhow!("{err}")),
             Err(_) => Err(shared_error(&self.shared).unwrap_or_else(|| {
                 anyhow::anyhow!("segmented archive writer stopped before the commit")
             })),
+        };
+        if let Some(p) = &self.profile {
+            let mut g = p.lock().unwrap_or_else(|e| e.into_inner());
+            g.finish_send_ns = send.as_nanos() as u64;
+            g.ack_wait_ns = t.elapsed().as_nanos() as u64;
         }
+        result
     }
 }
 
@@ -2738,6 +2980,31 @@ pub fn start_async_segmented_save_conv(
     conversation: Option<&str>,
     reason: &str,
 ) -> Result<(ChannelSegmentSink, AsyncSegmentedSave)> {
+    start_async_segmented_save_inner(archive, owner, conversation, reason, None)
+}
+
+/// Measurement-only variant of [`start_async_segmented_save_conv`]. It returns the shared [`SaveProfile`] the sink
+/// and writer fill in; production saves never call this function.
+pub fn start_async_segmented_save_profiled(
+    archive: Arc<Mutex<Archive>>,
+    owner: u64,
+    conversation: Option<&str>,
+    reason: &str,
+) -> Result<(ChannelSegmentSink, AsyncSegmentedSave, Arc<Mutex<SaveProfile>>)> {
+    let profile = Arc::new(Mutex::new(SaveProfile::default()));
+    let (sink, handle) = start_async_segmented_save_inner(
+        archive, owner, conversation, reason, Some(Arc::clone(&profile)),
+    )?;
+    Ok((sink, handle, profile))
+}
+
+fn start_async_segmented_save_inner(
+    archive: Arc<Mutex<Archive>>,
+    owner: u64,
+    conversation: Option<&str>,
+    reason: &str,
+    profile: SharedProfile,
+) -> Result<(ChannelSegmentSink, AsyncSegmentedSave)> {
     let (tx, rx) = sync_channel(ASYNC_SEGMENT_RING);
     let shared: SharedError = Arc::new(Mutex::new(None));
     let abort = Arc::new(AtomicBool::new(false));
@@ -2748,12 +3015,13 @@ pub fn start_async_segmented_save_conv(
         fingerprint: 0,
         started: false,
         finished: false,
+        profile: profile.clone(),
     };
     let reason = reason.to_string();
     let conversation = conversation.map(str::to_string);
     let handle = std::thread::Builder::new()
         .name("slot-archive-seg-save".into())
-        .spawn(move || async_segmented_writer(archive, owner, conversation, reason, rx, shared, abort))
+        .spawn(move || async_segmented_writer(archive, owner, conversation, reason, rx, shared, abort, profile))
         .context("spawning the segmented archive writer")?;
     Ok((sink, AsyncSegmentedSave { handle: Some(handle) }))
 }
@@ -2767,12 +3035,10 @@ fn abort_segmented_locked(
     save: &mut SegmentedSave,
     shared: &SharedError,
     err: anyhow::Error,
+    profile: &SharedProfile,
 ) -> anyhow::Error {
     // The archive is locked only for the cleanup, never while waiting for the next payload.
-    {
-        let mut guard = lock_archive(archive);
-        guard.abort_segmented(save);
-    }
+    run_phase(archive, profile, SavePhase::Abort, |a| a.abort_segmented(save));
     set_shared_error(shared, &err);
     err
 }
@@ -2785,9 +3051,13 @@ fn async_segmented_writer(
     rx: Receiver<SaveCmd>,
     shared: SharedError,
     abort: Arc<AtomicBool>,
+    profile: SharedProfile,
 ) -> Result<ArchiveEntry> {
     let (tokens, owner, fingerprint, rope_offset, begin_reply) = match rx.recv() {
         Ok(SaveCmd::Begin { tokens, owner, fingerprint, rope_offset, reply }) => {
+            if let Some(p) = &profile {
+                p.lock().unwrap_or_else(|e| e.into_inner()).recv();
+            }
             (tokens, owner, fingerprint, rope_offset, reply)
         }
         Ok(_) => {
@@ -2812,15 +3082,17 @@ fn async_segmented_writer(
 
     // `begin` may touch an existing entry; hold the lock only for that phase.
     let mut save = {
-        let mut guard = lock_archive(&archive);
-        match guard.begin_segmented_conv(
-            &tokens,
-            owner,
-            conversation.as_deref(),
-            fingerprint,
-            rope_offset,
-            &reason,
-        ) {
+        let result = run_phase(&archive, &profile, SavePhase::Begin, |a| {
+            a.begin_segmented_conv(
+                &tokens,
+                owner,
+                conversation.as_deref(),
+                fingerprint,
+                rope_offset,
+                &reason,
+            )
+        });
+        match result {
             Ok(save) => save,
             Err(err) => {
                 set_shared_error(&shared, &err);
@@ -2834,55 +3106,64 @@ fn async_segmented_writer(
     loop {
         if abort.load(Ordering::Relaxed) {
             let err = anyhow::anyhow!("segmented archive save aborted");
-            return Err(abort_segmented_locked(&archive, &mut save, &shared, err));
+            return Err(abort_segmented_locked(&archive, &mut save, &shared, err, &profile));
         }
         match rx.recv() {
-            Ok(SaveCmd::Segment { parent, tokens, payload }) => {
-                let result = {
-                    let mut guard = lock_archive(&archive);
-                    guard.put_segment(&mut save, parent.as_deref(), &tokens, &payload)
-                };
-                if let Err(err) = result {
-                    return Err(abort_segmented_locked(&archive, &mut save, &shared, err));
+            Ok(cmd) => {
+                if let Some(p) = &profile {
+                    p.lock().unwrap_or_else(|e| e.into_inner()).recv();
                 }
-            }
-            Ok(SaveCmd::State { tokens, payload }) => {
-                let result = {
-                    let mut guard = lock_archive(&archive);
-                    guard.put_state(&mut save, &tokens, &payload)
-                };
-                if let Err(err) = result {
-                    return Err(abort_segmented_locked(&archive, &mut save, &shared, err));
-                }
-            }
-            Ok(SaveCmd::Finish { reply }) => {
-                let result = {
-                    let mut guard = lock_archive(&archive);
-                    guard.finish_segmented(&mut save)
-                };
-                match result {
-                    Ok(entry) => {
-                        let _ = reply.send(Ok(()));
-                        return Ok(entry);
+                match cmd {
+                    SaveCmd::Segment { parent, tokens, payload } => {
+                        let result = run_phase(&archive, &profile, SavePhase::Segment, |a| {
+                            a.put_segment(&mut save, parent.as_deref(), &tokens, &payload)
+                        });
+                        if let Err(err) = result {
+                            return Err(abort_segmented_locked(&archive, &mut save, &shared, err, &profile));
+                        }
                     }
-                    Err(err) => {
-                        let _ = reply.send(Err(format!("{err:#}")));
-                        set_shared_error(&shared, &err);
-                        return Err(err);
+                    SaveCmd::State { tokens, payload } => {
+                        let result = run_phase(&archive, &profile, SavePhase::State, |a| {
+                            a.put_state(&mut save, &tokens, &payload)
+                        });
+                        if let Err(err) = result {
+                            return Err(abort_segmented_locked(&archive, &mut save, &shared, err, &profile));
+                        }
+                    }
+                    SaveCmd::Finish { reply } => {
+                        let result = run_phase(&archive, &profile, SavePhase::Finish, |a| {
+                            a.finish_segmented(&mut save)
+                        });
+                        match result {
+                            Ok(entry) => {
+                                if let Some(p) = &profile {
+                                    let mut g = p.lock().unwrap_or_else(|e| e.into_inner());
+                                    g.entry_bytes = entry.bytes;
+                                    g.entry_segments = entry.segments.len();
+                                }
+                                let _ = reply.send(Ok(()));
+                                return Ok(entry);
+                            }
+                            Err(err) => {
+                                let _ = reply.send(Err(format!("{err:#}")));
+                                set_shared_error(&shared, &err);
+                                return Err(err);
+                            }
+                        }
+                    }
+                    SaveCmd::Abort => {
+                        let err = anyhow::anyhow!("segmented archive save aborted");
+                        return Err(abort_segmented_locked(&archive, &mut save, &shared, err, &profile));
+                    }
+                    SaveCmd::Begin { .. } => {
+                        let err = anyhow::anyhow!("segmented archive save received a second begin");
+                        return Err(abort_segmented_locked(&archive, &mut save, &shared, err, &profile));
                     }
                 }
-            }
-            Ok(SaveCmd::Abort) => {
-                let err = anyhow::anyhow!("segmented archive save aborted");
-                return Err(abort_segmented_locked(&archive, &mut save, &shared, err));
-            }
-            Ok(SaveCmd::Begin { .. }) => {
-                let err = anyhow::anyhow!("segmented archive save received a second begin");
-                return Err(abort_segmented_locked(&archive, &mut save, &shared, err));
             }
             Err(_) => {
                 let err = anyhow::anyhow!("segmented archive save aborted before it completed");
-                return Err(abort_segmented_locked(&archive, &mut save, &shared, err));
+                return Err(abort_segmented_locked(&archive, &mut save, &shared, err, &profile));
             }
         }
     }
