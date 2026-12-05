@@ -537,6 +537,19 @@ triggers interact with it differently:
 - An **exact duplicate** is touched rather than rewritten and bypasses the filter, as does a
   **first entry** with no archived prefix.
 
+**Why the default is 16,384.** `tools/bench_archive_min_delta.sh` drives these two automatic triggers;
+`tools/run_archive_min_delta_matrix.sh` runs a fixed 4-GiB, 3-repetition matrix over `--ctx`
+32,768 / 65,536 / 131,072 and thresholds 1,024, 16,384 and `ceil(0.02 * ctx)`. With a multi-turn
+divergence trace, 16,384 wrote 888 / 1,008 / 1,136 MiB against 1,006 / 1,123 / 1,357 MiB for both
+1,024 and 2%, while the restored prefix was identical at every context (9,902 / 15,838 / 23,957
+tokens). Restore cost (16,384 minus 2%) was +14.5 / -0.1 / -2.8 ms and decode p95 stayed within
+1.2 ms. Under unified-KV reclaim all three policies wrote the same bytes and reproduced the same
+prefix, with `reason=evict` checkpoints confirmed in every run. A percentage threshold therefore
+does not combine 16k's write behaviour with 1k's recovery: at 32,768 and 65,536 the increments are
+larger than both small thresholds, so 2% writes as much as 1k. The incumbent absolute 16,384 is
+kept; the full per-cell table and the decision rule are recorded on issue #59. A deliberate
+smaller threshold is still available per deployment via `--slot-archive-min-delta`.
+
 ### 9.5 Owner of a checkpoint
 
 A checkpoint must record the owner of the **conversation**, not the owner of the incoming request that triggered
