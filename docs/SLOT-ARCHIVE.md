@@ -520,6 +520,23 @@ Avoid archiving noise:
 - skip if the current history is byte-identical to the newest entry for that lineage (same `id`);
 - never archive a busy slot (`held[slot] || prefill[slot]`), a slot with `pos != history.len()`, or an empty slot.
 
+The growth filter is evaluated **when a checkpoint is requested**, not on a timer. The three
+triggers interact with it differently:
+
+- **Automatic divergence** (`reason=divergence`, a prompt that no longer extends the resident
+  history) and **automatic eviction/reclaim** (`reason=evict`, an idle victim under a unified KV
+  budget) take the non-forced path, so a continuation that grew less than `--slot-archive-min-delta`
+  past the longest archived prefix is skipped. The slot keeps its live history and the next
+  opportunity is re-evaluated against the same prefix.
+- **Explicit** `POST /slots/{id}?action=checkpoint` is synchronous and applies the same filter
+  (and `--slot-archive-min-tokens`); a skipped request returns no new entry. The separate
+  `action=save` / `--slot-save-path` file API is not an archive checkpoint.
+- **Graceful shutdown** with `--slot-archive-on-shutdown` passes `force=true`: it ignores
+  `--slot-archive-min-delta` because it is the last chance for that conversation, but still enforces
+  `--slot-archive-min-tokens` and the shutdown deadline. `SIGKILL`/crash cannot be covered.
+- An **exact duplicate** is touched rather than rewritten and bypasses the filter, as does a
+  **first entry** with no archived prefix.
+
 ### 9.5 Owner of a checkpoint
 
 A checkpoint must record the owner of the **conversation**, not the owner of the incoming request that triggered
@@ -719,6 +736,12 @@ With q8 KV on the 35B-A3B layout, SLOT-SAVE measures about 10.9 GB per 1M tokens
 --slot-archive-gc-interval DURATION
                               run archive GC periodically (default 5m; 0 disables the timer)
 ```
+
+`--slot-archive-min-delta` is a growth filter at checkpoint time, not a periodicity: explicit checkpoints and the
+automatic divergence/eviction triggers apply it, while `--slot-archive-on-shutdown` deliberately bypasses it. See
+§9.4 for the exact trigger matrix. A higher value reduces writes but can leave the newest archived prefix older,
+which costs prefill on the next restore; the choice is measured by `tools/bench_archive_min_delta.sh` and the
+54-cell matrix driver `tools/run_archive_min_delta_matrix.sh`.
 
 There is no `--slot-archive-stage-mb` flag (the async ring size is fixed). The archive and `--slot-save-path` must
 be different directories; the server refuses to start when they resolve to the same directory. Shard names are
