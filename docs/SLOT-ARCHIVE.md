@@ -594,12 +594,17 @@ deadline (the overrun is logged and reported in the final summary with the slot 
 logged and skipped, and failures are counted rather than making shutdown fatal. Each entry keeps the slot's recorded
 conversation scope (§5), and the save logs `reason=shutdown`.
 
-Because an admitted save can overrun, the deadline is not a hard process-stop bound. The accepted-request drain also
-runs before the checkpoint phase, so `systemd` `TimeoutStopSec` must satisfy
+Because an admitted save can overrun, the deadline is not a hard process-stop bound. The server does not call
+`process::exit` once the checkpoint has started: it waits for the blocking writer join and prints the summary. The
+SIGTERM fallback watchdog covers only the accepted-request drain before that phase (a server with no model or one
+still loading) and cannot preempt a save. `systemd`'s `TimeoutStopSec` is the only hard stop; the drain also runs
+before the checkpoint deadline, so it must satisfy
 `TimeoutStopSec >= max_drain + deadline + largest_save_commit + expert_save (~3 s) + margin`. The drain has no fixed
 limit (every request accepted before SIGTERM is answered), so measure it from your traffic. `TimeoutStopSec=60s`
 assumes a short drain (~20 s), the default 30 s deadline and a 1-2 s state save; for 10 GB states, a slow disk or a
-longer drain, use the formula. A skipped slot keeps its earlier checkpoint; a completed save is fully recoverable.
+longer drain, use the formula. Too small a `TimeoutStopSec` means systemd sends `SIGKILL` mid-save: the entry may not
+commit and the summary may never print. A skipped slot keeps its earlier checkpoint; a completed save is fully
+recoverable.
 
 `SIGKILL`/crash cannot be covered; the last triggered checkpoint remains the recovery point.
 

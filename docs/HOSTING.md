@@ -510,14 +510,17 @@ admission. The restored prefix is reported as `usage.prompt_tokens_details.cache
 checkpoints every non-empty resident slot, most recently used first. `--slot-archive-shutdown-timeout` (default 30 s)
 is an admission deadline checked *between* slots: a save already running is not interrupted and can finish after the
 deadline (the summary names the slot and the overrun), while slots still eligible afterwards are skipped and logged.
-The process can therefore stop later than the deadline; `SIGKILL`/crash cannot be covered. Without the flag, only
-entries checkpointed earlier survive, so call `action=checkpoint` before a planned restart. The drain of requests
-accepted before SIGTERM happens before the checkpoint deadline starts, so size
+The process can therefore stop later than the deadline. The server does not call `process::exit` once the checkpoint
+has started: it waits for the blocking writer join and prints the summary. A short fallback watchdog covers only the
+accepted-request drain before that phase (a server with no model or one still loading) and cannot preempt a save;
+`SIGKILL`/crash cannot be covered. Without the flag, only entries checkpointed earlier survive, so call
+`action=checkpoint` before a planned restart. The drain happens before the checkpoint deadline starts, so size
 `TimeoutStopSec >= max_drain + deadline + largest_save_commit + expert_save (~3 s) + margin`. There is no fixed drain
 limit (every accepted request is answered), so measure it from your traffic; the 120 s `REQUEST_TIME` only bounds
 reading a request, not generation. `TimeoutStopSec=60s` is an example assuming a short drain (~20 s), the default
 30 s deadline and a 1-2 s state save (the example above uses 300 s); for 10 GB states, a slow disk or a longer drain,
-use the formula instead.
+use the formula instead. `systemd` is the only hard stop: if `TimeoutStopSec` is too small it sends `SIGKILL` mid-save,
+so the entry may not commit and the summary may never print.
 
 **Security and backups.** Entries are plaintext: the full token history (prompt, system prompt, tools and
 generated tokens) and the KV/recurrent state. Format-2 entries keep the tokens/recurrent state in `STRSTATE`
