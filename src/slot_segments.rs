@@ -151,39 +151,77 @@ pub(crate) mod test_fault {
         SegmentInfo,
         SegmentJournal,
         SegmentGcStat,
+        SegmentRebuildRootIter,
+        SegmentRebuildShardIter,
+        SegmentRebuildShardType,
+        SegmentRebuildFileType,
         ArchiveManifest,
         ArchiveJournal,
         ArchiveStateRead,
         ArchiveValidate,
+        ArchiveRebuildRootIter,
+        ArchiveRebuildShardIter,
+        ArchiveRebuildShardType,
+        ArchiveRebuildFileType,
         EntryStat,
     }
 
     thread_local! {
         static ARMED: Cell<Option<Point>> = const { Cell::new(None) };
+        /// Fire the armed fault only after this many hits at its boundary (0 = first hit). This lets a test
+        /// observe at least one valid candidate before the injected failure.
+        static HITS: Cell<usize> = const { Cell::new(0) };
     }
 
     pub(crate) fn arm(point: Point) {
+        arm_after(point, 0);
+    }
+
+    /// Arm a fault that fires on the `(after + 1)`-th hit at `point`.
+    pub(crate) fn arm_after(point: Point, after: usize) {
         ARMED.with(|armed| armed.set(Some(point)));
+        HITS.with(|hits| hits.set(after));
     }
 
     pub(crate) fn disarm() {
         ARMED.with(|armed| armed.set(None));
+        HITS.with(|hits| hits.set(0));
     }
 
     /// Consume the armed fault only when it targets `point`; a fault for another boundary stays armed.
     pub(crate) fn take(point: Point) -> bool {
         ARMED.with(|armed| {
             if armed.get() == Some(point) {
-                armed.set(None);
-                true
+                let remaining = HITS.with(|hits| hits.get());
+                if remaining == 0 {
+                    armed.set(None);
+                    HITS.with(|hits| hits.set(0));
+                    true
+                } else {
+                    HITS.with(|hits| hits.set(remaining - 1));
+                    false
+                }
             } else {
                 false
             }
         })
     }
 
+    pub(crate) fn io_std_error() -> std::io::Error {
+        std::io::Error::new(std::io::ErrorKind::Other, "injected transient segment read error")
+    }
+
     pub(crate) fn io_error() -> anyhow::Error {
-        std::io::Error::new(std::io::ErrorKind::Other, "injected transient segment read error").into()
+        io_std_error().into()
+    }
+
+    /// Replace an I/O result with an injected error when `point` is armed. Production builds never call this.
+    pub(crate) fn inject_io<T>(result: std::io::Result<T>, point: Point) -> std::io::Result<T> {
+        if take(point) {
+            Err(io_std_error())
+        } else {
+            result
+        }
     }
 }
 
@@ -1197,8 +1235,30 @@ fn rebuild_manifest(dir: &Path) -> Result<BTreeMap<String, Segment>> {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(segments),
         Err(err) => return Err(err).with_context(|| format!("reading {}", dir.join(SEGMENTS_DIR).display())),
     };
-    for shard in root.flatten() {
-        if !shard.file_type().map(|kind| kind.is_dir()).unwrap_or(false) {
+    for item in root {
+        #[cfg(test)]
+        let item = test_fault::inject_io(item, test_fault::Point::SegmentRebuildRootIter);
+        // A `ReadDir` item error carries no name, so it cannot be classified as a confirmed missing path. An
+        // inconclusive enumeration must fail the whole rebuild, not silently omit a shard's rows.
+        let shard = match item {
+            Ok(shard) => shard,
+            Err(err) => return Err(err).with_context(|| format!("iterating {}", dir.join(SEGMENTS_DIR).display())),
+        };
+        #[cfg(test)]
+        let kind = test_fault::inject_io(shard.file_type(), test_fault::Point::SegmentRebuildShardType);
+        #[cfg(not(test))]
+        let kind = shard.file_type();
+        let kind = match kind {
+            Ok(kind) => kind,
+            Err(err) => {
+                let err: anyhow::Error = err.into();
+                if classify_segment_read(&err).is_io() {
+                    return Err(err).with_context(|| format!("checking {}", shard.path().display()));
+                }
+                continue; // a confirmed missing named shard
+            }
+        };
+        if !kind.is_dir() {
             continue;
         }
         let shard_name = shard.file_name().to_string_lossy().into_owned();
@@ -1209,14 +1269,34 @@ fn rebuild_manifest(dir: &Path) -> Result<BTreeMap<String, Segment>> {
                 return Err(err).with_context(|| format!("scanning {}", shard.path().display()));
             }
         };
-        for file in files.flatten() {
+        for item in files {
+            #[cfg(test)]
+            let item = test_fault::inject_io(item, test_fault::Point::SegmentRebuildShardIter);
+            let file = match item {
+                Ok(file) => file,
+                Err(err) => return Err(err).with_context(|| format!("iterating {}", shard.path().display())),
+            };
             let name = file.file_name().to_string_lossy().into_owned();
             let Some(id) = name.strip_suffix(".seg") else { continue };
             if !valid_id(id) || &id[..2] != shard_name {
                 crate::say!("segment store: ignoring unexpected file {}", file.path().display());
                 continue;
             }
-            if !file.file_type().map(|kind| kind.is_file()).unwrap_or(false) {
+            #[cfg(test)]
+            let kind = test_fault::inject_io(file.file_type(), test_fault::Point::SegmentRebuildFileType);
+            #[cfg(not(test))]
+            let kind = file.file_type();
+            let kind = match kind {
+                Ok(kind) => kind,
+                Err(err) => {
+                    let err: anyhow::Error = err.into();
+                    if classify_segment_read(&err).is_io() {
+                        return Err(err).with_context(|| format!("checking {}", file.path().display()));
+                    }
+                    continue; // a confirmed missing named candidate
+                }
+            };
+            if !kind.is_file() {
                 continue;
             }
             let path = file.path();
