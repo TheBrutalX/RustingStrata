@@ -163,6 +163,7 @@ pub(crate) mod test_fault {
         ArchiveRebuildShardIter,
         ArchiveRebuildShardType,
         ArchiveRebuildFileType,
+        ArchiveRecoveryMeta,
         EntryStat,
     }
 
@@ -171,6 +172,8 @@ pub(crate) mod test_fault {
         /// Fire the armed fault only after this many hits at its boundary (0 = first hit). This lets a test
         /// observe at least one valid candidate before the injected failure.
         static HITS: Cell<usize> = const { Cell::new(0) };
+        /// When set, a fault fires only for this archive entry id (recovery-meta reads); other ids pass through.
+        static TARGET_ID: Cell<Option<String>> = const { Cell::new(None) };
     }
 
     pub(crate) fn arm(point: Point) {
@@ -183,28 +186,56 @@ pub(crate) mod test_fault {
         HITS.with(|hits| hits.set(after));
     }
 
+    /// Arm a fault that fires only when `point` is hit for entry `id`. This avoids depending on `ReadDir`
+    /// order when a rebuild reads many sidecars.
+    pub(crate) fn arm_for(point: Point, id: &str) {
+        arm_after(point, 0);
+        TARGET_ID.with(|target| target.set(Some(id.to_string())));
+    }
+
     pub(crate) fn disarm() {
         ARMED.with(|armed| armed.set(None));
         HITS.with(|hits| hits.set(0));
+        TARGET_ID.with(|target| target.set(None));
+    }
+
+    /// Shared consume logic: a fault for another boundary (or another targeted id) stays armed.
+    fn take_inner(point: Point, target: Option<&str>) -> bool {
+        ARMED.with(|armed| {
+            if armed.get() != Some(point) {
+                return false;
+            }
+            let id_matches = TARGET_ID.with(|armed_id| match armed_id.take() {
+                Some(want) if Some(want.as_str()) != target => {
+                    armed_id.set(Some(want));
+                    false
+                }
+                _ => true,
+            });
+            if !id_matches {
+                return false;
+            }
+            let remaining = HITS.with(|hits| hits.get());
+            if remaining == 0 {
+                armed.set(None);
+                HITS.with(|hits| hits.set(0));
+                TARGET_ID.with(|armed_id| armed_id.set(None));
+                true
+            } else {
+                HITS.with(|hits| hits.set(remaining - 1));
+                false
+            }
+        })
     }
 
     /// Consume the armed fault only when it targets `point`; a fault for another boundary stays armed.
     pub(crate) fn take(point: Point) -> bool {
-        ARMED.with(|armed| {
-            if armed.get() == Some(point) {
-                let remaining = HITS.with(|hits| hits.get());
-                if remaining == 0 {
-                    armed.set(None);
-                    HITS.with(|hits| hits.set(0));
-                    true
-                } else {
-                    HITS.with(|hits| hits.set(remaining - 1));
-                    false
-                }
-            } else {
-                false
-            }
-        })
+        take_inner(point, None)
+    }
+
+    /// Like [`take`], but additionally requires an id-targeted fault to match `id`.
+    pub(crate) fn take_for(point: Point, id: &str) -> bool {
+        take_inner(point, Some(id))
     }
 
     pub(crate) fn io_std_error() -> std::io::Error {
@@ -218,6 +249,15 @@ pub(crate) mod test_fault {
     /// Replace an I/O result with an injected error when `point` is armed. Production builds never call this.
     pub(crate) fn inject_io<T>(result: std::io::Result<T>, point: Point) -> std::io::Result<T> {
         if take(point) {
+            Err(io_std_error())
+        } else {
+            result
+        }
+    }
+
+    /// Like [`inject_io`], but only fires for the targeted entry `id` (id-targeted one-shot).
+    pub(crate) fn inject_io_for<T>(result: std::io::Result<T>, point: Point, id: &str) -> std::io::Result<T> {
+        if take_for(point, id) {
             Err(io_std_error())
         } else {
             result

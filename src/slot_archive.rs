@@ -882,7 +882,7 @@ impl Archive {
         // Recovery metadata is refreshed from the authoritative rows: journal replay keeps the snapshot's
         // parent/pin values, and a file-only rebuild keeps the validated values read from the sidecars. Missing
         // sidecars are backfilled and stale ones healed, so a later manifest loss is still recoverable.
-        reconcile_recovery_metadata(&cfg.dir, &entries);
+        reconcile_recovery_metadata(&cfg.dir, &entries)?;
 
         // The surviving v2 entries are the source of truth for segment refcounts: a rebuilt manifest adopts orphan
         // files with `refs = 1`, and a dropped entry may have released or lost references. Reconciling makes a
@@ -3996,7 +3996,8 @@ fn load_manifest(dir: &Path) -> Result<BTreeMap<String, ArchiveEntry>> {
 // manifest loss therefore cannot recover `parent`/`pinned` from the journal. Each committed entry carries a
 // small, versioned JSON sidecar next to its payload holding exactly those two fields. The sidecar is additive:
 // `STRATASLOT`/`STRSTATE` bytes, their versions, and the manifest row schema are unchanged. A missing, corrupt
-// or version-mismatched sidecar is treated exactly like a legacy entry (unpinned, no parent).
+// or version-mismatched sidecar is treated exactly like a legacy entry (unpinned, no parent); a transient read
+// error is inconclusive and aborts startup instead of defaulting and overwriting a possibly valid sidecar.
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 struct RecoveryMeta {
@@ -4022,16 +4023,61 @@ fn recovery_meta_path(dir: &Path, id: &str) -> Result<PathBuf> {
     Ok(dir.join(rel))
 }
 
-/// Read a sidecar, returning `None` for a missing, unreadable, corrupt, wrong-version or wrong-id file. Such a
-/// file never invalidates a readable payload: recovery simply falls back to the legacy defaults.
-fn load_recovery_meta(dir: &Path, id: &str) -> Option<RecoveryMeta> {
-    let path = recovery_meta_path(dir, id).ok()?;
-    let data = fs::read(&path).ok()?;
-    let meta: RecoveryMeta = serde_json::from_slice(&data).ok()?;
+/// Why a recovery sidecar did not yield usable metadata, using the same typed distinction as
+/// [`slot_segments::SegmentReadFault`]: a definitive absence, a proven structural defect, or an inconclusive
+/// I/O error whose bytes are unknown.
+#[derive(Debug)]
+enum RecoveryMetaFault {
+    /// The sidecar does not exist: legacy defaults apply and reconciliation may backfill it.
+    Missing,
+    /// The sidecar was read but is structurally invalid or incompatible: defaults apply and the file is healed.
+    Corrupt,
+    /// An operational read error: the bytes are unknown, so no default may be written over the sidecar.
+    Io(std::io::Error),
+}
+
+/// Read a sidecar, classifying why it could not be used.
+///
+/// `NotFound` and structural defects keep the existing legacy fallback; any other `std::io::Error` is
+/// inconclusive and is propagated so `Archive::open` aborts before reconciliation or GC can write defaults
+/// over a sidecar whose real contents are unknown.
+fn load_recovery_meta(dir: &Path, id: &str) -> Result<RecoveryMeta, RecoveryMetaFault> {
+    let path = recovery_meta_path(dir, id).map_err(|_| RecoveryMetaFault::Corrupt)?;
+    #[cfg(test)]
+    let read = slot_segments::test_fault::inject_io_for(
+        fs::read(&path),
+        slot_segments::test_fault::Point::ArchiveRecoveryMeta,
+        id,
+    );
+    #[cfg(not(test))]
+    let read = fs::read(&path);
+    let data = read.map_err(|err| {
+        if err.kind() == std::io::ErrorKind::NotFound {
+            RecoveryMetaFault::Missing
+        } else {
+            RecoveryMetaFault::Io(err)
+        }
+    })?;
+    let meta: RecoveryMeta = match serde_json::from_slice(&data) {
+        Ok(meta) => meta,
+        Err(err) => {
+            crate::say!(
+                "slot archive: corrupt recovery metadata at {}: {err:#}; using legacy defaults",
+                path.display()
+            );
+            return Err(RecoveryMetaFault::Corrupt);
+        }
+    };
     if meta.v != RECOVERY_META_VERSION || meta.id != id {
-        return None;
+        crate::say!(
+            "slot archive: incompatible recovery metadata at {} (v={}, id={}); using legacy defaults",
+            path.display(),
+            meta.v,
+            meta.id
+        );
+        return Err(RecoveryMetaFault::Corrupt);
     }
-    Some(meta)
+    Ok(meta)
 }
 
 /// Atomically write a sidecar (temp file + fsync + rename + directory fsync, mode 0600 on Unix). A failure is
@@ -4078,16 +4124,29 @@ fn remove_recovery_meta(dir: &Path, id: &str) {
 /// Reconcile sidecars with the resolved entries: missing or stale files are rewritten from the authoritative
 /// rows (journal replay or validated rebuild), and sidecars whose entry no longer survives are removed. Called
 /// from `Archive::open` after startup validation, so a dropped entry never keeps a stale pin/lineage behind.
-fn reconcile_recovery_metadata(dir: &Path, entries: &BTreeMap<String, ArchiveEntry>) {
+fn reconcile_recovery_metadata(dir: &Path, entries: &BTreeMap<String, ArchiveEntry>) -> Result<()> {
+    // Read every sidecar before writing any: an inconclusive read must not leave defaults written over an
+    // earlier sidecar whose real contents are merely unknown.
+    let mut stale: Vec<(String, RecoveryMeta)> = Vec::new();
     for entry in entries.values() {
         let wanted = RecoveryMeta::for_entry(entry);
-        if load_recovery_meta(dir, &entry.id) != Some(wanted.clone()) {
-            if let Err(err) = write_recovery_meta(dir, &entry.id, wanted.parent.as_deref(), wanted.pinned) {
-                crate::say!("slot archive: writing recovery metadata for {}: {err:#}", entry.id);
+        match load_recovery_meta(dir, &entry.id) {
+            Ok(current) if current == wanted => {}
+            Ok(_) => stale.push((entry.id.clone(), wanted)),
+            Err(RecoveryMetaFault::Io(err)) => {
+                return Err(err).with_context(|| format!("reading recovery metadata for {}", entry.id));
+            }
+            Err(RecoveryMetaFault::Missing) | Err(RecoveryMetaFault::Corrupt) => {
+                stale.push((entry.id.clone(), wanted));
             }
         }
     }
-    let Ok(root) = fs::read_dir(dir) else { return };
+    for (id, wanted) in stale {
+        if let Err(err) = write_recovery_meta(dir, &id, wanted.parent.as_deref(), wanted.pinned) {
+            crate::say!("slot archive: writing recovery metadata for {id}: {err:#}");
+        }
+    }
+    let Ok(root) = fs::read_dir(dir) else { return Ok(()) };
     for shard in root.flatten() {
         if !shard.file_type().map(|t| t.is_dir()).unwrap_or(false) {
             continue;
@@ -4101,6 +4160,7 @@ fn reconcile_recovery_metadata(dir: &Path, entries: &BTreeMap<String, ArchiveEnt
             }
         }
     }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------------------------------------
@@ -4461,7 +4521,7 @@ fn rebuild_manifest(dir: &Path, segments: &SegmentStore) -> Result<BTreeMap<Stri
                     reason: "recovered".to_string(),
                     format: crate::slot_file::VERSION,
                 };
-                apply_recovery_sidecar(dir, &mut entry);
+                apply_recovery_sidecar(dir, &mut entry)?;
                 candidates.push(entry);
                 continue;
             }
@@ -4530,7 +4590,7 @@ fn rebuild_manifest(dir: &Path, segments: &SegmentStore) -> Result<BTreeMap<Stri
                 reason: "recovered".to_string(),
                 format: 2,
             };
-            apply_recovery_sidecar(dir, &mut entry);
+            apply_recovery_sidecar(dir, &mut entry)?;
             if let Err(err) = validate_entry(&entry, segments) {
                 if slot_segments::classify_segment_read(&err).is_io() {
                     // An inconclusive read must not drop the rebuilt entry: the later refcount sync and segment
@@ -4610,17 +4670,25 @@ fn rebuild_manifest(dir: &Path, segments: &SegmentStore) -> Result<BTreeMap<Stri
     Ok(entries)
 }
 
-/// Fill `entry` from its recovery sidecar. Legacy entries without one keep the documented safe defaults.
-fn apply_recovery_sidecar(dir: &Path, entry: &mut ArchiveEntry) {
+/// Fill `entry` from its recovery sidecar. Missing or structurally invalid sidecars keep the documented safe
+/// defaults; an inconclusive read is propagated so the caller aborts before defaulting the entry.
+fn apply_recovery_sidecar(dir: &Path, entry: &mut ArchiveEntry) -> Result<()> {
     match load_recovery_meta(dir, &entry.id) {
-        Some(meta) => {
+        Ok(meta) => {
             entry.pinned = meta.pinned;
             entry.parent = meta.parent;
+            Ok(())
         }
-        None => crate::say!(
-            "slot archive: {} has no recovery metadata; pin and parent are unavailable (defaults: unpinned, no parent; times from file mtime)",
-            entry.id
-        ),
+        Err(RecoveryMetaFault::Io(err)) => {
+            Err(err).with_context(|| format!("reading recovery metadata for {}", entry.id))
+        }
+        Err(RecoveryMetaFault::Missing) | Err(RecoveryMetaFault::Corrupt) => {
+            crate::say!(
+                "slot archive: {} has no usable recovery metadata; pin and parent are unavailable (defaults: unpinned, no parent; times from file mtime)",
+                entry.id
+            );
+            Ok(())
+        }
     }
 }
 
@@ -7245,6 +7313,131 @@ mod tests {
         assert_eq!(entries.len(), 1);
         assert!(!entries[0].pinned && entries[0].parent.is_none());
         assert_eq!(meta_json(dir, &b.id).unwrap()["pinned"], false);
+    }
+
+    /// #147: a wrong version or wrong id is a proven structural defect, not an inconclusive read: the existing
+    /// repair/default path must still run and `open` must succeed.
+    #[test]
+    fn incompatible_sidecars_repair_without_aborting_open() {
+        let tmp = TempDir::new("meta-incompatible");
+        let dir = tmp.path();
+        let mut archive = Archive::open(config(dir)).unwrap();
+        let a = save(&mut archive, 1, &(1..=10).collect::<Vec<_>>());
+        let b = save(&mut archive, 1, &(1..=20).collect::<Vec<_>>());
+        archive.set_pinned(&b.id, true).unwrap();
+        drop(archive);
+
+        let b_path = recovery_meta_path(dir, &b.id).unwrap();
+        let mut bad_version: serde_json::Value = serde_json::from_slice(&fs::read(&b_path).unwrap()).unwrap();
+        bad_version["v"] = serde_json::json!(RECOVERY_META_VERSION + 1);
+        fs::write(&b_path, serde_json::to_vec(&bad_version).unwrap()).unwrap();
+        let a_path = recovery_meta_path(dir, &a.id).unwrap();
+        let mut bad_id: serde_json::Value = serde_json::from_slice(&fs::read(&a_path).unwrap()).unwrap();
+        bad_id["id"] = serde_json::json!(b.id);
+        fs::write(&a_path, serde_json::to_vec(&bad_id).unwrap()).unwrap();
+
+        fs::remove_file(dir.join(MANIFEST)).unwrap();
+        let archive = Archive::open(config(dir)).unwrap();
+        let entries = archive.list(None, 0);
+        assert!(!entries.iter().find(|e| e.id == a.id).unwrap().pinned);
+        assert!(!entries.iter().find(|e| e.id == b.id).unwrap().pinned, "wrong version must default the pin");
+        assert_eq!(meta_json(dir, &b.id).unwrap()["v"], RECOVERY_META_VERSION, "the sidecar is healed");
+        assert_eq!(meta_json(dir, &a.id).unwrap()["id"], serde_json::json!(a.id));
+    }
+
+    /// #147: a transient read error on a valid sidecar during a file-only rebuild must abort `open` instead of
+    /// defaulting the entry and letting reconciliation atomically replace the sidecar with those defaults.
+    #[test]
+    fn transient_recovery_meta_read_error_during_rebuild_preserves_sidecar_and_pin() {
+        let tmp = TempDir::new("meta-transient-rebuild");
+        let dir = tmp.path();
+        let mut archive = Archive::open(config(dir)).unwrap();
+        let a = save(&mut archive, 1, &(1..=10).collect::<Vec<_>>());
+        let b = save(&mut archive, 1, &(1..=20).collect::<Vec<_>>());
+        assert_eq!(b.parent.as_deref(), Some(a.id.as_str()));
+        archive.set_pinned(&b.id, true).unwrap();
+        drop(archive);
+
+        let meta_path = recovery_meta_path(dir, &b.id).unwrap();
+        let original = fs::read(&meta_path).unwrap();
+        assert_eq!(meta_json(dir, &b.id).unwrap()["pinned"], true);
+        fs::remove_file(dir.join(MANIFEST)).unwrap();
+
+        // A one-shot error at the recovery-meta read boundary for `b`, during the rebuild's apply step.
+        slot_segments::test_fault::arm_for(slot_segments::test_fault::Point::ArchiveRecoveryMeta, &b.id);
+        let failed = Archive::open(config(dir));
+        slot_segments::test_fault::disarm();
+
+        assert!(
+            failed.is_err(),
+            "open must abort on an inconclusive sidecar read; instead it succeeded and the sidecar is {:?}",
+            meta_json(dir, &b.id)
+        );
+        assert_eq!(fs::read(&meta_path).unwrap(), original, "the valid sidecar was overwritten");
+        assert!(!dir.join(MANIFEST).exists(), "a failed open published a rebuilt manifest");
+
+        // A clean retry recovers the original sidecar, pin and lineage byte-for-byte.
+        let archive = Archive::open(config(dir)).unwrap();
+        let got = archive.list(None, 0).into_iter().find(|e| e.id == b.id).unwrap();
+        assert!(got.pinned, "the pin was lost after a transient sidecar read error");
+        assert_eq!(got.parent.as_deref(), Some(a.id.as_str()), "the lineage was lost");
+        assert_eq!(fs::read(&meta_path).unwrap(), original);
+        drop(archive);
+
+        // The recovered pin still protects the entry from TTL eviction with an ancient last-used time.
+        let mut archive = Archive::open(config(dir)).unwrap();
+        set_last_used(&mut archive, &b.id, 0);
+        archive.set_policy(60_000, 0, 0);
+        assert_eq!(archive.gc().unwrap().evicted, 0, "the recovered pin must block TTL eviction");
+        assert!(b.file.exists());
+    }
+
+    /// #147: reconciliation must propagate an inconclusive sidecar read instead of writing its defaulted
+    /// in-memory row over a still-valid sidecar. The temp-file + rename write path itself is unchanged.
+    #[test]
+    fn transient_recovery_meta_read_error_during_reconciliation_does_not_write_defaults() {
+        let tmp = TempDir::new("meta-transient-reconcile");
+        let dir = tmp.path();
+        let mut archive = Archive::open(config(dir)).unwrap();
+        let a = save(&mut archive, 1, &(1..=10).collect::<Vec<_>>());
+        let b = save(&mut archive, 1, &(1..=20).collect::<Vec<_>>());
+        drop(archive);
+
+        // A valid sidecar carrying metadata that the authoritative manifest row does not.
+        write_recovery_meta(dir, &b.id, Some(&a.id), true).unwrap();
+        let meta_path = recovery_meta_path(dir, &b.id).unwrap();
+        let original = fs::read(&meta_path).unwrap();
+
+        // Default the in-memory row so reconciliation would otherwise overwrite the sidecar.
+        let mut manifest = manifest_json(dir);
+        let row = manifest["entries"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|row| row["id"].as_str() == Some(b.id.as_str()))
+            .unwrap();
+        row["parent"] = serde_json::Value::Null;
+        row["pinned"] = serde_json::json!(false);
+        write_manifest_json(dir, &manifest);
+
+        slot_segments::test_fault::arm_for(slot_segments::test_fault::Point::ArchiveRecoveryMeta, &b.id);
+        let failed = Archive::open(config(dir));
+        slot_segments::test_fault::disarm();
+        assert!(
+            failed.is_err(),
+            "reconciliation must propagate an inconclusive read; instead open succeeded and the sidecar is {:?}",
+            meta_json(dir, &b.id)
+        );
+        assert_eq!(
+            fs::read(&meta_path).unwrap(),
+            original,
+            "reconciliation wrote defaults over a valid sidecar after an inconclusive read"
+        );
+
+        // A clean retry still heals the stale sidecar from the authoritative row (existing repair path).
+        let _archive = Archive::open(config(dir)).unwrap();
+        assert_eq!(meta_json(dir, &b.id).unwrap()["pinned"], false);
+        assert!(meta_json(dir, &b.id).unwrap()["parent"].is_null());
     }
 
     /// The commit-wait helper used by the scheduler must report the writer exiting, and joining it must still return
