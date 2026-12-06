@@ -5263,19 +5263,26 @@ mod tests {
         let m = Model::load(&g).unwrap();
         if let Ok(bk) = crate::backend::open(None, 0) {
             let mut gm = GpuModel::load_slots(&m, bk, 256, 16, 0, 2).unwrap();
-            gm.short = 0;  // take the chunked prefill, not `step_all`
-            // Without the scratch, or with a prompt of one chunk, `prefill_with` never calls `between` and the test
-            // would pass without testing anything.
-            let chunk = gm.pf.as_ref().expect("no batched prefill scratch: the prompt would go through `step_all`").chunk;
-            // Slot 0 is decoding at position 1, as the other request is while a second prompt prefills.
-            gm.step(1).unwrap();
-            gm.use_slot(1);
-            let tokens: Vec<u32> = (1..=20).map(|i| i % 7 + 1).collect();
-            assert!(tokens.len() > chunk, "a {} token prompt is one chunk of {chunk}: `between` never runs", tokens.len());
-            gm.prefill_with(&tokens, &mut |s| { s.use_slot(0); Ok(()) }).unwrap();
-            assert_eq!((gm.cur, gm.pos), (1, tokens.len()), "the next chunk ran on slot {}", gm.cur);
-            gm.use_slot(0);
-            assert_eq!(gm.pos, 1, "the decoding slot's position moved");
+            if gm.slots() >= 2 {
+                gm.short = 0;  // take the chunked prefill, not `step_all`
+                // Without the scratch, or with a prompt of one chunk, `prefill_with` never calls `between` and the test
+                // would pass without testing anything.
+                let chunk = gm.pf.as_ref().expect("no batched prefill scratch: the prompt would go through `step_all`").chunk;
+                // Slot 0 is decoding at position 1, as the other request is while a second prompt prefills.
+                gm.step(1).unwrap();
+                gm.use_slot(1);
+                let tokens: Vec<u32> = (1..=20).map(|i| i % 7 + 1).collect();
+                assert!(tokens.len() > chunk, "a {} token prompt is one chunk of {chunk}: `between` never runs", tokens.len());
+                gm.prefill_with(&tokens, &mut |s| { s.use_slot(0); Ok(()) }).unwrap();
+                assert_eq!((gm.cur, gm.pos), (1, tokens.len()), "the next chunk ran on slot {}", gm.cur);
+                gm.use_slot(0);
+                assert_eq!(gm.pos, 1, "the decoding slot's position moved");
+            } else {
+                eprintln!(
+                    "SKIP: a_prefill_chunk_stays_on_its_slot_after_between requires 2 slots to exercise between; only {} fit in VRAM",
+                    gm.slots()
+                );
+            }
         } else {
             eprintln!("SKIP: no GPU backend");
         }
