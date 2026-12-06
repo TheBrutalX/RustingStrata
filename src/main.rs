@@ -271,10 +271,16 @@ struct Engine {
     /// `serve --parallel`: `--ctx` is the total token budget shared by the slots instead of per slot.
     #[arg(skip)]
     kv_unified: bool,
+    /// `mtp_model` was found next to the model, not given: drafts stay at the calibrated count, else 0.
+    #[arg(skip)]
+    mtp_auto: bool,
     /// Multimodal projector (mmproj) GGUF used by `--image` (default: an `mmproj*.gguf` next to the model; `none`
     /// loads no projector).
     #[arg(long)]
     mmproj: Option<PathBuf>,
+    /// `serve`: the projector and n-gram table the page chose for a model, by model file (`Engine::set_aux`).
+    #[arg(skip)]
+    aux: BTreeMap<PathBuf, (Option<PathBuf>, Option<PathBuf>)>,
 }
 
 /// Resolve the independent K and V cache types. `--kv` supplies both unless `--k`/`--v` override a half.
@@ -692,19 +698,25 @@ impl Engine {
         Ok((interval, self.pretty, self.graph))
     }
 
-    fn open_model(&self, path: &Path) -> anyhow::Result<Gguf> {
+    fn open_model(&mut self, path: &Path) -> anyhow::Result<Gguf> {
         let g = Gguf::open_with_moe_options(path, rusting_strata::gguf::MoeOptions {
             arena: self.arena, pin: self.pin, prefill_cpu: self.prefill_cpu,
             cpu_frac: self.cpu_frac, host_share: self.host_share, no_fused: self.no_fused,
         })?;
+        // A model without an MTP head takes the head file next to it, unless a draft file is given or `--mtp 0`.
+        if self.gpu && self.aux_model_path().is_none() && self.mtp != Some(0) && !model_has_mtp(&g, false)
+            && g.get("general.architecture").ok().and_then(|v| v.as_str()).is_some_and(|a| !rusting_strata::config::OWN_ARCHS.contains(&a))
+            && let Some(p) = find_mtp_head(path, &g) {
+            say!("MTP head: {}", p.display());
+            self.mtp_model = Some(p);
+            self.mtp_auto = true;
+        }
         // PTQ1 repacking and tokenization can start Rayon before runner gets control.
         if self.fast_cpu && !self.gpu && g.get("general.architecture").ok().and_then(|v| v.as_str())
             .is_some_and(|arch| !rusting_strata::config::OWN_ARCHS.contains(&arch)) {
             let path_cal = calibration_path(path, "cuda", &self.device);
             let cal = read_calibration(path, &path_cal, false);  // `runner` reads it again and says why it is ignored
-            if let Some(n) = self.worker_threads(&cal, true) {
-                let _ = rayon::ThreadPoolBuilder::new().num_threads(n).build_global();
-            }
+            if let Some(n) = self.worker_threads(&cal, true) { global_pool(n); }
         }
         Ok(g)
     }
@@ -714,10 +726,10 @@ impl Engine {
             .or_else(|| if memory_bound { physical_cores() } else { None })
     }
 
-    /// The projector for `model`: `--mmproj`, else an `mmproj*.gguf` next to it, else the model itself when it
-    /// embeds the vision tower; `--mmproj none` gives none.
+    /// The projector for `model`: the page's choice for it, else `--mmproj`, else an `mmproj*.gguf` next to it, else
+    /// the model itself when it embeds the vision tower; `none` gives none.
     fn mmproj_for(&self, model: &Path) -> Option<PathBuf> {
-        match &self.mmproj {
+        match self.aux.get(model).and_then(|a| a.0.as_ref()).or(self.mmproj.as_ref()) {
             Some(p) if p.as_os_str() == "none" => None,
             Some(p) => Some(p.clone()),
             None => vision::find_sibling(model).or_else(|| vision::embedded(model)),
@@ -744,7 +756,7 @@ impl Engine {
     /// DeepSeek's rayon pool: `--threads`, else one thread a physical core. The CPU computes the experts VRAM
     /// misses, memory-bound work that SMT siblings only slow (as on the main engine). Before the first rayon use.
     fn ds_threads(&self) {
-        if let Some(n) = self.threads.or_else(physical_cores) { let _ = rayon::ThreadPoolBuilder::new().num_threads(n).build_global(); }
+        if let Some(n) = self.threads.or_else(physical_cores) { global_pool(n); }
     }
 
     /// `--vram-margin` for Inkling 2, whose forward keeps its own VRAM state outside the `dev` budget: the weights
@@ -811,6 +823,8 @@ impl Engine {
         if let Some(n) = num("vram_margin", 0, 1 << 20)? { e.vram_margin = vec![n.to_string()]; }
         if let Some(n) = num("mtp", 0, 8)? { e.mtp = Some(n); }
         if let Some(n) = num("chunk", 0, 1 << 20)? { e.chunk = Some(n); }
+        // 0 is the server's own; `serve` puts `--threads` back for it.
+        if let Some(n) = num("threads", 0, 1024)? { e.threads = (n > 0).then_some(n); }
         if let Some(n) = num("parallel", 1, 255)? {
             // A load with several slots turned MTP off (`resolve_flags`); with one slot again it takes its default back.
             if e.parallel > 1 && n == 1 && v["mtp"].is_null() { e.mtp = None; }
@@ -837,6 +851,23 @@ impl Engine {
             e.graph = v["status_graph"].as_bool().context("status_graph must be true or false")?;
         }
         Ok(e)
+    }
+
+    /// The `mmproj` and `ple` of an `/api/load` body, kept for `model` only: a GGUF file by its full path, `""` for
+    /// the server's default (the flag, else a file next to the model) and, for `mmproj`, `"none"`.
+    fn set_aux(&mut self, v: &serde_json::Value, model: &Path) -> anyhow::Result<()> {
+        let mut a = self.aux.get(model).cloned().unwrap_or_default();
+        for (k, slot) in [("mmproj", &mut a.0), ("ple", &mut a.1)] {
+            if v[k].is_null() { continue; }
+            let s = v[k].as_str().with_context(|| format!("{k} must be a path"))?.trim();
+            *slot = match s {
+                "" => None,
+                "none" if k == "mmproj" => Some("none".into()),
+                _ => { let p = PathBuf::from(s); gguf_file(&p)?; Some(p) }
+            };
+        }
+        if a == (None, None) { self.aux.remove(model); } else { self.aux.insert(model.to_path_buf(), a); }
+        Ok(())
     }
 
     fn runner<'a>(&mut self, m: &'a Model<'a>, model: &Path) -> anyhow::Result<Runner<'a>> {
@@ -886,7 +917,7 @@ impl Engine {
             }
         } else if m.draft_model.is_some() && self.mtp.is_none() {
             self.mtp = Some(4);
-        } else if (self.mtp_model.is_some() || self.draft_model.is_some()) && self.mtp.is_none() {
+        } else if (self.mtp_model.is_some() || self.draft_model.is_some()) && !self.mtp_auto && self.mtp.is_none() {
             self.mtp = Some(1);
         } else if ngram_cfg.is_enabled() && self.mtp.is_none() {
             self.mtp = Some(0);
@@ -914,9 +945,7 @@ impl Engine {
             setting_source("short", short_given, get("short").is_some()),
             threads.map_or("all".into(), |n| n.to_string()), setting_source("threads", threads_given, get("threads").is_some()), e.cache_ram);
         };
-        if !fast_cpu && let Some(n) = threads {
-            let _ = rayon::ThreadPoolBuilder::new().num_threads(n).build_global();
-        }
+        if !fast_cpu && let Some(n) = threads { global_pool(n); }
         let aux_heads = m.cfg.n_nextn.max(usize::from(m.cfg.dflash.is_some() || m.draft_model.is_some()));
         let Some(bk) = bk else {
             let (notes, _, mtp) = resolve_flags(false, self.parallel, self.mtp(), aux_heads)?;
@@ -1138,6 +1167,12 @@ struct ImageInput {
 
 /// Physical cores, not SMT siblings: the CPU expert workers are memory-bound, and oversubscribing them with the
 /// hyperthreads slows the CPU/GPU token loop. Linux reads the CPU topology; other platforms keep every logical CPU.
+/// Sizes rayon's global pool, which can be built once. Not from inside the pool of a `serve` load with the page's
+/// `threads`: that size is for that load only.
+fn global_pool(n: usize) {
+    if rayon::current_thread_index().is_none() { let _ = rayon::ThreadPoolBuilder::new().num_threads(n).build_global(); }
+}
+
 fn physical_cores() -> Option<usize> {
     #[cfg(target_os = "linux")]
     {
@@ -2752,8 +2787,10 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             anyhow::ensure!(host.api_keys.is_none() || !users.is_empty() || api_key.is_some(), "the key file has no keys");
             let keys = std::sync::Arc::new(std::sync::RwLock::new(serve::Keys { admin: api_key, users }));
             // Beside the default models folder (its parent), whatever --models-dir says.
-            let hub = std::sync::Arc::new(rusting_strata::mcp::Hub::new(mcp.or_else(|| std::env::var_os("STRATA_MCP").map(PathBuf::from))
-                .unwrap_or_else(|| models_dir_default().with_file_name("mcp.json"))));
+            let mcp = mcp.or_else(|| std::env::var_os("STRATA_MCP").map(PathBuf::from)).unwrap_or_else(|| models_dir_default().with_file_name("mcp.json"));
+            // The page's chats (`chats/`) and the sandbox's files (`workspaces/`) go beside the MCP file.
+            let store = std::sync::Arc::new(mcp.parent().map_or_else(PathBuf::new, PathBuf::from));
+            let hub = std::sync::Arc::new(rusting_strata::mcp::Hub::new(mcp));
             let keys_file = host.api_keys.clone();
             let usage = match &host.usage_log {
                 Some(f) => Some(std::sync::Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(f)
@@ -2825,10 +2862,19 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                         Err(e) => say!("{}: {e:#}, keeping the old keys", f.display()),
                     }
                 }
-                let (tx, oc, st, a, k, allowed, held, hub, offer, ar) = (tx.clone(), open_conns.clone(), st.clone(), a.clone(), k.clone(), allowed.clone(), held.clone(), hub.clone(), offer.clone(), conn_archive.clone());
+                let (tx, oc, st, a, k, allowed, held, hub, offer, ar, store) = (tx.clone(), open_conns.clone(), st.clone(), a.clone(), k.clone(), allowed.clone(), held.clone(), hub.clone(), offer.clone(), conn_archive.clone(), store.clone());
                 std::thread::spawn(move || {
+                    // The guard of the MCP, sandbox and chat routes (see below). `local`: without keys only this
+                    // computer, not through a proxy; `tools_ok`: that, the Host (or a key), an admin key, and JSON for a
+                    // POST. It also decides who may send the larger bodies of a saved chat or a sandbox file.
+                    let local = |r: &serve::Request| k.read().unwrap().any()
+                        || (c.peer_addr().is_ok_and(|p| p.ip().to_canonical().is_loopback()) && !r.proxied && serve::host_ok(&r.host, "", &[]));
+                    let tools_ok = |r: &serve::Request| local(r) && (r.method == "GET" || r.json) && {
+                        let k = k.read().unwrap();
+                        (k.any() || serve::host_ok(&r.host, &a, &allowed)) && k.who(&r.auth).is_some_and(|w| w.admin)
+                    };
                     let q = c.set_write_timeout(Some(Duration::from_secs(30))).map_err(Into::into)
-                        .and_then(|_| serve::read_request(&mut BufReader::new(serve::Deadline::new(&c, Instant::now() + serve::REQUEST_TIME))));
+                        .and_then(|_| serve::read_request_with(&mut BufReader::new(serve::Deadline::new(&c, Instant::now() + serve::REQUEST_TIME)), &tools_ok));
                     let reply = |v: serde_json::Value, status: &str| {
                         let b = v.to_string();
                         let _ = write!(&c, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n{cors}\r\n{b}", b.len(), cors = serve::cors(&c));
@@ -2868,30 +2914,46 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                         if let Some(a) = &ar && let Ok(a) = a.lock() { v["archive"] = archive_metrics(&a.stats(), a.pinned_bytes()); }
                         return reply(v, "200 OK");
                     }
-                    // MCP tools for the page. Answered here: a tool can run for minutes and must not hold the model's
-                    // queue. The checks are those of `handle`: Host (or a key), admin, and JSON for a POST (a form post
-                    // from another site needs no CORS preflight, a JSON one does and gets no answer). A request that
-                    // fails one falls through to `handle`, which refuses it.
+                    // MCP tools, the sandbox and the stored chats of the page (one guard for all three). Answered here:
+                    // a tool or a command can run for minutes and must not hold the model's queue. The checks are those
+                    // of `handle`: Host (or a key), admin, and JSON for a POST (a form post from another site needs no
+                    // CORS preflight, a JSON one does and gets no answer). A request that fails one falls through to
+                    // `handle`, which refuses it.
                     // Without keys only this computer may use them: on `--addr 0.0.0.0` a tool call from the network
                     // would otherwise need nothing but a matching Host header. Behind a reverse proxy or a tunnel on
                     // this computer every peer is loopback, so a proxy's header or a Host that is not a loopback
                     // name is refused too. A proxy that sends neither cannot be told apart from a local browser:
                     // docs/USAGE.md says to set a key there.
-                    if let Ok(r) = &q && let route = r.path.split('?').next().unwrap_or_default() && matches!((r.method.as_str(), route), ("GET", "/api/mcp") | ("POST", "/api/mcp/reload" | "/api/mcp/call"))
-                        && !k.read().unwrap().any() && !(c.peer_addr().is_ok_and(|p| p.ip().to_canonical().is_loopback()) && !r.proxied && serve::host_ok(&r.host, "", &[])) {
-                        return reply(json!({"error": {"message": "MCP tools need an API key (--api-key) for requests from another computer or through a proxy", "type": "forbidden"}}), "403 Forbidden");
-                    }
-                    if let Ok(r) = &q && let route = r.path.split('?').next().unwrap_or_default() && matches!((r.method.as_str(), route), ("GET", "/api/mcp") | ("POST", "/api/mcp/reload" | "/api/mcp/call"))
-                        && let k = k.read().unwrap().clone() && (k.any() || serve::host_ok(&r.host, &a, &allowed)) && k.who(&r.auth).is_some_and(|w| w.admin)
-                        && (r.method == "GET" || r.json) {
-                        if route != "/api/mcp/call" { return reply(hub.list(r.method == "POST"), "200 OK"); }
-                        let v: serde_json::Value = serde_json::from_slice(&r.body).unwrap_or_default();
-                        let (server, tool) = (v["server"].as_str().unwrap_or_default(), v["tool"].as_str().unwrap_or_default());
-                        say!("request {i}: mcp {server} {tool}");
-                        return match hub.call(server, tool, if v["arguments"].is_object() { v["arguments"].clone() } else { json!({}) }) {
-                            Ok(v) => reply(v, "200 OK"),
-                            Err(e) => { say!("request {i}: mcp {server} {tool}: {e:#}"); reply(json!({"error": {"message": format!("{e:#}"), "type": "server_error"}}), "502 Bad Gateway") }
-                        };
+                    if let Ok(r) = &q && let route = r.path.split('?').next().unwrap_or_default()
+                        && (matches!((r.method.as_str(), route), ("GET", "/api/mcp") | ("POST", "/api/mcp/reload" | "/api/mcp/call"))
+                            || rusting_strata::sandbox::route(&r.method, route) || rusting_strata::chats::route(&r.method, route)) {
+                        if !local(r) {
+                            return reply(json!({"error": {"message": "tools and saved chats need an API key (--api-key) for requests from another computer or through a proxy", "type": "forbidden"}}), "403 Forbidden");
+                        }
+                        if tools_ok(r) {
+                            if rusting_strata::chats::route(&r.method, route) {
+                                let (status, v) = rusting_strata::chats::answer(&store, &r.method, &r.path, &r.body);
+                                return reply(v, status);
+                            }
+                            if rusting_strata::sandbox::route(&r.method, route) {
+                                if route == "/api/sandbox/run" { say!("request {i}: run a command"); }
+                                if route == "/api/sandbox/setup" { say!("request {i}: making the sandbox image, this takes minutes"); }
+                                let (status, head, b) = rusting_strata::sandbox::answer(&store, &r.method, &r.path, &r.body, &|| serve::gone(&c));
+                                if status.starts_with('5') { say!("request {i}: {}", serde_json::from_slice::<serde_json::Value>(&b).unwrap_or_default()["error"]["message"].as_str().unwrap_or(status)); }
+                                let _ = write!(&c, "HTTP/1.1 {status}\r\n{head}Cache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n{cors}\r\n", b.len(), cors = serve::cors(&c));
+                                let _ = c.write_all(&b);
+                                oc.fetch_sub(1, Relaxed);
+                                return;
+                            }
+                            if route != "/api/mcp/call" { return reply(hub.list(r.method == "POST"), "200 OK"); }
+                            let v: serde_json::Value = serde_json::from_slice(&r.body).unwrap_or_default();
+                            let (server, tool) = (v["server"].as_str().unwrap_or_default(), v["tool"].as_str().unwrap_or_default());
+                            say!("request {i}: mcp {server} {tool}");
+                            return match hub.call(server, tool, if v["arguments"].is_object() { v["arguments"].clone() } else { json!({}) }) {
+                                Ok(v) => reply(v, "200 OK"),
+                                Err(e) => { say!("request {i}: mcp {server} {tool}: {e:#}"); reply(json!({"error": {"message": format!("{e:#}"), "type": "server_error"}}), "502 Bad Gateway") }
+                            };
+                        }
                     }
                     // A malformed request, a wrong key, the page and the model list are answered here, not in the queue,
                     // where without `--parallel` they would wait for the reply being generated (`handle` checks the key
@@ -2995,6 +3057,10 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 shutdown_checkpoint, _gc: gc_timer };
             // The model to load next and the /api/load request waiting for the outcome (none for --model).
             let mut next = model.map(|p| (p, None));
+            // `--ple` (`start` put it here) or the user's own `STRATA_PLE`: the table of a model the page chose none for.
+            let ple0 = std::env::var_os("STRATA_PLE");
+            // `--threads`, which sizes rayon's global pool: the page's `threads` 0 takes it back.
+            let threads0 = engine.threads;
             say!("listening on {} (models folder: {})", term::hl(&url), s.dir.display());
             // Chats wait while a model loads; the page shows at once.
             if open { open_browser(&url); }
@@ -3013,14 +3079,22 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 let o = s.opts.lock().unwrap().take();
                 if !o.is_null() {
                     engine = engine.with(&o)?;
+                    if o["threads"] == 0 { engine.threads = threads0; }
                     // The models outside the main engine read their limit here (`ctx_limit`).
                     if !o["ctx"].is_null() { rusting_strata::CTX.store(engine.ctx, Relaxed); }
                     // `runner` also sets it, and calibrate runs before `runner`.
                     set_kv_env_for(&engine.kv, engine.k.as_deref(), engine.v.as_deref())?;
                 }
+                // The n-gram table the page chose for this model, else `--ple`. `Gguf::open` and calibrate's runs read it.
+                let aux = engine.set_aux(&o, &p);
+                // SAFETY: as `set_kv_env_for` above, between loads.
+                match engine.aux.get(&p).and_then(|a| a.1.as_ref()).map(|p| p.as_os_str()).or(ple0.as_deref()) {
+                    Some(v) => unsafe { std::env::set_var("STRATA_PLE", v) },
+                    None => unsafe { std::env::remove_var("STRATA_PLE") },
+                }
                 // The page's calibrate button: measure with no model loaded, then load with the measured chunk and MTP
                 // (they replace `--chunk`/`--mtp` and the page's earlier values).
-                let cal = if o["calibrate"] == true && engine.gpu {
+                let cal = if let Err(e) = aux { Err(e) } else if o["calibrate"] == true && engine.gpu {
                     (engine.chunk, engine.mtp) = (None, None);
                     set_kv_env_for(&engine.kv, engine.k.as_deref(), engine.v.as_deref())?;
                     s.stats.lock().unwrap().unload(Some(s.name(&p)));
@@ -3028,7 +3102,13 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                         .and_then(|mb| calibrate(&p, engine.aux_model_path(), engine.ctx, &mb.into_iter().map(|mb| mb << 20).collect::<Vec<_>>(), engine.backend.as_deref(), &engine.device,
                             split_arg(engine.split.as_deref(), engine.device.len())?))
                 } else { Ok(()) };
-                match cal.and_then(|()| serve_model(&p, engine.clone(), &s, &mut w)) {
+                // The page's CPU threads: the load runs in a pool of its own, as rayon's global pool is built once.
+                let run = cal.and_then(|()| match engine.threads.filter(|_| engine.threads != threads0) {
+                    Some(n) => rayon::ThreadPoolBuilder::new().num_threads(n).thread_name(|i| format!("strata-cpu-{i}"))
+                        .stack_size(8 << 20).build()?.install(|| serve_model(&p, engine.clone(), &s, &mut w)),
+                    None => serve_model(&p, engine.clone(), &s, &mut w),
+                });
+                match run {
                     Ok(Next::Load(p, w)) => next = Some((p, Some(w))),
                     // A chat request named another model. This one comes back with the next chat if that load fails.
                     Ok(Next::Wake(q)) => { *s.asleep.lock().unwrap() = Some(p); next = Some((q, None)); }
@@ -3678,6 +3758,32 @@ fn model_has_mtp(g: &Gguf, aux: bool) -> bool {
     nextn > 0 || g.meta.keys().any(|k| k.starts_with("dflash.") || k.starts_with("eagle3."))
 }
 
+/// An MTP head GGUF (`Gguf::is_mtp_head`) next to `model` that fits its architecture and width: `mtp-<model file
+/// name>` first, else the only head in the folder. Several heads and none named for the model: none is taken.
+fn find_mtp_head(model: &Path, g: &Gguf) -> Option<PathBuf> {
+    let arch = g.get("general.architecture").ok()?.as_str()?;
+    let key = |h: &Gguf, k: &str| h.get(&format!("{arch}.{k}")).ok().and_then(|v| v.as_u64());
+    let fits = |h: &Gguf| h.is_mtp_head() && h.get("general.architecture").ok().and_then(|v| v.as_str()).is_none_or(|a| a == arch)
+        && match (key(h, "embedding_length"), key(g, "embedding_length")) { (Some(a), Some(b)) => a == b, _ => true };
+    let dir = model.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let mut found: Vec<PathBuf> = std::fs::read_dir(dir).ok()?.flatten().map(|e| e.path())
+        .filter(|p| p.file_name() != model.file_name() && p.extension().is_some_and(|x| x.eq_ignore_ascii_case("gguf")))
+        .filter(|p| Gguf::head(p).is_ok_and(|h| fits(&h)))
+        .collect();
+    found.sort();
+    pick_mtp_head(model, found)
+}
+
+/// `find_mtp_head`'s choice among the heads `found` next to `model`.
+fn pick_mtp_head(model: &Path, mut found: Vec<PathBuf>) -> Option<PathBuf> {
+    let want = format!("mtp-{}", model.file_name()?.to_str()?).to_lowercase();
+    match found.iter().position(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.to_lowercase() == want)) {
+        Some(i) => Some(found.swap_remove(i)),
+        None if found.len() == 1 => found.pop(),
+        None => None,
+    }
+}
+
 /// The chunk a user gets without a calibration file. `None`: the engine prefills one token at a time and reads no
 /// chunk at all, so there is no chunk to search and none to write.
 fn arch_default_chunk(arch: &str) -> Option<usize> {
@@ -3889,6 +3995,12 @@ fn calibrate_v2(s: &CalibSettings) -> anyhow::Result<()> {
     check_workload_ctx(s)?;
     let g = Gguf::open(&s.model)?;
     let arch = g.get("general.architecture").ok().and_then(|v| v.as_str()).unwrap_or("unknown").to_string();
+    // The head file next to a model without one is measured too, as `--mtp-model`, the way later runs find it.
+    let with_head;
+    let s = match (s.aux.is_none() && !model_has_mtp(&g, false)).then(|| find_mtp_head(&s.model, &g)).flatten() {
+        Some(p) => { say!("MTP head: {}", p.display()); with_head = CalibSettings { aux: Some(("--mtp-model", p)), ..s.clone() }; &with_head }
+        None => s,
+    };
     let has_mtp = model_has_mtp(&g, s.aux.is_some());
     let space = build_space(&arch, s, has_mtp);
     let tasks: Vec<String> = if s.tasks.is_empty() { vec!["prose".into()] } else { s.tasks.clone() };
@@ -4548,10 +4660,7 @@ impl Serving {
     /// Adds a GGUF file from anywhere on this computer to the list (`/api/load` with `path`). Only the file's
     /// first four bytes are read, so the route tells a caller no more than whether a path is a GGUF file.
     fn add(&self, p: &Path) -> anyhow::Result<()> {
-        anyhow::ensure!(p.is_absolute(), "{}: give the full path of the file", p.display());
-        let mut magic = [0; 4];
-        std::fs::File::open(p).and_then(|mut f| f.read_exact(&mut magic)).with_context(|| p.display().to_string())?;
-        anyhow::ensure!(&magic == b"GGUF", "{}: not a GGUF file", p.display());
+        gguf_file(p)?;
         let mut x = self.extra.lock().unwrap();
         if !x.iter().any(|q| q == p) { x.push(p.to_path_buf()); }
         Ok(())
@@ -5226,6 +5335,16 @@ enum SlotAction {
     Erase { slot: usize },
     /// Write the slot to the conversation archive (no filename).
     Checkpoint { slot: usize },
+}
+
+/// Checks a path `/api/load` was given: a full path to a GGUF file. Only the first four bytes are read, so a caller
+/// learns no more than whether a path is a GGUF file.
+fn gguf_file(p: &Path) -> anyhow::Result<()> {
+    anyhow::ensure!(p.is_absolute(), "{}: give the full path of the file", p.display());
+    let mut magic = [0; 4];
+    std::fs::File::open(p).and_then(|mut f| f.read_exact(&mut magic)).with_context(|| p.display().to_string())?;
+    anyhow::ensure!(&magic == b"GGUF", "{}: not a GGUF file", p.display());
+    Ok(())
 }
 
 /// What a request thread asks of the model's thread under `--parallel` (`Serving::serve_slots`).
@@ -6793,6 +6912,12 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, mut l: Option<&mu
                 "parallel": e.parallel, "device": e.device.iter().map(|d| d.to_string()).collect::<Vec<_>>().join(","),
                 "auto_unload": s.idle.lock().unwrap().map_or(0, |d| d.as_secs()),
                 "gpu": e.gpu, "ctx_train": s.stats.lock().unwrap().ctx_train,
+                // The loaded model's projector and n-gram table as the page chose them ("" for the default), and the
+                // projector it uses.
+                "mmproj": l.as_ref().and_then(|l| e.aux.get(&l.path)?.0.as_ref()).map_or(String::new(), |p| p.display().to_string()),
+                "ple": l.as_ref().and_then(|l| e.aux.get(&l.path)?.1.as_ref()).map_or(String::new(), |p| p.display().to_string()),
+                "threads": e.threads.unwrap_or(0),
+                "mmproj_used":l.as_ref().and_then(|l| e.mmproj_for(&l.path)).map(|p| p.display().to_string()),
                 // false: a GPU model with no calibration file (the page offers to calibrate it).
                 "calibrated": l.as_ref().filter(|l| e.gpu && !matches!(l.r, Runner::Own(_))).map(|l| calibration_path(&l.path, &s.stats.lock().unwrap().backend, &e.device).exists())});
             send(&mut w, "200 OK", json!({"dir": s.dir, "models": models, "options": options, "reasoning_effort": efforts}))
@@ -6801,7 +6926,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, mut l: Option<&mu
         ("POST", "/api/load") => {
             let v = serde_json::from_slice::<serde_json::Value>(&body).unwrap_or_default();
             let id = v["model"].as_str().unwrap_or_default();
-            if let Err(err) = e.with(&v["options"]) { return send(&mut w, "400 Bad Request", json!({"error": {"message": format!("{err:#}"), "type": "invalid_request_error"}})); }
+            if let Err(err) = e.with(&v["options"]).and_then(|mut e| e.set_aux(&v["options"], Path::new(""))) { return send(&mut w, "400 Bad Request", json!({"error": {"message": format!("{err:#}"), "type": "invalid_request_error"}})); }
             // `--auto-unload` belongs to the server, not to a model: seconds, 0 for never.
             let idle = &v["options"]["auto_unload"];
             if !idle.is_null() && idle.as_u64().is_none() { return send(&mut w, "400 Bad Request", json!({"error": {"message": "auto_unload must be a whole number of seconds (0: never)", "type": "invalid_request_error"}})); }
@@ -7211,6 +7336,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, mut l: Option<&mu
                     if !prefilled { last.prefill_ms = 0.0; }
                     if prefilled || !gone { log(&last, &experts, &drafts); }
                     if !req.stream && !gone {
+                        say!("request {i}: {err:#}");
                         let sent = send(&mut w, "500 Internal Server Error", json!({"error": {"message": format!("{err:#}"), "type": "server_error"}}));
                         serve::exit_if_gpu_dead(&err);
                         return sent;
@@ -7434,7 +7560,8 @@ mod preset_tests {
 
 #[cfg(test)]
 mod flag_tests {
-    use super::{calibrated_split, resolve_flags, vram_margins};
+    use super::{calibrated_split, pick_mtp_head, resolve_flags, vram_margins};
+    use std::path::{Path, PathBuf};
     use clap::Parser;
 
     #[test]
@@ -7547,10 +7674,42 @@ mod flag_tests {
         slots.mtp = Some(0);
         assert_eq!(slots.with(&serde_json::json!({"parallel": 1})).unwrap().mtp, None);
         assert_eq!(slots.with(&serde_json::json!({"parallel": 1, "mtp": 2})).unwrap().mtp, Some(2));
+        assert_eq!(e.with(&serde_json::json!({"threads": 4})).unwrap().threads, Some(4));
+        assert_eq!(e.with(&serde_json::json!({"threads": 4})).unwrap().with(&serde_json::json!({"threads": 0})).unwrap().threads, None);
         for bad in [serde_json::json!({"ctx": 8}), serde_json::json!({"ctx": "big"}), serde_json::json!({"kv": "q1"}), serde_json::json!({"mtp": -1}),
-            serde_json::json!({"parallel": 0}), serde_json::json!({"device": ""}), serde_json::json!({"device": "0,x"}), serde_json::json!({"device": 1})] {
+            serde_json::json!({"parallel": 0}), serde_json::json!({"device": ""}), serde_json::json!({"device": "0,x"}), serde_json::json!({"device": 1}),
+            serde_json::json!({"threads": 2000}), serde_json::json!({"threads": -2})] {
             assert!(e.with(&bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn projector_and_table_stay_with_their_model() {
+        #[derive(clap::Parser)]
+        struct T { #[command(flatten)] e: super::Engine }
+        let mut e = <T as clap::Parser>::parse_from(["t"]).e;
+        let dir = std::env::temp_dir().join(format!("strata-aux-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (gguf, other) = (dir.join("mmproj.gguf"), dir.join("notes.txt"));
+        std::fs::write(&gguf, b"GGUF\x03\0\0\0").unwrap();
+        std::fs::write(&other, b"hello").unwrap();
+        let (a, b) = (dir.join("a.gguf"), dir.join("b.gguf"));
+        let s = |p: &std::path::Path| p.display().to_string();
+        e.set_aux(&serde_json::json!({"mmproj": s(&gguf), "ple": s(&gguf)}), &a).unwrap();
+        e.set_aux(&serde_json::json!({"mmproj": "none"}), &b).unwrap();
+        assert_eq!((e.mmproj_for(&a), e.mmproj_for(&b)), (Some(gguf.clone()), None));
+        assert_eq!(e.aux[&a].1.as_ref(), Some(&gguf));
+        // Absent keeps, "" takes the default back, and an entry with nothing left goes.
+        e.set_aux(&serde_json::json!({"ple": ""}), &a).unwrap();
+        assert_eq!(e.aux[&a], (Some(gguf.clone()), None));
+        e.set_aux(&serde_json::json!({"mmproj": ""}), &a).unwrap();
+        assert!(!e.aux.contains_key(&a));
+        // Only a GGUF file by its full path; a bad value changes nothing.
+        for bad in [serde_json::json!({"mmproj": s(&other)}), serde_json::json!({"mmproj": "mmproj.gguf"}), serde_json::json!({"ple": "none"}),
+            serde_json::json!({"ple": s(&dir.join("missing.gguf"))}), serde_json::json!({"mmproj": s(&dir)}), serde_json::json!({"mmproj": 1})] {
+            assert!(e.clone().set_aux(&bad, &b).is_err(), "{bad}");
+        }
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
@@ -7612,6 +7771,17 @@ mod flag_tests {
         // A model with a head keeps its drafts.
         let (n, _, k) = resolve_flags(true, 1, 3, 1).unwrap();
         assert!(n.is_empty() && k == 3);
+    }
+
+    /// The head named for the model wins; else the only head is taken, and of several unnamed heads none.
+    #[test]
+    fn mtp_head_named_for_the_model_wins() {
+        let m = Path::new("/m/Qwen-Q4_K_M.gguf");
+        let p = |s: &[&str]| s.iter().map(PathBuf::from).collect::<Vec<_>>();
+        assert_eq!(pick_mtp_head(m, p(&["/m/a-mtp.gguf", "/m/MTP-qwen-q4_k_m.gguf"])), Some("/m/MTP-qwen-q4_k_m.gguf".into()));
+        assert_eq!(pick_mtp_head(m, p(&["/m/mtp-Q8_0.gguf"])), Some("/m/mtp-Q8_0.gguf".into()));
+        assert_eq!(pick_mtp_head(m, p(&["/m/mtp-Q8_0.gguf", "/m/mtp-BF16.gguf"])), None);
+        assert_eq!(pick_mtp_head(m, vec![]), None);
     }
 
     #[test]
