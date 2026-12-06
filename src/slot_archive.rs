@@ -7590,13 +7590,14 @@ mod tests {
         }
         sink.state(&tokens, b"test-recurrent-payload").unwrap();
 
-        // Hold the archive mutex before queueing the deferred finish: the writer commits under this same mutex, so
-        // it cannot publish the entry until we release the guard. That orders the pre-commit assertion instead of
-        // racing the writer for the lock. Two segments + state + finish fill but do not exceed ASYNC_SEGMENT_RING,
-        // so the bounded send cannot block while the mutex is held.
+        // Hold the archive mutex across the queueing of the deferred finish and the assertion: the writer commits
+        // under this same mutex, so it cannot publish the entry while the guard is held. The check therefore runs
+        // after Finish was queued but before the writer can commit, instead of racing the writer for the lock.
+        // Two segments + state + finish fill but do not exceed ASYNC_SEGMENT_RING, so the bounded send cannot
+        // block while the mutex is held.
         let guard = archive.lock().unwrap();
-        assert!(guard.list(None, 0).is_empty(), "no entry before the commit");
         sink.finish_deferred().unwrap();
+        assert!(guard.list(None, 0).is_empty(), "no entry before the commit");
         drop(guard);
 
         // The writer pauses inside the commit after staging the row but before the journal sync. Probing the normal
