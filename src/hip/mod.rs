@@ -140,7 +140,7 @@ fn source(k_mode: u32, v_mode: u32, hip_wmma: bool) -> String {
          __device__ const signed char kvalues_iq4nl[16] = {{{}}};\n\
          __device__ const float tq_lut[4096] = {{{}}};\n\
          #define LLAMA_Q8 {}\n#define KV_MODE {}\n#define K_MODE {}\n#define V_MODE {}\n#define TQ_KBITS {}\n#define TQ_VBITS {}\n#define GEMM_TC 0\n#define GEMM_WMMA (STRATA_WMMA && {})\n\
-         #define GEMM_BM {}\n#define GEMM_BK {}\n#define GEMM_MIN_BLOCKS 1\n#define GEMV_LOADW {}\n\
+         #define GEMM_BM {}\n#define GEMM_BK {}\n#define GEMM_MIN_BLOCKS 1\n#define GEMV_LOADW {}\n#define MMA_AMD {}\n\
          #define FA_BQ {}\n#define FA_BK {}\n{}",
         include_str!("compat.h"),
         join(IQ2XS_GRID.iter().map(|v| format!("{v:#x}ULL")).collect()),
@@ -162,6 +162,7 @@ fn source(k_mode: u32, v_mode: u32, hip_wmma: bool) -> String {
         GEMM_BM,
         crate::cuda::GEMM_BK,
         tuned(std::env::var("STRATA_GEMV_LOADW").ok().as_deref(), 0, |v| v <= 1),
+        tuned(std::env::var("STRATA_MMA_AMD").ok().as_deref(), 1, |v| v <= 1),
         crate::cuda::FA_BQ,
         crate::cuda::FA_BK,
         include_str!("../cuda/kernels.cu"),
@@ -192,7 +193,8 @@ impl Gpu {
         hip.check(unsafe { (hip.set_device)(device as i32) }, "hipSetDevice")?;
         let arch = hip.arch(device as i32)?;
         let warp = hip.attribute(ffi::ATTR_WARP_SIZE, device as i32)?;
-        anyhow::ensure!(warp == 32, "H100 HIP backend needs wave32; {arch} reports warp size {warp}");
+        let wave = if warp != 32 && arch.starts_with("gfx10") { 32 } else { warp };
+        anyhow::ensure!(wave == 32, "H100 HIP backend needs wave32; {arch} reports warp size {warp}");
         // Opt-in (75) is what a kernel may ask for; fall back to the plain per-block limit (74) if a runtime does not
         // know the attribute, and never trust a figure below the smallest tile the prefill attention needs.
         let mut max_smem = hip.attribute(ffi::ATTR_SHARED_PER_BLOCK_OPTIN, device as i32).unwrap_or(0) as usize;
@@ -203,7 +205,7 @@ impl Gpu {
         let rtc = ffi::Rtc::get().map_err(|e| anyhow::anyhow!("{e}")).context("HIP init").context("hiprtc is required to compile the kernels")?;
         let (maj, min) = rtc.version();
         let tag = format!("{maj}.{min}");
-        crate::say!("hip: {} ({arch}, wave{warp}, {} B shared memory a block)",
+        crate::say!("hip: {} ({arch}, wave{wave}, {} B shared memory a block)",
                   hip.device_name(device as i32), max_smem);
         // `STRATA_HIP_WMMA=0` falls back to the CUDA-core multiplications (A/B comparison, and a workaround if a card's
         // matrix cores misbehave). Read once: the same value compiles the kernels and picks the WMMA-only launches.
@@ -836,6 +838,11 @@ impl Backend for Gpu {
     }
 
     fn int8_gemm(&self, _ty: GgmlType) -> bool { false }
+
+    /// No int8 GEMM here (see `int8_gemm`), so the prefill GEMM is f16 and its inputs are f16. The trait default is
+    /// CUDA's type policy alone, which would tell the tests to build their reference from int8 `x` (Q2_0 at 640
+    /// columns read 0.0043 off that way), and callers that want the type policy use `cuda::Gpu::mmq`.
+    fn mmq(&self, _ty: GgmlType) -> bool { false }
 
     fn gemv(&self, w: &GpuTensor, x: u64, y: u64) -> anyhow::Result<()> {
         let (ncols, kn) = Self::gemv_cols("gemv", w.ty, w.cols)?;

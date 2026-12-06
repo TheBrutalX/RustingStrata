@@ -628,9 +628,9 @@ impl GpuModel<'_> {
         // The draft head runs as one more layer on the chunk while it is in step with the main model.
         let fill = self.mtp_synced();
         let is_eagle = self.mtp.as_ref().is_some_and(|mh| mh.eagle.is_some());
-        // ponytail: the chunked prefill does not fill a hyper-connection draft head (it starts without the prompt:
-        // lower acceptance at first, same output). Fill it as one more hc layer here if that costs speed.
-        let mtp = self.mtp.as_ref().filter(|mh| fill && mh.eagle.is_none() && c.hc_n == 0);
+        // STRATA_MTP_FILL_STEP=1: fill a hyper-connection head after the chunk, TMAX rows a time (the old way; to compare).
+        let hc_step = c.hc_n > 0 && std::env::var("STRATA_MTP_FILL_STEP").is_ok_and(|v| v == "1");
+        let mtp = self.mtp.as_ref().filter(|mh| fill && mh.eagle.is_none() && !hc_step);
         // STRATA_NAN_TRACE[=N]: from position N (default 0), one line per layer with the largest magnitude of each intermediate buffer, and the first
         // row of one holding a non-finite value. Each probe waits for the GPU: diagnostic runs only.
         let trace = std::env::var("STRATA_NAN_TRACE").is_ok_and(|v| self.pos >= v.parse::<usize>().unwrap_or(0));
@@ -713,7 +713,35 @@ impl GpuModel<'_> {
                     }
                 }
             }
-            if let Some(mh) = mtp.filter(|_| il == c.n_layer) {
+            if let Some(mh) = mtp.filter(|_| il == c.n_layer && c.hc_n > 0) {
+                // Hyper-connections: every stream of the stack before each token is projected on its own from
+                // [enorm(embed), hnorm(stream)] (`mtp_forward`), in place: output row r is token skip + r, whose
+                // stack is row skip + r - 1 (row 0 of `x` before the chunk when skip = 0).
+                let skip = (self.pos == 0) as usize;
+                let tm = t - skip;
+                let emb: Vec<f32> = toks[skip..].iter().flat_map(|&tk| self.m.embed(tk)).collect();
+                g.put(&emb, &pf.slab, l.emb)?;
+                g.rms_norm(at(l.emb), ne, mh.enorm.ptr, at(l.a), 2 * ne, ne, tm, eps)?;
+                for s in 0..c.hc_n {
+                    let so = 4 * (s * ne) as u64;
+                    let eo = at(l.a + ne);
+                    if skip == 0 {
+                        g.rms_norm(self.x.addr() + so, d, mh.hnorm.ptr + so, eo, 2 * ne, ne, 1, eps)?;
+                        g.rms_norm(x + so, d, mh.hnorm.ptr + so, eo + 4 * (2 * ne) as u64, 2 * ne, ne, t - 1, eps)?;
+                    } else {
+                        g.rms_norm(x + so, d, mh.hnorm.ptr + so, eo, 2 * ne, ne, tm, eps)?;
+                    }
+                    // The last stack goes to row 0 of `x` (the next chunk's first entry, and the logits) before it is
+                    // overwritten.
+                    g.dtod(&pf.slab, 4 * ((t - 1) * d + s * ne), &self.x, 4 * s * ne, 4 * ne)?;
+                    g.gemm_dense(mh.eh_proj.as_ref().unwrap(), tm, at(l.a), 2 * ne, x + so, d, 0)?;
+                }
+                t = tm;
+                g.put(&[mh.pos as i32, 0], &self.step_buf, 2)?;
+                g.put(&[mh.pos as i32 + self.rope_offset, 0], &self.rope_buf, 2)?;
+                step += 8;
+                rope += 8;
+            } else if let Some(mh) = mtp.filter(|_| il == c.n_layer) {
                 // Its entry for token i pairs the token with the hidden state before it (`mtp_run`): h gets the last
                 // hidden state of the previous chunk, then rows 0..t - 1; the first token of the sequence has none.
                 let skip = (self.pos == 0) as usize;
@@ -1153,16 +1181,18 @@ impl GpuModel<'_> {
                     };
                     // `beside` starts a step's copies after the GEMMs before it. They queue last, so the GEMMs need not
                     // wait for the host to stage them.
-                    // The CPU experts run on their own thread, beside the host side of the staging copies below.
+                    // The CPU experts run as a job of the current rayon pool (a `serve` load with the page's threads
+                    // has its own), beside the host side of the staging copies below.
                     let m = self.m;
                     let balance = cpu.is_some() && fixed_cpu_frac.is_none();
                     let mut timer = if balance { g.device_timer()? } else { None };
                     let start = std::time::Instant::now();
-                    let (cpu_out, gpu_time) = std::thread::scope(|sc| -> anyhow::Result<_> {
-                        let job = cpu.as_ref().map(|(pairs, hs)| sc.spawn(move || {
-                            let o = crate::cpu_moe::expert_rows(m, il, hs, pairs);
-                            (o, start.elapsed())
-                        }));
+                    let mut cpu_out = None;
+                    let gpu_time = rayon::in_place_scope(|sc| -> anyhow::Result<_> {
+                        if let Some((pairs, hs)) = cpu.as_ref() {
+                            let out = &mut cpu_out;
+                            sc.spawn(move |_| *out = Some((crate::cpu_moe::expert_rows(m, il, hs, pairs), start.elapsed())));
+                        }
                         let mut gate_flags = MOE_GATE_X;
                         for ((_, cp), (gu, downs)) in steps.iter().zip(&spans) {
                             g.beside(&mut || {
@@ -1188,7 +1218,7 @@ impl GpuModel<'_> {
                             g.sync()?;
                             Some(start.elapsed())
                         } else { None };
-                        Ok((job.map(|j| j.join().expect("CPU expert thread")), gpu_time))
+                        Ok(gpu_time)
                     })?;
                     if let Some((o, cpu_time)) = cpu_out {
                         let dst = l.ye + (t * k * ne - o.len());
@@ -1281,11 +1311,22 @@ impl GpuModel<'_> {
             let pf = self.pf.as_ref().unwrap();
             let eg = self.mtp.as_ref().unwrap().eagle.as_ref().unwrap();
             self.gpu.dtod(&pf.slab, 4 * (lh + (t - 1) * ne), &eg.cur_g, 0, 4 * ne)?;
+        } else if fill && hc_step {
+            // A hyper-connection draft head runs after the chunk, as `step_all` runs it: the first token with the
+            // stack before the chunk (row 0 of `x`), then the rest with the chunk's rows, TMAX at a time through `x`
+            // so one recorded graph serves every block. Without it the head starts with no prompt and drafts poorly.
+            if self.pos > 0 { self.mtp_run(&toks[..1], self.x.addr(), false)?; }
+            let tm = self.tmax();
+            for (off, ch) in toks[1..].chunks(tm).enumerate() {
+                self.gpu.dtod(&self.pf.as_ref().unwrap().slab, 4 * off * tm * d, &self.x, 0, 4 * ch.len() * d)?;
+                self.mtp_run(ch, self.x.addr(), false)?;
+            }
+            let pf = self.pf.as_ref().unwrap();
+            self.gpu.dtod(&pf.slab, 4 * (t - 1) * d, &self.x, 0, 4 * d)?;
         } else {
             if let Some(mh) = self.mtp.as_mut().filter(|_| fill) { mh.pos += t; }
-            // Row 0 of `x` gets the last hidden state (the draft head's layer above did it when it ran: not with
-            // hyper-connections).
-            if !(fill && c.hc_n == 0) { g.dtod(&pf.slab, 4 * (t - 1) * d, &self.x, 0, 4 * d)?; }
+            // Row 0 of `x` gets the last hidden state (the draft head's layer above did it when it ran).
+            if !fill { g.dtod(&pf.slab, 4 * (t - 1) * d, &self.x, 0, 4 * d)?; }
         }
         if let (Some(pf), Some(df)) = (&self.pf, &self.dflash)
             && let Some(dff) = &pf.dflash_feat

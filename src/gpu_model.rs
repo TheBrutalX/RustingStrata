@@ -11,7 +11,7 @@ pub const STEP_ROWS: usize = 4;
 const KV_START: usize = 512;
 /// The start when the slots do not all fit at `KV_START`.
 const KV_MIN: usize = 256;
-use crate::backend::{ATT_GQA_MIN, ATT_SPLITS, Backend, Buf, GpuTensor};
+use crate::backend::{att_gqa_min, ATT_SPLITS, Backend, Buf, GpuTensor};
 use crate::expert_cache::ExpertCache;
 use crate::model::Model;
 use crate::ops::Sampler;
@@ -32,11 +32,12 @@ fn tally(routing: &[(i32, f32, i32)]) -> (usize, usize) {
 /// tokens fall on one side of ATT_GQA_MIN, i32::MAX (one head per block) or 0 (GQA) gives the same result and lets the
 /// backend launch only the kernel that works.
 fn gq_min(pos: usize, nt: usize) -> i32 {
-    let m = ATT_GQA_MIN as usize;
-    if pos + nt < m { i32::MAX } else if pos + 1 >= m { 0 } else { ATT_GQA_MIN }
+    let m = att_gqa_min();
+    if pos + nt < m as usize { i32::MAX } else if pos + 1 >= m as usize { 0 } else { m }
 }
 
 
+mod host_share;
 mod prefill;
 mod slot;
 
@@ -46,6 +47,8 @@ pub use slot::SegmentSource;
 pub use slot::SegmentSink;
 /// A unified restore that would reclaim non-empty slots; the `/slots/{id}` route maps it to `409 Conflict`.
 pub use slot::EvictionConflict;
+
+use host_share::{HOST_BLOCKS, HostShare};
 
 /// A tensor `GpuModel::load_part` never uploads: the PLE table stays on the CPU.
 fn cpu_only(name: &str) -> bool { name == "per_layer_token_embd.weight" }
@@ -118,48 +121,8 @@ enum Ffn {
     Moe { router: GpuTensor, shared: Option<Shared> },
 }
 
-/// The GPU's share of the experts that missed the cache: in a layer where a token misses at least `hmin`
-/// experts, `moe_route` gives the last of them to the GPU, which runs it with `moe_gemv` over the expert's weights in
-/// pinned host memory (read over PCIe, beside the CPU worker's experts) instead of leaving it to the CPU. Needs the
-/// model file in anonymous memory (`--arena`, gguf.rs), which the backend pins (`host_register`).
-/// `--host-share N` sets `hmin` (default 0: off; with the pinned CPU pool it measured slower).
 /// Most tokens a fused `hc_write_norm` takes (its ticket buffer); more run the two kernels.
 const HC_CNT: usize = 64;
-
-struct HostShare { hid: Buf, hmin: i32, layers: Vec<Option<HostLayer>> }
-
-/// Thread blocks of a host-share GEMV (per matrix): enough loads in flight to fill the PCIe link, few SMs held.
-const HOST_BLOCKS: usize = 8;
-
-/// One layer's expert tensors in host memory: gate and up (`up_off` bytes after gate, the same stride), down.
-#[derive(Clone, Copy)]
-struct HostLayer { gate: u64, up_off: i64, down: u64, stride_gu: usize, stride_d: usize }
-
-impl HostShare {
-    fn new(m: &Model, gpu: &dyn Backend, moe_layers: &[usize]) -> anyhow::Result<Option<HostShare>> {
-        let c = &m.cfg;
-        let hmin = m.w.g.moe.host_share;
-        let spans = m.w.g.anon_spans();
-        // The arena is pinned with or without the share: prompt staging then copies from it with one DMA.
-        let mut pinned = Vec::new();
-        if gpu.host_share() { for &(p, n) in &spans { if gpu.host_register(p, n)? { pinned.push((p, n)); } } }
-        if hmin < 2 || pinned.is_empty() || c.hadamard.is_some() || !m.loras.is_empty() { return Ok(None); }
-        let inside = |d: &[u8]| pinned.iter().any(|&(p, n)| d.as_ptr() as usize >= p && d.as_ptr() as usize + d.len() <= p + n);
-        let mut layers = vec![None; c.n_layer + 1];
-        for &il in moe_layers {
-            let (Ok(g), Ok(u), Ok(d)) = (m.w.layer(il, "ffn_gate_exps.weight"), m.w.layer(il, "ffn_up_exps.weight"), m.w.layer(il, "ffn_down_exps.weight")) else { continue };
-            if g.ty != u.ty || g.data.len() != u.data.len() || !(inside(g.data) && inside(u.data) && inside(d.data)) { continue; }
-            layers[il] = Some(HostLayer {
-                gate: g.data.as_ptr() as u64, up_off: u.data.as_ptr() as i64 - g.data.as_ptr() as i64, down: d.data.as_ptr() as u64,
-                stride_gu: g.data.len() / c.n_expert, stride_d: d.data.len() / c.n_expert,
-            });
-        }
-        let n = layers.iter().flatten().count();
-        if n == 0 { return Ok(None); }
-        crate::say!("host share: {n} MoE layers read a missed expert over PCIe when a token misses at least {hmin} (--host-share)");
-        Ok(Some(HostShare { hid: gpu.zeros::<i32>(crate::cpu_worker::TMAX * c.n_expert_used)?, hmin, layers }))
-    }
-}
 
 /// qwen4exp hyper-connection read weights (`{p}norm/down/up/inject.weight`, see `Model::hc_read`).
 struct HcRead { norm: GpuTensor, down: GpuTensor, up: GpuTensor, inject: Option<GpuTensor> }
@@ -1810,10 +1773,17 @@ impl<'a> GpuModel<'a> {
         self.rows.clear();
         // The draft head has not seen the image rows; image prompts decode without MTP/DFlash.
         let t = self.tail_mut();
+        let head = t.mtp.is_some() || t.dflash.is_some();
         t.mtp = None;
         t.dflash = None;
         t.ext_draft = None;
         t.ext_draft_pend.clear();
+        // The host copies of saved states (parked, stashed) hold the head's buffers too, so they no longer fit.
+        if head {
+            self.parked.clear();
+            let mut p = Some(&mut *self);
+            while let Some(q) = p { q.sys = None; p = q.next.as_deref_mut(); }
+        }
         // Without a hash per image the prompt is not keyed: no reuse, nothing saved.
         let keep = if hashes.len() == p.images.len() { keep.min(p.ids.len() - 1) } else { 0 };
         let keys = p.cache_keys(hashes);
