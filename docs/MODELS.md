@@ -280,8 +280,8 @@ The CPU reference runs at about 2 tok/s.
 - With MTP drafts, a 128-token `generate` that decodes at 63 tok/s without drafts runs at 71 (`--mtp 1`) and 78 tok/s
   (`--mtp 2`), with 63-68% of drafts accepted. Its greedy text differs from `--mtp 0` from the first sentence on, also
   with `--fixed-experts`. MTP is off unless calibrated or set.
-- `serve --parallel` above 1 is refused, as for Qwen3.8 (hyper-connections, PLE and sparse attention have no batched
-  step).
+- `serve --parallel` above 1 works for Qwen4; the slot count is lowered to the number that fits in VRAM. `--mtp` and
+  `--spec-*` still apply with multiple slots.
 - A conversation the prompt cache parks to serve another one is prefilled again when it returns: the test
   `prefill_cached_reuses_history` reuses 0 of 44 tokens (with the same logits). A request that extends the previous
   one is reused as for other models.
