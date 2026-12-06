@@ -3131,7 +3131,7 @@ fn slot_archive_async_segmented_restore_matches_sync() {
         gm.erase_slot(1).unwrap();
 
         // Async: the reader thread owns the files, the model thread installs and yields through the callback.
-        let (mut source, handle) =
+        let (plan, mut source, handle) =
             start_async_segmented_restore(Arc::clone(&archive), entry.clone(), None).unwrap();
         gm.use_slot(0);
         let mut install_turns = 0usize;
@@ -3143,7 +3143,11 @@ fn slot_archive_async_segmented_restore_matches_sync() {
                 g.use_slot(0);
                 Ok(())
             };
-            gm.restore_segmented_from(1, &ids, owner, None, 0, &mut source, &mut between).unwrap();
+            gm.restore_segmented_from(
+                1, &plan.tokens, plan.owner, plan.conversation.as_deref(), plan.rope_offset,
+                &mut source, &mut between,
+            )
+            .unwrap();
         }
         handle.join().unwrap();
         assert!(install_turns > 0, "{bk}: async segmented restore never yielded");
@@ -3234,12 +3238,17 @@ fn slot_archive_async_segmented_restore_corrupt_segment_resets_slot() {
         data[0] ^= 0xff;
         std::fs::write(&segment_file, &data).unwrap();
 
-        let (mut source, handle) =
-            start_async_segmented_restore(Arc::clone(&archive), entry, None).unwrap();
+        let entry_id = entry.id.clone();
+        let lease = archive.lock().unwrap().lease(&entry_id).unwrap();
+        let (plan, mut source, handle) =
+            start_async_segmented_restore(Arc::clone(&archive), entry, Some(lease)).unwrap();
         gm.use_slot(0);
         let mut between = |_: &mut GpuModel| -> anyhow::Result<()> { Ok(()) };
         let err = gm
-            .restore_segmented_from(1, &ids, owner, None, 0, &mut source, &mut between)
+            .restore_segmented_from(
+                1, &plan.tokens, plan.owner, plan.conversation.as_deref(), plan.rope_offset,
+                &mut source, &mut between,
+            )
             .unwrap_err();
         eprintln!("{bk}: corrupt async restore rejected: {err:#}");
         assert!(
@@ -3249,6 +3258,11 @@ fn slot_archive_async_segmented_restore_corrupt_segment_resets_slot() {
         assert_eq!(gm.slot_pos(1), 0, "{bk}: cleared position");
         assert_eq!(gm.current_slot(), 0, "{bk}: caller slot after failure");
         assert!(handle.join().is_err(), "{bk}: join must expose the reader error");
+        assert_eq!(
+            archive.lock().unwrap().leases(&entry_id),
+            0,
+            "{bk}: joining the failed reader releases the lease"
+        );
     }
     let _ = std::fs::remove_dir_all(&base);
 }

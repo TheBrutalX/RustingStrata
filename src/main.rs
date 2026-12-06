@@ -5170,7 +5170,18 @@ fn restore_blocked(plan: Option<&[usize]>, target: usize, nonempty: impl Fn(usiz
     }
 }
 
-/// Restore `entry` into an idle slot. Format 2 entries build an immutable plan with
+/// The setup for a format-2 async restore: one validated plan is built under the short archive lock and shared with
+/// the reader. Kept in one function so the plan-build count is observable to `archive_restore_tests`.
+fn setup_async_segmented_restore(
+    archive: &ArchiveHandle,
+    entry: &ArchiveEntry,
+    lease: Lease,
+) -> anyhow::Result<(Arc<slot_archive::SegmentedRestorePlan>, slot_archive::ChannelSegmentSource,
+                    slot_archive::AsyncSegmentedRestore)> {
+    slot_archive::start_async_segmented_restore(archive.clone(), entry.clone(), Some(lease))
+}
+
+/// Restore `entry` into an idle slot. Format 2 entries build one immutable plan with
 /// [`slot_archive::start_async_segmented_restore`] under a short archive lock, then a reader thread reads and
 /// validates the segment/state payloads while the model thread performs the H2D copies and install
 /// ([`GpuModel::restore_segmented_from`]); no archive lock is held across either. Format 1 entries keep the v1 async
@@ -5183,22 +5194,7 @@ where F: FnMut(&mut GpuModel<'_>) -> anyhow::Result<()> {
     let t = Instant::now();
     match entry.format {
         2 => {
-            // `start_async_segmented_restore` builds (and validates) the plan itself, but its public result does not
-            // carry the token list/owner/rope that the model bridge needs. Read the same plan once more under the
-            // short lock; both calls validate the state file before any payload is read.
-            let plan = {
-                let a = match archive.lock() { Ok(a) => a, Err(_) => anyhow::bail!("slot archive lock poisoned") };
-                a.segmented_restore_plan(entry)
-            };
-            let plan = match plan {
-                Ok(plan) => plan,
-                Err(e) => {
-                    if let Ok(mut a) = archive.lock() { a.note_failure(); }
-                    return Err(e);
-                }
-            };
-            let (mut source, reader) = match slot_archive::start_async_segmented_restore(
-                archive.clone(), entry.clone(), Some(lease)) {
+            let (plan, mut source, reader) = match setup_async_segmented_restore(archive, entry, lease) {
                 Ok(x) => x,
                 Err(e) => {
                     if let Ok(mut a) = archive.lock() { a.note_failure(); }
@@ -5206,7 +5202,7 @@ where F: FnMut(&mut GpuModel<'_>) -> anyhow::Result<()> {
                 }
             };
             let restored = g.restore_segmented_from(
-                slot, &plan.tokens, plan.owner, entry.conversation.as_deref(), plan.rope_offset, &mut source, between);
+                slot, &plan.tokens, plan.owner, plan.conversation.as_deref(), plan.rope_offset, &mut source, between);
             // Drop the source before joining: on an early error it may still be holding the bounded channel and the
             // reader would otherwise wait for room to send the rest of the plan.
             drop(source);
@@ -8515,6 +8511,57 @@ mod archive_shutdown_tests {
         assert!(shutdown_budget(now - Duration::from_secs(31), Duration::from_secs(30)).is_none());
         // Exactly at the deadline counts as spent: the next slot is skipped.
         assert!(shutdown_budget(now - Duration::from_millis(5), Duration::from_millis(5)).is_none());
+    }
+}
+
+#[cfg(test)]
+mod archive_restore_tests {
+    use super::*;
+    use rusting_strata::slot_archive::{self, Archive, ArchiveConfig};
+
+    /// A format-2 async setup must validate exactly one plan, shared by the model bridge and the reader. On the
+    /// two-call setup this counts 2; with one returned plan it counts 1.
+    #[test]
+    fn async_setup_builds_one_plan() {
+        let dir = std::env::temp_dir().join(format!("strata-restore-plan-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut archive = Archive::open(ArchiveConfig {
+            dir: dir.clone(),
+            budget_bytes: 64 << 30,
+            min_tokens: 1,
+            min_delta: 0,
+            versions: 1,
+        })
+        .unwrap();
+        let tokens: Vec<u32> = (1..=16).collect();
+        let owner = 7u64;
+        let fingerprint = 0x5151_0000_0000_0042u64;
+        let mut save = archive
+            .begin_segmented_conv(&tokens, owner, Some("conv"), fingerprint, 0, "test")
+            .unwrap();
+        let mut parent = save.parent().map(str::to_string);
+        for chunk in tokens.chunks(4) {
+            let payload: Vec<u8> = chunk.iter().flat_map(|t| t.to_le_bytes()).collect();
+            parent = Some(archive.put_segment(&mut save, parent.as_deref(), chunk, &payload).unwrap());
+        }
+        archive.put_state(&mut save, &tokens, b"test-recurrent-payload").unwrap();
+        let entry = archive.finish_segmented(&mut save).unwrap();
+        let archive: ArchiveHandle = Arc::new(std::sync::Mutex::new(archive));
+        let lease = archive.lock().unwrap().lease(&entry.id).unwrap();
+
+        slot_archive::reset_segmented_plan_build_count();
+        let (plan, source, reader) = setup_async_segmented_restore(&archive, &entry, lease).unwrap();
+        assert_eq!(
+            slot_archive::segmented_plan_build_count(),
+            1,
+            "one validated plan must serve both the model bridge and the reader"
+        );
+        assert_eq!(plan.tokens, tokens);
+        assert_eq!(plan.owner, owner);
+        assert_eq!(plan.conversation.as_deref(), Some("conv"));
+        drop(source);
+        reader.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
