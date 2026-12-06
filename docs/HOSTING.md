@@ -511,10 +511,13 @@ checkpoints every non-empty resident slot, most recently used first. `--slot-arc
 is an admission deadline checked *between* slots: a save already running is not interrupted and can finish after the
 deadline (the summary names the slot and the overrun), while slots still eligible afterwards are skipped and logged.
 The process can therefore stop later than the deadline; `SIGKILL`/crash cannot be covered. Without the flag, only
-entries checkpointed earlier survive, so call `action=checkpoint` before a planned restart. Set systemd
-`TimeoutStopSec` above the deadline **plus one worst-case in-flight slot save** plus the expert-profile save (~3 s)
-and margin: for the default 30 s deadline and a 1-2 s state save, `TimeoutStopSec=60s` is a safe example (the example
-above uses 300 s); for 10 GB states or a slow disk, measure a worst-case save and add it to the 30 s.
+entries checkpointed earlier survive, so call `action=checkpoint` before a planned restart. The drain of requests
+accepted before SIGTERM happens before the checkpoint deadline starts, so size
+`TimeoutStopSec >= max_drain + deadline + largest_save_commit + expert_save (~3 s) + margin`. There is no fixed drain
+limit (every accepted request is answered), so measure it from your traffic; the 120 s `REQUEST_TIME` only bounds
+reading a request, not generation. `TimeoutStopSec=60s` is an example assuming a short drain (~20 s), the default
+30 s deadline and a 1-2 s state save (the example above uses 300 s); for 10 GB states, a slow disk or a longer drain,
+use the formula instead.
 
 **Security and backups.** Entries are plaintext: the full token history (prompt, system prompt, tools and
 generated tokens) and the KV/recurrent state. Format-2 entries keep the tokens/recurrent state in `STRSTATE`

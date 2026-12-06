@@ -661,9 +661,11 @@ format-1 `STRATASLOT` entries remain listed and restorable.
   `--slot-archive-shutdown-timeout DURATION` (default `30s`) is an **admission** deadline, not a hard stop bound. It
   is checked between slots; a save already running is never interrupted and can finish after the deadline (the
   overrun is logged and reported in the summary, naming the slot and the elapsed time), while later slots are skipped
-  and logged. `SIGKILL` cannot be covered. Budget `TimeoutStopSec` for the deadline plus one worst-case in-flight
-  save plus the expert-profile save (~3 s) and margin: with the default `30s` and a ~2 s state save use
-  `TimeoutStopSec=60s`; for 10 GB states or a slow disk, measure a worst-case save and add it instead.
+  and logged. `SIGKILL` cannot be covered. The accepted-request drain happens before this deadline starts, so size
+  `TimeoutStopSec >= max_drain + deadline + largest_save_commit + expert_save (~3 s) + margin`. The drain has no fixed
+  limit (every request accepted before SIGTERM is answered), so measure it from your traffic. `TimeoutStopSec=60s`
+  assumes a short drain (~20 s), the default `30s` and a ~2 s save; for 10 GB states, a slow disk or a longer drain,
+  size from the formula instead.
 
 `POST /slots/archive/gc` first drops unpinned entries older than `--slot-archive-ttl`, then rows whose file is
 missing, then applies the same lineage pruning and LRU eviction when the archive is over the target. It has no
@@ -745,8 +747,9 @@ curl -s -X POST -H 'Content-Type: application/json' -d '{}' \
   shared segment once; `bytes` for a new entry is its state file plus the segments it actually created.
 - **Restart.** The manifest, `segments.json`, segment files and entries (including each `pinned` flag) survive a
   restart, and a continuation restores from disk without the old process. With `--slot-archive-on-shutdown` a
-  graceful stop checkpoints the resident slots within the deadline; without it, only states checkpointed earlier
-  survive, and `SIGKILL` cannot be covered. A lost `manifest.json` rebuilds v1 `.slot` entries and v2 entries from
+  graceful stop attempts to checkpoint the resident slots until the admission deadline (checked before each save,
+  not inside one: an admitted save and the accepted-request drain before it can overrun); without it, only states
+  checkpointed earlier survive, and `SIGKILL` cannot be covered. A lost `manifest.json` rebuilds v1 `.slot` entries and v2 entries from
   `STRSTATE` v2 + the segment chain; a legacy v1 `STRSTATE` (no refs) is left in place rather than guessed. A valid
   manifest plus `manifest.log` stays authoritative; for a file-only rebuild, each entry's `parent` and `pinned`
   come from its additive `<id>.meta.json` sidecar, which the server writes on commit/pin and heals from the

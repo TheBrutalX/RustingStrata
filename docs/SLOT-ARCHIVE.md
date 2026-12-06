@@ -55,7 +55,8 @@ Implemented after the phase-2 subset:
 
 - `src/main.rs`: `--slot-archive-on-shutdown` (off by default), `--slot-archive-shutdown-timeout` (default `30s`)
   and `--slot-archive-gc-interval` (default `5m`); `checkpoint_slots_on_shutdown` on a graceful stop
-  (`reason = "shutdown"`, most recently used first, within the deadline) and the periodic GC timer.
+  (`reason = "shutdown"`, most recently used first, until the admission deadline; an in-flight save may overrun it)
+  and the periodic GC timer.
 - `src/slot_archive.rs`: `JOURNAL = "manifest.log"` with append/compact and journal replay at open; `rebuild_manifest`
   reconstructs v2 entries from `.state` files, including the version-3 conversation scope, after manifest loss.
 - Automatic v2 saves/restores use `start_async_segmented_save_conv` / `start_async_segmented_restore` with bounded
@@ -593,10 +594,12 @@ deadline (the overrun is logged and reported in the final summary with the slot 
 logged and skipped, and failures are counted rather than making shutdown fatal. Each entry keeps the slot's recorded
 conversation scope (§5), and the save logs `reason=shutdown`.
 
-Because an admitted save can overrun, the deadline is not a hard process-stop bound: `systemd` `TimeoutStopSec` must
-also allow one worst-case in-flight save plus the expert-profile save (~3 s) and margin. For the default 30 s deadline
-and a 1-2 s state save, `TimeoutStopSec=60s` is a safe example; measure a worst-case save for 10 GB states or a slow
-disk. A skipped slot keeps its earlier checkpoint; a completed save is fully recoverable.
+Because an admitted save can overrun, the deadline is not a hard process-stop bound. The accepted-request drain also
+runs before the checkpoint phase, so `systemd` `TimeoutStopSec` must satisfy
+`TimeoutStopSec >= max_drain + deadline + largest_save_commit + expert_save (~3 s) + margin`. The drain has no fixed
+limit (every request accepted before SIGTERM is answered), so measure it from your traffic. `TimeoutStopSec=60s`
+assumes a short drain (~20 s), the default 30 s deadline and a 1-2 s state save; for 10 GB states, a slow disk or a
+longer drain, use the formula. A skipped slot keeps its earlier checkpoint; a completed save is fully recoverable.
 
 `SIGKILL`/crash cannot be covered; the last triggered checkpoint remains the recovery point.
 
@@ -1001,7 +1004,8 @@ Still open at this revision:
    session id (useful for listing/deletion UX and for keeping shared-prefix clients apart), but it is not required:
    token-prefix matching stays the default when the field is omitted.
 6. **Chosen: opt-in shutdown checkpoint.** `--slot-archive-on-shutdown` exists but is off by default; it is
-   recommended for the overnight workflow, with `--slot-archive-shutdown-timeout` (default `30s`) bounding the stop.
+   recommended for the overnight workflow, with `--slot-archive-shutdown-timeout` (default `30s`) limiting when new
+   saves start, not the total stop time (§9.6).
 7. **Chosen: skip image/M-RoPE archive.** The explicit save path already handles image slots; archive support
    needs an image key.
 8. **Chosen: owner-scoped entries with global segment sharing.** An owner-namespaced dedup mode could tighten
