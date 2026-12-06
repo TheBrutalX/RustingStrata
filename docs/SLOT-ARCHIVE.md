@@ -520,6 +520,38 @@ Avoid archiving noise:
 - skip if the current history is byte-identical to the newest entry for that lineage (same `id`);
 - never archive a busy slot (`held[slot] || prefill[slot]`), a slot with `pos != history.len()`, or an empty slot.
 
+The growth filter is evaluated **when a checkpoint is requested**, not on a timer. The three
+triggers interact with it differently:
+
+- **Automatic divergence** (`reason=divergence`, a prompt that no longer extends the resident
+  history) and **automatic eviction/reclaim** (`reason=evict`, an idle victim under a unified KV
+  budget) take the non-forced path, so a continuation that grew less than `--slot-archive-min-delta`
+  past the longest archived prefix is skipped. The slot keeps its live history and the next
+  opportunity is re-evaluated against the same prefix.
+- **Explicit** `POST /slots/{id}?action=checkpoint` is synchronous and applies the same filter
+  (and `--slot-archive-min-tokens`); a skipped request returns no new entry. The separate
+  `action=save` / `--slot-save-path` file API is not an archive checkpoint.
+- **Graceful shutdown** with `--slot-archive-on-shutdown` passes `force=true`: it ignores
+  `--slot-archive-min-delta` because it is the last chance for that conversation, but still enforces
+  `--slot-archive-min-tokens` and the shutdown deadline. `SIGKILL`/crash cannot be covered.
+- An **exact duplicate** is touched rather than rewritten and bypasses the filter, as does a
+  **first entry** with no archived prefix.
+
+**Why the default is 16,384.** `tools/bench_archive_min_delta.sh` drives these two automatic triggers;
+`tools/run_archive_min_delta_matrix.sh` runs a fixed 4-GiB, 3-repetition matrix over `--ctx`
+32,768 / 65,536 / 131,072 and thresholds 1,024, 16,384 and `ceil(0.02 * ctx)`. With a multi-turn
+divergence trace, 16,384 wrote 888 / 1,008 / 1,136 MiB against 1,006 / 1,123 / 1,357 MiB for both
+1,024 and 2%, while the restored prefix was identical at every context (9,902 / 15,838 / 23,957
+tokens). Restore cost (16,384 minus 2%) was +14.5 / -0.1 / -2.8 ms and decode p95 stayed within
+1.2 ms. Under unified-KV reclaim all three policies wrote the same bytes and reproduced the same
+prefix, with `reason=evict` checkpoints confirmed in every run. A percentage threshold therefore
+does not combine 16k's write behaviour with 1k's recovery: the divergence trace grows a lineage by
+768 tokens per turn, below the 1,311-token 2% threshold at 65,536, so it is the cumulative growth at
+each checkpoint opportunity (not one increment) that crosses the small thresholds and 2% writes as
+much as 1,024 at every context. The incumbent absolute 16,384 is
+kept; the full per-cell table and the decision rule are recorded on issue #59. A deliberate
+smaller threshold is still available per deployment via `--slot-archive-min-delta`.
+
 ### 9.5 Owner of a checkpoint
 
 A checkpoint must record the owner of the **conversation**, not the owner of the incoming request that triggered
@@ -719,6 +751,12 @@ With q8 KV on the 35B-A3B layout, SLOT-SAVE measures about 10.9 GB per 1M tokens
 --slot-archive-gc-interval DURATION
                               run archive GC periodically (default 5m; 0 disables the timer)
 ```
+
+`--slot-archive-min-delta` is a growth filter at checkpoint time, not a periodicity: explicit checkpoints and the
+automatic divergence/eviction triggers apply it, while `--slot-archive-on-shutdown` deliberately bypasses it. See
+§9.4 for the exact trigger matrix. A higher value reduces writes but can leave the newest archived prefix older,
+which costs prefill on the next restore; the choice is measured by `tools/bench_archive_min_delta.sh` and the
+54-cell matrix driver `tools/run_archive_min_delta_matrix.sh`.
 
 There is no `--slot-archive-stage-mb` flag (the async ring size is fixed). The archive and `--slot-save-path` must
 be different directories; the server refuses to start when they resolve to the same directory. Shard names are

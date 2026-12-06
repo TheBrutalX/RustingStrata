@@ -8102,6 +8102,14 @@ mod pending_save_tests {
 #[cfg(test)]
 mod archive_delta_tests {
     use super::below_min_delta;
+    use super::{Cli, Cmd};
+    use clap::Parser;
+
+    fn default_min_delta() -> usize {
+        let cli = Cli::try_parse_from(["rustingstrata", "serve"]).expect("the default flags parse");
+        let Some(Cmd::Serve { host, .. }) = cli.cmd else { panic!("serve expected") };
+        host.slot_archive_min_delta
+    }
 
     #[test]
     fn exact_duplicates_are_never_below_min_delta() {
@@ -8114,6 +8122,19 @@ mod archive_delta_tests {
         // Exactly min_delta is enough, and min_delta 0 disables the heuristic.
         assert!(!below_min_delta(5120, Some(4096), 1024));
         assert!(!below_min_delta(4097, Some(4096), 0));
+    }
+
+    #[test]
+    fn min_delta_default_boundary_is_exact() {
+        let d = default_min_delta();
+        assert_eq!(d, 16_384, "the CLI default must match the benchmarked incumbent");
+        let longest = 8_192;
+        // Growth strictly below the default is skipped; growth equal to it is accepted.
+        assert!(below_min_delta(longest + d - 1, Some(longest), d));
+        assert!(!below_min_delta(longest + d, Some(longest), d));
+        // The two bypasses survive at the real default: no prefix and an exact duplicate.
+        assert!(!below_min_delta(longest + 1, None, d));
+        assert!(!below_min_delta(longest, Some(longest), d));
     }
 }
 

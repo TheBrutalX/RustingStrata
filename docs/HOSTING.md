@@ -424,6 +424,10 @@ ExecStart=/usr/local/bin/rustingstrata serve --model /srv/models/Qwen3.6-35B-A3B
     --slot-archive-gc-interval 5m --slot-archive-on-shutdown --slot-archive-shutdown-timeout 30s
 ```
 
+The `--slot-archive-min-delta 1024` in this example is a **deliberate operator override** of the 16,384 default:
+it writes a new entry after smaller growth, trading more KV writes for a newer restore prefix. See
+`docs/SLOT-ARCHIVE.md` §9.4 for the trigger matrix and the measured trade-off.
+
 The server creates a missing directory `0700` and writes entries and temp files `0600`, so the service user needs
 write access. `StateDirectory=strata` creates the parent but not `archive`. Keep the directory out of any path that
 the web server or a reverse proxy serves.

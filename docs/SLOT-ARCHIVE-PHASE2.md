@@ -607,7 +607,7 @@ states first. Keep `test_slot_archive.sh`, `test_slot_archive_dedup.sh` and `tes
 |---|---|---|
 | `--slot-archive-gb` | 50 GiB | 200 GiB for a large NVMe |
 | `--slot-archive-min-tokens` | 256 | skip trivial states |
-| `--slot-archive-min-delta` | 1024 | one checkpoint per meaningful growth, not per turn |
+| `--slot-archive-min-delta` | 16384 | one checkpoint per meaningful growth, not per turn |
 | `--slot-archive-versions` | 1 | latest per lineage; pin pre-compact/branch points |
 | `--slot-archive-ttl` | 0 (off) | 30d recommended on shared servers |
 | `--slot-archive-per-key-gb` | 0 (off) | 25% of global or 20 GB on hosting |

@@ -591,7 +591,9 @@ format-1 `STRATASLOT` entries remain listed and restorable.
   pinned entry; see `action=pin` below.
 - `--slot-archive-min-tokens N`: do not archive a history shorter than this, default 256.
 - `--slot-archive-min-delta N`: do not rewrite a lineage unless it grew by at least this many tokens since the
-  longest archived prefix, default 1024.
+  longest archived prefix, default 16384. The filter applies to explicit checkpoints and to the automatic
+  divergence/eviction triggers; the opt-in shutdown checkpoint bypasses it. No prefix and an exact duplicate also
+  bypass it. See `docs/SLOT-ARCHIVE.md` §9.4.
 - `--slot-archive-versions N`: keep up to N entries per lineage, default 1. Pruning is lazy: ancestors are removed
   only under budget pressure or when `POST /slots/archive/gc` runs, so a parent and a continuation coexist while
   there is room. A longer child cannot be rewound to its shorter parent, so raise N when earlier points matter for
