@@ -7,11 +7,11 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::AtomicUsize;
 use rusting_strata::{detail, say, term};
 use rusting_strata::model::{Model, State};
-use rusting_strata::{backend, gpu_model::GpuModel};
+use rusting_strata::{backend, gpu_model::{GpuModel, SegmentSink}};
 use rusting_strata::{config::ModelConfig, gguf::Gguf, hf, ops, ops::{Sampler, ThinkBoundary}, quant::GgmlType, serve, tokenizer::Tokenizer};
 use rusting_strata::chat::{Hold, Msg, Template, Think};
 use rusting_strata::jinja::JinjaTemplate;
-use rusting_strata::slot_archive::{self, Archive, ArchiveConfig, ArchiveEntry, Lease};
+use rusting_strata::slot_archive::{self, Archive, ArchiveConfig, ArchiveEntry, ChannelSegmentSink, Lease};
 use rusting_strata::vision::{self, VisionProjector};
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -4561,6 +4561,86 @@ impl Serving {
 /// The archive handle shared by the serving loop, the scheduler and the explicit routes.
 type ArchiveHandle = std::sync::Arc<std::sync::Mutex<Archive>>;
 
+/// `SegmentSink` wrapper for the automatic multi-slot checkpoint: the final acknowledgement wait is deferred to
+/// `AsyncSegmentedSave::join`, where the scheduler can service other slots instead of idling. All payload/ownership
+/// behaviour is the channel sink's; only the wait location changes. The single-slot, shutdown and explicit paths
+/// keep the ordinary blocking sink (see [`checkpoint_slot`] and [`checkpoint_slot_sync`]).
+struct DeferredFinishSink<'a> {
+    inner: &'a mut ChannelSegmentSink,
+}
+
+impl SegmentSink for DeferredFinishSink<'_> {
+    fn begin(&mut self, tokens: &[u32], owner: u64, fingerprint: u64, rope_offset: i32) -> anyhow::Result<()> {
+        self.inner.begin(tokens, owner, fingerprint, rope_offset)
+    }
+    fn put(&mut self, parent: Option<&str>, tokens: &[u32], payload: &[u8]) -> anyhow::Result<String> {
+        self.inner.put(parent, tokens, payload)
+    }
+    fn state(&mut self, tokens: &[u32], payload: &[u8]) -> anyhow::Result<()> {
+        self.inner.state(tokens, payload)
+    }
+    fn finish(&mut self) -> anyhow::Result<()> {
+        self.inner.finish_deferred()
+    }
+}
+
+/// How the model thread spends the final commit acknowledgement when it has other decode slots to service.
+/// Production uses [`CommitWaitPolicy::Cooperative`]; the other variants exist for the issue #53 A/B harness.
+#[allow(dead_code)] // Park / Bounded / Spin are constructed by the ignored A/B harness under `cfg(test)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CommitWaitPolicy {
+    /// Call the scheduler yield hook until the writer exits. In the scheduler path the hook blocks in a bounded
+    /// `recv_timeout` while other slots have decode work, so this is not a busy-wait; callers with no other slot
+    /// pass no hook at all and block in `join` instead. No `yield_now` (it added jitter to the decode gaps).
+    Cooperative,
+    /// As `Cooperative`, plus a short park between hooks; used by the A/B harness when a hook may have no work.
+    Park(std::time::Duration),
+    /// Service at most `n` yield hooks, then block in `join` (bounds the useful work done during one commit).
+    Bounded(usize),
+    /// Measurement-only reproduction of the first candidate (yield hook plus `yield_now`, a busy spin).
+    Spin,
+}
+
+/// Join a deferred segmented commit, doing useful decode work in `between` while the writer commits.
+///
+/// The commit result is authoritative: a yield-hook error is logged and never returned as a save failure, because
+/// that would run the v1 fallback after a v2 entry was already committed. This helper is only called when another
+/// slot actually has decode work; otherwise the caller uses the blocking sink and a plain `join`.
+fn join_deferred_commit<F>(
+    writer: slot_archive::AsyncSegmentedSave,
+    g: &mut GpuModel<'_>,
+    between: &mut F,
+    policy: CommitWaitPolicy,
+) -> anyhow::Result<ArchiveEntry>
+where F: FnMut(&mut GpuModel<'_>) -> anyhow::Result<()> {
+    let mut yield_err = None;
+    let mut polls = 0usize;
+    while !writer.is_finished() {
+        if let CommitWaitPolicy::Bounded(max) = policy {
+            if polls >= max { break; }
+        }
+        if let Err(err) = between(g) {
+            yield_err = Some(err);
+            break;
+        }
+        polls += 1;
+        match policy {
+            CommitWaitPolicy::Spin => std::thread::yield_now(),
+            CommitWaitPolicy::Park(d) => std::thread::sleep(d),
+            _ => {}
+        }
+    }
+    let entry = writer.join();
+    if let Some(err) = &yield_err {
+        say!("archive: scheduler yield hook failed during commit ({err:#}); kept the commit result");
+    }
+    match (entry, yield_err) {
+        (Ok(e), _) => Ok(e),
+        (Err(e), None) => Err(e),
+        (Err(e), Some(y)) => Err(anyhow::anyhow!("commit failed: {e:#}; yield hook also failed: {y:#}")),
+    }
+}
+
 /// Background archive commits started by the v1 async save path, shared by the serving loop, the scheduler and the
 /// single-slot path (docs/SLOT-ARCHIVE-PHASE2.md §5.2). Automatic v2 checkpoints now use the async segmented writer
 /// and join its handle in the checkpoint call, so this list is normally empty; the drain stays for the v1 async API
@@ -4673,7 +4753,8 @@ fn below_min_delta(n_tokens: usize, longest: Option<usize>, min_delta: usize) ->
     longest.is_some_and(|n| n < n_tokens && n_tokens - n < min_delta)
 }
 
-/// The no-op yield used by callers with no scheduler (the single-slot path, shutdown and explicit routes).
+/// The no-op yield used by the blocking sink: no other slot is being serviced, so the model thread waits for the
+/// commit in `finish()` and then joins a writer that has already exited. There is no spin in this path.
 fn no_yield(_: &mut GpuModel<'_>) -> anyhow::Result<()> { Ok(()) }
 
 /// Save the idle slot `slot` to the archive, if policy allows it. One place for the automatic divergence and
@@ -4686,18 +4767,23 @@ fn no_yield(_: &mut GpuModel<'_>) -> anyhow::Result<()> { Ok(()) }
 /// that commit finishes (segment disk work still overlaps the copies), but no archive lock is held around a GPU copy.
 /// The save writes the live state and does not change the slot's prompt-cache snapshot or its marker.
 ///
-/// `between` runs after each bounded copy when the caller has a scheduler; see [`Sched::yield_between`]. Callers
-/// without a scheduler pass [`no_yield`].
+/// This is the no-scheduler form used by single-slot saves, shutdown and the sync route: the ordinary blocking sink
+/// waits for the commit acknowledgement in `finish()`. Only scheduler callers with another slot to service pass a
+/// yield hook ([`checkpoint_slot_yielding`]), and only those use the deferred sink.
 fn checkpoint_slot(archive: &ArchiveHandle, g: &mut GpuModel, slot: usize, target: usize, reason: &str,
                    busy: bool, conversation: Option<&str>) -> anyhow::Result<Option<CheckpointInfo>> {
-    checkpoint_slot_yielding(archive, g, slot, target, reason, busy, false, conversation, &mut no_yield)
+    checkpoint_slot_yielding::<fn(&mut GpuModel<'_>) -> anyhow::Result<()>>(
+        archive, g, slot, target, reason, busy, false, conversation, None,
+    )
 }
 
 /// [`checkpoint_slot`] with `force` (the shutdown checkpoint ignores `--slot-archive-min-delta`) and the optional
-/// scheduler yield. `--slot-archive-min-tokens` is still enforced by the archive's `begin_segmented`.
+/// scheduler yield. `between` is `Some` only when another slot is decoding; then the commit acknowledgement is
+/// deferred and the yield hook services that slot while the writer commits. Otherwise the blocking sink is used.
+/// `--slot-archive-min-tokens` is still enforced by the archive's `begin_segmented`.
 #[allow(clippy::too_many_arguments)]
 fn checkpoint_slot_yielding<F>(archive: &ArchiveHandle, g: &mut GpuModel, slot: usize, target: usize, reason: &str,
-                               busy: bool, force: bool, conversation: Option<&str>, between: &mut F)
+                               busy: bool, force: bool, conversation: Option<&str>, between: Option<&mut F>)
     -> anyhow::Result<Option<CheckpointInfo>>
 where F: FnMut(&mut GpuModel<'_>) -> anyhow::Result<()> {
     if busy || slot >= g.slots() { return Ok(None); }
@@ -4736,12 +4822,29 @@ where F: FnMut(&mut GpuModel<'_>) -> anyhow::Result<()> {
         }
     };
     let t = Instant::now();
-    let saved = g.save_segmented_to(slot, owner, &mut sink, between);
     // Drop the sink before joining: on an early error its Drop aborts the writer, which then ends its thread.
-    drop(sink);
-    let entry = match saved {
-        Ok(()) => writer.join(),
-        Err(e) => { let _ = writer.join(); Err(e) }
+    // No scheduler (single slot / shutdown): the ordinary sink waits in `finish()` and `join` is only thread exit.
+    // With a scheduler: defer the acknowledgement and service the other decoding slots until the writer commits.
+    let entry = match between {
+        None => {
+            let saved = g.save_segmented_to(slot, owner, &mut sink, &mut no_yield);
+            drop(sink);
+            match saved {
+                Ok(()) => writer.join(),
+                Err(e) => { let _ = writer.join(); Err(e) }
+            }
+        }
+        Some(between) => {
+            let saved = {
+                let mut deferred = DeferredFinishSink { inner: &mut sink };
+                g.save_segmented_to(slot, owner, &mut deferred, between)
+            };
+            drop(sink);
+            match saved {
+                Ok(()) => join_deferred_commit(writer, g, between, CommitWaitPolicy::Cooperative),
+                Err(e) => { let _ = writer.join(); Err(e) }
+            }
+        }
     };
     if g.current_slot() != target { g.use_slot(target); }
     match entry {
@@ -4919,7 +5022,9 @@ fn checkpoint_slots_on_shutdown(archive: &ArchiveHandle, g: &mut GpuModel, recen
             Some(c) => c.clone(),
             None => g.slot_conversation(slot).map(str::to_string),
         };
-        match checkpoint_slot_yielding(archive, g, slot, target, "shutdown", false, true, conversation.as_deref(), &mut no_yield) {
+        match checkpoint_slot_yielding::<fn(&mut GpuModel<'_>) -> anyhow::Result<()>>(
+            archive, g, slot, target, "shutdown", false, true, conversation.as_deref(), None,
+        ) {
             Ok(Some(cp)) => { saved += 1; bytes = bytes.saturating_add(cp.n_written); }
             Ok(None) => {
                 say!("archive: shutdown checkpoint: slot {slot} skipped ({n} tokens: below --slot-archive-min-tokens)");
@@ -5829,8 +5934,12 @@ impl Serving {
                                 if !g.slot_tokens(rs).is_empty() {
                                     let busy = s.held[rs] || s.prefill[rs];
                                     let victim = g.slot_conversation(rs).map(str::to_string);
+                                    // Only defer the commit when another slot is decoding; otherwise the hook has no
+                                    // work and a poll loop would spin. The blocking sink is equivalent then.
+                                    let service = s.decoding() > 0;
+                                    let mut hook = |g: &mut GpuModel<'_>| s.yield_between(&jobs, g, rs);
                                     if let Err(e) = checkpoint_slot_yielding(archive, g, rs, rs, "evict", busy, false,
-                                        victim.as_deref(), &mut |g| s.yield_between(&jobs, g, rs)) {
+                                        victim.as_deref(), if service { Some(&mut hook) } else { None }) {
                                         say!("archive: checkpoint slot {rs} before restore: {e:#}");
                                     }
                                     saved.insert(rs);
@@ -5868,8 +5977,10 @@ impl Serving {
                             s.pinned[*sl] = true;
                             g.set_active(&s.active());
                             let held_conv = g.slot_conversation(*sl).map(str::to_string);
+                            let service = s.decoding() > 0;
+                            let mut hook = |g: &mut GpuModel<'_>| s.yield_between(&jobs, g, *sl);
                             let r = checkpoint_slot_yielding(archive, g, *sl, *sl, "divergence", false, false,
-                                held_conv.as_deref(), &mut |g| s.yield_between(&jobs, g, *sl));
+                                held_conv.as_deref(), if service { Some(&mut hook) } else { None });
                             s.pinned[*sl] = pin;
                             g.set_active(&s.active());
                             if let Err(e) = r {
@@ -5884,8 +5995,10 @@ impl Serving {
                                 s.pinned[v] = true;
                                 g.set_active(&s.active());
                                 let victim = g.slot_conversation(v).map(str::to_string);
+                                let service = s.decoding() > 0;
+                                let mut hook = |g: &mut GpuModel<'_>| s.yield_between(&jobs, g, v);
                                 let r = checkpoint_slot_yielding(archive, g, v, *sl, "evict", false, false,
-                                    victim.as_deref(), &mut |g| s.yield_between(&jobs, g, v));
+                                    victim.as_deref(), if service { Some(&mut hook) } else { None });
                                 s.pinned[v] = pin;
                                 g.set_active(&s.active());
                                 if let Err(e) = r {
@@ -8306,8 +8419,8 @@ mod checkpoint_scope_tests {
         g.conversation = Some("A".to_string());
         g.use_slot(0);
         g.prefill(&ids_a).unwrap();
-        let auto = checkpoint_slot_yielding(
-            &archive, &mut g, 0, 0, "auto", false, false, Some("A"), &mut no_yield,
+        let auto = checkpoint_slot_yielding::<fn(&mut GpuModel<'_>) -> anyhow::Result<()>>(
+            &archive, &mut g, 0, 0, "auto", false, false, Some("A"), None,
         )
         .unwrap()
         .unwrap();
@@ -8628,5 +8741,240 @@ mod effort_levels_tests {
         assert_eq!(e("raon1", Template::Xml, Some(names(&["low", "medium", "high"]))), ["none", "low", "medium", "high"]);
         assert_eq!(e("raon1", Template::Xml, Some(names(&["none", "brief", "none"]))), ["none", "brief"]);
         assert_eq!(e("raon1", Template::Xml, None), ["none", "high"]);
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Issue #53 measurement-only scheduler harness. Drives the real multi-slot scheduler (`Sched::yield_between`)
+// while the automatic async save commits one slot, and reports the decode gaps observed by the other two slots.
+// It is gated behind `#[ignore]`; production paths are untouched.
+// ---------------------------------------------------------------------------------------------------------
+#[cfg(test)]
+mod archive_gap_profile_tests {
+    use super::*;
+    use rusting_strata::backend::Backend;
+    use rusting_strata::slot_archive::{start_async_segmented_save_profiled, IoDelay, SaveProfile};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc::{channel, Receiver, Sender};
+    use std::sync::Mutex;
+
+    fn percentile(values: &[f64], p: f64) -> f64 {
+        if values.is_empty() { return 0.0; }
+        let mut v = values.to_vec();
+        v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let idx = ((p * (v.len() - 1) as f64).round() as usize).min(v.len() - 1);
+        v[idx]
+    }
+
+    fn pump(g: &mut GpuModel<'_>, s: &mut Sched, rx: &Receiver<Job>, until: Instant) {
+        while Instant::now() < until {
+            s.take(rx, s.wait());
+            s.run(g);
+        }
+    }
+
+    /// One case in the paired scheduler matrix. `Blocking` is the pre-candidate production path (ordinary sink,
+    /// `finish()` waits for the ack); `Deferred(policy)` is the candidate with the selected commit-wait policy.
+    enum CaseMode { Control, Blocking, Deferred(CommitWaitPolicy) }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_case(
+        g: &mut GpuModel<'_>, s: &mut Sched, root: &Path, label: &str, delay: IoDelay, mode: CaseMode,
+    ) {
+        let (tx, rx): (Sender<Job>, Receiver<Job>) = channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let steps: Arc<Mutex<Vec<(usize, Instant)>>> = Arc::new(Mutex::new(Vec::new()));
+        let mut profile: Option<SaveProfile> = None;
+        let mut total = Duration::ZERO;
+        let mut cleanup: Option<PathBuf> = None;
+
+        std::thread::scope(|sc| {
+            for sl in [1usize, 2] {
+                let tx = tx.clone();
+                let stop = Arc::clone(&stop);
+                let steps = Arc::clone(&steps);
+                sc.spawn(move || {
+                    let mut token = 1000u32 + sl as u32;
+                    while !stop.load(Ordering::Relaxed) {
+                        let (back, ack) = channel();
+                        if tx.send(Job::Step { slot: sl, token, logits: false, back }).is_err() { break; }
+                        if ack.recv_timeout(Duration::from_secs(10)).is_err() { break; }
+                        steps.lock().unwrap_or_else(|e| e.into_inner()).push((sl, Instant::now()));
+                        token = token.wrapping_add(1);
+                    }
+                });
+            }
+
+            // Let both decoding slots reach a steady cadence before the measured window.
+            pump(g, s, &rx, Instant::now() + Duration::from_millis(300));
+
+            if !matches!(mode, CaseMode::Control) {
+                let dir = root.join(label);
+                std::fs::create_dir_all(&dir).unwrap();
+                let archive = Arc::new(std::sync::Mutex::new(
+                    Archive::open_with_io_delay(ArchiveConfig {
+                        dir: dir.clone(), budget_bytes: 16 << 30, min_tokens: 64, min_delta: 1, versions: 1,
+                    }, delay).unwrap(),
+                ));
+                let owner = g.slot_owner(0);
+                let t = Instant::now();
+                let (mut sink, writer, pf) =
+                    start_async_segmented_save_profiled(archive.clone(), owner, None, label).unwrap();
+                let saved_err;
+                let entry = match mode {
+                    CaseMode::Control => unreachable!(),
+                    CaseMode::Blocking => {
+                        let saved = g.save_segmented_to(0, owner, &mut sink, &mut |gm| s.yield_between(&rx, gm, 0));
+                        saved_err = saved.as_ref().err().map(|e| format!("{e:#}"));
+                        drop(sink);
+                        match saved {
+                            Ok(()) => writer.join(),
+                            Err(err) => { let _ = writer.join(); Err(err) }
+                        }
+                    }
+                    CaseMode::Deferred(policy) => {
+                        let saved = {
+                            let mut deferred = DeferredFinishSink { inner: &mut sink };
+                            g.save_segmented_to(0, owner, &mut deferred, &mut |gm| s.yield_between(&rx, gm, 0))
+                        };
+                        saved_err = saved.as_ref().err().map(|e| format!("{e:#}"));
+                        drop(sink);
+                        match saved {
+                            Ok(()) => join_deferred_commit(writer, g, &mut |gm| s.yield_between(&rx, gm, 0), policy),
+                            Err(err) => { let _ = writer.join(); Err(err) }
+                        }
+                    }
+                };
+                total = t.elapsed();
+                profile = Some(pf.lock().unwrap_or_else(|e| e.into_inner()).clone());
+                if let Some(msg) = saved_err { eprintln!("GAP case={label} SAVE_ERROR saved={msg}"); }
+                if let Err(err) = &entry { eprintln!("GAP case={label} JOIN_ERROR {err:#}"); }
+                // Each case writes a ~2.4 GB entry. Delete it after the decode threads stop and the scope ends:
+                // removing it here would block the model thread and invent multi-second decode gaps.
+                drop(archive);
+                cleanup = Some(dir);
+            } else {
+                pump(g, s, &rx, Instant::now() + Duration::from_millis(1500));
+            }
+
+            stop.store(true, Ordering::Relaxed);
+            pump(g, s, &rx, Instant::now() + Duration::from_millis(200));
+        });
+        if let Some(dir) = cleanup {
+            let _ = std::fs::remove_dir_all(&dir);
+            // Let the filesystem settle before the next case: a 2.4 GB delete can hold the model thread and
+            // invent a decode gap in the following warm-up window.
+            std::thread::sleep(Duration::from_millis(500));
+        }
+
+        let mut by_slot: BTreeMap<usize, Vec<Instant>> = BTreeMap::new();
+        for (sl, t) in steps.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+            by_slot.entry(*sl).or_default().push(*t);
+        }
+        let commit_at = profile.as_ref().and_then(|p| p.commit_sent_at);
+        for (sl, mut ts) in by_slot {
+            ts.sort();
+            let gaps: Vec<f64> = ts.windows(2).map(|w| w[1].duration_since(w[0]).as_secs_f64() * 1e3).collect();
+            let during = commit_at.map_or(0, |c| ts.iter().filter(|&&t| t >= c).count());
+            eprintln!(
+                "GAP case={label} slot={sl} steps={} gaps={} p50_ms={:.3} p95_ms={:.3} max_ms={:.3} steps_during_commit={during}",
+                ts.len(), gaps.len(), percentile(&gaps, 0.5), percentile(&gaps, 0.95), percentile(&gaps, 1.0),
+            );
+        }
+        match profile {
+            Some(p) => eprintln!(
+                "PROFILE case={label} total_ms={:.3} ack_ms={:.3} finish_hold_ms={:.3} seg_hold_ms={:.3} high_water={} ch_seg_full={} ch_seg_block_ms={:.3}",
+                total.as_secs_f64() * 1e3, p.ack_wait_ns as f64 / 1e6, p.finish.hold_ns as f64 / 1e6,
+                p.segment.hold_ns as f64 / 1e6, p.high_water, p.ch_segment.full_events,
+                p.ch_segment.blocked_ns as f64 / 1e6,
+            ),
+            None => eprintln!("PROFILE case={label} control=1"),
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn archive_commit_gap_profile() {
+        let Some(path) = std::env::var_os("STRATA_MODEL")
+            .map(PathBuf::from).filter(|p| p.exists()) else {
+            eprintln!("SKIP: set STRATA_MODEL to the Ornith 19G GGUF"); return;
+        };
+        if !std::env::var("STRATA_TEST_BACKENDS").is_ok_and(|v| v.split(',').any(|n| n.trim() == "cuda")) {
+            eprintln!("SKIP: STRATA_TEST_BACKENDS does not select cuda"); return;
+        }
+        let g = Gguf::open(&path).unwrap();
+        let m = Model::load(&g).unwrap();
+        let gpu: Box<dyn Backend> = Box::new(rusting_strata::cuda::Gpu::new(0).unwrap());
+        let mut gm = GpuModel::load_slots_kv(&m, gpu, 524288, 2048, 512 << 20, 3, true).unwrap();
+        eprintln!("MODEL {} slots={}", path.display(), gm.slots());
+
+        let n: usize = std::env::var("STRATA_BENCH_TOKENS")
+            .ok().and_then(|s| s.parse().ok()).unwrap_or(220_075);
+        let ids: Vec<u32> = (0..n).map(|i| (i.wrapping_mul(7919) % 32000) as u32 + 1).collect();
+        gm.use_slot(0);
+        gm.prefill(&ids).unwrap();
+        for sl in [1usize, 2] {
+            gm.use_slot(sl);
+            gm.prefill(&[1000u32 + sl as u32; 64]).unwrap();
+        }
+        eprintln!("PREFILL saved_slot_tokens={}", gm.slot_tokens(0).len());
+
+        // /mnt is the archive filesystem; /tmp is a 24 GB tmpfs too small for 220k-token archives.
+        let root = PathBuf::from("/mnt/rustingstrata/bench-53-tmp")
+            .join(format!("gap-profile-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let sched = || Sched {
+            held: vec![false, true, true], prefill: vec![false; 3], freed: vec![0; 3],
+            who: vec![0; 3], conversation: vec![None; 3], pinned: vec![true, false, false],
+            ..Default::default()
+        };
+        let slow = IoDelay { segment_ms: 10, state_ms: 50, commit_ms: 50 };
+        let policy = match std::env::var("STRATA_GAP_WAIT").as_deref() {
+            Ok("spin") => CommitWaitPolicy::Spin,
+            Ok("park") => CommitWaitPolicy::Park(Duration::from_micros(200)),
+            Ok("bounded") => CommitWaitPolicy::Bounded(8),
+            _ => CommitWaitPolicy::Cooperative,
+        };
+        eprintln!("POLICY wait={policy:?} tokens={n}");
+
+        // No-checkpoint decode control first, then the paired/alternating baseline-vs-candidate matrix:
+        // two warm-ups per policy and five measured pairs whose order alternates to cancel run-to-run drift.
+        let mut s = sched();
+        run_case(&mut gm, &mut s, &root, "control", IoDelay::ZERO, CaseMode::Control);
+        drop(s);
+
+        let reps: usize = std::env::var("STRATA_GAP_REPS").ok().and_then(|v| v.parse().ok()).unwrap_or(5);
+        let warmups: usize = std::env::var("STRATA_GAP_WARMUPS").ok().and_then(|v| v.parse().ok()).unwrap_or(2);
+        let conditions: &[(&str, IoDelay)] = match std::env::var("STRATA_GAP_CONDITIONS").as_deref() {
+            Ok("real") => &[("real", IoDelay::ZERO)],
+            Ok("slow") => &[("slow", slow)],
+            _ => &[("real", IoDelay::ZERO), ("slow", slow)],
+        };
+        for &(cond, delay) in conditions {
+            for i in 0..warmups {
+                for (tag, mode) in [("base", CaseMode::Blocking), ("cand", CaseMode::Deferred(policy))] {
+                    let mut s = sched();
+                    run_case(&mut gm, &mut s, &root, &format!("warm-{cond}-{tag}-{i}"), delay, mode);
+                    drop(s);
+                }
+            }
+            for rep in 0..reps {
+                let order: [( &str, CaseMode ); 2] = if rep % 2 == 0 {
+                    [("base", CaseMode::Blocking), ("cand", CaseMode::Deferred(policy))]
+                } else {
+                    [("cand", CaseMode::Deferred(policy)), ("base", CaseMode::Blocking)]
+                };
+                for (tag, mode) in order {
+                    let mut s = sched();
+                    run_case(&mut gm, &mut s, &root, &format!("meas-{cond}-{tag}-r{rep}"), delay, mode);
+                    drop(s);
+                }
+            }
+        }
+
+        drop(gm);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
