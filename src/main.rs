@@ -6075,20 +6075,55 @@ impl Sched {
         self.controls = deferred;
     }
 
+    /// The one queued speculative job a copy yield may service. Only `SpecStep` is wired into the request threads
+    /// today, so `Verify`/`Rollback` stay queued for the normal serving loop; a job is eligible only for a held slot
+    /// other than the one being copied, with no ordinary step queued for that slot. This keeps the same per-slot
+    /// order and the same protection as [`Self::run_spec`], without making a spec-only queue depend on `since`.
+    fn yield_spec_at(&self, saving: usize) -> Option<usize> {
+        let n = self.held.len();
+        self.spec.iter().position(|j| match j {
+            Job::SpecStep { slot, .. } => *slot < n && *slot != saving && self.held[*slot]
+                && !self.steps.iter().any(|s| s.0 == *slot),
+            _ => false,
+        })
+    }
+
+    /// Remove that one job; a yield services at most one speculative job per call (never the whole queue).
+    fn take_yield_spec(&mut self, saving: usize) -> Option<Job> {
+        let at = self.yield_spec_at(saving)?;
+        self.spec.remove(at)
+    }
+
+    /// Service one eligible speculative job, with the protected target kept active before the model runs. Returns
+    /// whether a job ran, so a yield can stop after its single job while the copy continues.
+    fn yield_spec(&mut self, g: &mut GpuModel, saving: usize) -> bool {
+        let Some(Job::SpecStep { slot, token, row, sampler, back }) = self.take_yield_spec(saving) else { return false; };
+        let n = self.held.len();
+        g.set_active(&self.active());
+        let _ = back.send(self.run_spec(g, slot, token, row, sampler, n));
+        true
+    }
+
     /// The archive copy hook (docs/SLOT-ARCHIVE-PHASE2.md §5.2/§6): while the model thread copies the `saving` slot
-    /// for a save or restore, service only the decode steps of the other held slots. Nothing is admitted and no
-    /// prefill runs, so the queue keeps waiting until the normal loop; the saving slot is pinned by the caller, so
-    /// `active` also keeps `kv_grow_unified` from reclaiming it. If a step for the saving slot is somehow pending
+    /// for a save or restore, service only the decode work of the other held slots: ordinary steps when their
+    /// existing gather readiness is met, plus at most one eligible `SpecStep` per hook. A spec-only queue now makes
+    /// progress too; it no longer waits for an unrelated ordinary step to make `ready()` true. Nothing is admitted
+    /// and no prefill runs, so the queue keeps waiting until the normal loop; the saving slot is pinned by the caller,
+    /// so `active` also keeps `kv_grow_unified` from reclaiming it. If a step for the saving slot is somehow pending
     /// (it should be free), stop yielding and leave it for the normal loop rather than run a forward over it.
     fn yield_between(&mut self, jobs: &std::sync::mpsc::Receiver<Job>, g: &mut GpuModel,
                      saving: usize) -> anyhow::Result<()> {
         let end = Instant::now() + Self::GATHER;
+        let mut spec_done = false;
         while self.decoding() > 0 && Instant::now() < end {
             if self.steps.iter().any(|s| s.0 == saving) { break; }
             let left = end.saturating_duration_since(Instant::now());
             self.take(jobs, self.wait().min(left));
             if self.steps.iter().any(|s| s.0 == saving) { break; }
-            if self.ready() { self.run(g); }
+            // Speculative work first, as in `run`: a queued step for its slot excludes it. The ordinary forward
+            // below uses the unchanged `ready()` predicate; a spec-only queue has `since == None` but still runs.
+            if !spec_done { spec_done = self.yield_spec(g, saving); }
+            if self.ready() { self.run_steps(g); }
         }
         Ok(())
     }
@@ -6100,8 +6135,15 @@ impl Sched {
         // A verify advances its slot's position and history, so it runs alone, before the forward below; the queue is
         // drained one job at a time (never interleaved with `step_rows`).
         self.spec_jobs(g);
+        self.run_steps(g);
+    }
+
+    /// The ordinary forward used by `run` and by the copy-yield hook. The latter services at most one speculative
+    /// job itself, so it must not let `run` drain the whole speculative queue inside one copy callback.
+    fn run_steps(&mut self, g: &mut GpuModel) {
         // A verify may have run inside the gather window: do not start the forward with only some decoding slots in.
         if !self.ready() { return; }
+
         // The batched forwards reject an MTP head (`step_rows`) and the draft head's state is single-sequence:
         // run each queued decode step on its own slot, serially, exactly as `step_rows` would answer it. This is also
         // the path for grammar/logit_bias/thinking-budget requests, which bypass `spec_step`.
@@ -9505,7 +9547,101 @@ mod archive_admission_tests {
 
 #[cfg(test)]
 mod spec_job_tests {
-    use super::{check_rollback, check_verify};
+    use super::*;
+    use std::sync::mpsc::channel;
+
+    /// Three slots: slot 0 is being copied (not held, pinned), slots 1 and 2 are held decoding slots. Jobs are
+    /// queued in arrival order with a protected-slot job deliberately at the head.
+    fn spec_only_queue(saving: usize) -> (Sched, Vec<std::sync::mpsc::Receiver<anyhow::Result<(Vec<u32>, u32, Sampler, usize)>>>) {
+        let mut s = Sched {
+            held: vec![false, true, true], prefill: vec![false; 3], freed: vec![0; 3],
+            who: vec![0; 3], conversation: vec![None; 3], pinned: vec![true, false, false],
+            ..Default::default()
+        };
+        let mut rxs = Vec::new();
+        for slot in [saving, 2, 1] {
+            let (back, rx) = channel();
+            s.spec.push_back(Job::SpecStep { slot, token: 42, row: 0, sampler: Sampler::greedy(), back });
+            rxs.push(rx);
+        }
+        (s, rxs)
+    }
+
+    /// A spec-only queue must not depend on an ordinary Step: `ready()` is still false with `since == None`, yet
+    /// the copy-yield selection services one eligible job per call, skipping the protected slot at the queue head.
+    #[test]
+    fn spec_only_yield_services_one_eligible_step_per_hook() {
+        let (mut s, _rx) = spec_only_queue(0);
+        assert_eq!(s.since, None);
+        assert!(!s.ready(), "ordinary readiness must stay false for a spec-only queue");
+        assert_eq!(s.yield_spec_at(0), Some(1), "the protected slot's job at the head is skipped");
+
+        let first = s.take_yield_spec(0).expect("one eligible spec step per yield");
+        assert!(matches!(first, Job::SpecStep { slot: 2, .. }), "queue order among eligible slots");
+        assert_eq!(s.yield_spec_at(0), Some(1), "the next yield picks the next eligible slot");
+        let second = s.take_yield_spec(0).expect("the second yield's one job");
+        assert!(matches!(second, Job::SpecStep { slot: 1, .. }));
+
+        assert!(s.yield_spec_at(0).is_none() && s.take_yield_spec(0).is_none());
+        assert_eq!(s.spec.len(), 1, "a yield never drains the queue");
+        assert!(matches!(s.spec.front(), Some(Job::SpecStep { slot: 0, .. })), "copy-target job stays queued");
+        assert_eq!((s.held, s.prefill, s.pinned), (vec![false, true, true], vec![false; 3], vec![true, false, false]));
+        assert!(s.chats.is_empty(), "a copy yield admits no chat");
+    }
+
+    /// A mixed queue keeps ordinary readiness unchanged, excludes a slot with a queued Step from speculative work,
+    /// and leaves the future-wiring Verify/Rollback variants queued for the normal loop.
+    #[test]
+    fn mixed_queue_keeps_ordinary_steps_and_verify_rollback_queued() {
+        let (mut s, _rx) = spec_only_queue(0);
+        s.spec.clear();
+        let (step_back, _step_rx) = channel();
+        s.since = Some(Instant::now() - Sched::GATHER);
+        s.steps.push((1, 7, false, step_back));
+        let (vb, _vr) = channel();
+        s.spec.push_back(Job::Verify { slot: 2, tokens: vec![1, 2], logits: false, back: vb });
+        let (rb, _rr) = channel();
+        s.spec.push_back(Job::Rollback { slot: 2, start: 0, keep: 1, back: rb });
+        let (sb, _sr) = channel();
+        s.spec.push_back(Job::SpecStep { slot: 1, token: 9, row: 0, sampler: Sampler::greedy(), back: sb });
+        let (sb2, _sr2) = channel();
+        s.spec.push_back(Job::SpecStep { slot: 2, token: 10, row: 0, sampler: Sampler::greedy(), back: sb2 });
+
+        assert!(s.ready(), "a Step still makes the ordinary forward ready");
+        assert_eq!(s.yield_spec_at(0), Some(3), "slot 1 has a queued Step; slot 2 is the first eligible step");
+        let job = s.take_yield_spec(0).expect("one spec job");
+        assert!(matches!(job, Job::SpecStep { slot: 2, .. }));
+        assert_eq!(s.spec.len(), 3);
+        assert!(matches!(s.spec[0], Job::Verify { .. }) && matches!(s.spec[1], Job::Rollback { .. }));
+        assert!(matches!(s.spec[2], Job::SpecStep { slot: 1, .. }));
+        assert_eq!(s.steps.len(), 1, "spec selection does not consume the ordinary step");
+    }
+
+    /// With no eligible work the selection is empty on repeated calls, the queue and steps are untouched, and the
+    /// copy hook's `wait()` remains a real timeout (the blocking `recv_timeout`, not a busy loop).
+    #[test]
+    fn no_eligible_spec_work_stays_queued_without_a_spin() {
+        let (mut s, _rx) = spec_only_queue(0);
+        s.spec.clear();
+        for slot in [0usize, 9] { // the protected slot and an out-of-range slot are never eligible
+            let (back, _rx) = channel();
+            s.spec.push_back(Job::SpecStep { slot, token: 1, row: 0, sampler: Sampler::greedy(), back });
+        }
+        let (step_back, _step_rx) = channel();
+        s.steps.push((2, 3, false, step_back)); // a queued Step excludes slot 2's spec job
+        let (vb, _vr) = channel();
+        s.spec.push_back(Job::Verify { slot: 1, tokens: vec![1], logits: false, back: vb });
+        let (rb, _rr) = channel();
+        s.spec.push_back(Job::Rollback { slot: 1, start: 0, keep: 1, back: rb });
+        let n = s.spec.len();
+        for _ in 0..4 {
+            assert!(s.yield_spec_at(0).is_none());
+            assert!(s.take_yield_spec(0).is_none());
+        }
+        assert_eq!(s.spec.len(), n);
+        assert_eq!(s.steps.len(), 1);
+        assert_eq!(s.wait(), Duration::from_millis(5));
+    }
 
     #[test]
     fn a_verify_batch_fits_one_forward() {
@@ -9923,7 +10059,7 @@ mod effort_levels_tests {
 mod archive_gap_profile_tests {
     use super::*;
     use rusting_strata::backend::Backend;
-    use rusting_strata::slot_archive::{start_async_segmented_save_profiled, IoDelay, SaveProfile};
+    use rusting_strata::slot_archive::{start_async_segmented_save, start_async_segmented_save_profiled, IoDelay, SaveProfile};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::mpsc::{channel, Receiver, Sender};
     use std::sync::Mutex;
@@ -10075,8 +10211,9 @@ mod archive_gap_profile_tests {
         let g = Gguf::open(&path).unwrap();
         let m = Model::load(&g).unwrap();
         let gpu: Box<dyn Backend> = Box::new(rusting_strata::cuda::Gpu::new(0).unwrap());
-        let mut gm = GpuModel::load_slots_kv(&m, gpu, 524288, 2048, 512 << 20, 3, true).unwrap();
-        eprintln!("MODEL {} slots={}", path.display(), gm.slots());
+        // #51: an MTP head makes SpecStep genuinely active, so the copy-yield hook services real speculative work.
+        let mut gm = GpuModel::load_slots_kv_mtp(&m, gpu, 524288, 2048, 512 << 20, 2, 3, true).unwrap();
+        eprintln!("MODEL {} slots={} mtp={}", path.display(), gm.slots(), gm.mtp_active());
 
         let n: usize = std::env::var("STRATA_BENCH_TOKENS")
             .ok().and_then(|s| s.parse().ok()).unwrap_or(220_075);
@@ -10144,6 +10281,181 @@ mod archive_gap_profile_tests {
             }
         }
 
+        drop(gm);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// #51 regression: a spec-only (then mixed) queue must make speculative progress on the other held slots while
+    /// slot 0 is being copied for a save and a restore. The target's full `save_slot_to` snapshot must be identical
+    /// across every scheduler hook, no chat may be admitted and no job for the copied slot may run. On the base the
+    /// spec jobs stay queued (`ready()` needs an ordinary Step), so the progress assertions fail.
+    ///
+    /// The fixture uses per-slot ngram drafters instead of an MTP head: `SpecStep` is genuinely active (the queue
+    /// exercises the same job and scheduler path), while the protected slot's v1 snapshot stays a stable oracle.
+    #[test]
+    #[ignore]
+    fn spec_jobs_advance_during_save_and_restore_copies() {
+        let Some(path) = std::env::var_os("STRATA_MODEL")
+            .map(PathBuf::from).filter(|p| p.exists()) else {
+            eprintln!("SKIP: set STRATA_MODEL to the Ornith 19G GGUF"); return;
+        };
+        if !std::env::var("STRATA_TEST_BACKENDS").is_ok_and(|v| v.split(',').any(|n| n.trim() == "cuda")) {
+            eprintln!("SKIP: STRATA_TEST_BACKENDS does not select cuda"); return;
+        }
+        let gguf = Gguf::open(&path).unwrap();
+        let m = Model::load(&gguf).unwrap();
+        let tok = Tokenizer::from_gguf(&gguf).unwrap();
+        let gpu: Box<dyn Backend> = Box::new(rusting_strata::cuda::Gpu::new(0).unwrap());
+        let mut gm = GpuModel::load_slots_kv(&m, gpu, 32768, 2048, 512 << 20, 3, true).unwrap();
+        gm.adapt_every = 0;
+        use rusting_strata::ngram::{NgramConfig, NgramDrafter, SpecType};
+        let cfg = || NgramConfig {
+            types: vec![SpecType::NgramSimple], draft_max: 8, size_n: 4, size_m: 16,
+            n_vocab: m.cfg.n_vocab, ..Default::default()
+        };
+        for sl in [1usize, 2] {
+            gm.set_slot_ngram(sl, Some(NgramDrafter::new(cfg(), Some(&tok)).unwrap()));
+        }
+        assert!(!gm.mtp_active() && gm.slot_ngram_any(1) && gm.slot_ngram_any(2), "spec drafters were not installed");
+
+        let ids0: Vec<u32> = (0..8192u32).map(|i| (i.wrapping_mul(7919) % 32000) + 1).collect();
+        gm.use_slot(0);
+        gm.prefill(&ids0).unwrap();
+        for sl in [1usize, 2] {
+            gm.use_slot(sl);
+            gm.prefill(&[1000 + sl as u32; 64]).unwrap();
+        }
+        let (saved_tokens, saved_pos) = (gm.slot_tokens(0).to_vec(), gm.slot_pos(0));
+        let len1 = gm.slot_tokens(1).len();
+        let len2 = gm.slot_tokens(2).len();
+        eprintln!("SPEC fixtures saved={} slots 1/2={len1}/{len2}", saved_tokens.len());
+
+        let root = PathBuf::from("/mnt/rustingstrata/bench-51-tmp")
+            .join(format!("spec-yield-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let archive: ArchiveHandle = Arc::new(std::sync::Mutex::new(
+            Archive::open(ArchiveConfig {
+                dir: root.clone(), budget_bytes: 16 << 30, min_tokens: 1, min_delta: 0, versions: 1,
+            }).unwrap(),
+        ));
+        let owner = gm.slot_owner(0);
+        let (tx, rx): (Sender<Job>, Receiver<Job>) = channel();
+        let mut s = Sched {
+            held: vec![false, true, true], prefill: vec![false; 3], freed: vec![0; 3],
+            who: vec![0; 3], conversation: vec![None; 3], pinned: vec![true, false, false],
+            ..Default::default()
+        };
+
+        let spec_job = |slot: usize, token: u32| {
+            let (back, rx) = channel();
+            (Job::SpecStep { slot, token, row: 0, sampler: Sampler::greedy(), back }, rx)
+        };
+        let snapshot = |g: &mut GpuModel<'_>| {
+            let mut bytes = Vec::new();
+            g.save_slot_to(0, &mut bytes).unwrap();
+            (bytes, g.slot_tokens(0).to_vec(), g.slot_pos(0))
+        };
+
+        // Phase A: spec-only save. A protected-slot job sits at the head of the queue.
+        let (p0, r0) = spec_job(0, 5);
+        let (p2, r2) = spec_job(2, 1002);
+        let (p1, r1) = spec_job(1, 1001);
+        tx.send(p0).unwrap(); tx.send(p2).unwrap(); tx.send(p1).unwrap();
+        let (cb, cr) = channel();
+        tx.send(Job::Chat {
+            ids: vec![11, 12, 13], sys: 0, keep: 0, owner: 99, conversation: None,
+            gone: Arc::new(AtomicBool::new(false)), back: cb,
+        }).unwrap();
+
+        let mut hooks = 0;
+        let mut unchanged = true;
+        let mut spec_len = Vec::new();
+        let mut hook = |g: &mut GpuModel<'_>| {
+            hooks += 1;
+            let before = snapshot(g);
+            let r = s.yield_between(&rx, g, 0);
+            let after = snapshot(g);
+            unchanged &= before == after;
+            spec_len.push(s.spec.len());
+            r
+        };
+        let (mut sink, writer) = start_async_segmented_save(archive.clone(), owner, "spec-yield-save").unwrap();
+        gm.save_segmented_to(0, owner, &mut sink, &mut hook).unwrap();
+        drop(sink);
+        writer.join().unwrap();
+        eprintln!("SPEC save hooks={hooks} unchanged={unchanged} spec_len={spec_len:?}");
+        assert!(hooks >= 2, "the copy did not yield enough times to measure ({hooks})");
+        assert!(unchanged, "the scheduler changed the copied slot's snapshot during a save hook");
+        assert_eq!(spec_len.first(), Some(&2), "the first hook buffers three jobs and services exactly one");
+        assert!(spec_len.windows(2).all(|w| w[0] >= w[1]), "spec queue must not grow inside a hook");
+        assert_eq!(s.spec.len(), 1, "only the protected slot's job is left queued");
+        assert!(matches!(s.spec.front(), Some(Job::SpecStep { slot: 0, .. })));
+        assert_eq!(s.chats.len(), 1, "the queued chat was buffered, never admitted");
+        assert!(s.held == vec![false, true, true] && s.prefill == vec![false; 3] && s.pinned == vec![true, false, false],
+            "scheduler slot state changed during the save");
+        assert!(r0.try_recv().is_err(), "a job for the copied slot was serviced during the save");
+        assert!(cr.try_recv().is_err(), "the chat was admitted during the save");
+        for (r, want) in [(&r1, 1001u32), (&r2, 1002u32)] {
+            let (toks, next, _sampler, row) = r.try_recv().expect("no speculative reply during the save copy").expect("spec step failed");
+            assert_eq!(toks.first(), Some(&want), "spec step did not advance its slot's stream");
+            assert!(!toks.is_empty() && row == 0, "spec step returned no accepted tokens or an unexpected row");
+            eprintln!("SPEC save accepted={toks:?} next={next} row={row}");
+        }
+        assert!(gm.slot_tokens(1).len() > len1 && gm.slot_tokens(2).len() > len2, "no decode progress during save");
+        assert_eq!(gm.slot_tokens(0), saved_tokens.as_slice(), "the copied slot's history changed during the save");
+
+        // Phase B: restore into the copied slot with a mixed queue. The slot-1 spec job is excluded while its
+        // ordinary Step is queued; slot 2's spec job still runs, and the Step is serviced by the ordinary forward.
+        let hit = {
+            let a = archive.lock().unwrap();
+            let entries = a.list(None, 0);
+            assert_eq!(entries.len(), 1, "{entries:?}");
+            entries[0].clone()
+        };
+        let (q0, q0_rx) = spec_job(0, 6);
+        let (q1, _q1_rx) = spec_job(1, 1003);
+        let (q2, q2_rx) = spec_job(2, 1004);
+        let (step_back, step_rx) = channel();
+        tx.send(q0).unwrap(); tx.send(q1).unwrap(); tx.send(q2).unwrap();
+        tx.send(Job::Step { slot: 1, token: 1005, logits: false, back: step_back }).unwrap();
+        let lease = archive.lock().unwrap().lookup_leased_conv(
+            owner, None, &ids0, ids0.len(), gm.slot_fingerprint(), gm.ctx(),
+        ).unwrap().unwrap().1;
+
+        let mut hooks2 = 0;
+        let mut unchanged2 = true;
+        let mut spec_len2 = Vec::new();
+        let mut slot1_serviced_early = false;
+        let mut hook2 = |g: &mut GpuModel<'_>| {
+            hooks2 += 1;
+            let before = snapshot(g);
+            let r = s.yield_between(&rx, g, 0);
+            let after = snapshot(g);
+            unchanged2 &= before == after;
+            spec_len2.push(s.spec.len());
+            if hooks2 == 1 && !s.spec.iter().any(|j| matches!(j, Job::SpecStep { slot: 1, .. })) {
+                slot1_serviced_early = true;
+            }
+            r
+        };
+        let n = archive_restore(&archive, &mut gm, 0, &hit, lease, &mut hook2).unwrap();
+        eprintln!("SPEC restore hooks={hooks2} unchanged={unchanged2} spec_len={spec_len2:?}");
+        assert_eq!(n, ids0.len(), "restore did not reinstall the archived tokens");
+        assert!(hooks2 >= 2, "the restore did not yield enough times to measure ({hooks2})");
+        assert!(unchanged2, "the scheduler changed the copied slot inside a restore hook");
+        assert!(spec_len2.first().is_some_and(|&n| n >= 2), "mixed queue must service at most one spec job per hook");
+        assert!(!slot1_serviced_early, "slot 1's spec job ran while its ordinary Step was still queued");
+        assert!(q0_rx.try_recv().is_err(), "a job for the restore target was serviced");
+        assert!(cr.try_recv().is_err(), "the chat was admitted during the restore");
+        let (step_next, _) = step_rx.try_recv().expect("no ordinary step reply during restore").expect("step failed");
+        eprintln!("SPEC restore service step next={step_next}");
+        let (toks, _, _, _) = q2_rx.try_recv().expect("no speculative reply during the restore copy").expect("spec step failed");
+        assert_eq!(toks.first(), Some(&1004));
+        assert_eq!(gm.slot_tokens(0), ids0.as_slice(), "the final restore is not the archived conversation");
+        assert_eq!(gm.slot_pos(0), saved_pos);
+
+        drop(archive);
         drop(gm);
         let _ = std::fs::remove_dir_all(&root);
     }
