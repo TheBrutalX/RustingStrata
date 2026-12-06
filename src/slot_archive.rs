@@ -4349,9 +4349,37 @@ fn rebuild_manifest(dir: &Path, segments: &SegmentStore) -> Result<BTreeMap<Stri
     // Token lists read from the payloads, retained for post-recovery parent validation.
     let mut tokens_by_id: BTreeMap<String, Vec<u32>> = BTreeMap::new();
     let root = fs::read_dir(dir).with_context(|| format!("reading {}", dir.display()))?;
-    for shard in root.flatten() {
+    for item in root {
+        #[cfg(test)]
+        let item = slot_segments::test_fault::inject_io(
+            item,
+            slot_segments::test_fault::Point::ArchiveRebuildRootIter,
+        );
+        // A `ReadDir` item error has no name, so it cannot be confirmed as a missing path. Fail the rebuild
+        // instead of publishing an index built from an incomplete scan.
+        let shard = match item {
+            Ok(shard) => shard,
+            Err(err) => return Err(err).with_context(|| format!("iterating {}", dir.display())),
+        };
         let shard_path = shard.path();
-        if !shard.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+        #[cfg(test)]
+        let kind = slot_segments::test_fault::inject_io(
+            shard.file_type(),
+            slot_segments::test_fault::Point::ArchiveRebuildShardType,
+        );
+        #[cfg(not(test))]
+        let kind = shard.file_type();
+        let kind = match kind {
+            Ok(kind) => kind,
+            Err(err) => {
+                let err: anyhow::Error = err.into();
+                if slot_segments::classify_segment_read(&err).is_io() {
+                    return Err(err).with_context(|| format!("checking {}", shard_path.display()));
+                }
+                continue; // a confirmed missing named shard
+            }
+        };
+        if !kind.is_dir() {
             continue;
         }
         let shard_name = shard.file_name().to_string_lossy().into_owned();
@@ -4360,10 +4388,36 @@ fn rebuild_manifest(dir: &Path, segments: &SegmentStore) -> Result<BTreeMap<Stri
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
             Err(err) => return Err(err).with_context(|| format!("scanning {}", shard_path.display())),
         };
-        for file in files.flatten() {
+        for item in files {
+            #[cfg(test)]
+            let item = slot_segments::test_fault::inject_io(
+                item,
+                slot_segments::test_fault::Point::ArchiveRebuildShardIter,
+            );
+            let file = match item {
+                Ok(file) => file,
+                Err(err) => return Err(err).with_context(|| format!("iterating {}", shard_path.display())),
+            };
             let path = file.path();
             let name = file.file_name().to_string_lossy().into_owned();
-            if !file.file_type().map(|t| t.is_file()).unwrap_or(false) {
+            #[cfg(test)]
+            let kind = slot_segments::test_fault::inject_io(
+                file.file_type(),
+                slot_segments::test_fault::Point::ArchiveRebuildFileType,
+            );
+            #[cfg(not(test))]
+            let kind = file.file_type();
+            let kind = match kind {
+                Ok(kind) => kind,
+                Err(err) => {
+                    let err: anyhow::Error = err.into();
+                    if slot_segments::classify_segment_read(&err).is_io() {
+                        return Err(err).with_context(|| format!("checking {}", path.display()));
+                    }
+                    continue; // a confirmed missing named candidate
+                }
+            };
+            if !kind.is_file() {
                 continue;
             }
             let meta = match fs::metadata(&path) {
@@ -4414,7 +4468,9 @@ fn rebuild_manifest(dir: &Path, segments: &SegmentStore) -> Result<BTreeMap<Stri
 
             let Some(id) = name.strip_suffix(".state") else { continue };
             let id = id.to_string();
-            if id.len() < 2 || &id[..2] != shard_name {
+            // `name` came from `to_string_lossy`, so a non-UTF-8 filename can hold a multi-byte replacement
+            // character. Check the byte boundary before slicing, and treat a malformed id as a structural skip.
+            if id.len() < 2 || !id.is_char_boundary(2) || &id[..2] != shard_name {
                 crate::say!(
                     "slot archive: ignoring state file {} in the wrong shard",
                     path.display()
@@ -5910,20 +5966,30 @@ mod tests {
     /// Build a v2 entry without a GPU: 4-token segments with a deterministic payload and a `STRSTATE` state file.
     /// The payload is not a real `STRRSEG`; these tests only exercise the archive/format layer.
     fn v2_entry(archive: &mut Archive, owner: u64, tokens: &[u32], reason: &str) -> ArchiveEntry {
+        v2_entry_fp(archive, FP, owner, tokens, reason)
+    }
+
+    fn v2_entry_fp(
+        archive: &mut Archive,
+        fingerprint: u64,
+        owner: u64,
+        tokens: &[u32],
+        reason: &str,
+    ) -> ArchiveEntry {
         let prefix = prefix_hash(tokens);
-        let id = id_for(FP, owner, tokens.len(), prefix);
+        let id = id_for(fingerprint, owner, tokens.len(), prefix);
         let mut parent: Option<String> = None;
         let mut refs = Vec::new();
         let mut new_bytes = 0u64;
         for (index, chunk) in tokens.chunks(4).enumerate() {
             let start = index * 4;
             let end = start + chunk.len();
-            let expected_id = slot_segments::segment_id(FP, parent.as_deref(), chunk);
+            let expected_id = slot_segments::segment_id(fingerprint, parent.as_deref(), chunk);
             let existed = archive.segments.contains(&expected_id);
             let payload: Vec<u8> = chunk.iter().flat_map(|t| t.to_le_bytes()).collect();
             let segment = archive
                 .segments
-                .put(FP, parent.as_deref(), chunk, &payload)
+                .put(fingerprint, parent.as_deref(), chunk, &payload)
                 .unwrap();
             if !existed {
                 new_bytes = new_bytes.saturating_add(segment.bytes);
@@ -5934,7 +6000,7 @@ mod tests {
         let path = state_path(&archive.cfg.dir, &id).unwrap();
         let state_bytes = write_state_file_atomic(
             &path,
-            &StateHeader { fingerprint: FP, owner, rope_offset: 0, n_tokens: tokens.len(), conversation: None },
+            &StateHeader { fingerprint, owner, rope_offset: 0, n_tokens: tokens.len(), conversation: None },
             &refs,
             tokens,
             b"test-recurrent-payload",
@@ -5950,7 +6016,7 @@ mod tests {
             n_tokens: tokens.len(),
             owner,
             conversation: None,
-            fingerprint: FP,
+            fingerprint,
             prefix_hash: prefix,
             created_ms: now,
             last_used_ms: now,
@@ -7685,6 +7751,239 @@ mod tests {
         assert_eq!(archive.stats().entries, 1);
         assert_eq!(archive.segments.segment(&entry.segments[0].id).unwrap().refs, 1);
         assert_eq!(archive.gc().unwrap().evicted, 0);
+    }
+
+    /// Create enough v2 entries that both rebuild scans see at least two shards and two candidate files. A fault
+    /// armed with `arm_after(point, 1)` therefore fires after one valid candidate has been observed.
+    fn dense_rebuild_entries(archive: &mut Archive) -> Vec<ArchiveEntry> {
+        let mut entries = Vec::new();
+        let mut entry_shards = std::collections::BTreeSet::new();
+        let mut segment_shards = std::collections::BTreeSet::new();
+        for seed in 0..128u32 {
+            let tokens: Vec<u32> = (seed * 64 + 1..seed * 64 + 9).collect();
+            // Vary the fingerprint so entry ids span shards; with a fixed fingerprint the shard prefix is fixed.
+            let fp = FP ^ (seed as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            let entry = v2_entry_fp(archive, fp, 3, &tokens, "rebuild-fault");
+            entry_shards.insert(entry.id[..2].to_string());
+            segment_shards.extend(entry.segments.iter().map(|seg| seg.id[..2].to_string()));
+            entries.push(entry);
+            if entry_shards.len() >= 2 && segment_shards.len() >= 2 {
+                break;
+            }
+        }
+        assert!(entry_shards.len() >= 2, "the archive rebuild needs at least two shards");
+        assert!(segment_shards.len() >= 2, "the segment rebuild needs at least two shards");
+        entries
+    }
+
+    fn entry_segment_bytes(dir: &Path, entries: &[ArchiveEntry]) -> Vec<(String, Vec<u8>)> {
+        let mut out: Vec<(String, Vec<u8>)> = entries
+            .iter()
+            .flat_map(|entry| entry.segments.iter())
+            .map(|seg| (seg.id.clone(), fs::read(archive_segment_file(dir, &seg.id)).unwrap()))
+            .collect();
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out.dedup_by(|a, b| a.0 == b.0);
+        out
+    }
+
+    /// A per-entry `ReadDir` error in the segment rebuild must fail open instead of publishing a partial index.
+    #[test]
+    fn transient_dir_iter_error_during_segment_rebuild_fails_open_without_publishing_manifest() {
+        use slot_segments::test_fault::{self, Point};
+
+        for point in [Point::SegmentRebuildRootIter, Point::SegmentRebuildShardIter] {
+            let tmp = TempDir::new("seg-rebuild-iter");
+            let dir = tmp.path();
+            let entries = {
+                let mut archive = Archive::open(config(dir)).unwrap();
+                dense_rebuild_entries(&mut archive)
+            };
+            let segments = entry_segment_bytes(dir, &entries);
+            let manifest = fs::read(dir.join(MANIFEST)).unwrap();
+            fs::remove_file(dir.join(slot_segments::MANIFEST)).unwrap();
+
+            test_fault::arm_after(point, 1);
+            let opened = Archive::open(config(dir));
+            test_fault::disarm();
+            assert!(opened.is_err(), "{point:?}: an inconclusive directory read must abort open");
+            assert!(
+                !dir.join(slot_segments::MANIFEST).exists(),
+                "{point:?}: no partial segment index was published"
+            );
+            assert_eq!(
+                fs::read(dir.join(MANIFEST)).unwrap(),
+                manifest,
+                "{point:?}: the archive manifest was unchanged"
+            );
+            for (id, bytes) in &segments {
+                assert_eq!(
+                    fs::read(archive_segment_file(dir, id)).unwrap(),
+                    *bytes,
+                    "{point:?}: segment {id} was untouched"
+                );
+            }
+
+            let mut archive = Archive::open(config(dir)).unwrap();
+            assert_eq!(archive.stats().entries, entries.len(), "{point:?}: a clean retry restores every entry");
+            for entry in &entries {
+                assert!(archive.segmented_restore_plan(entry).is_ok(), "{point:?}: the restore plan is valid");
+            }
+            assert_eq!(archive.gc().unwrap().evicted, 0, "{point:?}: no exclusive segment was evicted");
+        }
+    }
+
+    /// A per-entry `DirEntry::file_type` error in the segment rebuild must fail open too.
+    #[test]
+    fn transient_file_type_error_during_segment_rebuild_fails_open_without_publishing_manifest() {
+        use slot_segments::test_fault::{self, Point};
+
+        for point in [Point::SegmentRebuildShardType, Point::SegmentRebuildFileType] {
+            let tmp = TempDir::new("seg-rebuild-type");
+            let dir = tmp.path();
+            let entries = {
+                let mut archive = Archive::open(config(dir)).unwrap();
+                dense_rebuild_entries(&mut archive)
+            };
+            let segments = entry_segment_bytes(dir, &entries);
+            let manifest = fs::read(dir.join(MANIFEST)).unwrap();
+            fs::remove_file(dir.join(slot_segments::MANIFEST)).unwrap();
+
+            test_fault::arm_after(point, 1);
+            let opened = Archive::open(config(dir));
+            test_fault::disarm();
+            assert!(opened.is_err(), "{point:?}: an inconclusive file type must abort open");
+            assert!(
+                !dir.join(slot_segments::MANIFEST).exists(),
+                "{point:?}: no partial segment index was published"
+            );
+            assert_eq!(
+                fs::read(dir.join(MANIFEST)).unwrap(),
+                manifest,
+                "{point:?}: the archive manifest was unchanged"
+            );
+            for (id, bytes) in &segments {
+                assert_eq!(
+                    fs::read(archive_segment_file(dir, id)).unwrap(),
+                    *bytes,
+                    "{point:?}: segment {id} was untouched"
+                );
+            }
+
+            let mut archive = Archive::open(config(dir)).unwrap();
+            assert_eq!(archive.stats().entries, entries.len(), "{point:?}: a clean retry restores every entry");
+            for entry in &entries {
+                assert!(archive.segmented_restore_plan(entry).is_ok(), "{point:?}: the restore plan is valid");
+            }
+            assert_eq!(archive.gc().unwrap().evicted, 0, "{point:?}: no exclusive segment was evicted");
+        }
+    }
+
+    /// A per-entry `ReadDir` error in the archive rebuild must fail open before the manifest is compacted or GC
+    /// can evict the segments of an entry the incomplete scan would have dropped.
+    #[test]
+    fn transient_dir_iter_error_during_archive_rebuild_fails_open_without_dropping_entry() {
+        use slot_segments::test_fault::{self, Point};
+
+        for point in [Point::ArchiveRebuildRootIter, Point::ArchiveRebuildShardIter] {
+            let tmp = TempDir::new("archive-rebuild-iter");
+            let dir = tmp.path();
+            let entries = {
+                let mut archive = Archive::open(config(dir)).unwrap();
+                dense_rebuild_entries(&mut archive)
+            };
+            let states: Vec<(PathBuf, Vec<u8>)> = entries
+                .iter()
+                .filter_map(|entry| entry.state_file.as_ref().map(|path| (path.clone(), fs::read(path).unwrap())))
+                .collect();
+            let segments = entry_segment_bytes(dir, &entries);
+            fs::remove_file(dir.join(MANIFEST)).unwrap();
+
+            test_fault::arm_after(point, 1);
+            let opened = Archive::open(config(dir));
+            test_fault::disarm();
+            assert!(opened.is_err(), "{point:?}: an inconclusive directory read must abort open");
+            assert!(!dir.join(MANIFEST).exists(), "{point:?}: no partial archive manifest was published");
+            for (path, bytes) in &states {
+                assert_eq!(fs::read(path).unwrap(), *bytes, "{point:?}: state bytes were untouched");
+            }
+            for (id, bytes) in &segments {
+                assert_eq!(
+                    fs::read(archive_segment_file(dir, id)).unwrap(),
+                    *bytes,
+                    "{point:?}: segment {id} was untouched"
+                );
+            }
+
+            let mut archive = Archive::open(config(dir)).unwrap();
+            assert_eq!(archive.stats().entries, entries.len(), "{point:?}: a clean retry restores every entry");
+            for entry in &entries {
+                assert!(archive.segmented_restore_plan(entry).is_ok(), "{point:?}: the restore plan is valid");
+            }
+            assert_eq!(archive.gc().unwrap().evicted, 0, "{point:?}: no exclusive segment was evicted");
+        }
+    }
+
+    /// A per-entry `DirEntry::file_type` error in the archive rebuild must fail open before compaction or GC.
+    #[test]
+    fn transient_file_type_error_during_archive_rebuild_fails_open_without_dropping_entry() {
+        use slot_segments::test_fault::{self, Point};
+
+        for point in [Point::ArchiveRebuildShardType, Point::ArchiveRebuildFileType] {
+            let tmp = TempDir::new("archive-rebuild-type");
+            let dir = tmp.path();
+            let entries = {
+                let mut archive = Archive::open(config(dir)).unwrap();
+                dense_rebuild_entries(&mut archive)
+            };
+            let states: Vec<(PathBuf, Vec<u8>)> = entries
+                .iter()
+                .filter_map(|entry| entry.state_file.as_ref().map(|path| (path.clone(), fs::read(path).unwrap())))
+                .collect();
+            let segments = entry_segment_bytes(dir, &entries);
+            fs::remove_file(dir.join(MANIFEST)).unwrap();
+
+            test_fault::arm_after(point, 1);
+            let opened = Archive::open(config(dir));
+            test_fault::disarm();
+            assert!(opened.is_err(), "{point:?}: an inconclusive file type must abort open");
+            assert!(!dir.join(MANIFEST).exists(), "{point:?}: no partial archive manifest was published");
+            for (path, bytes) in &states {
+                assert_eq!(fs::read(path).unwrap(), *bytes, "{point:?}: state bytes were untouched");
+            }
+            for (id, bytes) in &segments {
+                assert_eq!(
+                    fs::read(archive_segment_file(dir, id)).unwrap(),
+                    *bytes,
+                    "{point:?}: segment {id} was untouched"
+                );
+            }
+
+            let mut archive = Archive::open(config(dir)).unwrap();
+            assert_eq!(archive.stats().entries, entries.len(), "{point:?}: a clean retry restores every entry");
+            for entry in &entries {
+                assert!(archive.segmented_restore_plan(entry).is_ok(), "{point:?}: the restore plan is valid");
+            }
+            assert_eq!(archive.gc().unwrap().evicted, 0, "{point:?}: no exclusive segment was evicted");
+        }
+    }
+
+    /// A non-UTF-8 filename ending in `.state` becomes U+FFFD under `to_string_lossy`; slicing its id at byte 2
+    /// used to panic. The rebuild must treat it as a structural skip and open cleanly.
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_state_filename_is_skipped_without_panicking() {
+        use std::os::unix::ffi::OsStringExt;
+
+        let tmp = TempDir::new("nonutf8-state");
+        let dir = tmp.path();
+        let shard = dir.join("ab");
+        fs::create_dir_all(&shard).unwrap();
+        let bad = std::ffi::OsString::from_vec(vec![0xff, 0xfe, b'x', b'.', b's', b't', b'a', b't', b'e']);
+        fs::write(shard.join(bad), b"not a state file").unwrap();
+
+        let archive = Archive::open(config(dir)).unwrap();
+        assert_eq!(archive.stats().entries, 0, "a malformed state filename is skipped, not fatal");
     }
 
     /// A save that repairs a corrupt segment and then hits a transient read must release exactly the ref it took,
