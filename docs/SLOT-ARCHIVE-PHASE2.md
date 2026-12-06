@@ -423,6 +423,10 @@ workflow) is designed as:
 4. The `systemd` `TimeoutStopSec` must exceed this deadline plus the existing expert-profile save.
 5. `SIGKILL`/crash cannot be covered; the last triggered checkpoint is the recovery point.
 
+> Historical design note: this wave did not implement the shutdown trigger. The implemented contract is in
+> `docs/SLOT-ARCHIVE.md` §9.6. The "wait up to" wording above is admission-only: a save admitted before the deadline
+> can finish after it, so `TimeoutStopSec` must also allow that extra save time (see the sizing example in §9.6).
+
 Because GPU copies must run on the model thread and slots are processed sequentially, four 1 GB slots cost a few
 seconds of H2D plus disk time; four 10 GB slots can exceed a short deadline. Prioritize and bound; do not hang a
 restart.

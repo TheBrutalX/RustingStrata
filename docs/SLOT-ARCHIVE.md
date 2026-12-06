@@ -588,9 +588,15 @@ is seconds; it must be at least 1 s when the flag is on).
 On a graceful stop the server checkpoints every non-empty resident slot, most recently used first, before the model
 is freed. Partial or image states are skipped; `--slot-archive-min-tokens` still applies, but the shutdown save
 ignores `--slot-archive-min-delta` because it is the last chance for that conversation. The deadline is checked
-between slots, not inside a save: a save already running finishes, later slots are logged and skipped, and failures
-are counted rather than making shutdown fatal. Each entry keeps the slot's recorded conversation scope (§5), and
-the save logs `reason=shutdown`.
+between slots, not inside a save: a save already running finishes and is never cancelled, even when it overruns the
+deadline (the overrun is logged and reported in the final summary with the slot and the elapsed time); later slots are
+logged and skipped, and failures are counted rather than making shutdown fatal. Each entry keeps the slot's recorded
+conversation scope (§5), and the save logs `reason=shutdown`.
+
+Because an admitted save can overrun, the deadline is not a hard process-stop bound: `systemd` `TimeoutStopSec` must
+also allow one worst-case in-flight save plus the expert-profile save (~3 s) and margin. For the default 30 s deadline
+and a 1-2 s state save, `TimeoutStopSec=60s` is a safe example; measure a worst-case save for 10 GB states or a slow
+disk. A skipped slot keeps its earlier checkpoint; a completed save is fully recoverable.
 
 `SIGKILL`/crash cannot be covered; the last triggered checkpoint remains the recovery point.
 

@@ -658,9 +658,12 @@ format-1 `STRATASLOT` entries remain listed and restorable.
 - `--slot-archive-gc-interval DURATION`: run the TTL/quota/LRU GC in the background at this interval, default
   `5m`; `0` disables the timer. `POST /slots/archive/gc` remains available.
 - `--slot-archive-on-shutdown`: checkpoint the resident slots on a graceful stop, off by default;
-  `--slot-archive-shutdown-timeout DURATION` (default `30s`) bounds it. The checkpoint is synchronous v2 and checks
-  the deadline between slots; slots still resident after the deadline are skipped and logged. `SIGKILL` cannot be
-  covered.
+  `--slot-archive-shutdown-timeout DURATION` (default `30s`) is an **admission** deadline, not a hard stop bound. It
+  is checked between slots; a save already running is never interrupted and can finish after the deadline (the
+  overrun is logged and reported in the summary, naming the slot and the elapsed time), while later slots are skipped
+  and logged. `SIGKILL` cannot be covered. Budget `TimeoutStopSec` for the deadline plus one worst-case in-flight
+  save plus the expert-profile save (~3 s) and margin: with the default `30s` and a ~2 s state save use
+  `TimeoutStopSec=60s`; for 10 GB states or a slow disk, measure a worst-case save and add it instead.
 
 `POST /slots/archive/gc` first drops unpinned entries older than `--slot-archive-ttl`, then rows whose file is
 missing, then applies the same lineage pruning and LRU eviction when the archive is over the target. It has no

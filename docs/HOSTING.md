@@ -507,11 +507,14 @@ pinned until the request is admitted or `action=erase` clears it, so a reclaim c
 admission. The restored prefix is reported as `usage.prompt_tokens_details.cached_tokens`.
 
 **Shutdown.** With `--slot-archive-on-shutdown` (off by default), a graceful stop drains accepted requests and
-checkpoints every non-empty resident slot, most recently used first, within `--slot-archive-shutdown-timeout`
-(default 30 s). A slot still running at the deadline is skipped and logged; the process does not hang past the
-watchdog, and `SIGKILL`/crash cannot be covered. Without the flag, only entries checkpointed earlier survive, so
-call `action=checkpoint` before a planned restart. Set systemd `TimeoutStopSec` above the shutdown deadline plus
-the expert-profile save (the example above uses the default 300 s).
+checkpoints every non-empty resident slot, most recently used first. `--slot-archive-shutdown-timeout` (default 30 s)
+is an admission deadline checked *between* slots: a save already running is not interrupted and can finish after the
+deadline (the summary names the slot and the overrun), while slots still eligible afterwards are skipped and logged.
+The process can therefore stop later than the deadline; `SIGKILL`/crash cannot be covered. Without the flag, only
+entries checkpointed earlier survive, so call `action=checkpoint` before a planned restart. Set systemd
+`TimeoutStopSec` above the deadline **plus one worst-case in-flight slot save** plus the expert-profile save (~3 s)
+and margin: for the default 30 s deadline and a 1-2 s state save, `TimeoutStopSec=60s` is a safe example (the example
+above uses 300 s); for 10 GB states or a slow disk, measure a worst-case save and add it to the 30 s.
 
 **Security and backups.** Entries are plaintext: the full token history (prompt, system prompt, tools and
 generated tokens) and the KV/recurrent state. Format-2 entries keep the tokens/recurrent state in `STRSTATE`

@@ -463,14 +463,17 @@ struct Hosting {
     #[arg(long, value_name = "N")]
     slot_archive_pin_gb: Option<u64>,
     /// Checkpoint every non-empty resident slot into the conversation archive on a graceful stop (SIGTERM), most
-    /// recently used first, before the model is freed. Off by default: the extra writes delay a restart. When this
-    /// is on, `systemd`'s `TimeoutStopSec` must exceed `--slot-archive-shutdown-timeout` plus the expert-profile save
-    /// (about 3 s).
+    /// recently used first, before the model is freed. Off by default: the extra writes delay a restart. The deadline
+    /// is admission-only: a save already running is never interrupted and can overrun it. `systemd`'s `TimeoutStopSec`
+    /// must allow the deadline plus one worst-case in-flight slot save plus the expert-profile save (about 3 s) and
+    /// margin: with the default 30 s deadline and a ~2 s save, use `TimeoutStopSec=60s`; for 10 GB states or a slow
+    /// disk, measure a worst-case save and add it instead.
     #[arg(long)]
     slot_archive_on_shutdown: bool,
-    /// Deadline for `--slot-archive-on-shutdown`, for example `30s` or `2m`. Units are `d`, `h`, `m` or `s` (a plain
-    /// number is seconds). A slot save in progress is not interrupted; the deadline is checked before each slot, and
-    /// the rest are logged and skipped [default: 30s].
+    /// Admission deadline for `--slot-archive-on-shutdown`, for example `30s` or `2m`. Units are `d`, `h`, `m` or `s`
+    /// (a plain number is seconds). Checked before each slot: a save in progress is never interrupted and may finish
+    /// after the deadline (the overrun is logged and reported in the summary, naming the slot); later slots are
+    /// logged and skipped [default: 30s].
     #[arg(long, value_name = "DURATION", default_value = "30s")]
     slot_archive_shutdown_timeout: String,
     /// Run archive GC (TTL, quota, unusable entries, orphan segments) this often while the archive is enabled, for
@@ -5194,6 +5197,100 @@ fn shutdown_budget(start: Instant, timeout: Duration) -> Option<Duration> {
     timeout.checked_sub(start.elapsed()).filter(|left| !left.is_zero())
 }
 
+/// What the deadline loop needs to know about one slot, independent of the GPU model. `None` means the slot is
+/// empty and is neither saved nor logged; `ineligible` is a partial or image state, which cannot be checkpointed.
+#[derive(Clone, Copy)]
+struct ShutdownSlotInfo { tokens: usize, ineligible: bool }
+
+/// Observable result of the shutdown deadline loop. `late_saves` records admitted saves that finished after the
+/// deadline as `(slot, elapsed_since_start)`; it keeps the final summary from understating the stop time.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct ShutdownOutcome {
+    saved: usize,
+    skipped: usize,
+    failed: usize,
+    bytes: u64,
+    deadline_reached: bool,
+    late_saves: Vec<(usize, Duration)>,
+}
+
+impl ShutdownOutcome {
+    /// The final accounting line, separate from the loop so its exact wording is testable on the CPU. The deadline
+    /// marker appears whenever the budget was exhausted, and a late save names its slot and how far it overran.
+    fn summary_line(&self, timeout: Duration, ms: f64) -> String {
+        let mut notes = Vec::new();
+        if self.deadline_reached {
+            notes.push("deadline reached".to_string());
+        }
+        // Slots are checkpointed in order, so the last late save is the one that finished latest.
+        if let Some(&(slot, elapsed)) = self.late_saves.last() {
+            let over = elapsed.saturating_sub(timeout).as_secs_f64() * 1e3;
+            notes.push(format!(
+                "slot {slot} save overran by {over:.1} ms ({:.1} ms elapsed)",
+                elapsed.as_secs_f64() * 1e3,
+            ));
+        }
+        let late = if notes.is_empty() { String::new() } else { format!(", {}", notes.join("; ")) };
+        format!(
+            "archive: shutdown checkpoint: saved {}, skipped {}, failed {}, {} bytes in {ms:.1} ms (deadline {timeout:?}{late})",
+            self.saved, self.skipped, self.failed, self.bytes,
+        )
+    }
+}
+
+/// The production shutdown deadline loop, decoupled from `GpuModel` so its admission accounting and summary can be
+/// exercised by the CPU tests below with a synthetic slow save. `info` supplies per-slot facts and `save` performs the
+/// real checkpoint (on the GPU path it also joins the writer). The deadline is consulted only *before* a save: a save
+/// already admitted is never cancelled.
+fn run_shutdown_checkpoint<S, F, L>(order: &[usize], timeout: Duration, start: Instant,
+                                    mut info: S, mut save: F, mut log: L) -> ShutdownOutcome
+where
+    S: FnMut(usize) -> Option<ShutdownSlotInfo>,
+    F: FnMut(usize, usize) -> anyhow::Result<Option<CheckpointInfo>>,
+    L: FnMut(String),
+{
+    let mut out = ShutdownOutcome::default();
+    for &slot in order {
+        let Some(ShutdownSlotInfo { tokens, ineligible }) = info(slot) else { continue };
+        if ineligible {
+            log(format!("archive: shutdown checkpoint: slot {slot} skipped ({tokens} tokens: partial or image state)"));
+            out.skipped += 1;
+            continue;
+        }
+        if shutdown_budget(start, timeout).is_none() {
+            log(format!("archive: shutdown checkpoint: slot {slot} skipped ({tokens} tokens): deadline {timeout:?} reached"));
+            out.skipped += 1;
+            out.deadline_reached = true;
+            continue;
+        }
+        match save(slot, tokens) {
+            Ok(Some(cp)) => {
+                out.saved += 1;
+                out.bytes = out.bytes.saturating_add(cp.n_written);
+                // Admission-only: the deadline is checked before the slot, never inside the save. A save admitted in
+                // time can still finish after the deadline; name the slot and the overrun so the summary and the log
+                // do not understate the stop time. No cancellation is attempted: the committed entry stays valid.
+                let elapsed = start.elapsed();
+                if elapsed > timeout {
+                    let over = elapsed.saturating_sub(timeout).as_secs_f64() * 1e3;
+                    log(format!(
+                        "archive: shutdown checkpoint: slot {slot} save overran the {timeout:?} deadline by {over:.1} ms ({:.1} ms total)",
+                        elapsed.as_secs_f64() * 1e3,
+                    ));
+                    out.late_saves.push((slot, elapsed));
+                    out.deadline_reached = true;
+                }
+            }
+            Ok(None) => {
+                log(format!("archive: shutdown checkpoint: slot {slot} skipped ({tokens} tokens: below --slot-archive-min-tokens)"));
+                out.skipped += 1;
+            }
+            Err(e) => { log(format!("archive: shutdown checkpoint: slot {slot}: {e:#}")); out.failed += 1; }
+        }
+    }
+    out
+}
+
 /// Checkpoint every non-empty resident slot on a graceful stop, most recently used first, within `timeout`. Each save
 /// uses the async segmented writer and joins it, so the model thread still waits for the commit but the segment disk
 /// work overlaps the GPU copies. The deadline is checked before each slot and the rest are logged and skipped; a slot
@@ -5205,46 +5302,33 @@ fn checkpoint_slots_on_shutdown(archive: &ArchiveHandle, g: &mut GpuModel, recen
     let start = Instant::now();
     let target = g.current_slot();
     let order = shutdown_checkpoint_order(g.slots(), recency);
-    let (mut saved, mut skipped, mut failed, mut bytes) = (0, 0, 0, 0u64);
-    let mut deadline_hit = false;
-    for slot in order {
+    // Resolve the per-slot facts before the loop: the save closure needs `&mut g`. A checkpoint only moves the cursor
+    // back to `target`, so no other slot's tokens or scope changes while the loop runs.
+    let infos: Vec<Option<ShutdownSlotInfo>> = (0..g.slots()).map(|slot| {
         let n = g.slot_tokens(slot).len();
-        if n == 0 { continue; }
-        // As in a normal checkpoint: a partial state or an image prompt is not a plain text prefix.
-        if g.slot_pos(slot) != n || g.slot_shifted(slot) {
-            say!("archive: shutdown checkpoint: slot {slot} skipped ({n} tokens: partial or image state)");
-            skipped += 1;
-            continue;
-        }
-        if shutdown_budget(start, timeout).is_none() {
-            say!("archive: shutdown checkpoint: slot {slot} skipped ({n} tokens): deadline {timeout:?} reached");
-            skipped += 1;
-            deadline_hit = true;
-            continue;
-        }
-        // Forced: a shutdown is the last chance for this conversation, so a small growth since the last entry is
-        // still worth saving. `--slot-archive-min-tokens` remains the core's lower bound.
-        // The scheduler passes its recorded scopes; the single-slot path passes no list, so fall back to the slot's
-        // own recorded scope (#32 accessor). Own the String here: the checkpoint call below borrows `g` mutably.
-        let conversation = match conversations.get(slot) {
-            Some(c) => c.clone(),
-            None => g.slot_conversation(slot).map(str::to_string),
-        };
-        match checkpoint_slot_yielding::<fn(&mut GpuModel<'_>) -> anyhow::Result<()>>(
-            archive, g, slot, target, "shutdown", false, true, conversation.as_deref(), None,
-        ) {
-            Ok(Some(cp)) => { saved += 1; bytes = bytes.saturating_add(cp.n_written); }
-            Ok(None) => {
-                say!("archive: shutdown checkpoint: slot {slot} skipped ({n} tokens: below --slot-archive-min-tokens)");
-                skipped += 1;
-            }
-            Err(e) => { say!("archive: shutdown checkpoint: slot {slot}: {e:#}"); failed += 1; }
-        }
-    }
+        if n == 0 { return None; }
+        Some(ShutdownSlotInfo { tokens: n, ineligible: g.slot_pos(slot) != n || g.slot_shifted(slot) })
+    }).collect();
+    let scopes: Vec<Option<String>> = (0..g.slots()).map(|slot| match conversations.get(slot) {
+        Some(c) => c.clone(),
+        None => g.slot_conversation(slot).map(str::to_string),
+    }).collect();
+    let outcome = run_shutdown_checkpoint(
+        &order, timeout, start,
+        |slot| infos.get(slot).copied().flatten(),
+        |slot, _tokens| {
+            // Forced: a shutdown is the last chance for this conversation, so a small growth since the last entry is
+            // still worth saving. `--slot-archive-min-tokens` remains the core's lower bound.
+            checkpoint_slot_yielding::<fn(&mut GpuModel<'_>) -> anyhow::Result<()>>(
+                archive, g, slot, target, "shutdown", false, true,
+                scopes.get(slot).and_then(|c| c.as_deref()), None,
+            )
+        },
+        |line| say!("{line}"),
+    );
     let ms = start.elapsed().as_secs_f64() * 1e3;
-    let late = if deadline_hit { ", deadline reached" } else { "" };
-    say!("archive: shutdown checkpoint: saved {saved}, skipped {skipped}, failed {failed}, {bytes} bytes in {ms:.1} ms (deadline {timeout:?}{late})");
-    (saved, skipped, failed, bytes)
+    say!("{}", outcome.summary_line(timeout, ms));
+    (outcome.saved, outcome.skipped, outcome.failed, outcome.bytes)
 }
 
 /// Look an exact archived prefix up, taking a lease that protects it from DELETE and GC. Errors and misses are
@@ -8932,8 +9016,159 @@ mod archive_lifecycle_flag_tests {
 
 #[cfg(test)]
 mod archive_shutdown_tests {
-    use super::{shutdown_budget, shutdown_checkpoint_order};
+    use super::*;
+    use rusting_strata::slot_archive::IoDelay;
+    use std::sync::Mutex;
     use std::time::{Duration, Instant};
+
+    /// Write a real format-2 entry through the same archive I/O boundary the production writer uses. `IoDelay` is the
+    /// existing test-only seam; production always opens with `IoDelay::ZERO`, so this adds no runtime cost.
+    fn write_entry(handle: &ArchiveHandle, tokens: &[u32], owner: u64, conv: Option<&str>) -> ArchiveEntry {
+        let mut a = handle.lock().unwrap();
+        let mut save = a.begin_segmented_conv(
+            tokens, owner, conv, 0x5151_0000_0000_0042, 0, "shutdown-deadline-test",
+        ).unwrap();
+        let mut parent = save.parent().map(str::to_string);
+        for chunk in tokens.chunks(4) {
+            let payload: Vec<u8> = chunk.iter().flat_map(|t| t.to_le_bytes()).collect();
+            parent = Some(a.put_segment(&mut save, parent.as_deref(), chunk, &payload).unwrap());
+        }
+        a.put_state(&mut save, tokens, b"test-recurrent-payload").unwrap();
+        a.finish_segmented(&mut save).unwrap()
+    }
+
+    /// A completed entry must build a complete restore plan: header, tokens, owner, scope, refs and chain all validate.
+    fn assert_recoverable(handle: &ArchiveHandle, entry: &ArchiveEntry, tokens: &[u32], owner: u64, conv: Option<&str>) {
+        assert_eq!(entry.format, 2);
+        assert!(!entry.segments.is_empty(), "entry has no KV segments");
+        let lease = handle.lock().unwrap().lease(&entry.id).unwrap();
+        let (plan, source, reader) = setup_async_segmented_restore(handle, entry, lease).unwrap();
+        assert_eq!(plan.tokens, tokens);
+        assert_eq!(plan.owner, owner);
+        assert_eq!(plan.conversation.as_deref(), conv);
+        drop(source);
+        reader.join().unwrap();
+    }
+
+    fn temp_files(dir: &Path) -> Vec<PathBuf> {
+        fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
+            for item in std::fs::read_dir(dir).unwrap() {
+                let path = item.unwrap().path();
+                if path.is_dir() { walk(&path, out); }
+                else if path.file_name().and_then(|n| n.to_str())
+                    .is_some_and(|n| n.contains(".tmp") || n.starts_with("manifest.json.tmp.")) {
+                    out.push(path);
+                }
+            }
+        }
+        let mut out = Vec::new();
+        walk(dir, &mut out);
+        out
+    }
+
+    #[test]
+    fn shutdown_final_slow_save_reports_overrun_and_recovers() {
+        let dir = std::env::temp_dir().join(format!("strata-shutdown-deadline-final-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let config = ArchiveConfig {
+            dir: dir.clone(), budget_bytes: 16 << 30, min_tokens: 1, min_delta: 0, versions: 1,
+        };
+        // The commit alone takes 120 ms against a 20 ms admission deadline: the save is admitted, then overruns.
+        let archive: ArchiveHandle = Arc::new(Mutex::new(
+            Archive::open_with_io_delay(config.clone(), IoDelay { commit_ms: 120, ..IoDelay::ZERO }).unwrap(),
+        ));
+        let tokens: Vec<u32> = (1..=64).collect();
+        let timeout = Duration::from_millis(20);
+        let start = Instant::now();
+        let mut logs = Vec::new();
+        let out = run_shutdown_checkpoint(
+            &[0], timeout, start,
+            |slot| (slot == 0).then_some(ShutdownSlotInfo { tokens: tokens.len(), ineligible: false }),
+            |_, _| {
+                let e = write_entry(&archive, &tokens, 7, Some("late"));
+                Ok(Some(CheckpointInfo { id: e.id, n_saved: tokens.len(), n_written: e.bytes, save_ms: 0.0 }))
+            },
+            |line| logs.push(line),
+        );
+        let elapsed = start.elapsed();
+        assert!(elapsed >= Duration::from_millis(120), "the admitted save was not actually slow: {elapsed:?}");
+        assert_eq!((out.saved, out.skipped, out.failed), (1, 0, 0));
+        assert!(out.bytes > 0);
+        assert_eq!(out.late_saves.len(), 1, "the final overrun was not recorded: {out:?}");
+        assert_eq!(out.late_saves[0].0, 0);
+        assert!(out.late_saves[0].1 >= timeout);
+        let summary = out.summary_line(timeout, elapsed.as_secs_f64() * 1e3);
+        eprintln!("SHUTDOWN final-slow-save summary={summary}");
+        assert!(summary.contains("slot 0 save overran"), "summary missed the overrun: {summary}");
+        assert!(summary.contains("deadline reached"), "summary missed the deadline marker: {summary}");
+        assert!(logs.iter().any(|l| l.contains("slot 0 save overran")), "no per-slot overrun line: {logs:?}");
+        assert!(temp_files(&dir).is_empty(), "the completed save leaked temp files");
+        drop(archive);
+        let reopened = Archive::open(config).unwrap();
+        let entries = reopened.list(None, 0);
+        assert_eq!(entries.len(), 1, "{entries:?}");
+        let handle: ArchiveHandle = Arc::new(Mutex::new(reopened));
+        assert_recoverable(&handle, &entries[0], &tokens, 7, Some("late"));
+        drop(handle);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shutdown_late_save_skips_later_slot_and_keeps_prior_checkpoint() {
+        let dir = std::env::temp_dir().join(format!("strata-shutdown-deadline-skipped-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let config = ArchiveConfig {
+            dir: dir.clone(), budget_bytes: 16 << 30, min_tokens: 1, min_delta: 0, versions: 1,
+        };
+        let archive: ArchiveHandle = Arc::new(Mutex::new(
+            Archive::open_with_io_delay(config.clone(), IoDelay { commit_ms: 120, ..IoDelay::ZERO }).unwrap(),
+        ));
+        let late_tokens: Vec<u32> = (101..=164).collect();
+        let prior_tokens: Vec<u32> = (201..=264).collect();
+        // Slot 1 already has a checkpoint before shutdown; only slot 0 is admitted inside the deadline.
+        let prior = write_entry(&archive, &prior_tokens, 8, Some("prior"));
+        let timeout = Duration::from_millis(20);
+        let start = Instant::now();
+        let mut logs = Vec::new();
+        let mut saved_slots = Vec::new();
+        let out = run_shutdown_checkpoint(
+            &[0, 1], timeout, start,
+            |slot| Some(ShutdownSlotInfo {
+                tokens: if slot == 0 { late_tokens.len() } else { prior_tokens.len() },
+                ineligible: false,
+            }),
+            |slot, _| {
+                saved_slots.push(slot);
+                assert_eq!(slot, 0, "a slot past the deadline must not be saved");
+                let e = write_entry(&archive, &late_tokens, 7, Some("late"));
+                Ok(Some(CheckpointInfo { id: e.id, n_saved: late_tokens.len(), n_written: e.bytes, save_ms: 0.0 }))
+            },
+            |line| logs.push(line),
+        );
+        assert_eq!(saved_slots, vec![0]);
+        assert_eq!((out.saved, out.skipped, out.failed), (1, 1, 0));
+        assert!(out.deadline_reached, "the skipped slot must mark the deadline");
+        assert_eq!(out.late_saves.len(), 1);
+        assert!(logs.iter().any(|l| l.contains("slot 1 skipped") && l.contains("deadline 20ms reached")),
+                "the later slot's skip was not logged: {logs:?}");
+        assert!(logs.iter().any(|l| l.contains("slot 0 save overran")), "the overrun was not logged: {logs:?}");
+        let summary = out.summary_line(timeout, start.elapsed().as_secs_f64() * 1e3);
+        eprintln!("SHUTDOWN late-save-then-skip summary={summary}");
+        assert!(summary.contains("slot 0 save overran"), "summary missed the overrun: {summary}");
+        assert!(temp_files(&dir).is_empty(), "the completed save leaked temp files");
+        drop(archive);
+        let reopened = Archive::open(config).unwrap();
+        let handle: ArchiveHandle = Arc::new(Mutex::new(reopened));
+        let entries = handle.lock().unwrap().list(None, 0);
+        assert_eq!(entries.len(), 2, "{entries:?}");
+        let late = entries.iter().find(|e| e.conversation.as_deref() == Some("late")).unwrap().clone();
+        let skipped = entries.iter().find(|e| e.conversation.as_deref() == Some("prior")).unwrap().clone();
+        assert_eq!(skipped.id, prior.id, "the skipped slot lost its earlier checkpoint");
+        assert_recoverable(&handle, &late, &late_tokens, 7, Some("late"));
+        assert_recoverable(&handle, &skipped, &prior_tokens, 8, Some("prior"));
+        drop(handle);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn checkpoint_order_is_most_recently_used_first() {
