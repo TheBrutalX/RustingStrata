@@ -66,6 +66,38 @@ const MAX_PARENT_LEN: usize = 4096;
 /// Manifest schema version written and understood by this module.
 const MANIFEST_VERSION: u32 = 1;
 
+/// The one recoverable v2 save failure: an existing segment was read and validated successfully, but its payload
+/// differs from the content being offered for that same content address.
+///
+/// The conflict never changes the stored segment or its reference count. A caller may keep the checkpoint by
+/// writing a separate v1 full snapshot; every other save failure (capacity, I/O, journal, lease) must surface as-is.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SegmentConflictError {
+    /// The content-addressed id whose stored payload differs.
+    pub id: String,
+}
+
+impl std::fmt::Display for SegmentConflictError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "segment {} already exists with different content; refusing to overwrite it",
+            self.id
+        )
+    }
+}
+
+impl std::error::Error for SegmentConflictError {}
+
+/// True when `err` is, or was caused by, a validated existing-segment payload mismatch.
+///
+/// This inspects the error's typed chain, never its message, so capacity, I/O, commit and lease failures stay
+/// distinct from the one recoverable conflict.
+pub fn is_segment_conflict(err: &anyhow::Error) -> bool {
+    err.chain()
+        .any(|cause| cause.downcast_ref::<SegmentConflictError>().is_some())
+}
+
 /// One content-addressed segment and its manifest row.
 #[derive(Clone, Debug)]
 pub struct Segment {
@@ -194,9 +226,7 @@ impl SegmentStore {
                     self.maybe_compact();
                     return Ok(segment);
                 }
-                Ok(_) => bail!(
-                    "segment {id} already exists with different content; refusing to overwrite it"
-                ),
+                Ok(_) => return Err(SegmentConflictError { id: id.clone() }.into()),
                 Err(err) => {
                     // A stale or corrupt file at the content address: replace it.
                     crate::say!("segment store: {id} is unusable ({err:#}); rewriting it");
@@ -1407,12 +1437,16 @@ mod tests {
         assert_eq!(store.list()[0].refs, 2);
 
         // Same tokens but a different payload is a contradiction, not a silent overwrite.
+        let original_bytes = fs::read(&first.file).unwrap();
         let err = store
             .put(FP, None, &toks, &payload(9, data.len()))
             .unwrap_err();
         assert!(err.to_string().contains("different content"), "{err}");
-        assert_eq!(store.list()[0].refs, 2);
+        assert!(is_segment_conflict(&err), "a validated payload mismatch must be typed: {err:#}");
+        assert_eq!(err.downcast_ref::<SegmentConflictError>().unwrap().id, first.id);
+        assert_eq!(store.list()[0].refs, 2, "the conflict must not change the shared segment's refs");
         assert_eq!(store.get(&first.id).unwrap(), data);
+        assert_eq!(fs::read(&first.file).unwrap(), original_bytes, "the conflict must not rewrite the file");
     }
 
     #[test]

@@ -7179,4 +7179,223 @@ mod tests {
         assert!(a.list(None, 0).is_empty(), "a failed commit publishes no entry");
         assert!(a.lookup(owner, &tokens, tokens.len(), FP, 16).unwrap().is_none());
     }
+
+    /// A journal commit failure during an async save surfaces at `join` with its original I/O cause and is not
+    /// typed as a recoverable conflict, so the automatic checkpoint cannot route it to v1.
+    #[test]
+    fn async_commit_io_error_surfaces_at_join_without_conflict_type() {
+        let tmp = TempDir::new("async-commit-io");
+        let dir = tmp.path();
+        let owner = 12u64;
+        let tokens = vec![30u32, 31, 32, 33, 34, 35];
+        let cfg = config(dir);
+        let archive = Arc::new(Mutex::new(Archive::open(cfg).unwrap()));
+        let (mut sink, writer) = start_async_segmented_save(archive.clone(), owner, "test").unwrap();
+        sink.begin(&tokens, owner, FP, 0).unwrap();
+        let mut parent = None;
+        for chunk in tokens.chunks(4) {
+            let payload: Vec<u8> = chunk.iter().flat_map(|t| t.to_le_bytes()).collect();
+            parent = Some(sink.put(parent.as_deref(), chunk, &payload).unwrap());
+        }
+        sink.state(&tokens, b"test-recurrent-payload").unwrap();
+        // Turning the journal into a directory makes the commit fail when the writer opens it.
+        fs::create_dir(dir.join(JOURNAL)).unwrap();
+        sink.finish_deferred().unwrap();
+        let err = writer.join().unwrap_err();
+        assert!(format!("{err:#}").contains(JOURNAL), "the journal I/O cause must survive at join: {err:#}");
+        assert!(!slot_segments::is_segment_conflict(&err), "a commit failure must not look like a conflict");
+        assert!(archive.lock().unwrap().list(None, 0).is_empty(), "a failed commit publishes no entry");
+        fs::remove_dir(dir.join(JOURNAL)).unwrap();
+    }
+
+    /// A validated same-id payload mismatch is the only recoverable v2 failure. The abort it triggers must leave
+    /// the stored segment and its refs untouched, while a separate v1 full snapshot of the new content remains
+    /// usable and does not touch the conflicting `.seg`.
+    #[test]
+    fn collision_aborts_then_v1_snapshot_preserves_shared_segment() {
+        fn temps(root: &Path) -> Vec<PathBuf> {
+            fn walk(p: &Path, out: &mut Vec<PathBuf>) {
+                for entry in fs::read_dir(p).unwrap().flatten() {
+                    let path = entry.path();
+                    if path.is_dir() {
+                        walk(&path, out);
+                    } else if path.to_string_lossy().contains(".tmp") {
+                        out.push(path);
+                    }
+                }
+            }
+            let mut out = Vec::new();
+            walk(root, &mut out);
+            out
+        }
+
+        let tmp = TempDir::new("collision-v1");
+        let dir = tmp.path();
+        let mut archive = Archive::open(config(dir)).unwrap();
+        let owner = 7u64;
+        let tokens: Vec<u32> = (1..=8).collect();
+
+        let original = v2_entry_conv(&mut archive, owner, None, &tokens, "segmented");
+        let conflicting_id = original.segments[1].id.clone();
+        let conflicting_file = archive.segments.segment(&conflicting_id).unwrap().file.clone();
+        let conflicting_bytes = fs::read(&conflicting_file).unwrap();
+        assert_eq!(archive.segments.segment(&conflicting_id).unwrap().refs, 1);
+
+        // A different conversation gives a different entry id but the same content-addressed segment ids.
+        let mut save = archive
+            .begin_segmented_conv(&tokens, owner, Some("other"), FP, 0, "segmented")
+            .unwrap();
+        assert!(!save.is_reusable());
+        let mut parent = save.parent().map(str::to_string);
+        let first = &tokens[..4];
+        let matching: Vec<u8> = first.iter().flat_map(|t| t.to_le_bytes()).collect();
+        parent = Some(archive.put_segment(&mut save, parent.as_deref(), first, &matching).unwrap());
+        assert_eq!(
+            archive.segments.segment(&slot_segments::segment_id(FP, None, first)).unwrap().refs,
+            2,
+            "the identical payload dedupes and takes a ref"
+        );
+
+        let second = &tokens[4..8];
+        let different: Vec<u8> = second.iter().flat_map(|t| t.wrapping_add(100).to_le_bytes()).collect();
+        let err = archive
+            .put_segment(&mut save, parent.as_deref(), second, &different)
+            .unwrap_err();
+        assert!(slot_segments::is_segment_conflict(&err), "expected a typed conflict: {err:#}");
+        assert_eq!(err.downcast_ref::<slot_segments::SegmentConflictError>().unwrap().id, conflicting_id);
+        assert!(save.aborted);
+        // The conflict and its abort leave the stored segment, its bytes and its refs exactly as they were.
+        assert_eq!(archive.segments.segment(&conflicting_id).unwrap().refs, 1);
+        assert_eq!(fs::read(&conflicting_file).unwrap(), conflicting_bytes);
+        assert_eq!(
+            archive.segments.segment(&slot_segments::segment_id(FP, None, first)).unwrap().refs,
+            1,
+            "the ref taken by the deduped first segment was released by abort"
+        );
+        assert!(temps(dir).is_empty(), "the aborted save left temp files: {:?}", temps(dir));
+
+        // The original v2 entry is still fully usable.
+        assert_eq!(
+            archive.lookup_leased_conv(owner, None, &tokens, 16, FP, 100).unwrap().unwrap().0.id,
+            original.id
+        );
+        assert_eq!(archive.segmented_restore_plan(&original).unwrap().tokens, tokens);
+
+        // A v1 snapshot of the same content in the other scope commits without changing the shared segment.
+        let (v1_id, path) = match archive.prepare_save_conv(owner, Some("other"), &tokens, FP, "segmented").unwrap() {
+            SaveSlot::Existing(_) => panic!("the aborted save must not publish an entry"),
+            SaveSlot::New { id, path, .. } => (id, path),
+        };
+        write_slot(&path, owner, FP, &tokens);
+        let v1 = archive
+            .commit_save_conv(&v1_id, &path, owner, Some("other"), &tokens, FP, "segmented")
+            .unwrap();
+        assert_eq!(v1.format, 1);
+        assert_eq!(read_entry_tokens(&v1).unwrap(), tokens);
+        assert_eq!(
+            archive.lookup_leased_conv(owner, Some("other"), &tokens, 16, FP, 100).unwrap().unwrap().0.id,
+            v1.id
+        );
+        assert_eq!(fs::read(&conflicting_file).unwrap(), conflicting_bytes);
+    }
+
+    /// A state-file I/O failure and a manifest-journal commit failure must keep their original error, publish no
+    /// entry, release the refs taken so far and remove state/temp files. A reopen plus GC proves the accounting.
+    #[test]
+    fn failed_finish_releases_refs_and_temps_after_restart_gc() {
+        fn temps(root: &Path) -> Vec<PathBuf> {
+            fn walk(p: &Path, out: &mut Vec<PathBuf>) {
+                for entry in fs::read_dir(p).unwrap().flatten() {
+                    let path = entry.path();
+                    if path.is_dir() {
+                        walk(&path, out);
+                    } else if path.to_string_lossy().contains(".tmp") {
+                        out.push(path);
+                    }
+                }
+            }
+            let mut out = Vec::new();
+            walk(root, &mut out);
+            out
+        }
+
+        // Case 1: the state file cannot be renamed into place.
+        {
+            let tmp = TempDir::new("finish-state-io");
+            let dir = tmp.path();
+            let mut archive = Archive::open(config(dir)).unwrap();
+            let owner = 9u64;
+            let tokens: Vec<u32> = (1..=8).collect();
+            let anchor = v2_entry_conv(&mut archive, owner, None, &tokens[..4], "segmented");
+            let shared_id = anchor.segments[0].id.clone();
+            let shared_file = archive.segments.segment(&shared_id).unwrap().file.clone();
+            let shared_bytes = fs::read(&shared_file).unwrap();
+
+            let mut save = archive.begin_segmented_conv(&tokens, owner, None, FP, 0, "segmented").unwrap();
+            let state = state_path(dir, &save.id).unwrap();
+            fs::create_dir_all(state.parent().unwrap()).unwrap();
+            fs::create_dir(&state).unwrap();
+            let mut parent = save.parent().map(str::to_string);
+            for chunk in tokens.chunks(4) {
+                let payload: Vec<u8> = chunk.iter().flat_map(|t| t.to_le_bytes()).collect();
+                parent = Some(archive.put_segment(&mut save, parent.as_deref(), chunk, &payload).unwrap());
+            }
+            assert_eq!(archive.segments.segment(&shared_id).unwrap().refs, 2);
+            let err = archive.put_state(&mut save, &tokens, b"recurrent").unwrap_err();
+            assert!(format!("{err:#}").contains("renaming"), "the I/O cause must survive: {err:#}");
+            assert!(save.aborted && save.state_path.is_none());
+            assert_eq!(archive.segments.segment(&shared_id).unwrap().refs, 1);
+            assert_eq!(fs::read(&shared_file).unwrap(), shared_bytes);
+            assert_eq!(archive.list(None, 0).len(), 1, "no entry was published");
+            assert!(temps(dir).is_empty(), "temp files leaked: {:?}", temps(dir));
+            fs::remove_dir(&state).unwrap();
+            drop(archive);
+
+            let mut archive = Archive::open(config(dir)).unwrap();
+            assert_eq!(archive.segments.segment(&shared_id).unwrap().refs, 1);
+            assert_eq!(archive.gc().unwrap().evicted, 0);
+            assert_eq!(archive.segments.segment(&shared_id).unwrap().refs, 1);
+        }
+
+        // Case 2: the manifest journal cannot be opened at commit.
+        {
+            let tmp = TempDir::new("finish-journal-io");
+            let dir = tmp.path();
+            let mut archive = Archive::open(config(dir)).unwrap();
+            let owner = 10u64;
+            let tokens: Vec<u32> = (100..=108).collect();
+            let anchor = v2_entry_conv(&mut archive, owner, None, &tokens[..4], "segmented");
+            let shared_id = anchor.segments[0].id.clone();
+            let shared_file = archive.segments.segment(&shared_id).unwrap().file.clone();
+            let shared_bytes = fs::read(&shared_file).unwrap();
+
+            let mut save = archive.begin_segmented_conv(&tokens, owner, None, FP, 0, "segmented").unwrap();
+            let mut parent = save.parent().map(str::to_string);
+            for chunk in tokens.chunks(4) {
+                let payload: Vec<u8> = chunk.iter().flat_map(|t| t.to_le_bytes()).collect();
+                parent = Some(archive.put_segment(&mut save, parent.as_deref(), chunk, &payload).unwrap());
+            }
+            archive.put_state(&mut save, &tokens, b"recurrent").unwrap();
+            let state = save.state_path.clone().unwrap();
+            assert!(state.exists());
+            fs::remove_file(dir.join(JOURNAL)).unwrap();
+            fs::create_dir(dir.join(JOURNAL)).unwrap();
+            let err = archive.finish_segmented(&mut save).unwrap_err();
+            assert!(format!("{err:#}").contains(JOURNAL), "the commit I/O cause must survive: {err:#}");
+            assert!(save.aborted);
+            assert!(!state.exists(), "abort must remove the state file");
+            assert!(!archive.entries.contains_key(&save.id), "no entry was published");
+            assert_eq!(archive.segments.segment(&shared_id).unwrap().refs, 1);
+            assert_eq!(fs::read(&shared_file).unwrap(), shared_bytes);
+            assert!(temps(dir).is_empty(), "temp files leaked: {:?}", temps(dir));
+            fs::remove_dir(dir.join(JOURNAL)).unwrap();
+            drop(archive);
+
+            let mut archive = Archive::open(config(dir)).unwrap();
+            assert_eq!(archive.stats().entries, 1);
+            assert_eq!(archive.segments.segment(&shared_id).unwrap().refs, 1);
+            assert_eq!(archive.gc().unwrap().evicted, 0);
+            assert_eq!(archive.segments.segment(&shared_id).unwrap().refs, 1);
+        }
+    }
 }

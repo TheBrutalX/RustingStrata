@@ -4940,7 +4940,11 @@ where F: FnMut(&mut GpuModel<'_>) -> anyhow::Result<()> {
             drop(sink);
             match saved {
                 Ok(()) => writer.join(),
-                Err(e) => { let _ = writer.join(); Err(e) }
+                Err(e) => {
+                    // The sink only carries the writer error as text. Inspect the authoritative join result so a
+                    // recoverable segment conflict is typed; every other outcome keeps the model-side cause.
+                    Err(automatic_checkpoint_error(e, writer.join().err()))
+                }
             }
         }
         Some(between) => {
@@ -4951,7 +4955,7 @@ where F: FnMut(&mut GpuModel<'_>) -> anyhow::Result<()> {
             drop(sink);
             match saved {
                 Ok(()) => join_deferred_commit(writer, g, between, CommitWaitPolicy::Cooperative),
-                Err(e) => { let _ = writer.join(); Err(e) }
+                Err(e) => Err(automatic_checkpoint_error(e, writer.join().err())),
             }
         }
     };
@@ -4967,10 +4971,13 @@ where F: FnMut(&mut GpuModel<'_>) -> anyhow::Result<()> {
         }
         Err(e) => {
             if let Ok(mut a) = archive.lock() { a.note_failure(); }
-            // The v2 segment id is derived from the token prefix, not the KV bytes. If the GPU produced a slightly
-            // different KV for a segment already stored under that id, the segment store refuses to overwrite it.
-            // Do not lose the checkpoint: fall back to a v1 full snapshot for this entry.
-            say!("archive: v2 save for slot {slot} failed ({e:#}); falling back to a v1 snapshot");
+            // The v2 segment id is derived from the token prefix, not the KV bytes. Only a validated different KV
+            // payload for an already-stored segment is recoverable: keep the checkpoint as a v1 snapshot. Budget,
+            // I/O, journal/commit, lease and GPU/writer failures keep their original cause and failure accounting.
+            if !allows_v1_fallback(&e) {
+                return Err(e);
+            }
+            say!("archive: v2 save for slot {slot} hit a segment content conflict ({e:#}); falling back to a v1 snapshot");
             match checkpoint_slot_v1(archive, g, slot, target, tokens.len(), owner, fp, reason, conversation) {
                 Ok(Some(info)) => {
                     say!("archive: saved slot {slot} reason={reason} n={} bytes={} ms={:.1} format=1 (fallback)",
@@ -4984,6 +4991,26 @@ where F: FnMut(&mut GpuModel<'_>) -> anyhow::Result<()> {
                 }
             }
         }
+    }
+}
+
+/// Whether a v2 save error may be retried as a v1 full snapshot. Only a fully validated existing-segment payload
+/// mismatch qualifies: capacity/quota, journal/commit, I/O, lease/lock and GPU/writer failures keep their original
+/// error and are never retried.
+fn allows_v1_fallback(err: &anyhow::Error) -> bool {
+    rusting_strata::slot_segments::is_segment_conflict(err)
+}
+
+/// Reconcile a model-side save failure with the writer's authoritative result. The sink only carries the writer's
+/// error as text, so the typed conflict can be recovered from `join()` alone; on every other outcome the model-side
+/// cause is returned unchanged.
+fn automatic_checkpoint_error(
+    model_err: anyhow::Error,
+    writer_err: Option<anyhow::Error>,
+) -> anyhow::Error {
+    match writer_err {
+        Some(we) if allows_v1_fallback(&we) => we,
+        _ => model_err,
     }
 }
 
@@ -5067,7 +5094,12 @@ fn checkpoint_slot_sync(archive: &ArchiveHandle, g: &mut GpuModel, slot: usize, 
         }
         Err(e) => {
             if let Ok(mut a) = archive.lock() { a.note_failure(); }
-            say!("archive: v2 explicit checkpoint for slot {slot} failed ({e:#}); falling back to a v1 snapshot");
+            // The explicit path receives the archive error directly; only a typed segment payload mismatch may be
+            // retried as v1. Every other failure surfaces unchanged.
+            if !allows_v1_fallback(&e) {
+                return Err(e);
+            }
+            say!("archive: v2 explicit checkpoint for slot {slot} hit a segment content conflict ({e:#}); falling back to a v1 snapshot");
             match checkpoint_slot_v1(archive, g, slot, target, tokens.len(), owner, fp, reason, conversation) {
                 Ok(Some(info)) => Ok(Some(info)),
                 Ok(None) => Ok(None),
@@ -8429,6 +8461,62 @@ mod archive_delta_tests {
         // The two bypasses survive at the real default: no prefix and an exact duplicate.
         assert!(!below_min_delta(longest + 1, None, d));
         assert!(!below_min_delta(longest, Some(longest), d));
+    }
+}
+
+#[cfg(test)]
+mod checkpoint_fallback_tests {
+    use super::{allows_v1_fallback, automatic_checkpoint_error};
+    use rusting_strata::slot_segments::{is_segment_conflict, SegmentConflictError};
+
+    fn conflict() -> anyhow::Error {
+        let e: anyhow::Error = SegmentConflictError { id: "0123456789abcdef".into() }.into();
+        e.context("slot archive: put segment")
+    }
+
+    #[test]
+    fn only_segment_conflict_routes_to_v1() {
+        let non_recoverable: Vec<(&str, anyhow::Error)> = vec![
+            ("budget", anyhow::anyhow!("slot archive: budget of 0 bytes exhausted")),
+            ("io", std::io::Error::new(std::io::ErrorKind::PermissionDenied, "read-only journal").into()),
+            ("commit", anyhow::anyhow!("slot archive: syncing the archive journal: broken pipe")),
+            ("lease", anyhow::anyhow!("slot archive: entry is leased; cannot replace it")),
+            ("model", anyhow::anyhow!("gpu copy failed on slot 1")),
+            ("writer", anyhow::anyhow!("segmented archive writer thread panicked")),
+        ];
+        assert!(allows_v1_fallback(&conflict()), "a typed segment conflict must route to v1");
+        for (name, err) in &non_recoverable {
+            assert!(!allows_v1_fallback(err), "{name} must not route to v1: {err:#}");
+            assert!(!is_segment_conflict(err), "{name} must not look like a conflict");
+        }
+        // Message text alone is not a discriminator: the sink stringifies the same wording.
+        let stringified = anyhow::anyhow!(
+            "segment 0123456789abcdef already exists with different content; refusing to overwrite it"
+        );
+        assert!(!allows_v1_fallback(&stringified), "a stringified sink error must never route to v1");
+        assert!(
+            non_recoverable[0].1.to_string().contains("budget"),
+            "the original error context must survive"
+        );
+    }
+
+    #[test]
+    fn automatic_error_uses_the_authoritative_join_result() {
+        // A healthy writer with a model-side failure keeps the model cause.
+        let kept = automatic_checkpoint_error(anyhow::anyhow!("gpu copy failed on slot 1"), None);
+        assert!(kept.to_string().contains("gpu copy failed"));
+        // A non-conflict writer failure keeps the model cause too (the writer may just report our abort).
+        let io_err: anyhow::Error =
+            std::io::Error::new(std::io::ErrorKind::Other, "state rename failed").into();
+        let kept = automatic_checkpoint_error(anyhow::anyhow!("sink: state rename failed"), Some(io_err));
+        assert!(kept.to_string().contains("sink"), "the model-side cause must not be discarded");
+        // The typed conflict comes from join(), not the sink's stringified copy.
+        let routed = automatic_checkpoint_error(
+            anyhow::anyhow!("sink: segment 0123456789abcdef already exists with different content"),
+            Some(conflict()),
+        );
+        assert!(allows_v1_fallback(&routed), "the authoritative typed conflict must drive the fallback");
+        assert!(routed.to_string().contains("put segment"), "the writer's context must survive");
     }
 }
 
