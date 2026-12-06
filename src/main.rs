@@ -7,11 +7,11 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::AtomicUsize;
 use rusting_strata::{detail, say, term};
 use rusting_strata::model::{Model, State};
-use rusting_strata::{backend, gpu_model::GpuModel};
+use rusting_strata::{backend, gpu_model::{GpuModel, SegmentSink}};
 use rusting_strata::{config::ModelConfig, gguf::Gguf, hf, ops, ops::{Sampler, ThinkBoundary}, quant::GgmlType, serve, tokenizer::Tokenizer};
 use rusting_strata::chat::{Hold, Msg, Template, Think};
 use rusting_strata::jinja::JinjaTemplate;
-use rusting_strata::slot_archive::{self, Archive, ArchiveConfig, ArchiveEntry, Lease};
+use rusting_strata::slot_archive::{self, Archive, ArchiveConfig, ArchiveEntry, ChannelSegmentSink, Lease};
 use rusting_strata::vision::{self, VisionProjector};
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -4561,6 +4561,28 @@ impl Serving {
 /// The archive handle shared by the serving loop, the scheduler and the explicit routes.
 type ArchiveHandle = std::sync::Arc<std::sync::Mutex<Archive>>;
 
+/// `SegmentSink` wrapper for the automatic multi-slot checkpoint: the final acknowledgement wait is deferred to
+/// `AsyncSegmentedSave::join`, where the scheduler can service other slots instead of idling. All payload/ownership
+/// behaviour is the channel sink's; only the wait location changes.
+struct DeferredFinishSink<'a> {
+    inner: &'a mut ChannelSegmentSink,
+}
+
+impl SegmentSink for DeferredFinishSink<'_> {
+    fn begin(&mut self, tokens: &[u32], owner: u64, fingerprint: u64, rope_offset: i32) -> anyhow::Result<()> {
+        self.inner.begin(tokens, owner, fingerprint, rope_offset)
+    }
+    fn put(&mut self, parent: Option<&str>, tokens: &[u32], payload: &[u8]) -> anyhow::Result<String> {
+        self.inner.put(parent, tokens, payload)
+    }
+    fn state(&mut self, tokens: &[u32], payload: &[u8]) -> anyhow::Result<()> {
+        self.inner.state(tokens, payload)
+    }
+    fn finish(&mut self) -> anyhow::Result<()> {
+        self.inner.finish_deferred()
+    }
+}
+
 /// Background archive commits started by the v1 async save path, shared by the serving loop, the scheduler and the
 /// single-slot path (docs/SLOT-ARCHIVE-PHASE2.md §5.2). Automatic v2 checkpoints now use the async segmented writer
 /// and join its handle in the checkpoint call, so this list is normally empty; the drain stays for the v1 async API
@@ -4736,11 +4758,26 @@ where F: FnMut(&mut GpuModel<'_>) -> anyhow::Result<()> {
         }
     };
     let t = Instant::now();
-    let saved = g.save_segmented_to(slot, owner, &mut sink, between);
+    let saved = {
+        let mut deferred = DeferredFinishSink { inner: &mut sink };
+        g.save_segmented_to(slot, owner, &mut deferred, between)
+    };
     // Drop the sink before joining: on an early error its Drop aborts the writer, which then ends its thread.
     drop(sink);
     let entry = match saved {
-        Ok(()) => writer.join(),
+        Ok(()) => {
+            // The finish acknowledgement is the model thread's one unavoidable wait. Service the other decoding
+            // slots here instead of idling: the writer still owns the archive and commits under its own lock, so
+            // entry visibility, lease/refcount ordering and abort cleanup are unchanged. An error in the yield
+            // hook does not lose the commit result; the writer is still joined below.
+            let mut yield_err = None;
+            while !writer.is_finished() {
+                if let Err(err) = between(g) { yield_err = Some(err); break; }
+                std::thread::yield_now();
+            }
+            let entry = writer.join();
+            match yield_err { Some(err) => Err(err), None => entry }
+        }
         Err(e) => { let _ = writer.join(); Err(e) }
     };
     if g.current_slot() != target { g.use_slot(target); }
@@ -8681,14 +8718,29 @@ mod archive_gap_profile_tests {
                 let t = Instant::now();
                 let (mut sink, writer, pf) =
                     start_async_segmented_save_profiled(archive, owner, None, label).unwrap();
-                let saved = g.save_segmented_to(0, owner, &mut sink, &mut |gm| s.yield_between(&rx, gm, 0));
+                let saved = {
+                    let mut deferred = DeferredFinishSink { inner: &mut sink };
+                    g.save_segmented_to(0, owner, &mut deferred, &mut |gm| s.yield_between(&rx, gm, 0))
+                };
                 drop(sink);
-                let entry = writer.join();
+                let saved_err = saved.as_ref().err().map(|e| format!("{e:#}"));
+                // Mirror the production candidate: do decode work while the writer commits.
+                let entry = match saved {
+                    Ok(()) => {
+                        let mut yield_err = None;
+                        while !writer.is_finished() {
+                            if let Err(err) = s.yield_between(&rx, g, 0) { yield_err = Some(err); break; }
+                            std::thread::yield_now();
+                        }
+                        let entry = writer.join();
+                        match yield_err { Some(err) => Err(err), None => entry }
+                    }
+                    Err(err) => { let _ = writer.join(); Err(err) }
+                };
                 total = t.elapsed();
                 profile = Some(pf.lock().unwrap_or_else(|e| e.into_inner()).clone());
-                if saved.is_err() || entry.is_err() {
-                    eprintln!("GAP case={label} SAVE_ERROR saved={:?} join={:?}", saved.err().map(|e| e.to_string()), entry.err().map(|e| e.to_string()));
-                }
+                if let Some(msg) = saved_err { eprintln!("GAP case={label} SAVE_ERROR saved={msg}"); }
+                if let Err(err) = &entry { eprintln!("GAP case={label} JOIN_ERROR {err:#}"); }
             } else {
                 pump(g, s, &rx, Instant::now() + Duration::from_millis(1500));
             }

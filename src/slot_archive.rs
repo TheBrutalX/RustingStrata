@@ -2808,6 +2808,31 @@ impl ChannelSegmentSink {
             }))
         }
     }
+
+    /// Queue the commit without waiting for its acknowledgement. The caller must join the
+    /// [`AsyncSegmentedSave`] to observe the result; the multi-slot checkpoint uses this so the model thread can
+    /// service other decode slots while the writer commits. The ordinary [`SegmentSink::finish`] behaviour is
+    /// unchanged.
+    pub fn finish_deferred(&mut self) -> Result<()> {
+        if !self.started {
+            bail!("slot archive: segmented sink finish before begin");
+        }
+        if self.finished {
+            bail!("slot archive: segmented sink finish called twice");
+        }
+        self.check()?;
+        let (reply, _ack) = sync_channel(1);
+        self.finished = true;
+        let t = Instant::now();
+        if let Some(p) = &self.profile {
+            p.lock().unwrap_or_else(|e| e.into_inner()).commit_sent_at = Some(t);
+        }
+        let sent = self.send(SaveCmd::Finish { reply });
+        if let Some(p) = &self.profile {
+            p.lock().unwrap_or_else(|e| e.into_inner()).finish_send_ns = t.elapsed().as_nanos() as u64;
+        }
+        sent
+    }
 }
 
 impl SegmentSink for ChannelSegmentSink {
@@ -2941,6 +2966,12 @@ pub struct AsyncSegmentedSave {
 }
 
 impl AsyncSegmentedSave {
+    /// Whether the writer thread has exited, i.e. the commit (or abort cleanup) is done. A caller that can do useful
+    /// work while the writer commits polls this instead of blocking in [`Self::join`].
+    pub fn is_finished(&self) -> bool {
+        self.handle.as_ref().is_some_and(|h| h.is_finished())
+    }
+
     /// Wait for the writer thread and return the committed entry. Every writer or commit error is returned here, in
     /// addition to being surfaced through the sink.
     pub fn join(mut self) -> Result<ArchiveEntry> {
@@ -6923,5 +6954,64 @@ mod tests {
         assert_eq!(entries.len(), 1);
         assert!(!entries[0].pinned && entries[0].parent.is_none());
         assert_eq!(meta_json(dir, &b.id).unwrap()["pinned"], false);
+    }
+
+    /// The commit-wait helper used by the scheduler must report the writer exiting, and joining it must still return
+    /// the committed entry (or the writer's error). No GPU is involved in this path.
+    #[test]
+    fn async_save_is_finished_only_after_the_writer_commits() {
+        let tmp = TempDir::new("async-finished");
+        let owner = 7u64;
+        let tokens = vec![1u32, 2, 3, 4, 5, 6];
+        let archive = Arc::new(Mutex::new(Archive::open(config(tmp.path())).unwrap()));
+        let (mut sink, writer) = start_async_segmented_save(archive.clone(), owner, "test").unwrap();
+        assert!(!writer.is_finished(), "the writer is still waiting for begin");
+
+        sink.begin(&tokens, owner, FP, 0).unwrap();
+        let mut parent: Option<String> = None;
+        for chunk in tokens.chunks(4) {
+            let payload: Vec<u8> = chunk.iter().flat_map(|t| t.to_le_bytes()).collect();
+            parent = Some(sink.put(parent.as_deref(), chunk, &payload).unwrap());
+        }
+        sink.state(&tokens, b"test-recurrent-payload").unwrap();
+        sink.finish().unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !writer.is_finished() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(writer.is_finished(), "the writer exited after the commit");
+        let entry = writer.join().unwrap();
+        assert_eq!(entry.n_tokens, tokens.len());
+        assert!(entry.file.exists());
+        assert!(archive.lock().unwrap().lookup(owner, &tokens, tokens.len(), FP, 16).unwrap().is_some());
+    }
+
+    /// The deferred-finish path used by the multi-slot checkpoint: the commit result must still surface at `join`,
+    /// and no entry may be visible before the writer has committed it.
+    #[test]
+    fn async_save_deferred_finish_reports_the_commit_at_join() {
+        let tmp = TempDir::new("async-deferred");
+        let owner = 9u64;
+        let tokens = vec![10u32, 11, 12, 13, 14, 15];
+        let archive = Arc::new(Mutex::new(Archive::open(config(tmp.path())).unwrap()));
+        let (mut sink, writer) = start_async_segmented_save(archive.clone(), owner, "test").unwrap();
+        sink.begin(&tokens, owner, FP, 0).unwrap();
+        let mut parent: Option<String> = None;
+        for chunk in tokens.chunks(4) {
+            let payload: Vec<u8> = chunk.iter().flat_map(|t| t.to_le_bytes()).collect();
+            parent = Some(sink.put(parent.as_deref(), chunk, &payload).unwrap());
+        }
+        sink.state(&tokens, b"test-recurrent-payload").unwrap();
+        sink.finish_deferred().unwrap();
+        assert!(archive.lock().unwrap().list(None, 0).is_empty(), "no entry before the commit");
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !writer.is_finished() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let entry = writer.join().unwrap();
+        assert_eq!(entry.n_tokens, tokens.len());
+        assert!(archive.lock().unwrap().lookup(owner, &tokens, tokens.len(), FP, 16).unwrap().is_some());
     }
 }
