@@ -2567,8 +2567,10 @@ fn shared_error(shared: &SharedError) -> Option<anyhow::Error> {
 
 // ---------------------------------------------------------------------------------------------------------
 // Measurement-only profile of the automatic async segmented save. All of this lives behind an optional
-// `Arc<Mutex<SaveProfile>>`: the production constructors pass `None`, so no timer or counter is allocated and
-// the save path is byte-for-byte unchanged. Only `start_async_segmented_save_profiled` opts in.
+// `Arc<Mutex<SaveProfile>>`: the production constructors pass `None`, so no timer or counter is allocated and the
+// unsampled path skips the clock reads, branches and lock-free counter updates entirely. It is behaviourally
+// identical to the pre-instrumentation save (the compiled bytes naturally differ). Only
+// `start_async_segmented_save_profiled` opts in.
 // ---------------------------------------------------------------------------------------------------------
 
 #[derive(Clone, Copy, Debug)]
@@ -2684,12 +2686,16 @@ fn record_phase(profile: &SharedProfile, phase: SavePhase, wait: Duration, hold:
 }
 
 /// Take the archive lock, time how long that took and how long `f` held it, then record both under `profile`.
+/// Production passes `None` and takes the unsampled fast path with no clock reads.
 fn run_phase<T>(
     archive: &Arc<Mutex<Archive>>,
     profile: &SharedProfile,
     phase: SavePhase,
     f: impl FnOnce(&mut Archive) -> T,
 ) -> T {
+    if profile.is_none() {
+        return f(&mut *lock_archive(archive));
+    }
     let t0 = Instant::now();
     let mut guard = lock_archive(archive);
     let wait = t0.elapsed();
@@ -7004,7 +7010,12 @@ mod tests {
         }
         sink.state(&tokens, b"test-recurrent-payload").unwrap();
         sink.finish_deferred().unwrap();
-        assert!(archive.lock().unwrap().list(None, 0).is_empty(), "no entry before the commit");
+        // Hold the archive lock across the assertion: the writer commits under the same lock, so it cannot publish
+        // the entry while we check. A plain `list()` here would race the writer and be flaky, not a proof.
+        {
+            let a = archive.lock().unwrap();
+            assert!(a.list(None, 0).is_empty(), "no entry before the commit");
+        }
 
         let deadline = Instant::now() + Duration::from_secs(5);
         while !writer.is_finished() && Instant::now() < deadline {
@@ -7013,5 +7024,37 @@ mod tests {
         let entry = writer.join().unwrap();
         assert_eq!(entry.n_tokens, tokens.len());
         assert!(archive.lock().unwrap().lookup(owner, &tokens, tokens.len(), FP, 16).unwrap().is_some());
+    }
+
+    /// The deferred-finish error path: a commit failure must surface at `join`, publish no entry and release the
+    /// segment references. A zero budget fails `finish_segmented` deterministically at `reserve_budget`.
+    #[test]
+    fn async_save_deferred_commit_error_surfaces_at_join() {
+        let tmp = TempDir::new("async-deferred-error");
+        let owner = 11u64;
+        let tokens = vec![20u32, 21, 22, 23, 24, 25];
+        let cfg = ArchiveConfig {
+            dir: tmp.path().to_path_buf(),
+            budget_bytes: 0,
+            min_tokens: 1,
+            min_delta: 0,
+            versions: 1,
+        };
+        let archive = Arc::new(Mutex::new(Archive::open(cfg).unwrap()));
+        let (mut sink, writer) = start_async_segmented_save(archive.clone(), owner, "test").unwrap();
+        sink.begin(&tokens, owner, FP, 0).unwrap();
+        let mut parent: Option<String> = None;
+        for chunk in tokens.chunks(4) {
+            let payload: Vec<u8> = chunk.iter().flat_map(|t| t.to_le_bytes()).collect();
+            parent = Some(sink.put(parent.as_deref(), chunk, &payload).unwrap());
+        }
+        sink.state(&tokens, b"test-recurrent-payload").unwrap();
+        sink.finish_deferred().unwrap();
+
+        let err = writer.join().unwrap_err().to_string();
+        assert!(err.contains("budget"), "unexpected error: {err}");
+        let mut a = archive.lock().unwrap();
+        assert!(a.list(None, 0).is_empty(), "a failed commit publishes no entry");
+        assert!(a.lookup(owner, &tokens, tokens.len(), FP, 16).unwrap().is_none());
     }
 }
