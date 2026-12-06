@@ -4969,28 +4969,16 @@ where F: FnMut(&mut GpuModel<'_>) -> anyhow::Result<()> {
             say!("archive: saved slot {slot} reason={reason} n={} bytes={n_written} ms={save_ms:.1} format=2", tokens.len());
             Ok(Some(CheckpointInfo { id: e.id, n_saved: tokens.len(), n_written, save_ms }))
         }
-        Err(e) => {
-            if let Ok(mut a) = archive.lock() { a.note_failure(); }
-            // The v2 segment id is derived from the token prefix, not the KV bytes. Only a validated different KV
-            // payload for an already-stored segment is recoverable: keep the checkpoint as a v1 snapshot. Budget,
-            // I/O, journal/commit, lease and GPU/writer failures keep their original cause and failure accounting.
-            if !allows_v1_fallback(&e) {
-                return Err(e);
+        Err(e) => route_v2_failure_to_v1(archive, slot, "save", e, || {
+            // The v2 segment id is derived from the token prefix, not the KV bytes. Only a validated different
+            // KV payload for an already-stored segment is recoverable: keep the checkpoint as a v1 snapshot.
+            let result = checkpoint_slot_v1(archive, g, slot, target, tokens.len(), owner, fp, reason, conversation);
+            if let Ok(Some(info)) = &result {
+                say!("archive: saved slot {slot} reason={reason} n={} bytes={} ms={:.1} format=1 (fallback)",
+                    info.n_saved, info.n_written, info.save_ms);
             }
-            say!("archive: v2 save for slot {slot} hit a segment content conflict ({e:#}); falling back to a v1 snapshot");
-            match checkpoint_slot_v1(archive, g, slot, target, tokens.len(), owner, fp, reason, conversation) {
-                Ok(Some(info)) => {
-                    say!("archive: saved slot {slot} reason={reason} n={} bytes={} ms={:.1} format=1 (fallback)",
-                        info.n_saved, info.n_written, info.save_ms);
-                    Ok(Some(info))
-                }
-                Ok(None) => Ok(None),
-                Err(fallback) => {
-                    if let Ok(mut a) = archive.lock() { a.note_failure(); }
-                    Err(anyhow::anyhow!("v2 save failed: {e:#}; v1 fallback failed: {fallback:#}"))
-                }
-            }
-        }
+            result
+        }),
     }
 }
 
@@ -4999,6 +4987,34 @@ where F: FnMut(&mut GpuModel<'_>) -> anyhow::Result<()> {
 /// error and are never retried.
 fn allows_v1_fallback(err: &anyhow::Error) -> bool {
     rusting_strata::slot_segments::is_segment_conflict(err)
+}
+
+/// Shared tail of the automatic (`checkpoint_slot_yielding`) and explicit (`checkpoint_slot_sync`) checkpoint
+/// paths. `fallback` is the v1 writer the caller supplies; it runs exactly once, and only for a typed segment
+/// conflict. Every other failure keeps its original cause and a single failure count. Routing both entry points
+/// through this seam makes the gate testable without a GPU.
+fn route_v2_failure_to_v1<F>(
+    archive: &ArchiveHandle,
+    slot: usize,
+    path_label: &str,
+    err: anyhow::Error,
+    fallback: F,
+) -> anyhow::Result<Option<CheckpointInfo>>
+where
+    F: FnOnce() -> anyhow::Result<Option<CheckpointInfo>>,
+{
+    if let Ok(mut a) = archive.lock() { a.note_failure(); }
+    if !allows_v1_fallback(&err) {
+        return Err(err);
+    }
+    say!("archive: v2 {path_label} for slot {slot} hit a segment content conflict ({err:#}); falling back to a v1 snapshot");
+    match fallback() {
+        Ok(result) => Ok(result),
+        Err(fb) => {
+            if let Ok(mut a) = archive.lock() { a.note_failure(); }
+            Err(anyhow::anyhow!("v2 {path_label} failed: {err:#}; v1 fallback failed: {fb:#}"))
+        }
+    }
 }
 
 /// Reconcile a model-side save failure with the writer's authoritative result. The sink only carries the writer's
@@ -5092,23 +5108,16 @@ fn checkpoint_slot_sync(archive: &ArchiveHandle, g: &mut GpuModel, slot: usize, 
             say!("archive: saved slot {slot} reason={reason} n={} bytes={n_written} ms={save_ms:.1} format=2 (explicit)", tokens.len());
             Ok(Some(CheckpointInfo { id: e.id, n_saved: tokens.len(), n_written, save_ms }))
         }
-        Err(e) => {
-            if let Ok(mut a) = archive.lock() { a.note_failure(); }
-            // The explicit path receives the archive error directly; only a typed segment payload mismatch may be
-            // retried as v1. Every other failure surfaces unchanged.
-            if !allows_v1_fallback(&e) {
-                return Err(e);
+        Err(e) => route_v2_failure_to_v1(archive, slot, "explicit checkpoint", e, || {
+            // The explicit path receives the archive error directly; the shared gate still requires a typed
+            // segment payload mismatch before writing a v1 snapshot.
+            let result = checkpoint_slot_v1(archive, g, slot, target, tokens.len(), owner, fp, reason, conversation);
+            if let Ok(Some(info)) = &result {
+                say!("archive: saved slot {slot} reason={reason} n={} bytes={} ms={:.1} format=1 (fallback)",
+                    info.n_saved, info.n_written, info.save_ms);
             }
-            say!("archive: v2 explicit checkpoint for slot {slot} hit a segment content conflict ({e:#}); falling back to a v1 snapshot");
-            match checkpoint_slot_v1(archive, g, slot, target, tokens.len(), owner, fp, reason, conversation) {
-                Ok(Some(info)) => Ok(Some(info)),
-                Ok(None) => Ok(None),
-                Err(fallback) => {
-                    if let Ok(mut a) = archive.lock() { a.note_failure(); }
-                    Err(anyhow::anyhow!("v2 checkpoint failed: {e:#}; v1 fallback failed: {fallback:#}"))
-                }
-            }
-        }
+            result
+        }),
     }
 }
 
@@ -8466,38 +8475,139 @@ mod archive_delta_tests {
 
 #[cfg(test)]
 mod checkpoint_fallback_tests {
-    use super::{allows_v1_fallback, automatic_checkpoint_error};
+    use super::{
+        allows_v1_fallback, automatic_checkpoint_error, route_v2_failure_to_v1, ArchiveHandle,
+        CheckpointInfo,
+    };
+    use rusting_strata::slot_archive::{self, Archive};
     use rusting_strata::slot_segments::{is_segment_conflict, SegmentConflictError};
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(name: &str) -> Self {
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            TempDir(std::env::temp_dir().join(format!(
+                "strata-checkpoint-fallback-{name}-{}-{nanos}",
+                std::process::id()
+            )))
+        }
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn handle(dir: &Path) -> ArchiveHandle {
+        let cfg = slot_archive::ArchiveConfig {
+            dir: dir.to_path_buf(),
+            budget_bytes: 1 << 30,
+            min_tokens: 1,
+            min_delta: 0,
+            versions: 1,
+        };
+        Arc::new(std::sync::Mutex::new(Archive::open(cfg).unwrap()))
+    }
 
     fn conflict() -> anyhow::Error {
         let e: anyhow::Error = SegmentConflictError { id: "0123456789abcdef".into() }.into();
         e.context("slot archive: put segment")
     }
 
+    fn v1_info() -> anyhow::Result<Option<CheckpointInfo>> {
+        Ok(Some(CheckpointInfo { id: "v1".into(), n_saved: 8, n_written: 64, save_ms: 1.0 }))
+    }
+
+    fn non_recoverable() -> Vec<(&'static str, anyhow::Error, &'static str)> {
+        vec![
+            ("budget", anyhow::anyhow!("slot archive: budget of 0 bytes exhausted").context("checkpoint"), "budget"),
+            ("io", std::io::Error::new(std::io::ErrorKind::PermissionDenied, "read-only journal").into(), "read-only journal"),
+            ("commit", anyhow::anyhow!("slot archive: syncing the archive journal: broken pipe"), "broken pipe"),
+            ("lease", anyhow::anyhow!("slot archive: entry is leased; cannot replace it"), "leased"),
+            ("model", anyhow::anyhow!("gpu copy failed on slot 1"), "gpu copy failed"),
+            ("writer", anyhow::anyhow!("segmented archive writer thread panicked"), "panicked"),
+        ]
+    }
+
+    /// Both real checkpoint entry points (`checkpoint_slot_yielding` automatic and `checkpoint_slot_sync` explicit)
+    /// pass their v1 writer to `route_v2_failure_to_v1`. Drive that shared gate with a stubbed writer for each path:
+    /// only the typed conflict calls it, every other error keeps its original cause and a single failure count.
+    /// Deleting the `allows_v1_fallback` guard makes this test fail.
     #[test]
-    fn only_segment_conflict_routes_to_v1() {
-        let non_recoverable: Vec<(&str, anyhow::Error)> = vec![
-            ("budget", anyhow::anyhow!("slot archive: budget of 0 bytes exhausted")),
-            ("io", std::io::Error::new(std::io::ErrorKind::PermissionDenied, "read-only journal").into()),
-            ("commit", anyhow::anyhow!("slot archive: syncing the archive journal: broken pipe")),
-            ("lease", anyhow::anyhow!("slot archive: entry is leased; cannot replace it")),
-            ("model", anyhow::anyhow!("gpu copy failed on slot 1")),
-            ("writer", anyhow::anyhow!("segmented archive writer thread panicked")),
-        ];
-        assert!(allows_v1_fallback(&conflict()), "a typed segment conflict must route to v1");
-        for (name, err) in &non_recoverable {
-            assert!(!allows_v1_fallback(err), "{name} must not route to v1: {err:#}");
-            assert!(!is_segment_conflict(err), "{name} must not look like a conflict");
+    fn only_segment_conflict_routes_to_v1_from_both_entry_points() {
+        for label in ["save", "explicit checkpoint"] {
+            let tmp = TempDir::new("fallback-gate");
+            let archive = handle(tmp.path());
+            let calls = Arc::new(AtomicUsize::new(0));
+            let before = archive.lock().unwrap().stats().failures;
+
+            // Typed conflict: the stubbed v1 writer runs exactly once and its result is returned.
+            let c = Arc::clone(&calls);
+            let info = route_v2_failure_to_v1(&archive, 1, label, conflict(), || {
+                c.fetch_add(1, Ordering::SeqCst);
+                v1_info()
+            })
+            .unwrap()
+            .expect("the stub returns a v1 entry");
+            assert_eq!(info.id, "v1");
+            assert_eq!(c.load(Ordering::SeqCst), 1, "{label}: the v1 writer must run once");
+            assert_eq!(archive.lock().unwrap().stats().failures, before + 1);
+
+            // Every other failure: no v1 call, original context preserved, one failure counted.
+            for (name, err, text) in non_recoverable() {
+                assert!(!is_segment_conflict(&err), "{name} must not be typed as a conflict");
+                let c = Arc::clone(&calls);
+                let got = route_v2_failure_to_v1(&archive, 1, label, err, || {
+                    c.fetch_add(1, Ordering::SeqCst);
+                    v1_info()
+                })
+                .err()
+                .expect("a non-recoverable v2 error must be returned");
+                assert_eq!(c.load(Ordering::SeqCst), 1, "{label}: {name} must not call v1");
+                assert!(format!("{got:#}").contains(text), "{label}: {name} lost its cause: {got:#}");
+            }
+            let expected = before + 1 + non_recoverable().len() as u64;
+            assert_eq!(
+                archive.lock().unwrap().stats().failures,
+                expected,
+                "{label}: one failure per rejected v2 error"
+            );
+
+            // A failed v1 fallback is a second failure and surfaces both causes.
+            let c = Arc::clone(&calls);
+            let err = route_v2_failure_to_v1(&archive, 1, label, conflict(), || {
+                c.fetch_add(1, Ordering::SeqCst);
+                Err(anyhow::anyhow!("v1 write failed"))
+            })
+            .err()
+            .expect("a failed v1 fallback must be returned");
+            assert_eq!(c.load(Ordering::SeqCst), 2);
+            assert!(format!("{err:#}").contains("v1 write failed"));
+            assert!(format!("{err:#}").contains(label));
+            assert_eq!(
+                archive.lock().unwrap().stats().failures,
+                expected + 2,
+                "{label}: the failed fallback adds one more failure"
+            );
+
+            // The sink's stringified wording alone is never a discriminator.
+            let stringified = anyhow::anyhow!(
+                "segment 0123456789abcdef already exists with different content; refusing to overwrite it"
+            );
+            assert!(!allows_v1_fallback(&stringified), "{label}: a stringified error must not route to v1");
         }
-        // Message text alone is not a discriminator: the sink stringifies the same wording.
-        let stringified = anyhow::anyhow!(
-            "segment 0123456789abcdef already exists with different content; refusing to overwrite it"
-        );
-        assert!(!allows_v1_fallback(&stringified), "a stringified sink error must never route to v1");
-        assert!(
-            non_recoverable[0].1.to_string().contains("budget"),
-            "the original error context must survive"
-        );
     }
 
     #[test]
