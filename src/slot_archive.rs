@@ -325,11 +325,38 @@ pub struct SegmentedRestorePlan {
     pub fingerprint: u64,
     /// Exact token history, from the `STRSTATE` header; also the install length.
     pub tokens: Vec<u32>,
+    /// Conversation scope validated against the state header; the model bridge needs it to install the history.
+    pub conversation: Option<String>,
     pub rope_offset: i32,
     /// The `STRSTATE` file (token list plus the `STRRSEG` recurrent payload).
     pub state_path: PathBuf,
     /// Ordered KV segments, a contiguous cover of `[0, tokens.len())`.
     pub segments: Vec<SegmentedRestoreSegment>,
+}
+
+// Test-only per-thread counter of validated plan builds. It lives in debug/test builds so a setup seam can prove
+// one plan serves a whole async restore; release binaries compile none of it and pay no runtime cost.
+#[cfg(debug_assertions)]
+thread_local! {
+    static SEGMENTED_PLAN_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Reset the test-only per-thread plan-build counter (a no-op in release builds).
+pub fn reset_segmented_plan_build_count() {
+    #[cfg(debug_assertions)]
+    SEGMENTED_PLAN_BUILDS.with(|c| c.set(0));
+}
+
+/// Number of validated plans built on this thread since the last reset (0 in release builds).
+pub fn segmented_plan_build_count() -> usize {
+    #[cfg(debug_assertions)]
+    {
+        SEGMENTED_PLAN_BUILDS.with(std::cell::Cell::get)
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        0
+    }
 }
 
 /// One message from the restore reader thread. Payloads are complete validated `STRKVSEG`/`STRRSEG` streams; the
@@ -437,23 +464,25 @@ impl AsyncSegmentedRestore {
     }
 }
 
-/// Build the immutable restore plan under a short archive lock, then spawn a reader thread that owns the file
-/// handles. The model thread installs payloads from the returned [`ChannelSegmentSource`]; the archive mutex is not
-/// held during any disk read or host→GPU copy.
+/// Build the immutable restore plan once under a short archive lock, then spawn a reader thread that owns the file
+/// handles. The same `Arc<SegmentedRestorePlan>` is returned to the caller (for the model-side install metadata) and
+/// moved into the reader, so no second validation pass is needed. The model thread installs payloads from the
+/// returned [`ChannelSegmentSource`]; the archive mutex is not held during any disk read or host→GPU copy.
 pub fn start_async_segmented_restore(
     archive: Arc<Mutex<Archive>>,
     entry: ArchiveEntry,
     lease: Option<Lease>,
-) -> Result<(ChannelSegmentSource, AsyncSegmentedRestore)> {
-    let plan = {
+) -> Result<(Arc<SegmentedRestorePlan>, ChannelSegmentSource, AsyncSegmentedRestore)> {
+    let plan = Arc::new({
         let guard = archive.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         guard.segmented_restore_plan(&entry)?
-    };
+    });
     let expected_segments = plan.segments.len();
     let (tx, rx) = sync_channel::<Result<RestoreMsg>>(RESTORE_RING);
+    let reader_plan = Arc::clone(&plan);
     let handle = std::thread::Builder::new()
         .name("slot-archive-restore".to_string())
-        .spawn(move || restore_reader_thread(plan, tx))
+        .spawn(move || restore_reader_thread(reader_plan, tx))
         .context("spawning the segmented restore reader")?;
     let source = ChannelSegmentSource {
         rx,
@@ -462,13 +491,13 @@ pub fn start_async_segmented_restore(
         state_seen: false,
         error: None,
     };
-    Ok((source, AsyncSegmentedRestore { handle: Some(handle), _lease: lease }))
+    Ok((plan, source, AsyncSegmentedRestore { handle: Some(handle), _lease: lease }))
 }
 
 /// The reader thread body. A read/validation error is sent through the channel (so the model thread sees it at the
 /// point it expected data) and returned so [`AsyncSegmentedRestore::join`] reports it too. A dropped receiver is a
 /// clean abort: no error is surfaced and the thread exits without touching the archive.
-fn restore_reader_thread(plan: SegmentedRestorePlan, tx: SyncSender<Result<RestoreMsg>>) -> Result<()> {
+fn restore_reader_thread(plan: Arc<SegmentedRestorePlan>, tx: SyncSender<Result<RestoreMsg>>) -> Result<()> {
     match read_restore_stream(&plan, &tx) {
         Ok(()) => Ok(()),
         Err(err) => {
@@ -1705,6 +1734,8 @@ impl Archive {
     /// the recurrent payload or any segment payload: [`start_async_segmented_restore`] gives that work to a reader
     /// thread so the archive mutex is never held across the disk reads or the model thread's host→GPU copies.
     pub fn segmented_restore_plan(&self, entry: &ArchiveEntry) -> Result<SegmentedRestorePlan> {
+        #[cfg(debug_assertions)]
+        SEGMENTED_PLAN_BUILDS.with(|c| c.set(c.get() + 1));
         if entry.format != 2 {
             bail!(
                 "slot archive: entry {} is format {}, not a segmented (format 2) entry",
@@ -1804,6 +1835,7 @@ impl Archive {
             owner: header.owner,
             fingerprint: header.fingerprint,
             tokens,
+            conversation: header.conversation.clone(),
             rope_offset: header.rope_offset,
             state_path,
             segments,
@@ -5351,6 +5383,44 @@ mod tests {
         assert_eq!(archive.stats().entries, 0);
     }
 
+    /// An async v2 restore holds its lookup lease through the reader thread: DELETE and GC must leave the entry and
+    /// its segment refs alone until the source is dropped and the reader joined. Normal refcounting resumes after.
+    #[test]
+    fn async_restore_lease_blocks_delete_and_gc_until_join() {
+        let tmp = TempDir::new("async-lease");
+        let dir = tmp.path();
+        let mut cfg = config(dir);
+        cfg.budget_bytes = RESERVE_BYTES + 1; // any entry makes the archive over target for GC
+        let mut archive = Archive::open(cfg).unwrap();
+        let tokens: Vec<u32> = (1..=12).collect();
+        let entry = v2_entry(&mut archive, 4, &tokens, "async-lease");
+        let segment_id = entry.segments[0].id.clone();
+        let state_path = entry.state_file.clone().unwrap();
+        let archive = Arc::new(Mutex::new(archive));
+        let lease = archive.lock().unwrap().lease(&entry.id).unwrap();
+
+        let (_plan, source, reader) =
+            start_async_segmented_restore(Arc::clone(&archive), entry.clone(), Some(lease)).unwrap();
+        {
+            let mut a = archive.lock().unwrap();
+            assert!(a.delete(&entry.id).is_err(), "a leased entry cannot be deleted");
+            let report = a.gc().unwrap();
+            assert_eq!(report.evicted, 0, "GC must skip a leased entry");
+            assert_eq!(a.leases(&entry.id), 1);
+            assert!(state_path.exists());
+            assert!(a.segments().segment(&segment_id).is_some(), "segment refs survive the lease");
+        }
+        drop(source);
+        reader.join().unwrap();
+        {
+            let mut a = archive.lock().unwrap();
+            assert_eq!(a.leases(&entry.id), 0, "joining the reader releases the lease");
+            assert_eq!(a.delete(&entry.id).unwrap(), entry.bytes);
+            assert!(!state_path.exists());
+            assert!(a.segments().segment(&segment_id).is_none(), "delete releases shared refs exactly once");
+        }
+    }
+
     #[test]
     fn double_lease_needs_two_drops() {
         let tmp = TempDir::new("double-lease");
@@ -6660,8 +6730,11 @@ mod tests {
         let entry = v2_entry(&mut archive, 5, &tokens, "segmented");
         let state_path = entry.state_file.clone().unwrap();
         let archive = Arc::new(Mutex::new(archive));
-        let (mut source, handle) =
+        let (plan, mut source, handle) =
             start_async_segmented_restore(Arc::clone(&archive), entry.clone(), None).unwrap();
+        assert_eq!(plan.tokens, tokens, "the caller gets the same validated plan the reader uses");
+        assert_eq!(plan.owner, 5);
+        assert_eq!(plan.segments.len(), entry.segments.len());
 
         let mut next = 0usize;
         let mut ranges = Vec::new();
@@ -6694,7 +6767,7 @@ mod tests {
         fs::write(&file, &data[..data.len() - 1]).unwrap();
 
         let archive = Arc::new(Mutex::new(archive));
-        let (mut source, handle) =
+        let (_plan, mut source, handle) =
             start_async_segmented_restore(Arc::clone(&archive), entry, None).unwrap();
         let err = source.next().unwrap_err();
         assert!(format!("{err:#}").contains("segment file"), "{err:#}");
@@ -6713,7 +6786,7 @@ mod tests {
         let entry = v2_entry(&mut archive, 1, &tokens, "segmented");
         let state = entry.state_file.clone().unwrap();
         let archive = Arc::new(Mutex::new(archive));
-        let (mut source, handle) =
+        let (_plan, mut source, handle) =
             start_async_segmented_restore(Arc::clone(&archive), entry, None).unwrap();
 
         let data = fs::read(&state).unwrap();
@@ -6735,7 +6808,7 @@ mod tests {
         let tokens: Vec<u32> = (1..=64).collect();
         let entry = v2_entry(&mut archive, 1, &tokens, "segmented");
         let archive = Arc::new(Mutex::new(archive));
-        let (mut source, handle) =
+        let (_plan, mut source, handle) =
             start_async_segmented_restore(Arc::clone(&archive), entry, None).unwrap();
         assert!(source.next().unwrap().is_some());
         drop(source);
