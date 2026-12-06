@@ -71,6 +71,63 @@ fn push_copy_chunks(plan: &mut Vec<CopyPlan>, part: usize, buf: &Buf, offset: us
     }
 }
 
+/// The bounded copy plan of one already-validated v1 frame, starting at offset 0. Both the recurrent frames and
+/// the KV frames in [`GpuModel::install_slot_stream`] go through this helper, so the v1 restore and the CPU-only
+/// unit tests exercise the same copy cadence as the production path.
+fn plan_v1_frame(part: usize, buf: &Buf, len: usize) -> Vec<CopyPlan> {
+    let mut plan = Vec::new();
+    push_copy_chunks(&mut plan, part, buf, 0, len);
+    plan
+}
+
+/// The target of one bounded restore copy plan. `GpuModel` puts into device memory and runs `between`; the
+/// unit tests use an in-memory target so the exact v1 copy cadence is observable without a GPU.
+trait CopyTarget {
+    fn put_copy(&mut self, part: usize, buf: &Buf, offset: usize, bytes: &[u8]) -> Result<()>;
+    fn after_copy(&mut self) -> Result<()>;
+}
+
+struct GpuCopyTarget<'a, 'm, F> {
+    model: &'a mut GpuModel<'m>,
+    slot: usize,
+    between: &'a mut F,
+}
+
+impl<'a, 'm, F> CopyTarget for GpuCopyTarget<'a, 'm, F>
+where
+    F: FnMut(&mut GpuModel<'_>) -> Result<()>,
+{
+    fn put_copy(&mut self, part: usize, buf: &Buf, offset: usize, bytes: &[u8]) -> Result<()> {
+        self.model.use_slot(self.slot);
+        self.model.part_ref(part)?.put(bytes, buf, offset)
+    }
+
+    fn after_copy(&mut self) -> Result<()> {
+        if let Err(e) = (self.between)(self.model) {
+            self.model.use_slot(self.slot);
+            Err(e)
+        } else {
+            Ok(())
+        }
+    }
+}
+
+/// Read a restore plan from `inp` through `target`, yielding after each completed chunk. A short read or a
+/// read error leaves the incomplete chunk unput and unyielded; the caller's reset path clears partial state.
+fn execute_copy_plan<R: Read, T: CopyTarget + ?Sized>(
+    plan: &[CopyPlan],
+    inp: &mut R,
+    target: &mut T,
+) -> Result<()> {
+    for &(part, ref b, offset, len) in plan {
+        let mut v = vec![0u8; len];
+        inp.read_exact(&mut v)?;
+        target.put_copy(part, b, offset, &v)?;
+        target.after_copy()?;
+    }
+    Ok(())
+}
+
 /// The no-op interleaving point used by the existing public API: `save_slot_to`, `restore_slot_from` and the
 /// segmented variants keep their old behaviour by passing this for `between`.
 fn no_yield(_: &mut GpuModel<'_>) -> Result<()> { Ok(()) }
@@ -1124,7 +1181,8 @@ impl GpuModel<'_> {
                         ensure!(len == b.len(), "slot file recurrent buffer {len} bytes, this model has {}", b.len());
                         (Buf::clone(b), len)
                     };
-                    self.read_copies(slot, &[(part, b, 0, len)], &mut inp, between)?;
+                    let plan = plan_v1_frame(part, &b, len);
+                    self.read_copies(slot, &plan, &mut inp, between)?;
                 }
                 let n_kv = {
                     self.use_slot(slot);
@@ -1144,7 +1202,8 @@ impl GpuModel<'_> {
                         ensure!(bytes <= b.len(), "slot file KV rows do not fit the slot buffer");
                         (Buf::clone(b), bytes)
                     };
-                    self.read_copies(slot, &[(part, b, 0, bytes)], &mut inp, between)?;
+                    let plan = plan_v1_frame(part, &b, bytes);
+                    self.read_copies(slot, &plan, &mut inp, between)?;
                 }
                 self.use_slot(slot);
                 let p = self.part_mut(part)?;
@@ -1307,20 +1366,9 @@ impl GpuModel<'_> {
         inp: &mut R,
         between: &mut F,
     ) -> Result<()> {
-        for (part, b, offset, len) in plan {
-            self.use_slot(slot);
-            let mut v = vec![0u8; *len];
-            inp.read_exact(&mut v)?;
-            {
-                let g = self.part_ref(*part)?;
-                g.put(&v, b, *offset)?;
-            }
-            if let Err(e) = between(self) {
-                self.use_slot(slot);
-                return Err(e);
-            }
-        }
-        self.use_slot(slot);
+        let mut target = GpuCopyTarget { model: self, slot, between };
+        execute_copy_plan(plan, inp, &mut target)?;
+        target.model.use_slot(slot);
         Ok(())
     }
 
@@ -2455,6 +2503,127 @@ mod tests {
         let mut empty = Vec::new();
         push_copy_chunks(&mut empty, 0, &buf, 0, 0);
         assert!(empty.is_empty());
+    }
+
+    /// A host-only copy target: every completed chunk is recorded with its part, buffer, offset and bytes, and
+    /// every completed chunk also counts as one `between` turn, just as in the production executor.
+    #[derive(Default)]
+    struct RecordingTarget {
+        puts: Vec<(usize, u64, usize, Vec<u8>)>,
+        callbacks: usize,
+    }
+
+    impl CopyTarget for RecordingTarget {
+        fn put_copy(&mut self, part: usize, buf: &Buf, offset: usize, bytes: &[u8]) -> Result<()> {
+            self.puts.push((part, buf.addr(), offset, bytes.to_vec()));
+            Ok(())
+        }
+        fn after_copy(&mut self) -> Result<()> { self.callbacks += 1; Ok(()) }
+    }
+
+    /// A synthetic v1 frame sequence, installed through the same plan helper and copy executor the production
+    /// restore uses. Distinct buffer addresses identify the frames in the recorded chunk list.
+    struct V1Frames {
+        frames: Vec<(usize, u64, Vec<u8>)>,
+        bytes: Vec<u8>,
+    }
+
+    impl V1Frames {
+        fn new(frames: Vec<(usize, u64, Vec<u8>)>) -> Self {
+            let bytes = frames.iter().flat_map(|(_, _, data)| data.iter().copied()).collect();
+            Self { frames, bytes }
+        }
+
+        fn install<R: Read>(&self, inp: &mut R, target: &mut RecordingTarget) -> Result<()> {
+            for (part, addr, data) in &self.frames {
+                let b = Buf::new(*addr, data.len(), ());
+                execute_copy_plan(&plan_v1_frame(*part, &b, data.len()), inp, target)?;
+            }
+            Ok(())
+        }
+    }
+
+    fn assert_v1_round_trip(frames: &V1Frames, target: &RecordingTarget) {
+        let big = &frames.frames[0].2;
+        let big_buf = Buf::new(frames.frames[0].1, big.len(), ());
+        let plan = plan_v1_frame(frames.frames[0].0, &big_buf, big.len());
+        assert_eq!(plan.iter().map(|e| e.3).collect::<Vec<_>>(), vec![CHUNK, 17], "large frame is not bounded");
+        assert_eq!(plan.iter().map(|e| e.2).collect::<Vec<_>>(), vec![0, CHUNK], "chunk offsets are wrong");
+        assert!(plan.iter().all(|e| e.3 > 0 && e.3 <= CHUNK));
+        assert!(target.puts.iter().all(|(_, _, _, v)| !v.is_empty() && v.len() <= CHUNK));
+        // Two chunks for the large frame, one each for the small and KV frames, none for the empty frame.
+        assert_eq!(target.callbacks, 4, "one yield per completed chunk, none for the empty frame");
+
+        let mut got = Vec::new();
+        for &(part, addr, ref data) in &frames.frames {
+            let mut frame = Vec::new();
+            let mut offset = 0usize;
+            for &(p, a, off, ref v) in &target.puts {
+                if a == addr {
+                    assert_eq!(p, part, "chunk attributed to the wrong part");
+                    assert_eq!(off, offset, "frame chunks must be contiguous from offset 0");
+                    offset += v.len();
+                    frame.extend_from_slice(v);
+                }
+            }
+            assert_eq!(frame, *data, "frame bytes or order changed");
+            got.extend_from_slice(&frame);
+        }
+        assert_eq!(got, frames.bytes, "the reassembled stream differs from the input");
+    }
+
+    /// A `CHUNK + 17` frame becomes two bounded copies with two yields; an empty frame allocates and yields
+    /// nothing; the remaining frames keep their bytes and order. Both the sync `Cursor` and the async
+    /// `ChannelReader` (fed by `spawn_reader` in small reads) must produce the same result.
+    #[test]
+    fn v1_restore_chunks_large_frames_and_preserves_frame_order() {
+        let frames = V1Frames::new(vec![
+            (0, 1, pattern(CHUNK + 17)),
+            (0, 2, Vec::new()),
+            (0, 3, pattern(9)),
+            (1, 4, pattern(37)),
+        ]);
+
+        let mut target = RecordingTarget::default();
+        frames.install(&mut Cursor::new(frames.bytes.clone()), &mut target).unwrap();
+        assert_v1_round_trip(&frames, &target);
+
+        let (tx, rx) = sync_channel(1);
+        let worker = spawn_reader(Cursor::new(frames.bytes.clone()), tx, 997);
+        let mut inp = ChannelReader::new(rx);
+        let mut target = RecordingTarget::default();
+        frames.install(&mut inp, &mut target).unwrap();
+        drop(inp);
+        worker.join().unwrap();
+        assert_v1_round_trip(&frames, &target);
+    }
+
+    /// A short read or an injected error in the second chunk propagates; only the fully completed first chunk
+    /// is put and yielded, and no later frame is consumed.
+    #[test]
+    fn v1_restore_propagates_short_reads_between_chunks() {
+        let big = pattern(CHUNK + 17);
+        let frames = V1Frames::new(vec![(0, 1, big.clone())]);
+
+        let mut truncated = big;
+        truncated.truncate(CHUNK + 3);
+        let mut target = RecordingTarget::default();
+        let e = frames.install(&mut Cursor::new(truncated), &mut target).unwrap_err();
+        assert_eq!(e.downcast_ref::<io::Error>().map(|e| e.kind()), Some(io::ErrorKind::UnexpectedEof), "{e:#}");
+        assert_eq!(target.puts.len(), 1, "the incomplete chunk was put");
+        assert_eq!(target.puts[0].3.len(), CHUNK);
+        assert_eq!(target.callbacks, 1, "the incomplete chunk yielded");
+
+        let (tx, rx) = sync_channel(2);
+        let worker = spawn_reader(FailAfter { left: CHUNK + 5 }, tx, 4096);
+        let mut inp = ChannelReader::new(rx);
+        let mut target = RecordingTarget::default();
+        let e = frames.install(&mut inp, &mut target).unwrap_err();
+        assert!(format!("{e:#}").contains("read failed"), "{e:#}");
+        assert_eq!(target.puts.len(), 1, "the incomplete chunk was put");
+        assert_eq!(target.callbacks, 1, "the incomplete chunk yielded");
+        drop(inp);
+        worker.join().unwrap();
     }
 
     // The preflight walker is pure framing, so these tests need no GPU.
