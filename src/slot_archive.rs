@@ -21,6 +21,8 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, MutexGuard};
+#[cfg(test)]
+use std::sync::{Condvar, TryLockError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -239,6 +241,90 @@ pub struct Archive {
     last_touch_flush_ms: u64,
     /// Test-only deterministic I/O latency; `IoDelay::ZERO` for every production archive.
     io_delay: IoDelay,
+    /// Test-only barrier inside the commit, armed by the deferred-finish visibility test. `None` for every
+    /// production archive and every other test, so the commit path is unaffected outside that one test.
+    #[cfg(test)]
+    commit_gate: Option<Arc<CommitGate>>,
+}
+
+/// Test-only barrier inside the v2 commit. It pauses the writer after the in-memory row is staged but before the
+/// journal is appended and synced, so a test can probe the reader-visible durability boundary without a sleep.
+/// The type does not exist in non-test builds.
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct CommitGate {
+    state: Mutex<CommitGateState>,
+    cv: Condvar,
+}
+
+#[cfg(test)]
+#[derive(Default)]
+struct CommitGateState {
+    arrived: bool,
+    released: bool,
+}
+
+#[cfg(test)]
+impl CommitGate {
+    /// Writer side: announce that the row is staged and block until the test releases the gate.
+    fn arrive_and_wait(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.arrived = true;
+        self.cv.notify_all();
+        while !state.released {
+            state = self.cv.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    /// Test side: block until the writer is paused at the gate. The deadline is only a liveness guard against a
+    /// hang; no visibility assertion depends on elapsed time.
+    fn wait_until_arrived(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !state.arrived {
+            let (next, timeout) = self
+                .cv
+                .wait_timeout(state, deadline.saturating_duration_since(Instant::now()))
+                .unwrap_or_else(|e| e.into_inner());
+            state = next;
+            if timeout.timed_out() {
+                panic!("writer did not reach the pre-durability commit gate");
+            }
+        }
+    }
+
+    /// Test side: let the writer proceed with the durable commit.
+    fn release(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.released = true;
+        self.cv.notify_all();
+    }
+}
+
+/// Releases a [`CommitGate`] on drop, so a panicking assertion while the writer is paused cannot strand it.
+#[cfg(test)]
+pub(crate) struct CommitGateRelease<'a>(Option<&'a CommitGate>);
+
+#[cfg(test)]
+impl<'a> CommitGateRelease<'a> {
+    fn new(gate: &'a CommitGate) -> Self {
+        Self(Some(gate))
+    }
+
+    fn release(mut self) {
+        if let Some(gate) = self.0.take() {
+            gate.release();
+        }
+    }
+}
+
+#[cfg(test)]
+impl Drop for CommitGateRelease<'_> {
+    fn drop(&mut self) {
+        if let Some(gate) = self.0.take() {
+            gate.release();
+        }
+    }
 }
 
 /// A transient reference to an archive entry, held while a restore or save is in flight.
@@ -917,6 +1003,8 @@ impl Archive {
             manifest_bytes,
             last_touch_flush_ms: now_ms(),
             io_delay,
+            #[cfg(test)]
+            commit_gate: None,
         };
         if changed {
             archive.compact()?;
@@ -926,6 +1014,12 @@ impl Archive {
 
     pub fn config(&self) -> &ArchiveConfig {
         &self.cfg
+    }
+
+    /// Arm the test-only pre-durability barrier. Only the deferred-finish visibility test calls this.
+    #[cfg(test)]
+    pub(crate) fn arm_commit_gate(&mut self, gate: Arc<CommitGate>) {
+        self.commit_gate = Some(gate);
     }
 
     /// The content-addressed KV segment store (inspection/GC; never exposed by the HTTP API).
@@ -1646,6 +1740,12 @@ impl Archive {
             format: 2,
         };
         self.entries.insert(save.id.clone(), entry.clone());
+        // Test-only: pause with the row staged in memory but not yet journaled, so the deferred-finish test can
+        // probe the reader-visible boundary. Every production archive (and every other test) has no gate.
+        #[cfg(test)]
+        if let Some(gate) = self.commit_gate.as_ref() {
+            gate.arrive_and_wait();
+        }
         let record = JournalOp::Add { v: JOURNAL_VERSION, entry: self.manifest_row(&entry) };
         self.io_delay.commit();
         if let Err(err) = self.append_journal(&record) {
@@ -7479,6 +7579,8 @@ mod tests {
         let owner = 9u64;
         let tokens = vec![10u32, 11, 12, 13, 14, 15];
         let archive = Arc::new(Mutex::new(Archive::open(config(tmp.path())).unwrap()));
+        let gate = Arc::new(CommitGate::default());
+        archive.lock().unwrap().arm_commit_gate(Arc::clone(&gate));
         let (mut sink, writer) = start_async_segmented_save(archive.clone(), owner, "test").unwrap();
         sink.begin(&tokens, owner, FP, 0).unwrap();
         let mut parent: Option<String> = None;
@@ -7487,18 +7589,29 @@ mod tests {
             parent = Some(sink.put(parent.as_deref(), chunk, &payload).unwrap());
         }
         sink.state(&tokens, b"test-recurrent-payload").unwrap();
-        sink.finish_deferred().unwrap();
-        // Hold the archive lock across the assertion: the writer commits under the same lock, so it cannot publish
-        // the entry while we check. A plain `list()` here would race the writer and be flaky, not a proof.
-        {
-            let a = archive.lock().unwrap();
-            assert!(a.list(None, 0).is_empty(), "no entry before the commit");
-        }
 
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while !writer.is_finished() && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(1));
+        // Hold the archive mutex across the queueing of the deferred finish and the assertion: the writer commits
+        // under this same mutex, so it cannot publish the entry while the guard is held. The check therefore runs
+        // after Finish was queued but before the writer can commit, instead of racing the writer for the lock.
+        // Two segments + state + finish fill but do not exceed ASYNC_SEGMENT_RING, so the bounded send cannot
+        // block while the mutex is held.
+        let guard = archive.lock().unwrap();
+        sink.finish_deferred().unwrap();
+        assert!(guard.list(None, 0).is_empty(), "no entry before the commit");
+        drop(guard);
+
+        // The writer pauses inside the commit after staging the row but before the journal sync. Probing the normal
+        // read boundary here must either be excluded by the commit mutex or see no entry. If a future ordering
+        // published the row before durability, the reader would see it and this assertion would fail.
+        let release = CommitGateRelease::new(&gate);
+        gate.wait_until_arrived();
+        match archive.try_lock() {
+            Ok(a) => assert!(a.list(None, 0).is_empty(), "entry became visible before journal durability"),
+            Err(TryLockError::WouldBlock) => {} // expected: writer holds the commit mutex
+            Err(TryLockError::Poisoned(_)) => panic!("archive mutex poisoned"),
         }
+        release.release();
+
         let entry = writer.join().unwrap();
         assert_eq!(entry.n_tokens, tokens.len());
         assert!(archive.lock().unwrap().lookup(owner, &tokens, tokens.len(), FP, 16).unwrap().is_some());
