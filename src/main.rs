@@ -5160,6 +5160,16 @@ fn archive_lookup(archive: &ArchiveHandle, owner: u64, conversation: Option<&str
     }
 }
 
+/// An automatic restore is only allowed when the exact KV plan is feasible and every victim other than the target
+/// is empty. An infeasible/missing plan is blocked too: never force an eviction for a disk hit. A blocked hit
+/// leaves the slot untouched and falls back to ordinary prefill.
+fn restore_blocked(plan: Option<&[usize]>, target: usize, nonempty: impl Fn(usize) -> bool) -> bool {
+    match plan {
+        None => true,
+        Some(victims) => victims.iter().any(|&v| v != target && nonempty(v)),
+    }
+}
+
 /// Restore `entry` into an idle slot. Format 2 entries build an immutable plan with
 /// [`slot_archive::start_async_segmented_restore`] under a short archive lock, then a reader thread reads and
 /// validates the segment/state payloads while the model thread performs the H2D copies and install
@@ -5247,19 +5257,22 @@ fn archive_before_single(archive: &ArchiveHandle, g: &mut GpuModel, owner: u64, 
     let hit = archive_lookup(archive, owner, conversation, ids, keep, g.slot_fingerprint(), g.ctx());
     // The lease lives until the restore finishes (or the block is left without one). It cannot outlive this
     // function, and no queue wait happens while it is held.
-    if let Some((hit, lease)) = hit && hit.n_tokens <= keep {
+    if let Some((hit, lease)) = hit {
         let (sv, _) = g.slot_saved(0);
         let saved = if g.slot_saved_scope(0).matches(owner, conversation) && ids[..keep].starts_with(sv) { sv.len() } else { 0 };
         // The live sequence (prompt + reply) may be longer than the saved boundary and needs no restore at all.
         // A same-length archive entry adds nothing: the slot already holds that many tokens (tail rewind included).
         let live = if g.slot_live_scope(0).matches(owner, conversation) { g.slot_live_match(0, ids, keep) } else { 0 };
         let full = g.slot_tokens(0).len();
-        let usable_full = g.slot_live_scope(0).matches(owner, conversation) && !g.slot_shifted(0) && g.slot_pos(0) == full;
-        let ram = saved.max(if usable_full { full } else { live });
-        if hit.n_tokens > ram {
+        let full_cursor = g.slot_live_scope(0).matches(owner, conversation) && !g.slot_shifted(0) && g.slot_pos(0) == full;
+        // Score RAM by what prefill can actually reuse, never by the raw resident length: a full but divergent
+        // history is only reusable up to `live` (which already enforces the rewind bounds).
+        let ram = slot_archive::resident_reusable_prefix(saved, live, full, full_cursor);
+        if slot_archive::disk_hit_beats_resident(ram, hit.n_tokens, keep) {
             // Automatic restore never evicts a non-empty slot (under a unified budget). An infeasible plan is blocked too.
-            let blocked = g.kv_plan_exact(0, hit.n_tokens).map_or(true,
-                |p| p.victims.iter().any(|&v| v != 0 && !g.slot_tokens(v).is_empty()));
+            let plan = g.kv_plan_exact(0, hit.n_tokens).ok();
+            let blocked = restore_blocked(plan.as_ref().map(|p| p.victims.as_slice()), 0,
+                |v| !g.slot_tokens(v).is_empty());
             if !blocked {
                 let slot_conv = g.slot_conversation(0).map(str::to_string);
                 if !g.slot_tokens(0).is_empty()
@@ -6027,23 +6040,25 @@ impl Serving {
                         let own = |scope: &rusting_strata::gpu_model::Scope| scope.matches(owner, conversation.as_deref());
                         let saved_n = if own(g.slot_saved_scope(sl)) && ids[..keep].starts_with(sv) { sv.len() } else { 0 };
                         let live = if own(g.slot_live_scope(sl)) { g.slot_live_match(sl, ids, keep) } else { 0 };
-                        // An archive entry is worth a restore only if it is longer than what the slot already holds
-                        // for this conversation; the same-length live state may still be reusable after a tail rewind.
+                        // An archive entry is worth a restore only if it is longer than what the slot can actually
+                        // reuse for this conversation; a same-length live state may still be reusable after a tail
+                        // rewind, so ties still prefer RAM. Score with the same rule as the single-slot path.
                         let full = g.slot_tokens(sl).len();
-                        let usable_full = own(g.slot_live_scope(sl)) && !g.slot_shifted(sl) && g.slot_pos(sl) == full;
-                        let ram = saved_n.max(if usable_full { full } else { live });
+                        let full_cursor = own(g.slot_live_scope(sl)) && !g.slot_shifted(sl) && g.slot_pos(sl) == full;
+                        let ram = slot_archive::resident_reusable_prefix(saved_n, live, full, full_cursor);
                         // The lease protects the chosen hit only until this iteration has tried the restore. Every
                         // early exit below (RAM already longer, no free slot, blocked unified growth) leaves the
                         // block with the lease still unused and drops it before admission continues.
                         if let Some((hit, lease)) = archive_lookup(archive, owner, conversation.as_deref(), ids, keep,
                             g.slot_fingerprint(), g.ctx())
-                            && hit.n_tokens <= keep && hit.n_tokens > ram
+                            && slot_archive::disk_hit_beats_resident(ram, hit.n_tokens, keep)
                             && let Some(rs) = (0..n).filter(|&i| free(i))
                                 .min_by_key(|&i| (if g.slot_tokens(i).is_empty() { 0u8 } else { 1 }, s.freed[i])) {
                             // Under a unified KV budget, never evict a non-empty slot for an automatic restore.
                             g.set_active(&s.active());
-                            let blocked = g.kv_plan_exact(rs, hit.n_tokens).map_or(true,
-                                |p| p.victims.iter().any(|&v| v != rs && !g.slot_tokens(v).is_empty()));
+                            let plan = g.kv_plan_exact(rs, hit.n_tokens).ok();
+                            let blocked = restore_blocked(plan.as_ref().map(|p| p.victims.as_slice()), rs,
+                                |v| !g.slot_tokens(v).is_empty());
                             if !blocked {
                                 // The target's old conversation is lost by the restore: checkpoint it first. The slot
                                 // is pinned while the copy runs, so decodes of the other slots may proceed but the
@@ -8500,6 +8515,58 @@ mod archive_shutdown_tests {
         assert!(shutdown_budget(now - Duration::from_secs(31), Duration::from_secs(30)).is_none());
         // Exactly at the deadline counts as spent: the next slot is skipped.
         assert!(shutdown_budget(now - Duration::from_millis(5), Duration::from_millis(5)).is_none());
+    }
+}
+
+#[cfg(test)]
+mod archive_admission_tests {
+    use super::*;
+    use rusting_strata::slot_archive::{disk_hit_beats_resident, resident_reusable_prefix};
+
+    #[test]
+    fn disk_hit_beats_longer_diverged_live_history() {
+        // The resident history is 12 tokens and sits at its end, but the new prompt shares only 4 of them.
+        // An exact 8-token disk prefix must beat that 4-token reusable prefix. The old full-length score (12)
+        // suppressed the hit; both admission paths now use the same shared rule.
+        let ram = resident_reusable_prefix(0, 4, 12, true);
+        assert_eq!(ram, 4, "a divergent resident history only offers its matching prefix");
+        assert!(disk_hit_beats_resident(ram, 8, 16));
+        // The parallel path scores the same facts the same way before choosing a restore target.
+        let ram_parallel = resident_reusable_prefix(0, 4, 12, true);
+        assert!(disk_hit_beats_resident(ram_parallel, 8, 16));
+    }
+
+    #[test]
+    fn disk_hit_wins_when_live_tail_is_not_rewindable() {
+        // A recurrent/ring model can offer no live prefix when the tail cannot be rewound. The raw 12-token
+        // history must not stand in for that zero-token match.
+        let ram = resident_reusable_prefix(0, 0, 12, true);
+        assert_eq!(ram, 0);
+        assert!(disk_hit_beats_resident(ram, 8, 16));
+    }
+
+    #[test]
+    fn equal_length_hit_keeps_ram() {
+        // Ties prefer RAM, even when the resident history is longer than the matched live prefix.
+        let ram = resident_reusable_prefix(0, 8, 12, true);
+        assert_eq!(ram, 8);
+        assert!(!disk_hit_beats_resident(ram, 8, 16));
+        // A hit longer than `keep` is refused regardless of the resident score.
+        assert!(!disk_hit_beats_resident(0, 9, 8));
+    }
+
+    #[test]
+    fn infeasible_restore_does_not_evict_nonempty_victim() {
+        let empty = |_v: usize| false;
+        let nonempty_one = |v: usize| v == 1;
+        assert!(restore_blocked(None, 0, empty), "an infeasible plan is blocked");
+        assert!(!restore_blocked(Some(&[]), 0, empty), "an empty plan needs no victim");
+        assert!(restore_blocked(Some(&[0, 1]), 0, nonempty_one), "a non-empty victim blocks");
+        assert!(!restore_blocked(Some(&[0, 2]), 0, nonempty_one), "the target and empty victims are fine");
+        // A blocked hit never restores, so the resident slot keeps its tokens and prefill proceeds unchanged.
+        let ram = resident_reusable_prefix(0, 0, 12, true);
+        assert!(disk_hit_beats_resident(ram, 8, 16));
+        assert!(restore_blocked(Some(&[1]), 0, nonempty_one));
     }
 }
 
