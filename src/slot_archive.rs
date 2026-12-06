@@ -279,6 +279,27 @@ impl Drop for Lease {
 }
 
 // ---------------------------------------------------------------------------------------------------------
+// Admission policy shared by the single-slot and parallel restore paths
+// ---------------------------------------------------------------------------------------------------------
+
+/// Longest prefix of `tokens[..keep]` that a slot's resident state can actually reuse. `saved` is the in-scope
+/// saved prefix; `live` is the in-scope `slot_live_match`, which already applies the model's rewind/snapshot
+/// bounds. `full` is the raw resident history length and `full_cursor` says the sequence is unshifted and at its
+/// end. A full, internally intact history that diverges from the new prompt is only reusable up to `live`:
+/// treating `full` as the score is what lets a shorter exact disk hit be skipped (#46).
+pub fn resident_reusable_prefix(saved: usize, live: usize, full: usize, full_cursor: bool) -> usize {
+    debug_assert!(full >= live, "a reusable prefix cannot exceed the resident history");
+    let _ = full_cursor; // an intact cursor is not evidence that the prompt matches the resident tail
+    saved.max(live)
+}
+
+/// Whether a leased exact disk hit of `hit` tokens should be restored rather than reusing RAM. `keep` is the
+/// prompt prefix length; a hit that does not fit in it is refused. Ties prefer RAM.
+pub fn disk_hit_beats_resident(ram: usize, hit: usize, keep: usize) -> bool {
+    hit <= keep && hit > ram
+}
+
+// ---------------------------------------------------------------------------------------------------------
 // Asynchronous segmented restore: plan under a short lock, read on a worker, install on the model thread
 // ---------------------------------------------------------------------------------------------------------
 
@@ -5417,6 +5438,34 @@ mod tests {
         assert_eq!(archive.leases(&entry.id), 0);
         assert_eq!(archive.delete(&entry.id).unwrap(), entry.bytes);
         assert!(archive.list(None, 0).is_empty());
+    }
+
+    #[test]
+    fn unused_admission_lease_is_released() {
+        let tmp = TempDir::new("admission-lease");
+        let dir = tmp.path();
+        let mut archive = Archive::open(config(dir)).unwrap();
+        let tokens: Vec<u32> = (1..=12).collect();
+        let hit = save(&mut archive, 7, &tokens[..8]);
+
+        // A divergent resident history of 12 tokens only offers 4 reusable tokens: the 8-token disk hit must be
+        // admitted, so its lease stays alive until the restore consumes it.
+        let ram = resident_reusable_prefix(0, 4, 12, true);
+        assert!(disk_hit_beats_resident(ram, 8, 12), "the disk hit must beat a divergent resident history");
+        let admitted = archive.lookup_leased_conv(7, None, &tokens, 12, FP, 100).unwrap().unwrap();
+        assert_eq!(admitted.0.id, hit.id);
+        assert_eq!(archive.leases(&hit.id), 1);
+        assert!(archive.delete(&hit.id).is_err(), "an admitted hit keeps its lease");
+        drop(admitted);
+
+        // A tie (or a hit that cannot fit `keep`) declines the hit: its lease is released, so DELETE succeeds.
+        let ram_tie = resident_reusable_prefix(0, 8, 8, true);
+        assert!(!disk_hit_beats_resident(ram_tie, 8, 12));
+        let declined = archive.lookup_leased_conv(7, None, &tokens, 12, FP, 100).unwrap().unwrap();
+        assert_eq!(archive.leases(&hit.id), 1);
+        drop(declined);
+        assert_eq!(archive.leases(&hit.id), 0, "a declined hit must not keep a lease");
+        assert_eq!(archive.delete(&hit.id).unwrap(), hit.bytes);
     }
 
     #[test]
