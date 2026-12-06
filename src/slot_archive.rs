@@ -1379,10 +1379,10 @@ impl Archive {
                 bail!("slot archive: entry {id} is leased; cannot replace it with a segmented save");
             }
             if existing.format == 1 && self.entry_data_present(&existing) {
-                // Keep a valid prior v1 checkpoint until the v2 entry commits. Its row leaves the in-memory index
-                // so the v2 charge is budgeted as a replacement, but its `.slot` file and the on-disk manifest row
-                // are untouched: `abort_segmented` restores the row and the checkpoint stays usable on any failure.
-                self.entries.remove(&id);
+                // Keep a valid prior v1 checkpoint indexed until the v2 entry commits: a concurrent DELETE/GC
+                // compaction must serialize it into manifest.json, and a writer that never aborts must leave a
+                // durable row behind. `finish_segmented` hides its bytes only for the budget check (the v2 entry
+                // replaces it) and removes its `.slot` file only after the v2 commit succeeds.
                 save.replaced_v1 = Some(existing);
             } else {
                 // A stale row or a non-reusable v2 entry protects no checkpoint; keep the old immediate removal.
@@ -1593,9 +1593,19 @@ impl Archive {
             }
         };
 
-        if let Err(err) =
-            self.reserve_budget(&save.id, save.owner, bytes, save.fingerprint)
-        {
+        // The deferred v1 row stays in `entries` so any concurrent compaction persists it. For the budget check
+        // only, hide its bytes: the v2 entry replaces it, so charging both would reject a valid replacement. The
+        // archive mutex is held for this phase, so no other operation observes the temporary removal.
+        if let Some(old) = &save.replaced_v1 {
+            self.entries.remove(&old.id);
+        }
+        let reserved = self.reserve_budget(&save.id, save.owner, bytes, save.fingerprint);
+        if let Some(old) = &save.replaced_v1 {
+            if old.file.exists() {
+                self.entries.insert(old.id.clone(), old.clone());
+            }
+        }
+        if let Err(err) = reserved {
             self.abort_segmented(save);
             return Err(err);
         }
@@ -1666,10 +1676,12 @@ impl Archive {
         let taken = std::mem::take(&mut save.taken);
         save.refs.clear();
         self.release_segments(&taken);
-        // Restore a valid same-id v1 checkpoint deferred by `begin_segmented_conv`. Its file was never touched and
-        // no deletion was journaled, so reinserting the row makes it usable again with no disk repair.
+        // The deferred v1 row normally stayed indexed throughout (so compaction persisted it). Restore it only if
+        // a failed commit removed the replacement row from `entries`; never resurrect a row whose file is gone.
         if let Some(old) = save.replaced_v1.take() {
-            self.entries.insert(old.id.clone(), old);
+            if old.file.exists() {
+                self.entries.entry(old.id.clone()).or_insert(old);
+            }
         }
     }
 
@@ -7469,7 +7481,7 @@ mod tests {
             assert!(!pending.is_reusable());
             assert_eq!(pending.replaced_v1.as_ref().unwrap().id, v1.id);
             assert!(v1_file.exists(), "begin must not touch the prior v1 file");
-            assert!(!archive.entries.contains_key(&v1.id), "the row leaves the index for budget accounting");
+            assert!(archive.entries.contains_key(&v1.id), "the row stays indexed so compaction persists it");
             let mut parent = pending.parent().map(str::to_string);
             for chunk in tokens.chunks(4) {
                 let payload: Vec<u8> = chunk.iter().flat_map(|t| t.to_le_bytes()).collect();
@@ -7564,5 +7576,138 @@ mod tests {
         assert_eq!(archive.stats().entries, 1);
         assert_eq!(archive.entries[&v2.id].format, 2);
         assert!(!v1_file.exists());
+    }
+
+    /// The deferred v1 row stays indexed, so a concurrent compaction/DELETE/GC keeps it in `manifest.json` and a
+    /// reopen still finds it after a failed v2 save. The same holds when the writer never reaches `abort_segmented`.
+    #[test]
+    fn prior_v1_survives_failed_v2_across_concurrent_compaction_and_reopen() {
+        // Case 1: a normal DELETE of another entry compacts the manifest while the v2 save is pending, then the
+        // v2 commit fails at the journal and the archive is reopened.
+        {
+            let tmp = TempDir::new("v1-concurrent-compaction");
+            let dir = tmp.path();
+            let owner = 41u64;
+            let tokens: Vec<u32> = (1..=48).collect();
+            let others: Vec<u32> = (500..=512).collect();
+            let mut archive = Archive::open(config(dir)).unwrap();
+            let v1 = save(&mut archive, owner, &tokens);
+            let other = save(&mut archive, owner + 1, &others);
+            let v1_file = v1.file.clone();
+            drop(archive);
+
+            let mut archive = Archive::open(config(dir)).unwrap();
+            let mut pending =
+                archive.begin_segmented_conv(&tokens, owner, None, FP, 0, "checkpoint").unwrap();
+            assert!(archive.entries.contains_key(&v1.id), "the deferred row must stay indexed");
+            assert_eq!(pending.replaced_v1.as_ref().unwrap().id, v1.id);
+
+            assert_eq!(archive.delete(&other.id).unwrap(), other.bytes);
+            let manifest = manifest_json(dir);
+            assert!(
+                manifest["entries"].as_array().unwrap().iter().any(|row| {
+                    row.get("id").and_then(|v| v.as_str()) == Some(v1.id.as_str())
+                }),
+                "the deferred v1 row must survive a concurrent compaction"
+            );
+
+            let mut parent = pending.parent().map(str::to_string);
+            for chunk in tokens.chunks(4) {
+                let payload: Vec<u8> = chunk.iter().flat_map(|t| t.to_le_bytes()).collect();
+                parent = Some(archive.put_segment(&mut pending, parent.as_deref(), chunk, &payload).unwrap());
+            }
+            archive.put_state(&mut pending, &tokens, b"recurrent").unwrap();
+            let _ = fs::remove_file(dir.join(JOURNAL));
+            fs::create_dir(dir.join(JOURNAL)).unwrap();
+            let err = archive.finish_segmented(&mut pending).unwrap_err();
+            assert!(format!("{err:#}").contains(JOURNAL), "unexpected: {err:#}");
+            fs::remove_dir(dir.join(JOURNAL)).unwrap();
+            assert!(archive.entries.contains_key(&v1.id));
+            drop(archive);
+
+            let mut archive = Archive::open(config(dir)).unwrap();
+            assert_eq!(archive.lookup(owner, &tokens, tokens.len(), FP, 128).unwrap().unwrap().id, v1.id);
+            assert!(archive.entry_data_present(&archive.entries[&v1.id]));
+            assert!(v1_file.exists());
+            assert_eq!(archive.gc().unwrap().evicted, 0);
+            assert!(v1_file.exists(), "the prior checkpoint must survive GC after reopen");
+        }
+
+        // Case 2: a pending save is abandoned without abort (as a writer-thread panic would leave it) after a GC
+        // compaction. The row is still indexed, so a reopen must find the checkpoint.
+        {
+            let tmp = TempDir::new("v1-panic-no-abort");
+            let dir = tmp.path();
+            let owner = 42u64;
+            let tokens: Vec<u32> = (600..=648).collect();
+            let mut archive = Archive::open(config(dir)).unwrap();
+            let v1 = save(&mut archive, owner, &tokens);
+            let v1_file = v1.file.clone();
+            let mut pending =
+                archive.begin_segmented_conv(&tokens, owner, None, FP, 0, "checkpoint").unwrap();
+            let mut parent = pending.parent().map(str::to_string);
+            for chunk in tokens.chunks(4) {
+                let payload: Vec<u8> = chunk.iter().flat_map(|t| t.to_le_bytes()).collect();
+                parent = Some(archive.put_segment(&mut pending, parent.as_deref(), chunk, &payload).unwrap());
+            }
+            archive.put_state(&mut pending, &tokens, b"recurrent").unwrap();
+            archive.gc().unwrap();
+            assert!(
+                manifest_json(dir)["entries"].as_array().unwrap().iter().any(|row| {
+                    row.get("id").and_then(|v| v.as_str()) == Some(v1.id.as_str())
+                }),
+                "a GC compaction must keep the deferred row"
+            );
+            drop(pending); // no abort_segmented: the writer panic path
+            drop(archive);
+
+            let mut archive = Archive::open(config(dir)).unwrap();
+            assert_eq!(archive.lookup(owner, &tokens, tokens.len(), FP, 128).unwrap().unwrap().id, v1.id);
+            assert!(archive.entry_data_present(&archive.entries[&v1.id]));
+            assert!(v1_file.exists());
+            assert_eq!(archive.gc().unwrap().evicted, 0);
+        }
+    }
+
+    /// After a typed conflict and abort, `checkpoint_slot_v1` reuses the restored prior v1 entry (`Existing`).
+    /// That is correct, not stale data: the entry has the same fingerprint, owner, token history and scope, so it
+    /// is a usable format-1 checkpoint for exactly that history. The collision is a byte-level KV difference from
+    /// nondeterministic recomputation, not a different conversation state.
+    #[test]
+    fn typed_conflict_fallback_reuses_the_restored_prior_v1() {
+        let tmp = TempDir::new("conflict-reuses-v1");
+        let dir = tmp.path();
+        let owner = 51u64;
+        let tokens: Vec<u32> = (1..=8).collect();
+        let mut archive = Archive::open(config(dir)).unwrap();
+        let v1 = save(&mut archive, owner, &tokens);
+        let v1_file = v1.file.clone();
+        // A scoped v2 entry seeds segments under the same content-addressed ids.
+        v2_entry_conv(&mut archive, owner, Some("seed"), &tokens, "segmented");
+
+        let mut pending = archive.begin_segmented_conv(&tokens, owner, None, FP, 0, "checkpoint").unwrap();
+        let mut parent = pending.parent().map(str::to_string);
+        let first = &tokens[..4];
+        let matching: Vec<u8> = first.iter().flat_map(|t| t.to_le_bytes()).collect();
+        parent = Some(archive.put_segment(&mut pending, parent.as_deref(), first, &matching).unwrap());
+        let second = &tokens[4..8];
+        let different: Vec<u8> = second.iter().flat_map(|t| t.wrapping_add(50).to_le_bytes()).collect();
+        let err = archive
+            .put_segment(&mut pending, parent.as_deref(), second, &different)
+            .unwrap_err();
+        assert!(slot_segments::is_segment_conflict(&err), "unexpected: {err:#}");
+        archive.abort_segmented(&mut pending);
+        assert!(archive.entries.contains_key(&v1.id));
+
+        match archive.prepare_save_conv(owner, None, &tokens, FP, "checkpoint").unwrap() {
+            SaveSlot::Existing(existing) => {
+                assert_eq!(existing.id, v1.id);
+                assert_eq!(existing.format, 1);
+                assert_eq!(read_entry_tokens(&existing).unwrap(), tokens);
+                assert!(existing.file.exists());
+                assert_eq!(existing.file, v1_file);
+            }
+            SaveSlot::New { .. } => panic!("the restored prior v1 must be reused by the fallback"),
+        }
     }
 }
