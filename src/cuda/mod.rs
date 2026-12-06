@@ -24,7 +24,7 @@ pub(crate) const KERNELS: [&str; 92] = [
     "ds_rope", "rope_freq", "rope_cs", "qsa_pool", "qsa_score", "qsa_select", "rms_norm", "quant_xq", "argmax_part", "argmax_rows", "l2_norm", "rope_neox", "rms_norm_rope", "add", "swiglu", "swiglu_clamp", "situ", "situ_q", "softcap", "swiglu_q", "ssm_gates", "conv_silu", "deltanet_seq", "norm_gate",
     "hc_mix_q", "hc_write_norm", "kv_store", "kv_store_turbo", "attn_merge", "ha_post", "ha_wait", "router_topk", "moe_combine", "moe_route", "conv_seq", "conv_state",
     "moe_combine_seq", "moe_prefetch", "attn_prefill_64", "attn_prefill_128", "attn_prefill_256", "quant_q8", "gemm_splitk_sum", "x_to_f16",
-    "dequant_h_iq4_xs", "dequant_h_q5_k", "gemm_swiglu_apply",
+    "cublas_dequant_h_iq4_xs", "cublas_dequant_h_q5_k", "gemm_swiglu_apply",
     "hc_silu", "hc_mix", "hc_write", "ple_gate", "ple_conv", "dflash2_conv", "hadamard",
     "ink_mix", "ink_ctrl_gate", "ink_ctrl_out", "ink_ctrl_gate_b", "ink_ctrl_out_b", "ink_conv", "ink_conv_batch", "ink_clip", "ink_attn", "ink_attn_128", "ink_attn_128_q4", "ink_attn_merge",
     "ink_attn_prefill_32", "ink_attn_prefill_64", "ink_attn_prefill_128", "ink_attn_prefill_128_old", "ink_attn_prefill_128_kp", "ink_attn_prefill_128_kp16", "ink_attn_prefill_128_tc", "ink_attn_prefill_sh_32", "ink_attn_prefill_sh_64", "ink_attn_prefill_sh_128", "ink_ffn_sum", "ink_ffn_sum_mb", "ink_slots", "ink_route", "attn_sel", "mla_attn", "mla_attn_tc", "mla_combine", "idx_score", "idx_score_dec", "vit_attn", "vit_norm", "vit_bias", "vit_rope", "vit_attn_tc_80", "vit_attn_tc_128",
@@ -1096,7 +1096,7 @@ impl Gpu {
     /// into `out` (f16) without a GEMM. Not used by the engine.
     #[doc(hidden)]
     pub fn test_dequant_h(&self, ty: GgmlType, wd: u64, rows: usize, cols: usize, out: u64) -> anyhow::Result<()> {
-        let kn = match ty { GgmlType::IQ4XS => "dequant_h_iq4_xs", GgmlType::Q5K => "dequant_h_q5_k", _ => bail!("unsupported") };
+        let kn = match ty { GgmlType::IQ4XS => "cublas_dequant_h_iq4_xs", GgmlType::Q5K => "cublas_dequant_h_q5_k", _ => bail!("unsupported") };
         launch!(self, kn, cfg((rows as u32, 1), 256, 0), wd, out, cols as i32);
         Ok(())
     }
@@ -1198,7 +1198,7 @@ impl Gpu {
                 };
             }
             let p = self.ptr(slot.as_ref().unwrap());
-            let kn = match ty { GgmlType::IQ4XS => "dequant_h_iq4_xs", GgmlType::Q5K => "dequant_h_q5_k", _ => return Ok(false) };
+            let kn = match ty { GgmlType::IQ4XS => "cublas_dequant_h_iq4_xs", GgmlType::Q5K => "cublas_dequant_h_q5_k", _ => return Ok(false) };
             launch!(self, kn, cfg((rows as u32, 1), 256, 0), wd, p, cols as i32);
             p
         };

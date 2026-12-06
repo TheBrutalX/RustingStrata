@@ -1001,8 +1001,10 @@ QTYPES(DEF_DEQUANT)
 
 // IQ4_XS / Q5_K weights as f16 for the cuBLASLt prefill GEMM (Gpu::cublas_prefill). Same QI::get the fused tensor-core
 // path uses, so the values are bit-identical to gemm_q's; only the layout is different (a tight f16 [rows, cols]).
-#define DEF_DEQUANT_H(T, NAME, SBB)                                                                               \
-    extern "C" __global__ void dequant_h_##NAME(const u8* w, u16* out, int cols) {                                \
+// The `cublas_` prefix keeps these 3-argument kernels distinct from the generic 4-argument `dequant_h_*` family
+// (scaled dequant for the portable pinned prefill path) and avoids a duplicate extern "C" name with it.
+#define DEF_CUBLAS_DEQUANT_H(T, NAME, SBB)                                                                        \
+    extern "C" __global__ void cublas_dequant_h_##NAME(const u8* w, u16* out, int cols) {                         \
         const u8* r = w + (size_t)blockIdx.x * ROWB(cols, SBB);                                                  \
         for (int s = threadIdx.x; s < cols / 8; s += blockDim.x) {                                               \
             float v[8];                                                                                          \
@@ -1014,8 +1016,8 @@ QTYPES(DEF_DEQUANT)
             *(uint4*)(out + (size_t)blockIdx.x * cols + s * 8) = make_uint4(w0, w1, w2, w3);                     \
         }                                                                                                        \
     }
-DEF_DEQUANT_H(23, iq4_xs, 136)
-DEF_DEQUANT_H(13, q5_k, 176)
+DEF_CUBLAS_DEQUANT_H(23, iq4_xs, 136)
+DEF_CUBLAS_DEQUANT_H(13, q5_k, 176)
 
 // act = 1 of gemm_q: y = silu(y) * r, where r is the tight [tokens, rows] GEMM result and y may have padding rows.
 extern "C" __global__ void gemm_swiglu_apply(float* y, const float* r, int y_stride, int rows, int nd) {
