@@ -507,11 +507,20 @@ pinned until the request is admitted or `action=erase` clears it, so a reclaim c
 admission. The restored prefix is reported as `usage.prompt_tokens_details.cached_tokens`.
 
 **Shutdown.** With `--slot-archive-on-shutdown` (off by default), a graceful stop drains accepted requests and
-checkpoints every non-empty resident slot, most recently used first, within `--slot-archive-shutdown-timeout`
-(default 30 s). A slot still running at the deadline is skipped and logged; the process does not hang past the
-watchdog, and `SIGKILL`/crash cannot be covered. Without the flag, only entries checkpointed earlier survive, so
-call `action=checkpoint` before a planned restart. Set systemd `TimeoutStopSec` above the shutdown deadline plus
-the expert-profile save (the example above uses the default 300 s).
+checkpoints every non-empty resident slot, most recently used first. `--slot-archive-shutdown-timeout` (default 30 s)
+is an admission deadline checked *between* slots: a save already running is not interrupted and can finish after the
+deadline (the summary names the slot and the overrun), while slots still eligible afterwards are skipped and logged.
+The process can therefore stop later than the deadline. The server has no self-exit watchdog: the drain, checkpoint
+and summary run to completion; `SIGKILL`/crash cannot be covered. Without the flag, only entries checkpointed earlier
+survive, so call `action=checkpoint` before a planned restart. `systemd`'s `TimeoutStopSec` is the only hard stop (the
+installed `rustingstrata.service` and `rustingstrata-qwen4.service` use 300 s); the drain happens before the checkpoint
+deadline starts, so size
+`TimeoutStopSec >= max_drain + deadline + largest_save_commit + expert_save (~3 s) + margin`. There is no fixed drain
+limit (every accepted request is answered), so measure it from your traffic; the 120 s `REQUEST_TIME` only bounds
+reading a request, not generation. `TimeoutStopSec=60s` is an example assuming a short drain (~20 s), the default
+30 s deadline and a 1-2 s state save (the example above uses 300 s); for 10 GB states, a slow disk or a longer drain,
+use the formula instead. `systemd` is the only hard stop: if `TimeoutStopSec` is too small it sends `SIGKILL` mid-save,
+so the entry may not commit and the summary may never print.
 
 **Security and backups.** Entries are plaintext: the full token history (prompt, system prompt, tools and
 generated tokens) and the KV/recurrent state. Format-2 entries keep the tokens/recurrent state in `STRSTATE`
