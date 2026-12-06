@@ -820,7 +820,7 @@ impl Archive {
         let mut journal_repaired = false;
         let (mut entries, rebuilt) = match load_manifest(&cfg.dir) {
             Ok(entries) => {
-                let (records, repaired, bytes, count) = load_journal(&cfg.dir);
+                let (records, repaired, bytes, count) = load_journal(&cfg.dir)?;
                 journal_bytes = bytes;
                 journal_records = count;
                 journal_repaired = repaired;
@@ -832,6 +832,11 @@ impl Archive {
                     }
                 }
                 (entries, false)
+            }
+            Err(err) if slot_segments::classify_segment_read(&err).is_io() => {
+                // An operational manifest read/validation error is not a corrupt manifest: do not move it aside
+                // or rebuild, because a rebuild could omit entries whose read was inconclusive.
+                return Err(err).context("reading the archive manifest; retry startup");
             }
             Err(err) => {
                 if manifest.exists() {
@@ -863,6 +868,11 @@ impl Archive {
         for id in ids {
             let entry = entries[&id].clone();
             if let Err(err) = validate_entry(&entry, &segments) {
+                if slot_segments::classify_segment_read(&err).is_io() {
+                    // An inconclusive read must not publish an index that omitted this entry: fail so startup is
+                    // retried with the row and its segment bytes still on disk.
+                    return Err(err).with_context(|| format!("validating archive entry {id}; retry startup"));
+                }
                 crate::say!("slot archive: dropping {id}: {err:#}");
                 entries.remove(&id);
                 changed = true;
@@ -1355,7 +1365,7 @@ impl Archive {
             let reusable = conversation_matches(&existing, conversation)
                 && existing.format == 2
                 && existing.n_tokens == tokens.len()
-                && self.entry_data_present(&existing)
+                && self.entry_data_present(&existing)?
                 && existing.state_file.as_deref().is_some_and(|path| {
                     read_state_header(path).is_ok_and(|(header, saved)| {
                         header.fingerprint == fingerprint
@@ -1378,7 +1388,7 @@ impl Archive {
             if self.leases(&id) > 0 {
                 bail!("slot archive: entry {id} is leased; cannot replace it with a segmented save");
             }
-            if existing.format == 1 && self.entry_data_present(&existing) {
+            if existing.format == 1 && self.entry_data_present(&existing)? {
                 // Keep a valid prior v1 checkpoint indexed until the v2 entry commits: a concurrent DELETE/GC
                 // compaction must serialize it into manifest.json, and a writer that never aborts must leave a
                 // durable row behind. `finish_segmented` hides its bytes only for the budget check (the v2 entry
@@ -2242,11 +2252,18 @@ impl Archive {
         // the LRU pass.)
         let ids: Vec<String> = self.entries.keys().cloned().collect();
         for id in ids {
-            if !self.entry_data_present(&self.entries[&id]) {
-                if let Some(freed) = self.evict_entry(&id) {
-                    report.evicted += 1;
-                    report.freed_bytes = report.freed_bytes.saturating_add(freed);
-                    changed = true;
+            match self.entry_data_present(&self.entries[&id]) {
+                Ok(true) => {}
+                Ok(false) => {
+                    if let Some(freed) = self.evict_entry(&id) {
+                        report.evicted += 1;
+                        report.freed_bytes = report.freed_bytes.saturating_add(freed);
+                        changed = true;
+                    }
+                }
+                Err(err) => {
+                    // Inconclusive stat: keep the entry (and its segment refs) for a later GC.
+                    crate::say!("slot archive: cannot verify {id}: {err:#}; keeping it for a later GC");
                 }
             }
         }
@@ -2357,24 +2374,40 @@ impl Archive {
     }
 
     /// True when every file an entry needs is present: its slot/state file and, for v2, each segment row and file.
-    fn entry_data_present(&self, entry: &ArchiveEntry) -> bool {
+    /// An operational stat error is returned as `Err` (inconclusive), so callers must not evict or replace the
+    /// entry; a confirmed missing file is a definitive `Ok(false)`.
+    fn entry_data_present(&self, entry: &ArchiveEntry) -> Result<bool> {
+        #[cfg(test)]
+        if slot_segments::test_fault::take(slot_segments::test_fault::Point::EntryStat) {
+            return Err(slot_segments::test_fault::io_error());
+        }
         let file = if entry.format == 2 {
             entry.state_file.as_deref().unwrap_or(&entry.file)
         } else {
             &entry.file
         };
-        if !fs::metadata(file).map(|meta| meta.is_file()).unwrap_or(false) {
-            return false;
+        let meta = match fs::metadata(file) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(err) => return Err(err).with_context(|| format!("stat {}", file.display())),
+        };
+        if !meta.is_file() {
+            return Ok(false);
         }
         if entry.format == 2 {
-            return entry.segments.iter().all(|segment| {
-                self.segments
-                    .segment(&segment.id)
-                    .and_then(|row| fs::metadata(&row.file).ok())
-                    .is_some_and(|meta| meta.is_file())
-            });
+            for segment in &entry.segments {
+                let Some(row) = self.segments.segment(&segment.id) else { return Ok(false) };
+                match fs::metadata(&row.file) {
+                    Ok(meta) if meta.is_file() => {}
+                    Ok(_) => return Ok(false),
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+                    Err(err) => {
+                        return Err(err).with_context(|| format!("stat {}", row.file.display()));
+                    }
+                }
+            }
         }
-        true
+        Ok(true)
     }
 
     /// Apply the `versions` policy to the lineage of `leaf_id`.
@@ -3514,6 +3547,10 @@ pub(crate) fn read_state_header(path: &Path) -> Result<(StateHeader, Vec<u32>)> 
 
 /// Read and validate a `STRSTATE` header, its ordered segment refs and its token list.
 pub(crate) fn read_state_manifest(path: &Path) -> Result<(StateHeader, Vec<SegmentRef>, Vec<u32>)> {
+    #[cfg(test)]
+    if slot_segments::test_fault::take(slot_segments::test_fault::Point::ArchiveStateRead) {
+        return Err(slot_segments::test_fault::io_error());
+    }
     let f = fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
     let meta = f.metadata().with_context(|| format!("stat {}", path.display()))?;
     ensure_regular(&meta, path)?;
@@ -3927,6 +3964,10 @@ fn archive_entry_from_manifest(dir: &Path, row: ManifestEntry) -> Result<Archive
 /// Parse `manifest.json`. Any error (missing file, bad JSON, bad version, unsafe path) is handled by
 /// [`Archive::open`] as a corrupt manifest: it is moved aside and the index is rebuilt from the shards.
 fn load_manifest(dir: &Path) -> Result<BTreeMap<String, ArchiveEntry>> {
+    #[cfg(test)]
+    if slot_segments::test_fault::take(slot_segments::test_fault::Point::ArchiveManifest) {
+        return Err(slot_segments::test_fault::io_error());
+    }
     let path = dir.join(MANIFEST);
     let data = fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
     let manifest: ManifestFile =
@@ -4089,14 +4130,19 @@ struct TouchRow {
 
 /// Read `manifest.log`, returning the complete records, whether a truncated/corrupt tail was found, the byte
 /// length and the number of complete records. A missing journal is empty.
-fn load_journal(dir: &Path) -> (Vec<JournalOp>, bool, u64, usize) {
+fn load_journal(dir: &Path) -> Result<(Vec<JournalOp>, bool, u64, usize)> {
+    #[cfg(test)]
+    if slot_segments::test_fault::take(slot_segments::test_fault::Point::ArchiveJournal) {
+        return Err(slot_segments::test_fault::io_error());
+    }
     let path = dir.join(JOURNAL);
     let data = match fs::read(&path) {
         Ok(data) => data,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return (Vec::new(), false, 0, 0),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok((Vec::new(), false, 0, 0)),
         Err(err) => {
-            crate::say!("slot archive: cannot read the journal {}: {err:#}", path.display());
-            return (Vec::new(), true, 0, 0);
+            // An inconclusive journal read is not an empty journal: propagate so `open` retries instead of
+            // compacting away rows that only the journal carried.
+            return Err(err).with_context(|| format!("reading {}", path.display()));
         }
     };
     let bytes = data.len() as u64;
@@ -4132,7 +4178,7 @@ fn load_journal(dir: &Path) -> (Vec<JournalOp>, bool, u64, usize) {
             }
         }
     }
-    (records, repaired, bytes, data.iter().filter(|byte| **byte == b'\n').count())
+    Ok((records, repaired, bytes, data.iter().filter(|byte| **byte == b'\n').count()))
 }
 
 /// Apply one journal record over a loaded snapshot.
@@ -4189,6 +4235,10 @@ fn discard_journal(dir: &Path, reason: &str) {
 /// Stat the file(s) and compare the on-disk header with the manifest row. Format 1 is a `STRATASLOT` file; format 2
 /// is a `STRSTATE` file plus a contiguous segment chain. An unsupported format is invalid, never silently accepted.
 fn validate_entry(entry: &ArchiveEntry, segments: &SegmentStore) -> Result<()> {
+    #[cfg(test)]
+    if slot_segments::test_fault::take(slot_segments::test_fault::Point::ArchiveValidate) {
+        return Err(slot_segments::test_fault::io_error());
+    }
     match entry.format {
         1 => {
             let meta = fs::metadata(&entry.file)
@@ -4307,10 +4357,8 @@ fn rebuild_manifest(dir: &Path, segments: &SegmentStore) -> Result<BTreeMap<Stri
         let shard_name = shard.file_name().to_string_lossy().into_owned();
         let files = match fs::read_dir(&shard_path) {
             Ok(files) => files,
-            Err(err) => {
-                crate::say!("slot archive: cannot scan {}: {err:#}", shard_path.display());
-                continue;
-            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(err).with_context(|| format!("scanning {}", shard_path.display())),
         };
         for file in files.flatten() {
             let path = file.path();
@@ -4320,16 +4368,17 @@ fn rebuild_manifest(dir: &Path, segments: &SegmentStore) -> Result<BTreeMap<Stri
             }
             let meta = match fs::metadata(&path) {
                 Ok(meta) => meta,
-                Err(err) => {
-                    crate::say!("slot archive: cannot stat {}: {err:#}", path.display());
-                    continue;
-                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(err) => return Err(err).with_context(|| format!("stat {}", path.display())),
             };
             let used = mtime_ms(&meta);
 
             if name.ends_with(".slot") {
                 let (header, tokens) = match read_slot(&path) {
                     Ok(parsed) => parsed,
+                    Err(err) if slot_segments::classify_segment_read(&err).is_io() => {
+                        return Err(err).with_context(|| format!("rebuilding from {}", path.display()));
+                    }
                     Err(err) => {
                         crate::say!("slot archive: cannot recover {}: {err:#}", path.display());
                         continue;
@@ -4374,6 +4423,9 @@ fn rebuild_manifest(dir: &Path, segments: &SegmentStore) -> Result<BTreeMap<Stri
             }
             let (header, state_segments, tokens) = match read_state_manifest(&path) {
                 Ok(parsed) => parsed,
+                Err(err) if slot_segments::classify_segment_read(&err).is_io() => {
+                    return Err(err).with_context(|| format!("rebuilding from {}", path.display()));
+                }
                 Err(err) => {
                     crate::say!("slot archive: cannot recover {}: {err:#}", path.display());
                     continue;
@@ -4424,6 +4476,11 @@ fn rebuild_manifest(dir: &Path, segments: &SegmentStore) -> Result<BTreeMap<Stri
             };
             apply_recovery_sidecar(dir, &mut entry);
             if let Err(err) = validate_entry(&entry, segments) {
+                if slot_segments::classify_segment_read(&err).is_io() {
+                    // An inconclusive read must not drop the rebuilt entry: the later refcount sync and segment
+                    // GC would permanently delete its exclusive segments.
+                    return Err(err).with_context(|| format!("validating rebuilt entry {}", entry.id));
+                }
                 crate::say!("slot archive: dropping rebuilt v2 entry {}: {err:#}", entry.id);
                 continue;
             }
@@ -4738,6 +4795,10 @@ mod tests {
                     .unwrap()
             }
         }
+    }
+
+    fn archive_segment_file(dir: &Path, id: &str) -> PathBuf {
+        dir.join(slot_segments::SEGMENTS_DIR).join(&id[..2]).join(format!("{id}.seg"))
     }
 
     fn manifest_json(dir: &Path) -> serde_json::Value {
@@ -7338,6 +7399,350 @@ mod tests {
         assert_eq!(fs::read(&conflicting_file).unwrap(), conflicting_bytes);
     }
 
+    /// Restore one entry's segment payloads through the production async reader, without a GPU.
+    fn restore_payloads(archive: Arc<Mutex<Archive>>, entry: &ArchiveEntry) -> Vec<Vec<u8>> {
+        use crate::gpu_model::SegmentSource;
+        let (_plan, mut source, handle) =
+            start_async_segmented_restore(archive, entry.clone(), None).unwrap();
+        let mut out = Vec::new();
+        while let Some((_, _, payload)) = source.next().unwrap() {
+            out.push(payload);
+        }
+        source.state().unwrap();
+        handle.join().unwrap();
+        out
+    }
+
+    /// A transient read error while saving different KV for a shared segment used to delete that segment and write
+    /// the replacement bytes, so an older entry restored the wrong KV with no signal. The save must abort instead:
+    /// the older entry keeps its bytes, its row and its refs, and the deferred prior v1 checkpoint stays usable.
+    #[test]
+    fn transient_segment_read_error_preserves_shared_restore_and_prior_v1() {
+        let tmp = TempDir::new("read-io-restore");
+        let dir = tmp.path();
+        let mut archive = Archive::open(config(dir)).unwrap();
+        let owner = 7u64;
+        let tokens: Vec<u32> = (1..=8).collect();
+        let expected: Vec<Vec<u8>> = tokens
+            .chunks(4)
+            .map(|chunk| chunk.iter().flat_map(|t| t.to_le_bytes()).collect())
+            .collect();
+
+        // The older v2 entry owns two 4-token segments that the replacement save will also address.
+        let original = v2_entry_conv(&mut archive, owner, Some("older"), &tokens, "checkpoint");
+        assert_eq!(original.segments.len(), 2);
+        let shared_id = original.segments[1].id.clone();
+        let shared_file = archive.segments.segment(&shared_id).unwrap().file.clone();
+        let shared_bytes = fs::read(&shared_file).unwrap();
+
+        // A prior v1 checkpoint with the same id as the new v2 save must survive the aborted save (#47).
+        let (v1_id, v1_path) = match archive
+            .prepare_save_conv(owner, Some("target"), &tokens, FP, "checkpoint")
+            .unwrap()
+        {
+            SaveSlot::Existing(_) => panic!("no entry should exist in the target scope"),
+            SaveSlot::New { id, path, .. } => (id, path),
+        };
+        write_slot(&v1_path, owner, FP, &tokens);
+        let prior_v1 = archive
+            .commit_save_conv(&v1_id, &v1_path, owner, Some("target"), &tokens, FP, "checkpoint")
+            .unwrap();
+        assert_eq!(prior_v1.format, 1);
+
+        let mut save = archive
+            .begin_segmented_conv(&tokens, owner, Some("target"), FP, 0, "checkpoint")
+            .unwrap();
+        assert!(save.replaced_v1.is_some(), "begin must defer the prior v1 checkpoint");
+        assert!(!save.is_reusable());
+
+        let mut parent = save.parent().map(str::to_string);
+        parent = Some(
+            archive
+                .put_segment(&mut save, parent.as_deref(), &tokens[..4], &expected[0])
+                .unwrap(),
+        );
+        assert_eq!(
+            archive.segments.segment(&slot_segments::segment_id(FP, None, &tokens[..4])).unwrap().refs,
+            2,
+            "the identical payload dedupes and takes a ref"
+        );
+
+        let different: Vec<u8> = tokens[4..8].iter().flat_map(|t| t.wrapping_add(100).to_le_bytes()).collect();
+        slot_segments::test_fault::arm(slot_segments::test_fault::Point::SegmentFull);
+        let put = archive.put_segment(&mut save, parent.as_deref(), &tokens[4..8], &different);
+        slot_segments::test_fault::disarm();
+
+        // Restore the older entry from disk whatever the save did. On the unfixed code the shared segment was
+        // rewritten, so this reads the replacement KV instead of the older entry's own payload.
+        let shared = Arc::new(Mutex::new(archive));
+        let restored = restore_payloads(Arc::clone(&shared), &original);
+        assert_eq!(restored, expected, "the older entry must restore its own KV, not the replacement bytes");
+
+        // With the fix, the save aborted on the inconclusive read and touched nothing else.
+        let err = put.unwrap_err();
+        assert_eq!(slot_segments::classify_segment_read(&err), slot_segments::SegmentReadFault::Io);
+        assert!(
+            !slot_segments::is_segment_conflict(&err),
+            "an I/O error must not route to v1 through #47's typed gate"
+        );
+        let mut archive = Arc::try_unwrap(shared).ok().expect("no helper retains the archive").into_inner().unwrap();
+        assert!(save.aborted);
+        assert_eq!(archive.segments.segment(&shared_id).unwrap().refs, 1);
+        assert_eq!(fs::read(&shared_file).unwrap(), shared_bytes);
+        assert_eq!(
+            archive.segments.segment(&slot_segments::segment_id(FP, None, &tokens[..4])).unwrap().refs,
+            1,
+            "the ref taken by the deduped first segment was released by abort"
+        );
+        assert_eq!(archive.list(None, 0).len(), 2, "the failed save published no v2 entry");
+        assert!(archive.entry_data_present(&archive.entries[&prior_v1.id]).unwrap());
+        let hit = archive
+            .lookup_leased_conv(owner, Some("target"), &tokens, 16, FP, 100)
+            .unwrap()
+            .unwrap();
+        assert_eq!(hit.0.id, prior_v1.id, "the prior v1 checkpoint survives");
+        drop(hit);
+
+        drop(archive);
+        let mut archive = Archive::open(config(dir)).unwrap();
+        assert_eq!(archive.list(None, 0).len(), 2);
+        assert_eq!(archive.segments.segment(&shared_id).unwrap().refs, 1);
+        assert_eq!(archive.gc().unwrap().evicted, 0, "a valid checkpoint is not evicted after a retry");
+    }
+
+    /// An inconclusive segment read at startup must fail open: publishing an index without the row would let a
+    /// later `put` overwrite bytes that another entry may still need. A retry with no fault loads it normally.
+    #[test]
+    fn transient_segment_read_error_fails_archive_open_without_dropping_the_entry() {
+        let tmp = TempDir::new("open-io-archive");
+        let dir = tmp.path();
+        let entry = {
+            let mut archive = Archive::open(config(dir)).unwrap();
+            v2_entry(&mut archive, 3, &(1..=8).collect::<Vec<_>>(), "segmented")
+        };
+        let segment_file = entry.segments[0].id.clone();
+        let bytes = fs::read(archive_segment_file(dir, &segment_file)).unwrap();
+        let manifest = fs::read(dir.join(MANIFEST)).unwrap();
+
+        slot_segments::test_fault::arm(slot_segments::test_fault::Point::SegmentInfo);
+        assert!(Archive::open(config(dir)).is_err(), "startup must retry an inconclusive segment read");
+        slot_segments::test_fault::disarm();
+        assert_eq!(fs::read(archive_segment_file(dir, &segment_file)).unwrap(), bytes);
+        assert_eq!(fs::read(dir.join(MANIFEST)).unwrap(), manifest);
+
+        let archive = Archive::open(config(dir)).unwrap();
+        assert_eq!(archive.stats().entries, 1);
+        assert_eq!(archive.segments.segment(&segment_file).unwrap().refs, 1);
+    }
+
+    /// GC must keep an entry and its segment refs when a stat is inconclusive, not evict it as missing data.
+    #[test]
+    fn gc_keeps_entry_when_data_stat_is_inconclusive() {
+        let tmp = TempDir::new("gc-io-archive");
+        let dir = tmp.path();
+        let mut archive = Archive::open(config(dir)).unwrap();
+        let entry = v2_entry(&mut archive, 3, &(1..=8).collect::<Vec<_>>(), "segmented");
+        let shared_id = entry.segments[0].id.clone();
+
+        slot_segments::test_fault::arm(slot_segments::test_fault::Point::EntryStat);
+        let report = archive.gc().unwrap();
+        slot_segments::test_fault::disarm();
+        assert_eq!(report.evicted, 0, "an inconclusive stat must not evict the entry");
+        assert_eq!(archive.stats().entries, 1);
+        assert_eq!(archive.segments.segment(&shared_id).unwrap().refs, 1);
+
+        let report = archive.gc().unwrap();
+        assert_eq!(report.evicted, 0, "a valid entry stays after a retry");
+        assert!(archive.entry_data_present(&archive.entries[&entry.id]).unwrap());
+    }
+
+    /// An inconclusive archive journal read must abort open: treating it as an empty repaired journal would
+    /// compact away an entry whose row only the journal carried.
+    #[test]
+    fn transient_archive_journal_read_error_fails_open_without_trimming_the_journal() {
+        let tmp = TempDir::new("archive-journal-io");
+        let dir = tmp.path();
+        let journal_added = {
+            let mut archive = Archive::open(config(dir)).unwrap();
+            save(&mut archive, 1, &(1..=6).collect::<Vec<_>>());
+            let added = orphan_v1_entry(dir, 9, &(80..=86).collect::<Vec<_>>(), "journal-add");
+            archive
+                .append_journal(&JournalOp::Add { v: JOURNAL_VERSION, entry: archive.manifest_row(&added) })
+                .unwrap();
+            added
+        };
+        let journal = fs::read(dir.join(JOURNAL)).unwrap();
+        assert!(!journal.is_empty());
+        let manifest = fs::read(dir.join(MANIFEST)).unwrap();
+
+        slot_segments::test_fault::arm(slot_segments::test_fault::Point::ArchiveJournal);
+        assert!(Archive::open(config(dir)).is_err(), "an inconclusive journal read must abort open");
+        slot_segments::test_fault::disarm();
+        assert_eq!(fs::read(dir.join(JOURNAL)).unwrap(), journal, "the journal was not cleared or compacted");
+        assert_eq!(fs::read(dir.join(MANIFEST)).unwrap(), manifest);
+
+        let archive = Archive::open(config(dir)).unwrap();
+        assert!(archive.list(None, 0).iter().any(|entry| entry.id == journal_added.id), "the journal row survived");
+    }
+
+    /// An inconclusive manifest read must abort open rather than move the manifest aside and rebuild.
+    #[test]
+    fn transient_archive_manifest_read_error_fails_open_without_rebuilding() {
+        let tmp = TempDir::new("archive-manifest-io");
+        let dir = tmp.path();
+        let entry = {
+            let mut archive = Archive::open(config(dir)).unwrap();
+            v2_entry(&mut archive, 3, &(1..=8).collect::<Vec<_>>(), "segmented")
+        };
+        let manifest = fs::read(dir.join(MANIFEST)).unwrap();
+        let state = fs::read(entry.state_file.as_ref().unwrap()).unwrap();
+
+        slot_segments::test_fault::arm(slot_segments::test_fault::Point::ArchiveManifest);
+        assert!(Archive::open(config(dir)).is_err(), "an inconclusive manifest read must abort open");
+        slot_segments::test_fault::disarm();
+        assert_eq!(fs::read(dir.join(MANIFEST)).unwrap(), manifest);
+        assert_eq!(fs::read(entry.state_file.as_ref().unwrap()).unwrap(), state);
+
+        let archive = Archive::open(config(dir)).unwrap();
+        assert_eq!(archive.stats().entries, 1);
+        assert_eq!(archive.segments.segment(&entry.segments[0].id).unwrap().refs, 1);
+    }
+
+    /// The archive validation loop's io guard must be reached when the manifest is valid.
+    #[test]
+    fn transient_validate_error_during_archive_open_preserves_entry() {
+        let tmp = TempDir::new("open-validate-io");
+        let dir = tmp.path();
+        let entry = {
+            let mut archive = Archive::open(config(dir)).unwrap();
+            v2_entry(&mut archive, 3, &(1..=8).collect::<Vec<_>>(), "segmented")
+        };
+
+        slot_segments::test_fault::arm(slot_segments::test_fault::Point::ArchiveValidate);
+        assert!(Archive::open(config(dir)).is_err(), "an inconclusive validation must abort open");
+        slot_segments::test_fault::disarm();
+        assert!(entry.state_file.as_ref().unwrap().exists());
+        assert!(archive_segment_file(dir, &entry.segments[0].id).exists());
+
+        let archive = Archive::open(config(dir)).unwrap();
+        assert_eq!(archive.stats().entries, 1);
+        assert_eq!(archive.segments.segment(&entry.segments[0].id).unwrap().refs, 1);
+    }
+
+    /// A rebuild must not drop a v2 entry on an inconclusive state read: the later refcount sync and segment GC
+    /// would delete its exclusive segments permanently.
+    #[test]
+    fn transient_state_read_during_rebuild_aborts_archive_open_without_dropping_the_entry() {
+        let tmp = TempDir::new("rebuild-state-io");
+        let dir = tmp.path();
+        let entry = {
+            let mut archive = Archive::open(config(dir)).unwrap();
+            v2_entry(&mut archive, 3, &(1..=8).collect::<Vec<_>>(), "segmented")
+        };
+        let state = fs::read(entry.state_file.as_ref().unwrap()).unwrap();
+        let segments: Vec<(String, Vec<u8>)> = entry
+            .segments
+            .iter()
+            .map(|s| (s.id.clone(), fs::read(archive_segment_file(dir, &s.id)).unwrap()))
+            .collect();
+        fs::remove_file(dir.join(MANIFEST)).unwrap();
+
+        slot_segments::test_fault::arm(slot_segments::test_fault::Point::ArchiveStateRead);
+        assert!(Archive::open(config(dir)).is_err(), "an inconclusive rebuild read must abort open");
+        slot_segments::test_fault::disarm();
+        assert_eq!(fs::read(entry.state_file.as_ref().unwrap()).unwrap(), state);
+        for (id, bytes) in &segments {
+            assert_eq!(fs::read(archive_segment_file(dir, id)).unwrap(), *bytes, "segment {id} survived");
+        }
+        assert!(!dir.join(MANIFEST).exists(), "no index was published");
+
+        let mut archive = Archive::open(config(dir)).unwrap();
+        assert_eq!(archive.stats().entries, 1);
+        assert!(archive.segmented_restore_plan(&entry).is_ok());
+        assert_eq!(archive.gc().unwrap().evicted, 0, "the rebuilt entry is not evicted after a retry");
+    }
+
+    /// The same protection applies to a validation failure inside the rebuild path.
+    #[test]
+    fn transient_validate_error_during_rebuild_aborts_archive_open_without_dropping_the_entry() {
+        let tmp = TempDir::new("rebuild-validate-io");
+        let dir = tmp.path();
+        let entry = {
+            let mut archive = Archive::open(config(dir)).unwrap();
+            v2_entry(&mut archive, 3, &(1..=8).collect::<Vec<_>>(), "segmented")
+        };
+        let segment_file = archive_segment_file(dir, &entry.segments[0].id);
+        let bytes = fs::read(&segment_file).unwrap();
+        fs::remove_file(dir.join(MANIFEST)).unwrap();
+
+        slot_segments::test_fault::arm(slot_segments::test_fault::Point::ArchiveValidate);
+        assert!(Archive::open(config(dir)).is_err(), "an inconclusive rebuild validation must abort open");
+        slot_segments::test_fault::disarm();
+        assert_eq!(fs::read(&segment_file).unwrap(), bytes, "the exclusive segment was not GC'd");
+        assert!(!dir.join(MANIFEST).exists());
+
+        let mut archive = Archive::open(config(dir)).unwrap();
+        assert_eq!(archive.stats().entries, 1);
+        assert_eq!(archive.segments.segment(&entry.segments[0].id).unwrap().refs, 1);
+        assert_eq!(archive.gc().unwrap().evicted, 0);
+    }
+
+    /// A save that repairs a corrupt segment and then hits a transient read must release exactly the ref it took,
+    /// returning the shared segment to its prior refcount with the repaired bytes intact.
+    #[test]
+    fn repair_then_transient_io_abort_releases_exactly_one_ref() {
+        fn temps(root: &Path) -> Vec<PathBuf> {
+            fn walk(p: &Path, out: &mut Vec<PathBuf>) {
+                for entry in fs::read_dir(p).unwrap().flatten() {
+                    let path = entry.path();
+                    if path.is_dir() {
+                        walk(&path, out);
+                    } else if path.to_string_lossy().contains(".tmp") {
+                        out.push(path);
+                    }
+                }
+            }
+            let mut out = Vec::new();
+            walk(root, &mut out);
+            out
+        }
+
+        let tmp = TempDir::new("repair-abort-archive");
+        let dir = tmp.path();
+        let mut archive = Archive::open(config(dir)).unwrap();
+        let owner = 7u64;
+        let tokens: Vec<u32> = (1..=8).collect();
+        let older = v2_entry_conv(&mut archive, owner, Some("older"), &tokens, "checkpoint");
+        let shared_id = older.segments[0].id.clone();
+        let shared_file = archive.segments.segment(&shared_id).unwrap().file.clone();
+        let matching: Vec<u8> = tokens[..4].iter().flat_map(|t| t.to_le_bytes()).collect();
+
+        // Proven corruption: the shared file's footer is bad but its framing can be repaired.
+        let mut raw = fs::read(&shared_file).unwrap();
+        *raw.last_mut().unwrap() ^= 0xff;
+        fs::write(&shared_file, &raw).unwrap();
+
+        let mut save = archive
+            .begin_segmented_conv(&tokens, owner, Some("new"), FP, 0, "checkpoint")
+            .unwrap();
+        let first = archive.put_segment(&mut save, None, &tokens[..4], &matching).unwrap();
+        assert_eq!(first, shared_id);
+        assert_eq!(archive.segments.segment(&shared_id).unwrap().refs, 2, "repair took one ref");
+        let repaired_bytes = fs::read(&shared_file).unwrap();
+
+        let second: Vec<u8> = tokens[4..8].iter().flat_map(|t| t.to_le_bytes()).collect();
+        slot_segments::test_fault::arm(slot_segments::test_fault::Point::SegmentFull);
+        let err = archive.put_segment(&mut save, Some(&first), &tokens[4..8], &second).unwrap_err();
+        slot_segments::test_fault::disarm();
+        assert_eq!(slot_segments::classify_segment_read(&err), slot_segments::SegmentReadFault::Io);
+        assert!(save.aborted);
+        assert_eq!(archive.segments.segment(&shared_id).unwrap().refs, 1, "the repair ref was released once");
+        assert_eq!(fs::read(&shared_file).unwrap(), repaired_bytes);
+        assert!(temps(dir).is_empty(), "temp files leaked: {:?}", temps(dir));
+        assert_eq!(archive.list(None, 0).len(), 1, "the failed save published no entry");
+        assert_eq!(restore_payloads(Arc::new(Mutex::new(archive)), &older)[0], matching);
+    }
+
     /// A state-file I/O failure and a manifest-journal commit failure must keep their original error, publish no
     /// entry, release the refs taken so far and remove state/temp files. A reopen plus GC proves the accounting.
     #[test]
@@ -7493,7 +7898,7 @@ mod tests {
             assert!(pending.aborted);
             assert!(archive.entries.contains_key(&v1.id), "abort must restore the prior v1 row");
             assert!(v1_file.exists());
-            assert!(archive.entry_data_present(&archive.entries[&v1.id]), "the prior v1 checkpoint stays usable");
+            assert!(archive.entry_data_present(&archive.entries[&v1.id]).unwrap(), "the prior v1 checkpoint stays usable");
             assert_eq!(archive.lookup(owner, &tokens, tokens.len(), FP, 128).unwrap().unwrap().id, v1.id);
             assert!(temps(dir).is_empty(), "the failed v2 left temp files: {:?}", temps(dir));
 
@@ -7627,7 +8032,7 @@ mod tests {
 
             let mut archive = Archive::open(config(dir)).unwrap();
             assert_eq!(archive.lookup(owner, &tokens, tokens.len(), FP, 128).unwrap().unwrap().id, v1.id);
-            assert!(archive.entry_data_present(&archive.entries[&v1.id]));
+            assert!(archive.entry_data_present(&archive.entries[&v1.id]).unwrap());
             assert!(v1_file.exists());
             assert_eq!(archive.gc().unwrap().evicted, 0);
             assert!(v1_file.exists(), "the prior checkpoint must survive GC after reopen");
@@ -7663,7 +8068,7 @@ mod tests {
 
             let mut archive = Archive::open(config(dir)).unwrap();
             assert_eq!(archive.lookup(owner, &tokens, tokens.len(), FP, 128).unwrap().unwrap().id, v1.id);
-            assert!(archive.entry_data_present(&archive.entries[&v1.id]));
+            assert!(archive.entry_data_present(&archive.entries[&v1.id]).unwrap());
             assert!(v1_file.exists());
             assert_eq!(archive.gc().unwrap().evicted, 0);
         }
