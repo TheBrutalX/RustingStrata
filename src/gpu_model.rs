@@ -48,6 +48,8 @@ pub use slot::SegmentSink;
 /// A unified restore that would reclaim non-empty slots; the `/slots/{id}` route maps it to `409 Conflict`.
 pub use slot::EvictionConflict;
 
+pub mod pf_prof;
+
 use host_share::{HOST_BLOCKS, HostShare};
 
 /// A tensor `GpuModel::load_part` never uploads: the PLE table stays on the CPU.
@@ -751,6 +753,9 @@ pub struct GpuModel<'a> {
     cpu_frac: f64,
     /// Eligible MoE layers since the last CPU timing sample.
     cpu_unsampled: usize,
+    /// Pinned host buffers the part before this one hands its prefill rows over in (`prefill_pipelined`), reused.
+    /// Declared after `gpu`, so they are freed after it.
+    hand: Vec<Box<dyn crate::backend::SharedHost>>,
 }
 
 // ---------------------------------------------------------------------------
@@ -1596,14 +1601,17 @@ impl<'a> GpuModel<'a> {
             };
             Some(ExpertCache::new(m, &*gpu, budget, range.start..range.end + (mtp && c.eagle3.is_none()) as usize)?)
         } else { None };
-        // STRATA_MLOCK_EXPERTS has locked the experts' pages already; registering them with the device (`pin_host`,
-        // HIP only) lets a prompt's staging copies DMA from the mapped file instead of a host copy through the pinned
-        // ring, which held the copies under the link's rate. Qwen3.8-Flash-Next UD-IQ4_XS: 57.6 GB in 7 s at load.
+        // STRATA_MLOCK_EXPERTS has locked the experts' pages already; registering them with the device (`pin_host`)
+        // lets a prompt's staging copies DMA from the mapped file instead of a host copy through the pinned ring, which
+        // held the copies under the link's rate. Qwen3.8-Flash-Next UD-IQ4_XS: 57.6 GB in 7 s at load (HIP).
         // Not when the model exceeds RAM: `weights::cold` drops each staged run's pages there, under the device.
-        if cache.is_some() && std::env::var_os("STRATA_MLOCK_EXPERTS").is_some_and(|v| v != "0") && crate::weights::fits_ram() {
+        // A backend whose registration copies the pages (`pin_cold_only`: CUDA on cards without read-only
+        // registration) takes only the layers with experts outside the slots, the only ones that ever stage.
+        if let Some(cache) = cache.as_ref().filter(|_| std::env::var_os("STRATA_MLOCK_EXPERTS").is_some_and(|v| v != "0") && crate::weights::fits_ram()) {
             let t0 = std::time::Instant::now();
             let mut bytes = 0usize;
-            'pin: for il in range.clone().filter(|&il| c.is_moe_layer(il)) {
+            let cold = |il: usize| cache.layer(il).is_some() && !(0..c.n_expert).all(|e| cache.resident(il, e));
+            'pin: for il in range.clone().filter(|&il| c.is_moe_layer(il) && (!gpu.pin_cold_only() || cold(il))) {
                 for name in crate::expert_cache::MATS {
                     let Ok(w) = m.w.layer(il, name) else { continue };
                     match gpu.pin_host(w.data) {
@@ -1658,7 +1666,7 @@ impl<'a> GpuModel<'a> {
         crate::weights::trim_working_set();
         Ok(GpuModel { m, gpu, layers, output_norm, output_hc, output, ple_ring, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, x, worker, logits, amax, ids, slots, step_buf, rope_buf, rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, snap_start: 0, snap_nt: 0, saved, saved_pos: 0, saved_ids: vec![], history: vec![], sys: None, parked: vec![], owner: 0, conversation: None, saved_owner: 0, sys_owner: 0, live_scope: Scope::default(), saved_scope: Scope::default(), sys_scope: Scope::default(), cache_ram: 0, cache, adapt_every, adapt_swaps, keep_decode_set, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, host_exp, hc_defer: Default::default(), hc_pend: Default::default(), hc_cnt, cpu_time: Duration::ZERO, resumed: Default::default(), lora_applied: Default::default(), drafts: (0, 0), split_time: Default::default(), k, nsnap, short: 32, pf, prompt_cache_path: None, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), mhc_ones, graph_tag: 0, ngram: None, ngrams: (0..ns).map(|_| None).collect(), ngram_cur: 0, first: range.start, next: None, vram_margin,
                       cur: 0, seqs, kv_cap: if grow { vec![kv0; ns] } else { vec![] },
-                      kv_invalid: if grow { vec![false; ns] } else { vec![] }, kv0, kv_budget: if unified { ctx } else { 0 }, active: vec![false; ns], rows: vec![], row_tokens: 0, cpu_frac: 0.5, cpu_unsampled: 0, kv_stage })
+                      kv_invalid: if grow { vec![false; ns] } else { vec![] }, kv0, kv_budget: if unified { ctx } else { 0 }, active: vec![false; ns], rows: vec![], row_tokens: 0, cpu_frac: 0.5, cpu_unsampled: 0, kv_stage, hand: Vec::new() })
     }
 
     /// Clear KV and recurrent state (and forget the `prefill_cached` prefix, whose KV this zeroes).
