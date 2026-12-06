@@ -510,11 +510,11 @@ admission. The restored prefix is reported as `usage.prompt_tokens_details.cache
 checkpoints every non-empty resident slot, most recently used first. `--slot-archive-shutdown-timeout` (default 30 s)
 is an admission deadline checked *between* slots: a save already running is not interrupted and can finish after the
 deadline (the summary names the slot and the overrun), while slots still eligible afterwards are skipped and logged.
-The process can therefore stop later than the deadline. The server does not call `process::exit` once the checkpoint
-has started: it waits for the blocking writer join and prints the summary. A short fallback watchdog covers only the
-accepted-request drain before that phase (a server with no model or one still loading) and cannot preempt a save;
-`SIGKILL`/crash cannot be covered. Without the flag, only entries checkpointed earlier survive, so call
-`action=checkpoint` before a planned restart. The drain happens before the checkpoint deadline starts, so size
+The process can therefore stop later than the deadline. The server has no self-exit watchdog: the drain, checkpoint
+and summary run to completion; `SIGKILL`/crash cannot be covered. Without the flag, only entries checkpointed earlier
+survive, so call `action=checkpoint` before a planned restart. `systemd`'s `TimeoutStopSec` is the only hard stop (the
+installed `rustingstrata.service` and `rustingstrata-qwen4.service` use 300 s); the drain happens before the checkpoint
+deadline starts, so size
 `TimeoutStopSec >= max_drain + deadline + largest_save_commit + expert_save (~3 s) + margin`. There is no fixed drain
 limit (every accepted request is answered), so measure it from your traffic; the 120 s `REQUEST_TIME` only bounds
 reading a request, not generation. `TimeoutStopSec=60s` is an example assuming a short drain (~20 s), the default

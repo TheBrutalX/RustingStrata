@@ -4,7 +4,7 @@ use rusting_strata::memory;
 use rusting_strata::calibrate::{self, KnobSpec, Knobs, Measurement, Objective, SearchConfig, Workload};
 use std::cell::RefCell;
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicUsize};
+use std::sync::atomic::AtomicUsize;
 use rusting_strata::{detail, say, term};
 use rusting_strata::model::{Model, State};
 use rusting_strata::{backend, gpu_model::{GpuModel, SegmentSink}};
@@ -465,13 +465,13 @@ struct Hosting {
     /// Checkpoint every non-empty resident slot into the conversation archive on a graceful stop (SIGTERM), most
     /// recently used first, before the model is freed. Off by default: the extra writes delay a restart. The deadline
     /// is admission-only: it is checked before each save, and a save already running or the accepted-request drain
-    /// before this phase can overrun it. The server never calls `process::exit` once the checkpoint starts: it waits
-    /// for the save and prints its summary. A short fallback watchdog covers only the drain before that phase and
-    /// cannot preempt a save. `systemd`'s `TimeoutStopSec` is the only hard stop and must allow `max_drain + deadline
-    /// + largest_save_commit + expert_profile_save (about 3 s) + margin`; too small and systemd sends `SIGKILL`
-    /// mid-save, losing the summary. The drain has no fixed limit: every request accepted before SIGTERM is answered,
-    /// so measure it from your traffic. `TimeoutStopSec=60s` assumes a short drain (~20 s), the default 30 s deadline
-    /// and a ~2 s save; for 10 GB states, a slow disk or a longer drain, use the formula instead.
+    /// before this phase can overrun it. The server never calls `process::exit` in this path: drain, checkpoint and
+    /// summary run to completion. `systemd`'s `TimeoutStopSec` is the only hard stop (the installed units use 300 s)
+    /// and must allow `max_drain + deadline + largest_save_commit + expert_profile_save (about 3 s) + margin`; too
+    /// small and systemd sends `SIGKILL` mid-save, losing the summary. The drain has no fixed limit: every request
+    /// accepted before SIGTERM is answered, so measure it from your traffic. `TimeoutStopSec=60s` assumes a short
+    /// drain (~20 s), the default 30 s deadline and a ~2 s save; for 10 GB states, a slow disk or a longer drain, use
+    /// the formula instead.
     #[arg(long)]
     slot_archive_on_shutdown: bool,
     /// Admission deadline for `--slot-archive-on-shutdown`, for example `30s` or `2m`. Units are `d`, `h`, `m` or `s`
@@ -2846,39 +2846,11 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             let offer = std::sync::Arc::new((dir.clone(), model.clone(), extra.clone()));
             let (per_key, held) = (host.max_per_key, serve::Open::default());
             let stop = on_sigterm();
-            // Set just before a shutdown checkpoint starts. The watchdog below must never force-exit while it is true:
-            // an admitted save may still be committing, and its summary must print. systemd's `TimeoutStopSec` is the
-            // hard bound if a save wedges (docs/USAGE.md).
-            let checkpoint_started = Arc::new(AtomicBool::new(false));
-            // SIGTERM (systemctl stop or restart): new requests get 503, the requests accepted before it finish, then
-            // the server exits. The model thread does that itself, after the optional shutdown checkpoint and the
-            // expert-profile save (`Serving::stopped`). This fallback thread only covers a server with no model or one
-            // still loading: it waits for the accepted requests to drain, then gives the expert profile 3 s (plus the
-            // checkpoint deadline when configured) to finish. Once the checkpoint has begun it never exits; a save
-            // already admitted is allowed to commit rather than being killed mid-write.
-            let stop_grace = Duration::from_secs(3) + shutdown_checkpoint.unwrap_or_default();
-            let oc = open_conns.clone();
-            let watchdog_checkpoint = checkpoint_started.clone();
-            std::thread::spawn(move || {
-                let mut quiet = Duration::ZERO;
-                loop {
-                    std::thread::sleep(Duration::from_millis(200));
-                    if !stop.load(Relaxed) { quiet = Duration::ZERO; continue; }
-                    let n = oc.load(Relaxed);
-                    if n != 0 {
-                        say!("stopping: {n} requests to finish");
-                        std::thread::sleep(Duration::from_secs(5));
-                        quiet = Duration::ZERO;
-                        continue;
-                    }
-                    quiet += Duration::from_millis(200);
-                    if stop_watchdog_decision(true, n, watchdog_checkpoint.load(Relaxed), quiet, stop_grace)
-                        == StopWatchdog::ForceExit {
-                        say!("stopped");
-                        std::process::exit(0);
-                    }
-                }
-            });
+            // SIGTERM (systemctl stop or restart): new requests get 503, the requests accepted before it finish, and
+            // the model thread then runs the optional shutdown checkpoint and the expert-profile save before the
+            // process returns normally. There is deliberately no self-exit watchdog here: it could cut an admitted
+            // save mid-commit (and race with the start of the checkpoint). systemd's `TimeoutStopSec` is the hard stop
+            // for a drain or a wedged disk; the installed units use 300 s.
             let conn_archive = archive.clone();
             std::thread::spawn(move || for (i, conn) in listener.incoming().enumerate() {
                 let mut c = match conn { Ok(c) => c, Err(e) => { say!("request {i}: {e:#}"); continue } };
@@ -3103,7 +3075,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             let s = Serving { rx: rx.into(), waiting, stop, addr, allowed_hosts, keys, usage, max_tokens: host.max_tokens.unwrap_or(usize::MAX), dir, model: model.clone(), extra,
                 dl: Default::default(), stats, opts: Default::default(), idle: host.auto_unload.map(Duration::from_secs).into(),
                 slot_dir: host.slot_save_path.clone(), archive, pending: Default::default(), asleep: Default::default(), parked: Default::default(), alias: host.alias,
-                shutdown_checkpoint, checkpoint_started, _gc: gc_timer };
+                shutdown_checkpoint, _gc: gc_timer };
             // The model to load next and the /api/load request waiting for the outcome (none for --model).
             let mut next = model.map(|p| (p, None));
             // `--ple` (`start` put it here) or the user's own `STRATA_PLE`: the table of a model the page chose none for.
@@ -4609,9 +4581,6 @@ struct Serving {
     /// `--slot-archive-on-shutdown`: checkpoint every resident slot on a graceful stop, with an admission-only
     /// deadline checked before each save; an admitted save (or the accepted-request drain before it) can overrun it.
     shutdown_checkpoint: Option<Duration>,
-    /// Set when a shutdown checkpoint starts. The fallback SIGTERM watchdog must never force-exit afterwards: an
-    /// admitted save is allowed to commit and print its summary; systemd `TimeoutStopSec` is the hard stop.
-    checkpoint_started: Arc<AtomicBool>,
     /// `--slot-archive-gc-interval`: the periodic archive GC thread; `None` when the archive or the timer is off.
     /// Dropping it stops and joins the thread, so a graceful stop does not leave it running. Held only for its Drop.
     _gc: Option<GcTimer>,
@@ -4656,23 +4625,6 @@ fn on_sigterm() -> &'static std::sync::atomic::AtomicBool {
     &STOP
 }
 
-/// What the fallback shutdown watchdog decides. It only covers a stop with no model or one still loading; once a
-/// checkpoint has begun, an admitted save must be allowed to commit and print its summary, so the watchdog never
-/// exits the process. `systemd` `TimeoutStopSec` is the hard stop if a save wedges.
-#[derive(Debug, PartialEq, Eq)]
-enum StopWatchdog { Wait, ForceExit }
-
-/// Pure decision behind the watchdog thread so the production path is testable without a real process exit. It never
-/// asks for exit once the checkpoint has started, even when the grace has fully elapsed.
-fn stop_watchdog_decision(stopped: bool, open: usize, checkpoint_started: bool,
-                          quiet: Duration, grace: Duration) -> StopWatchdog {
-    if stopped && open == 0 && !checkpoint_started && quiet >= grace {
-        StopWatchdog::ForceExit
-    } else {
-        StopWatchdog::Wait
-    }
-}
-
 impl Serving {
     /// Answers requests until one asks for a model to be loaded, or until the model is to be freed or loaded again
     /// for `--auto-unload`.
@@ -4687,12 +4639,13 @@ impl Serving {
     /// On a graceful stop, save every non-empty resident slot once, most recently used first (docs §8). Called
     /// after the accepted requests drain and before the model is dropped. `recency` is the scheduler's last-freed
     /// tick per slot; the single-slot path passes an empty slice and the order is just the slot number.
-    fn checkpoint_on_shutdown(&self, g: &mut GpuModel, recency: &[u64], conversations: &[Option<String>]) {
+    fn checkpoint_on_shutdown<S: ShutdownSlots, L: FnMut(String)>(
+        &self, source: &mut S, recency: &[u64], conversations: &[Option<String>], log: L,
+    ) {
         let (Some(timeout), Some(archive)) = (self.shutdown_checkpoint, &self.archive) else { return };
-        // Once this is set the fallback watchdog cannot exit: every admitted save must be allowed to commit and its
-        // summary must print. A wedged disk is bounded by systemd `TimeoutStopSec`, not by a self-exit.
-        self.checkpoint_started.store(true, Relaxed);
-        checkpoint_slots_on_shutdown(archive, g, recency, conversations, timeout);
+        // Nothing exits the process here: drain, checkpoint and summary run to completion. systemd's
+        // `TimeoutStopSec` is the hard stop if a save wedges.
+        checkpoint_slots_on_shutdown(archive, source, recency, conversations, timeout, log);
     }
 
     /// One serving loop; [`Serving::serve`] drains the background archive commits after it returns.
@@ -5349,44 +5302,80 @@ where
     out
 }
 
+/// The model-side inputs the shutdown checkpoint needs. The production implementation is `GpuModel`; the same
+/// production method is driven by a synthetic source in the CPU tests, so the real drain → checkpoint → summary
+/// sequence is covered without a GPU.
+trait ShutdownSlots {
+    fn slots(&self) -> usize;
+    fn current(&self) -> usize;
+    fn info(&self, slot: usize) -> Option<ShutdownSlotInfo>;
+    fn conversation(&self, slot: usize, from: &[Option<String>]) -> Option<String>;
+    fn save(&mut self, archive: &ArchiveHandle, slot: usize, target: usize,
+            conversation: Option<&str>) -> anyhow::Result<Option<CheckpointInfo>>;
+}
+
+impl ShutdownSlots for GpuModel<'_> {
+    fn slots(&self) -> usize { GpuModel::slots(self) }
+    fn current(&self) -> usize { GpuModel::current_slot(self) }
+    fn info(&self, slot: usize) -> Option<ShutdownSlotInfo> {
+        let n = self.slot_tokens(slot).len();
+        if n == 0 { return None; }
+        Some(ShutdownSlotInfo { tokens: n, ineligible: self.slot_pos(slot) != n || self.slot_shifted(slot) })
+    }
+    fn conversation(&self, slot: usize, from: &[Option<String>]) -> Option<String> {
+        match from.get(slot) {
+            Some(c) => c.clone(),
+            None => self.slot_conversation(slot).map(str::to_string),
+        }
+    }
+    fn save(&mut self, archive: &ArchiveHandle, slot: usize, target: usize,
+            conversation: Option<&str>) -> anyhow::Result<Option<CheckpointInfo>> {
+        // Forced: a shutdown is the last chance for this conversation, so a small growth since the last entry is
+        // still worth saving. `--slot-archive-min-tokens` remains the core's lower bound.
+        checkpoint_slot_yielding::<fn(&mut GpuModel<'_>) -> anyhow::Result<()>>(
+            archive, self, slot, target, "shutdown", false, true, conversation, None,
+        )
+    }
+}
+
+impl ShutdownSlots for Box<GpuModel<'_>> {
+    fn slots(&self) -> usize { GpuModel::slots(self) }
+    fn current(&self) -> usize { GpuModel::current_slot(self) }
+    fn info(&self, slot: usize) -> Option<ShutdownSlotInfo> { ShutdownSlots::info(&**self, slot) }
+    fn conversation(&self, slot: usize, from: &[Option<String>]) -> Option<String> {
+        ShutdownSlots::conversation(&**self, slot, from)
+    }
+    fn save(&mut self, archive: &ArchiveHandle, slot: usize, target: usize,
+            conversation: Option<&str>) -> anyhow::Result<Option<CheckpointInfo>> {
+        ShutdownSlots::save(&mut **self, archive, slot, target, conversation)
+    }
+}
+
 /// Checkpoint every non-empty resident slot on a graceful stop, most recently used first, until the admission
 /// `timeout`. Each save uses the async segmented writer and joins it, so the model thread still waits for the commit
 /// but the segment disk work overlaps the GPU copies. The deadline is checked before each slot and the rest are
 /// logged and skipped; an already admitted save finishes and is never cancelled, even if it overruns. Failures are
-/// logged and counted, never fatal. Returns
-/// `(saved, skipped, failed, bytes_written)` for the summary.
-fn checkpoint_slots_on_shutdown(archive: &ArchiveHandle, g: &mut GpuModel, recency: &[u64],
-                                conversations: &[Option<String>], timeout: Duration)
-    -> (usize, usize, usize, u64) {
+/// logged and counted, never fatal. Returns `(saved, skipped, failed, bytes_written)` for the summary.
+fn checkpoint_slots_on_shutdown<S: ShutdownSlots, L: FnMut(String)>(
+    archive: &ArchiveHandle, source: &mut S, recency: &[u64],
+    conversations: &[Option<String>], timeout: Duration, mut log: L,
+) -> (usize, usize, usize, u64) {
     let start = Instant::now();
-    let target = g.current_slot();
-    let order = shutdown_checkpoint_order(g.slots(), recency);
-    // Resolve the per-slot facts before the loop: the save closure needs `&mut g`. A checkpoint only moves the cursor
-    // back to `target`, so no other slot's tokens or scope changes while the loop runs.
-    let infos: Vec<Option<ShutdownSlotInfo>> = (0..g.slots()).map(|slot| {
-        let n = g.slot_tokens(slot).len();
-        if n == 0 { return None; }
-        Some(ShutdownSlotInfo { tokens: n, ineligible: g.slot_pos(slot) != n || g.slot_shifted(slot) })
-    }).collect();
-    let scopes: Vec<Option<String>> = (0..g.slots()).map(|slot| match conversations.get(slot) {
-        Some(c) => c.clone(),
-        None => g.slot_conversation(slot).map(str::to_string),
-    }).collect();
+    let target = source.current();
+    let order = shutdown_checkpoint_order(source.slots(), recency);
+    // Resolve the per-slot facts before the loop: the save closure needs `&mut source`. A checkpoint only moves the
+    // cursor back to `target`, so no other slot's tokens or scope changes while the loop runs.
+    let infos: Vec<Option<ShutdownSlotInfo>> = (0..source.slots()).map(|slot| source.info(slot)).collect();
+    let scopes: Vec<Option<String>> = (0..source.slots())
+        .map(|slot| source.conversation(slot, conversations)).collect();
     let outcome = run_shutdown_checkpoint(
         &order, timeout, start,
         |slot| infos.get(slot).copied().flatten(),
-        |slot, _tokens| {
-            // Forced: a shutdown is the last chance for this conversation, so a small growth since the last entry is
-            // still worth saving. `--slot-archive-min-tokens` remains the core's lower bound.
-            checkpoint_slot_yielding::<fn(&mut GpuModel<'_>) -> anyhow::Result<()>>(
-                archive, g, slot, target, "shutdown", false, true,
-                scopes.get(slot).and_then(|c| c.as_deref()), None,
-            )
-        },
-        |line| say!("{line}"),
+        |slot, _tokens| source.save(archive, slot, target, scopes.get(slot).and_then(|c| c.as_deref())),
+        &mut log,
     );
     let ms = start.elapsed().as_secs_f64() * 1e3;
-    say!("{}", outcome.summary_line(timeout, ms));
+    log(outcome.summary_line(timeout, ms));
     (outcome.saved, outcome.skipped, outcome.failed, outcome.bytes)
 }
 
@@ -6460,7 +6449,7 @@ impl Serving {
         };
         // A graceful stop: all request threads have ended, so checkpoint the resident slots in the scheduler's
         // most-recently-used order before the model is dropped.
-        if matches!(&next, Next::Stop) { self.checkpoint_on_shutdown(g, &recency, &conversations); }
+        if matches!(&next, Next::Stop) { self.checkpoint_on_shutdown(g, &recency, &conversations, |line| say!("{line}")); }
         next
     }
 }
@@ -6642,7 +6631,7 @@ fn serve_model(model: &Path, mut engine: Engine, s: &Serving, w: &mut Option<Tcp
     // scheduler's recency order is still available.
     if matches!(&next, Next::Stop) && !matches!(&l.r, Runner::Gpu(g) if g.slots() > 1)
         && let Runner::Gpu(g) = &mut l.r {
-        s.checkpoint_on_shutdown(g, &[], &[]);
+        s.checkpoint_on_shutdown(g, &[], &[], |line| say!("{line}"));
     }
     if let Some((kind, (proposed, accepted))) = own_drafts && proposed > 0 {
         say!("{kind} drafts accepted {accepted}/{proposed} ({:.1}%)", 100.0 * accepted as f64 / proposed as f64);
@@ -9248,17 +9237,29 @@ mod archive_shutdown_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[test]
-    fn watchdog_never_exits_while_an_admitted_save_is_in_flight() {
-        let grace = Duration::from_secs(3) + Duration::from_millis(20);
-        // The watchdog still covers the drain/no-model phase: it only forces exit after the full grace, and never
-        // while open connections remain or before the signal.
-        assert_eq!(stop_watchdog_decision(false, 0, false, grace, grace), StopWatchdog::Wait);
-        assert_eq!(stop_watchdog_decision(true, 1, false, grace, grace), StopWatchdog::Wait);
-        assert_eq!(stop_watchdog_decision(true, 0, false, grace - Duration::from_millis(1), grace), StopWatchdog::Wait);
-        assert_eq!(stop_watchdog_decision(true, 0, false, grace, grace), StopWatchdog::ForceExit);
+    /// Synthetic slot source for the production shutdown method: one slot whose save commits a real entry with the
+    /// archive's 120 ms injected commit delay. `ShutdownSlots` is the same trait `GpuModel` implements on SIGTERM.
+    struct SlowSlots { tokens: usize, saves: usize }
 
-        let dir = std::env::temp_dir().join(format!("strata-shutdown-watchdog-{}", std::process::id()));
+    impl ShutdownSlots for SlowSlots {
+        fn slots(&self) -> usize { 1 }
+        fn current(&self) -> usize { 0 }
+        fn info(&self, slot: usize) -> Option<ShutdownSlotInfo> {
+            (slot == 0).then_some(ShutdownSlotInfo { tokens: self.tokens, ineligible: false })
+        }
+        fn conversation(&self, _slot: usize, _from: &[Option<String>]) -> Option<String> { Some("late".to_string()) }
+        fn save(&mut self, archive: &ArchiveHandle, _slot: usize, _target: usize, _conv: Option<&str>)
+                -> anyhow::Result<Option<CheckpointInfo>> {
+            self.saves += 1;
+            let tokens: Vec<u32> = (1..=self.tokens as u32).collect();
+            let e = write_entry(archive, &tokens, 7, Some("late"));
+            Ok(Some(CheckpointInfo { id: e.id, n_saved: tokens.len(), n_written: e.bytes, save_ms: 0.0 }))
+        }
+    }
+
+    #[test]
+    fn shutdown_path_completes_a_slow_admitted_save_and_prints_the_summary() {
+        let dir = std::env::temp_dir().join(format!("strata-shutdown-path-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let config = ArchiveConfig {
             dir: dir.clone(), budget_bytes: 16 << 30, min_tokens: 1, min_delta: 0, versions: 1,
@@ -9266,40 +9267,40 @@ mod archive_shutdown_tests {
         let archive: ArchiveHandle = Arc::new(Mutex::new(
             Archive::open_with_io_delay(config.clone(), IoDelay { commit_ms: 120, ..IoDelay::ZERO }).unwrap(),
         ));
-        let tokens: Vec<u32> = (1..=64).collect();
-        let timeout = Duration::from_millis(20);
-        let checkpoint_started = AtomicBool::new(false);
-        let mut decisions = Vec::new();
+        let (_, rx) = std::sync::mpsc::channel();
+        let serving = Serving {
+            rx: Mutex::new(rx), waiting: Arc::new(AtomicUsize::new(0)), stop: on_sigterm(),
+            addr: String::new(), allowed_hosts: Vec::new(),
+            keys: Arc::new(std::sync::RwLock::new(serve::Keys::default())),
+            usage: None, max_tokens: usize::MAX, dir: dir.clone(), model: None, alias: None,
+            extra: Default::default(), dl: Default::default(), stats: Default::default(),
+            opts: Default::default(), idle: Default::default(), slot_dir: None,
+            archive: Some(archive.clone()), shutdown_checkpoint: Some(Duration::from_millis(20)), _gc: None,
+            asleep: Default::default(), parked: Default::default(), pending: Default::default(),
+        };
+        let mut slots = SlowSlots { tokens: 64, saves: 0 };
         let mut logs = Vec::new();
         let start = Instant::now();
-        let out = run_shutdown_checkpoint(
-            &[0], timeout, start,
-            |slot| (slot == 0).then_some(ShutdownSlotInfo { tokens: tokens.len(), ineligible: false }),
-            |_, _| {
-                // Production order: checkpoint_on_shutdown sets the flag before this save; the watchdog keeps
-                // polling and must decide Wait here, even with the whole grace already elapsed.
-                checkpoint_started.store(true, Relaxed);
-                decisions.push(stop_watchdog_decision(
-                    true, 0, checkpoint_started.load(Relaxed), grace, grace,
-                ));
-                let e = write_entry(&archive, &tokens, 7, Some("late"));
-                Ok(Some(CheckpointInfo { id: e.id, n_saved: tokens.len(), n_written: e.bytes, save_ms: 0.0 }))
-            },
-            |line| logs.push(line),
-        );
-        assert_eq!(decisions, vec![StopWatchdog::Wait], "the watchdog must not exit during the admitted save");
-        assert_eq!(out.saved, 1);
+        // The exact method both SIGTERM paths call. No watchdog and no process exit remain in this path: if one were
+        // restored, this test process would exit before reaching the assertions and cargo would report it.
+        serving.checkpoint_on_shutdown(&mut slots, &[], &[], |line| logs.push(line));
         let elapsed = start.elapsed();
-        let (slot, late_elapsed) = out.late_saves[0];
-        assert_eq!(slot, 0);
-        assert!(late_elapsed >= Duration::from_millis(120), "recorded late elapsed too short: {late_elapsed:?}");
-        assert!(late_elapsed <= elapsed, "recorded late elapsed exceeds the shutdown: {late_elapsed:?} > {elapsed:?}");
-        let summary = out.summary_line(timeout, elapsed.as_secs_f64() * 1e3);
-        eprintln!("SHUTDOWN watchdog summary={summary}");
-        assert!(summary.contains("deadline reached") && summary.contains("slot 0 save overran"),
-                "the checkpoint summary was not produced: {summary}");
-        assert!(logs.iter().any(|l| l.contains("slot 0 save overran")), "no overrun log: {logs:?}");
-        drop(archive);
+        assert_eq!(slots.saves, 1, "the admitted save did not run to completion");
+        assert!(elapsed >= Duration::from_millis(120), "the save was cut short: {elapsed:?}");
+        let summary = logs.last().expect("the production path printed no summary").clone();
+        eprintln!("SHUTDOWN production-path summary={summary}");
+        assert!(summary.contains("saved 1") && summary.contains("deadline reached")
+                && summary.contains("slot 0 save overran"), "the summary was not produced: {summary}");
+        assert!(logs.iter().any(|l| l.contains("slot 0 save overran")), "no per-slot overrun log: {logs:?}");
+        assert!(temp_files(&dir).is_empty(), "the completed save leaked temp files");
+        drop(serving);
+        let reopened = Archive::open(config).unwrap();
+        let entries = reopened.list(None, 0);
+        assert_eq!(entries.len(), 1, "{entries:?}");
+        let handle: ArchiveHandle = Arc::new(Mutex::new(reopened));
+        let tokens: Vec<u32> = (1..=64).collect();
+        assert_recoverable(&handle, &entries[0], &tokens, 7, Some("late"));
+        drop(handle);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -9726,7 +9727,7 @@ mod checkpoint_scope_tests {
         g.prefill_cached(&ids, 0, ids.len() - 1).unwrap();
         assert_eq!(g.slot_conversation(0), Some("A"), "fixture did not record the slot scope");
         let (saved, skipped, failed, _) =
-            checkpoint_slots_on_shutdown(&archive, &mut g, &[], &[], Duration::from_secs(30));
+            checkpoint_slots_on_shutdown(&archive, &mut g, &[], &[], Duration::from_secs(30), |line| say!("{line}"));
         assert_eq!((saved, skipped, failed), (1, 0, 0), "shutdown checkpoint did not save the populated slot");
 
         let shutdown_id = {

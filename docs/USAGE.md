@@ -661,10 +661,10 @@ format-1 `STRATASLOT` entries remain listed and restorable.
   `--slot-archive-shutdown-timeout DURATION` (default `30s`) is an **admission** deadline, not a hard stop bound. It
   is checked between slots; a save already running is never interrupted and can finish after the deadline (the
   overrun is logged and reported in the summary, naming the slot and the elapsed time), while later slots are skipped
-  and logged. The server never calls `process::exit` once the checkpoint has started: it waits for the blocking writer
-  join and prints the summary. A short fallback watchdog covers only the accepted-request drain before that phase (a
-  server with no model or one still loading) and cannot preempt a save. `systemd`'s `TimeoutStopSec` is the only hard
-  stop: size it `>= max_drain + deadline + largest_save_commit + expert_save (~3 s) + margin`. The drain has no fixed
+  and logged. The server never calls `process::exit` in this path: the accepted-request drain, the checkpoint and its
+  summary run to completion. `systemd`'s `TimeoutStopSec` is the only hard stop (the installed units use 300 s) and
+  covers the drain, the admission deadline and the largest in-flight save: size it
+  `>= max_drain + deadline + largest_save_commit + expert_save (~3 s) + margin`. The drain has no fixed
   limit (every request accepted before SIGTERM is answered), so measure it from your traffic. `TimeoutStopSec=60s`
   assumes a short drain (~20 s), the default `30s` and a ~2 s save; for 10 GB states, a slow disk or a longer drain,
   size from the formula instead. If `TimeoutStopSec` is too small, systemd sends `SIGKILL` mid-save: the entry may not
