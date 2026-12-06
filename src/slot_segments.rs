@@ -149,7 +149,12 @@ pub(crate) mod test_fault {
     pub(crate) enum Point {
         SegmentFull,
         SegmentInfo,
+        SegmentJournal,
         SegmentGcStat,
+        ArchiveManifest,
+        ArchiveJournal,
+        ArchiveStateRead,
+        ArchiveValidate,
         EntryStat,
     }
 
@@ -167,7 +172,14 @@ pub(crate) mod test_fault {
 
     /// Consume the armed fault only when it targets `point`; a fault for another boundary stays armed.
     pub(crate) fn take(point: Point) -> bool {
-        ARMED.with(|armed| armed.replace(None) == Some(point))
+        ARMED.with(|armed| {
+            if armed.get() == Some(point) {
+                armed.set(None);
+                true
+            } else {
+                false
+            }
+        })
     }
 
     pub(crate) fn io_error() -> anyhow::Error {
@@ -233,7 +245,7 @@ impl SegmentStore {
         let manifest = dir.join(MANIFEST);
         let (segments, changed, journal_bytes, journal_records) = match load_manifest(&dir) {
             Ok((segments, mut changed)) => {
-                let (records, repaired, bytes, count) = load_journal(&dir);
+                let (records, repaired, bytes, count) = load_journal(&dir)?;
                 let mut segments = segments;
                 for op in records {
                     if let Err(err) = apply_journal(&dir, &mut segments, op) {
@@ -977,14 +989,19 @@ enum SegmentJournalOp {
     Remove { v: u32, id: String },
 }
 
-fn load_journal(dir: &Path) -> (Vec<SegmentJournalOp>, bool, u64, usize) {
+fn load_journal(dir: &Path) -> Result<(Vec<SegmentJournalOp>, bool, u64, usize)> {
+    #[cfg(test)]
+    if test_fault::take(test_fault::Point::SegmentJournal) {
+        return Err(test_fault::io_error());
+    }
     let path = dir.join(JOURNAL);
     let data = match fs::read(&path) {
         Ok(data) => data,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return (Vec::new(), false, 0, 0),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok((Vec::new(), false, 0, 0)),
         Err(err) => {
-            crate::say!("segment store: cannot read the journal {}: {err:#}", path.display());
-            return (Vec::new(), true, 0, 0);
+            // An inconclusive journal read is not an empty journal. Propagate so `open` retries with every row
+            // and its refs intact; only a definitively absent journal means "no journal".
+            return Err(err).with_context(|| format!("reading {}", path.display()));
         }
     };
     let bytes = data.len() as u64;
@@ -1018,7 +1035,7 @@ fn load_journal(dir: &Path) -> (Vec<SegmentJournalOp>, bool, u64, usize) {
             }
         }
     }
-    (records, repaired, bytes, data.iter().filter(|byte| **byte == b'\n').count())
+    Ok((records, repaired, bytes, data.iter().filter(|byte| **byte == b'\n').count()))
 }
 
 /// Apply one segment journal record. A `put` row is revalidated against its file; a row whose file disappeared
@@ -1774,6 +1791,84 @@ mod tests {
         let report = store.gc().unwrap();
         assert_eq!(report.removed, 1, "a retry cleans the zero-ref segment");
         assert!(!segment.file.exists());
+    }
+
+    #[test]
+    fn transient_journal_read_error_fails_open_without_trimming_the_journal() {
+        let tmp = TempDir::new("journal-io");
+        let dir = tmp.path();
+        let b_tokens = tokens(50, 8);
+        {
+            let mut store = open(dir);
+            store.put(FP, None, &tokens(1, 8), &payload(1, 64)).unwrap();
+            store.compact().unwrap();
+            store.put(FP, None, &b_tokens, &payload(2, 80)).unwrap();
+        }
+        let journal = fs::read(dir.join(JOURNAL)).unwrap();
+        assert!(!journal.is_empty(), "B must live only in the journal");
+        let manifest = fs::read(dir.join(MANIFEST)).unwrap();
+        let b_id = segment_id(FP, None, &b_tokens);
+
+        test_fault::arm(test_fault::Point::SegmentJournal);
+        assert!(SegmentStore::open(dir.to_path_buf()).is_err(), "an inconclusive journal read must abort open");
+        test_fault::disarm();
+        assert_eq!(fs::read(dir.join(JOURNAL)).unwrap(), journal, "the journal was not cleared or compacted");
+        assert_eq!(fs::read(dir.join(MANIFEST)).unwrap(), manifest, "the manifest was not rewritten");
+
+        let mut store = open(dir);
+        assert!(store.contains(&b_id), "the journal-only row must survive the retry");
+        assert_eq!(store.get(&b_id).unwrap(), payload(2, 80));
+    }
+
+    #[test]
+    fn transient_info_error_during_manifest_rebuild_aborts_open() {
+        let tmp = TempDir::new("rebuild-io");
+        let dir = tmp.path();
+        let segment = {
+            let mut store = open(dir);
+            store.put(FP, None, &tokens(70, 8), &payload(3, 64)).unwrap()
+        };
+        let raw = fs::read(&segment.file).unwrap();
+        fs::remove_file(dir.join(MANIFEST)).unwrap();
+
+        test_fault::arm(test_fault::Point::SegmentInfo);
+        assert!(SegmentStore::open(dir.to_path_buf()).is_err(), "a rebuild read must abort open");
+        test_fault::disarm();
+        assert_eq!(fs::read(&segment.file).unwrap(), raw, "the unreadable segment was not deleted");
+        assert!(!dir.join(MANIFEST).exists(), "no index was published");
+
+        let mut store = open(dir);
+        assert_eq!(store.segment(&segment.id).unwrap().refs, 1);
+        assert_eq!(store.get(&segment.id).unwrap(), payload(3, 64));
+    }
+
+    #[test]
+    fn repair_then_transient_io_abort_changes_no_ref_or_bytes() {
+        let tmp = TempDir::new("repair-abort");
+        let dir = tmp.path();
+        let mut store = open(dir);
+        let toks = tokens(60, 8);
+        let segment = store.put(FP, None, &toks, &payload(1, 80)).unwrap();
+        store.put(FP, None, &toks, &payload(1, 80)).unwrap();
+        assert_eq!(store.segment(&segment.id).unwrap().refs, 2);
+
+        // A proven-corrupt shared file is repaired with prior refs + this save's ref.
+        let mut raw = fs::read(&segment.file).unwrap();
+        *raw.last_mut().unwrap() ^= 0xff;
+        fs::write(&segment.file, &raw).unwrap();
+        let repaired = payload(9, 80);
+        store.put(FP, None, &toks, &repaired).unwrap();
+        assert_eq!(store.segment(&segment.id).unwrap().refs, 3);
+        let repaired_bytes = fs::read(&segment.file).unwrap();
+
+        // A later inconclusive read aborts without another rewrite or ref change.
+        test_fault::arm(test_fault::Point::SegmentFull);
+        let err = store.put(FP, None, &toks, &payload(8, 80)).unwrap_err();
+        test_fault::disarm();
+        assert_eq!(classify_segment_read(&err), SegmentReadFault::Io);
+        assert_eq!(store.segment(&segment.id).unwrap().refs, 3, "the aborted save changed no ref");
+        assert_eq!(fs::read(&segment.file).unwrap(), repaired_bytes, "the repaired bytes are untouched");
+        assert_eq!(store.get(&segment.id).unwrap(), repaired);
     }
 
     #[test]
