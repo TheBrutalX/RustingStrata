@@ -150,6 +150,8 @@ usable GPU, use `--fast-cpu`. DeepSeek, GLM, Hy4 and Inkling 2 open the GPU by t
   AMD notes, the HIP backend.
 - [VISION.md](docs/VISION.md): image input. [LORA.md](docs/LORA.md): LoRA adapters.
 - [ROADMAP.md](ROADMAP.md): what is planned. Ideas from users are welcome.
+- [API-MIGRATION.md](docs/API-MIGRATION.md) and [CHANGELOG.md](CHANGELOG.md): for Rust library users — API breaks,
+  the upstream scalar RoPE shims, slot API differences and the versioning policy.
 
 ## Development
 

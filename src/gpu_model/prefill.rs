@@ -401,9 +401,9 @@ impl GpuModel<'_> {
     fn rope_chunk(&self, x: u64, stride: usize, t: usize, per: usize, rope: u64) -> anyhow::Result<()> {
         let c = &self.m.cfg;
         let (Some((segs, _)), Some(sec), Some(buf)) = (&self.pf_mrope, c.mrope_sections, &self.pf_mrope_buf) else {
-            return self.gpu.rope_neox(x, stride, t * per, per, c.n_rot, rope, &c.rope);
+            return self.gpu.rope_neox_with_params(x, stride, t * per, per, c.n_rot, rope, &c.rope);
         };
-        crate::backend::rope_mrope_segments(&*self.gpu, x, stride, per, segs, buf.addr(), c.n_rot, &c.rope, sec)
+        crate::backend::rope_mrope_segments_with_params(&*self.gpu, x, stride, per, segs, buf.addr(), c.n_rot, &c.rope, sec)
     }
 
     /// A dense rotated file (`config::Hadamard::dense`): the head reads H(s·h), in place over `nr` rows at `h`.
@@ -1021,7 +1021,7 @@ impl GpuModel<'_> {
                     g.gemm_dense(k, t, hm, ne, kraw, kv, SAME_X | BATCHED)?;
                     g.gemm_dense(v, t, hm, ne, vv, kv, SAME_X | BATCHED)?;
                     let win = c.swa.get(il).copied().unwrap_or(false).then_some(c.n_swa).unwrap_or(0);
-                    g.rms_norm_rope_qk_rows(at(l.a), qs, qn.ptr, at(l.b), nh, kraw, kn.ptr, kk, nkv, hd, eps, c.n_rot, step, &c.rope, vv, kvt, t)?;
+                    g.rms_norm_rope_qk_rows_with_params(at(l.a), qs, qn.ptr, at(l.b), nh, kraw, kn.ptr, kk, nkv, hd, eps, c.n_rot, step, &c.rope, vv, kvt, t)?;
                     g.attn_rows(at(l.b), if c.q_gate { at(l.a) } else { 0 }, at(l.d), bt.attp.addr(), step, nh, nkv, hd, 1.0 / (hd as f32).sqrt(), t,
                                 sink.as_ref().map_or(0, |s| s.ptr), win, kvt, splits)?;
                     g.gemm_dense(o, t, rot(at(l.d), nh * hd, 0, t)?, nh * hd, mx, ne, mact | BATCHED)?;
@@ -1517,7 +1517,7 @@ impl GpuModel<'_> {
                 let first_act = if li == 0 { 0 } else { SAME_X };
                 g.gemm_dense(&dl.k, t, h, df_ne, kraw, df_kv, first_act)?;
                 g.gemm_dense(&dl.v, t, h, df_ne, vv, df_kv, SAME_X)?;
-                g.rms_norm_rope_kv(
+                g.rms_norm_rope_kv_with_params(
                     kraw, df_hd, dl.kn.ptr, kk,
                     df_hd, t * df_nkv, df_eps, df_nkv, dc.n_rot, df.ctx_step.addr(), &dc.rope,
                     vv, dl.kc[self.cur].addr(), dl.vc[self.cur].addr(),
@@ -1636,7 +1636,7 @@ impl GpuModel<'_> {
                 g.gemm_dense(k, t, h, ne, kraw, kv, SAME_X | BATCHED)?;
                 g.gemm_dense(v, t, h, ne, vv, kv, SAME_X | BATCHED)?;
                 let win = c.swa.get(self.first + i).copied().unwrap_or(false).then_some(c.n_swa).unwrap_or(0);
-                g.rms_norm_rope_qk_rows(at(l.a), qs, qn.ptr, at(l.b), nh, kraw, kn.ptr, kk, nkv, hd, eps, c.n_rot, step, &c.rope, vv, kvt, t)?;
+                g.rms_norm_rope_qk_rows_with_params(at(l.a), qs, qn.ptr, at(l.b), nh, kraw, kn.ptr, kk, nkv, hd, eps, c.n_rot, step, &c.rope, vv, kvt, t)?;
                 g.attn_rows(at(l.b), if c.q_gate { at(l.a) } else { 0 }, at(l.d), bt.attp.addr(), step, nh, nkv, hd, 1.0 / (hd as f32).sqrt(), t,
                             sink.as_ref().map_or(0, |s| s.ptr), win, kvt, splits)?;
                 g.gemm_dense(o, t, at(l.d), nh * hd, x, ne, 2 | BATCHED)?;
@@ -1718,7 +1718,7 @@ mod tests {
         }
         fn kv_words(&self, n: usize) -> usize { n }
         fn kv_rows(&self) -> bool { true }
-        fn rms_norm_rope_qk_rows(&self, _q: u64, _qs: usize, _qw: u64, _qo: u64, _nh: usize, _k: u64, _kw: u64, _ko: u64, _nkv: usize, _hd: usize, _eps: f32, _nr: usize, _step: u64, _rope: &RopeParams, _v: u64, _kvt: u64, _nt: usize) -> anyhow::Result<()> { Ok(()) }
+        fn rms_norm_rope_qk_rows_with_params(&self, _q: u64, _qs: usize, _qw: u64, _qo: u64, _nh: usize, _k: u64, _kw: u64, _ko: u64, _nkv: usize, _hd: usize, _eps: f32, _nr: usize, _step: u64, _rope: &RopeParams, _v: u64, _kvt: u64, _nt: usize) -> anyhow::Result<()> { Ok(()) }
         fn attn_rows(&self, _q: u64, _qg: u64, _out: u64, _part: u64, _step: u64, _nh: usize, _nkv: usize, _hd: usize, _scale: f32, _nt: usize, _sink: u64, _win: usize, _kvt: u64, _splits: usize) -> anyhow::Result<()> { Ok(()) }
         fn gemm(&self, _ty: GgmlType, _r: usize, _c: usize, _t: u64, _nt: usize, _x: u64, _xs: usize, _nx: usize, _xr: u64, _y: u64, _ys: usize, _act: i32) -> anyhow::Result<()> { Ok(()) }
         fn int8_gemm(&self, _ty: GgmlType) -> bool { false }
@@ -1733,8 +1733,8 @@ mod tests {
         fn rms_norm_q(&self, _x: u64, _xs: usize, _w: u64, _out: u64, _os: usize, _n: usize, _r: usize, _eps: f32, _xq: u64, _res: u64) -> anyhow::Result<()> { Ok(()) }
         fn argmax_rows(&self, _x: u64, _n: usize, _r: usize, _out: u64) -> anyhow::Result<()> { Ok(()) }
         fn l2_norm(&self, _x: u64, _n: usize, _p: usize, _s: usize, _r: usize, _eps: f32) -> anyhow::Result<()> { Ok(()) }
-        fn rope_pairs(&self, _x: u64, _s: usize, _h: usize, _p: usize, _nr: usize, _step: u64, _rope: &RopeParams, _lo: usize, _hi: usize) -> anyhow::Result<()> { Ok(()) }
-        fn rms_norm_rope_kv(&self, _x: u64, _xs: usize, _w: u64, _out: u64, _n: usize, _r: usize, _eps: f32, _p: usize, _nr: usize, _step: u64, _rope: &RopeParams, _v: u64, _kc: u64, _vc: u64) -> anyhow::Result<()> { Ok(()) }
+        fn rope_pairs_with_params(&self, _x: u64, _s: usize, _h: usize, _p: usize, _nr: usize, _step: u64, _rope: &RopeParams, _lo: usize, _hi: usize) -> anyhow::Result<()> { Ok(()) }
+        fn rms_norm_rope_kv_with_params(&self, _x: u64, _xs: usize, _w: u64, _out: u64, _n: usize, _r: usize, _eps: f32, _p: usize, _nr: usize, _step: u64, _rope: &RopeParams, _v: u64, _kc: u64, _vc: u64) -> anyhow::Result<()> { Ok(()) }
         fn add(&self, _x: u64, _y: u64, _n: usize) -> anyhow::Result<()> { Ok(()) }
         fn swiglu(&self, _g: u64, _u: u64, _n: usize) -> anyhow::Result<()> { Ok(()) }
         fn ssm_gates(&self, _b: u64, _g: u64, _d: u64, _a: u64, _n: usize, _nv: usize) -> anyhow::Result<()> { Ok(()) }

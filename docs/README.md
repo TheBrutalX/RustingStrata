@@ -12,6 +12,7 @@ Install, quick start and the headline numbers are in the [README](../README.md).
 - [SLOT-ARCHIVE-PHASE2.md](SLOT-ARCHIVE-PHASE2.md): phase-2 analysis: async chunked staging, leases, shutdown, retention, manifest scale.
 - [PARALLEL-SPEC.md](PARALLEL-SPEC.md): making MTP and K4v speculative decoding work with `--parallel > 1`.
 - [FORK-WORKFLOW.md](FORK-WORKFLOW.md): fork `main` as the integration point, the historical `feat/prefill-gemm` branch, the fork-only review checklist and issue/PR linking.
+- [API-MIGRATION.md](API-MIGRATION.md): Rust library API breaks, upstream scalar RoPE shims, slot API differences and the versioning policy (see also [../CHANGELOG.md](../CHANGELOG.md)).
 - [CALIBRATION.md](CALIBRATION.md): `rustingstrata calibrate` and the file it writes.
 - [VISION.md](VISION.md): image input.
 - [LORA.md](LORA.md): LoRA and abliteration adapters.

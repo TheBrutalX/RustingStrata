@@ -1286,22 +1286,22 @@ impl Backend for Gpu {
         Ok(())
     }
 
-    fn rope_neox(&self, x: u64, stride: usize, heads: usize, per: usize, n_rot: usize, step: u64, rope: &RopeParams) -> anyhow::Result<()> {
-        self.rope_pairs(x, stride, heads, per, n_rot, step, rope, 0, n_rot / 2)
+    fn rope_neox_with_params(&self, x: u64, stride: usize, heads: usize, per: usize, n_rot: usize, step: u64, rope: &RopeParams) -> anyhow::Result<()> {
+        self.rope_pairs_with_params(x, stride, heads, per, n_rot, step, rope, 0, n_rot / 2)
     }
 
-    fn rope_pairs(&self, x: u64, stride: usize, heads: usize, per: usize, n_rot: usize, step: u64, rope: &RopeParams, lo: usize, hi: usize) -> anyhow::Result<()> {
+    fn rope_pairs_with_params(&self, x: u64, stride: usize, heads: usize, per: usize, n_rot: usize, step: u64, rope: &RopeParams, lo: usize, hi: usize) -> anyhow::Result<()> {
         let fr = self.rope_fr(rope)?;
         launch!(self, "rope_neox", cfg(((heads / per) as u32, 1), (n_rot / 2) as u32, 0), x, stride as i32, per as i32, n_rot as i32, step,
                 rope.base, rope.freq_scale, rope.ext_factor, rope.corr[0], rope.corr[1], fr, lo as i32, hi as i32);
         Ok(())
     }
 
-    fn rms_norm_rope(&self, x: u64, x_stride: usize, w: u64, out: u64, n: usize, rows: usize, eps: f32, per: usize, n_rot: usize, step: u64, rope: &RopeParams) -> anyhow::Result<()> {
-        self.rms_norm_rope_kv(x, x_stride, w, out, n, rows, eps, per, n_rot, step, rope, 0, 0, 0)
+    fn rms_norm_rope_with_params(&self, x: u64, x_stride: usize, w: u64, out: u64, n: usize, rows: usize, eps: f32, per: usize, n_rot: usize, step: u64, rope: &RopeParams) -> anyhow::Result<()> {
+        self.rms_norm_rope_kv_with_params(x, x_stride, w, out, n, rows, eps, per, n_rot, step, rope, 0, 0, 0)
     }
 
-    fn rms_norm_rope_kv(&self, x: u64, x_stride: usize, w: u64, out: u64, n: usize, rows: usize, eps: f32, per: usize, n_rot: usize,
+    fn rms_norm_rope_kv_with_params(&self, x: u64, x_stride: usize, w: u64, out: u64, n: usize, rows: usize, eps: f32, per: usize, n_rot: usize,
                         step: u64, rope: &RopeParams, v: u64, kc: u64, vc: u64) -> anyhow::Result<()> {
         anyhow::ensure!(n_rot <= n.min(512) && n % 32 == 0, "rms_norm_rope: head of {n}, n_rot {n_rot}");
         let fr = self.rope_fr(rope)?;
@@ -1310,7 +1310,7 @@ impl Backend for Gpu {
         Ok(())
     }
 
-    fn rms_norm_rope_qk(&self, q: u64, q_stride: usize, qw: u64, qo: u64, qrows: usize, qper: usize, k: u64, kw: u64, ko: u64,
+    fn rms_norm_rope_qk_with_params(&self, q: u64, q_stride: usize, qw: u64, qo: u64, qrows: usize, qper: usize, k: u64, kw: u64, ko: u64,
                         krows: usize, kper: usize, n: usize, eps: f32, n_rot: usize, step: u64, rope: &RopeParams, v: u64, kc: u64, vc: u64) -> anyhow::Result<()> {
         anyhow::ensure!(n_rot <= n.min(512) && n % 32 == 0, "rms_norm_rope: head of {n}, n_rot {n_rot}");
         let fr = self.rope_fr(rope)?;
@@ -1321,7 +1321,7 @@ impl Backend for Gpu {
 
     fn kv_rows(&self) -> bool { true }
 
-    fn rms_norm_rope_qk_rows(&self, q: u64, q_stride: usize, qw: u64, qo: u64, nh: usize, k: u64, kw: u64, ko: u64, nkv: usize,
+    fn rms_norm_rope_qk_rows_with_params(&self, q: u64, q_stride: usize, qw: u64, qo: u64, nh: usize, k: u64, kw: u64, ko: u64, nkv: usize,
                              hd: usize, eps: f32, n_rot: usize, step: u64, rope: &RopeParams, v: u64, kvt: u64, nt: usize) -> anyhow::Result<()> {
         anyhow::ensure!(n_rot <= hd.min(512) && hd % 32 == 0, "rms_norm_rope: head of {hd}, n_rot {n_rot}");
         let fr = self.rope_fr(rope)?;

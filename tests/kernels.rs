@@ -1570,7 +1570,7 @@ fn norm_rope_and_gate_ops_match_cpu() {
         let (hd, n_rot, pos) = (128, 64, 30_000);
         let dx = up(gpu, &x[..6 * hd]);
         let step = up(gpu, &[pos as i32, 0]);
-        gpu.rope_neox(dx.addr(), hd, 6, 2, n_rot, step.addr(), &RopeParams::plain(1e7, n_rot)).unwrap();
+        gpu.rope_neox_with_params(dx.addr(), hd, 6, 2, n_rot, step.addr(), &RopeParams::plain(1e7, n_rot)).unwrap();
         let mut want = x[..6 * hd].to_vec();
         for (h, v) in want.chunks_mut(hd).enumerate() { ops::rope_neox(v, n_rot, pos + h / 2, 1e7) }
         let got = down::<f32>(gpu, &dx);
@@ -1581,7 +1581,7 @@ fn norm_rope_and_gate_ops_match_cpu() {
         let ypos = 500_000usize;
         let dx = up(gpu, &x[..6 * hd]);
         let step = up(gpu, &[ypos as i32, 0]);
-        gpu.rope_neox(dx.addr(), hd, 6, 2, n_rot, step.addr(), &yarn).unwrap();
+        gpu.rope_neox_with_params(dx.addr(), hd, 6, 2, n_rot, step.addr(), &yarn).unwrap();
         let mut want = x[..6 * hd].to_vec();
         for (h, v) in want.chunks_mut(hd).enumerate() { yarn.apply_neox(v, ypos + h / 2) }
         let got = down::<f32>(gpu, &dx);
@@ -1591,7 +1591,7 @@ fn norm_rope_and_gate_ops_match_cpu() {
         let (mpos, sec) = ([40, 7, 13, 5], [11, 11, 10, 0]);
         let dx = up(gpu, &x[..2 * hd]);
         let step = up(gpu, &mpos.map(|p| [p, 0]).concat());
-        gpu.rope_mrope(dx.addr(), hd, 2, 2, n_rot, step.addr(), &RopeParams::plain(1e7, n_rot), sec).unwrap();
+        gpu.rope_mrope_with_params(dx.addr(), hd, 2, 2, n_rot, step.addr(), &RopeParams::plain(1e7, n_rot), sec).unwrap();
         let mut want = x[..2 * hd].to_vec();
         for v in want.chunks_mut(hd) { ops::rope_mrope(v, n_rot, mpos, sec, &RopeParams::plain(1e7, n_rot)) }
         let got = down::<f32>(gpu, &dx);
@@ -1600,7 +1600,7 @@ fn norm_rope_and_gate_ops_match_cpu() {
         let linear = RopeParams::linear(1e7, n_rot, 2.0).unwrap();
         let dx = up(gpu, &x[..2 * hd]);
         let step = up(gpu, &mpos.map(|p| [p, 0]).concat());
-        gpu.rope_mrope(dx.addr(), hd, 2, 2, n_rot, step.addr(), &linear, sec).unwrap();
+        gpu.rope_mrope_with_params(dx.addr(), hd, 2, 2, n_rot, step.addr(), &linear, sec).unwrap();
         let mut want = x[..2 * hd].to_vec();
         for v in want.chunks_mut(hd) { ops::rope_mrope(v, n_rot, mpos, sec, &linear) }
         let got = down::<f32>(gpu, &dx);
@@ -1610,7 +1610,7 @@ fn norm_rope_and_gate_ops_match_cpu() {
         let ympos = [500_000, 499_993, 500_013, 500_005];
         let dx = up(gpu, &x[..2 * hd]);
         let step = up(gpu, &ympos.map(|p| [p, 0]).concat());
-        gpu.rope_mrope(dx.addr(), hd, 2, 2, n_rot, step.addr(), &yarn, sec).unwrap();
+        gpu.rope_mrope_with_params(dx.addr(), hd, 2, 2, n_rot, step.addr(), &yarn, sec).unwrap();
         let mut want = x[..2 * hd].to_vec();
         for v in want.chunks_mut(hd) { ops::rope_mrope(v, n_rot, ympos, sec, &yarn) }
         let got = down::<f32>(gpu, &dx);
@@ -1625,7 +1625,7 @@ fn norm_rope_and_gate_ops_match_cpu() {
         let dx = up(gpu, &x[..2 * n * hd]);
         let first: Vec<i32> = segs.iter().flat_map(|&(a, ..)| tp[a].map(|p| [p, 0]).concat()).collect();
         let step = up(gpu, &first);
-        rusting_strata::backend::rope_mrope_segments(gpu, dx.addr(), hd, 2, &segs, step.addr(), n_rot, &RopeParams::plain(1e7, n_rot), sec).unwrap();
+        rusting_strata::backend::rope_mrope_segments_with_params(gpu, dx.addr(), hd, 2, &segs, step.addr(), n_rot, &RopeParams::plain(1e7, n_rot), sec).unwrap();
         let mut want = x[..2 * n * hd].to_vec();
         for (h, v) in want.chunks_mut(hd).enumerate() { ops::rope_mrope(v, n_rot, tp[h / 2], sec, &RopeParams::plain(1e7, n_rot)) }
         let got = down::<f32>(gpu, &dx);
@@ -1634,24 +1634,24 @@ fn norm_rope_and_gate_ops_match_cpu() {
         let dx = up(gpu, &x[..6 * 160]);
         let (d1, d2) = (gpu.zeros::<f32>(6 * hd).unwrap(), gpu.zeros::<f32>(6 * hd).unwrap());
         gpu.rms_norm(dx.addr(), 160, dw.addr(), d1.addr(), hd, hd, 6, 1e-6).unwrap();
-        gpu.rope_neox(d1.addr(), hd, 6, 2, n_rot, step.addr(), &RopeParams::plain(1e7, n_rot)).unwrap();
-        gpu.rms_norm_rope(dx.addr(), 160, dw.addr(), d2.addr(), hd, 6, 1e-6, 2, n_rot, step.addr(), &RopeParams::plain(1e7, n_rot)).unwrap();
+        gpu.rope_neox_with_params(d1.addr(), hd, 6, 2, n_rot, step.addr(), &RopeParams::plain(1e7, n_rot)).unwrap();
+        gpu.rms_norm_rope_with_params(dx.addr(), 160, dw.addr(), d2.addr(), hd, 6, 1e-6, 2, n_rot, step.addr(), &RopeParams::plain(1e7, n_rot)).unwrap();
         assert_eq!(down::<f32>(gpu, &d2), down::<f32>(gpu, &d1), "rms_norm_rope");
         // rms_norm_rope_kv == rms_norm_rope then kv_store of 3 tokens of 2 heads.
         let dv = up(gpu, &x[6 * hd..12 * hd]);
         let c: Vec<_> = (0..4).map(|_| gpu.zeros::<u16>(gpu.kv_words((pos + 3) * 2 * hd)).unwrap()).collect();
         let d3 = gpu.zeros::<f32>(6 * hd).unwrap();
         gpu.kv_store(d2.addr(), dv.addr(), c[0].addr(), c[1].addr(), 2 * hd, 3, step.addr(), hd).unwrap();
-        gpu.rms_norm_rope_kv(dx.addr(), 160, dw.addr(), d3.addr(), hd, 6, 1e-6, 2, n_rot, step.addr(), &RopeParams::plain(1e7, n_rot), dv.addr(), c[2].addr(), c[3].addr()).unwrap();
+        gpu.rms_norm_rope_kv_with_params(dx.addr(), 160, dw.addr(), d3.addr(), hd, 6, 1e-6, 2, n_rot, step.addr(), &RopeParams::plain(1e7, n_rot), dv.addr(), c[2].addr(), c[3].addr()).unwrap();
         assert_eq!(down::<f32>(gpu, &d3), down::<f32>(gpu, &d1), "rms_norm_rope_kv");
         for i in 0..2 { assert_eq!(down::<u16>(gpu, &c[i + 2]), down::<u16>(gpu, &c[i]), "rms_norm_rope_kv cache {i}"); }
         // rms_norm_rope_qk == rms_norm_rope of 3 tokens of 2 q heads (rows 160 apart), then rms_norm_rope_kv of 1 k head each.
         let dk = up(gpu, &x[12 * hd..15 * hd]);
         let (d4, d5, d6, d7) = (gpu.zeros::<f32>(6 * hd).unwrap(), gpu.zeros::<f32>(3 * hd).unwrap(), gpu.zeros::<f32>(6 * hd).unwrap(), gpu.zeros::<f32>(3 * hd).unwrap());
         let c2: Vec<_> = (0..4).map(|_| gpu.zeros::<u16>(gpu.kv_words((pos + 3) * hd)).unwrap()).collect();
-        gpu.rms_norm_rope(dx.addr(), 160, dw.addr(), d4.addr(), hd, 6, 1e-6, 2, n_rot, step.addr(), &RopeParams::plain(1e7, n_rot)).unwrap();
-        gpu.rms_norm_rope_kv(dk.addr(), hd, dw.addr(), d5.addr(), hd, 3, 1e-6, 1, n_rot, step.addr(), &RopeParams::plain(1e7, n_rot), dv.addr(), c2[0].addr(), c2[1].addr()).unwrap();
-        gpu.rms_norm_rope_qk(dx.addr(), 160, dw.addr(), d6.addr(), 6, 2, dk.addr(), dw.addr(), d7.addr(), 3, 1, hd, 1e-6, n_rot, step.addr(), &RopeParams::plain(1e7, n_rot),
+        gpu.rms_norm_rope_with_params(dx.addr(), 160, dw.addr(), d4.addr(), hd, 6, 1e-6, 2, n_rot, step.addr(), &RopeParams::plain(1e7, n_rot)).unwrap();
+        gpu.rms_norm_rope_kv_with_params(dk.addr(), hd, dw.addr(), d5.addr(), hd, 3, 1e-6, 1, n_rot, step.addr(), &RopeParams::plain(1e7, n_rot), dv.addr(), c2[0].addr(), c2[1].addr()).unwrap();
+        gpu.rms_norm_rope_qk_with_params(dx.addr(), 160, dw.addr(), d6.addr(), 6, 2, dk.addr(), dw.addr(), d7.addr(), 3, 1, hd, 1e-6, n_rot, step.addr(), &RopeParams::plain(1e7, n_rot),
                              dv.addr(), c2[2].addr(), c2[3].addr()).unwrap();
         assert_eq!(down::<f32>(gpu, &d6), down::<f32>(gpu, &d4), "rms_norm_rope_qk q");
         assert_eq!(down::<f32>(gpu, &d7), down::<f32>(gpu, &d5), "rms_norm_rope_qk k");

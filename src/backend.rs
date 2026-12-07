@@ -137,18 +137,25 @@ pub fn mrope_segments(pos: &[[i32; 4]]) -> Vec<(usize, usize, [bool; 4])> {
 /// `rope_mrope` of many tokens (`per` heads each, `stride` floats apart) at `x`, run by `segs` (`mrope_segments`):
 /// `pos` holds each segment's first positions as four [position, 0] pairs. A section that moves turns token by token,
 /// one that stays turns the segment's tokens as one.
-pub fn rope_mrope_segments(g: &dyn Backend, x: u64, stride: usize, per: usize, segs: &[(usize, usize, [bool; 4])], pos: u64,
-                           n_rot: usize, rope: &RopeParams, sections: [usize; 4]) -> anyhow::Result<()> {
+pub fn rope_mrope_segments_with_params(g: &dyn Backend, x: u64, stride: usize, per: usize, segs: &[(usize, usize, [bool; 4])], pos: u64,
+                                       n_rot: usize, rope: &RopeParams, sections: [usize; 4]) -> anyhow::Result<()> {
     for (k, &(a, len, inc)) in segs.iter().enumerate() {
         let (half, mut lo, xa) = (n_rot / 2, 0, x + (4 * a * per * stride) as u64);
         for (s, n) in sections.into_iter().enumerate() {
             let hi = if s == 3 { half } else { (lo + n).min(half) };
             let p = pos + (32 * k + 8 * s) as u64;
-            if hi > lo { g.rope_pairs(xa, stride, len * per, if inc[s] { per } else { len * per }, n_rot, p, rope, lo, hi)?; }
+            if hi > lo { g.rope_pairs_with_params(xa, stride, len * per, if inc[s] { per } else { len * per }, n_rot, p, rope, lo, hi)?; }
             lo = hi;
         }
     }
     Ok(())
+}
+
+/// Upstream-compatible scalar form of [`rope_mrope_segments_with_params`]: plain RoPE with `base`.
+/// Callers that need linear/YaRN scaling use the `_with_params` form.
+pub fn rope_mrope_segments(g: &dyn Backend, x: u64, stride: usize, per: usize, segs: &[(usize, usize, [bool; 4])], pos: u64,
+                           n_rot: usize, base: f32, sections: [usize; 4]) -> anyhow::Result<()> {
+    rope_mrope_segments_with_params(g, x, stride, per, segs, pos, n_rot, &RopeParams::plain(base, n_rot), sections)
 }
 
 /// The weight type `Backend::upload` stores a tensor of type `ty` as: F16 as F32 (no F16 kernels; F32 holds every F16
@@ -374,34 +381,61 @@ pub trait Backend: Send {
     /// Row r: vector r % per (n floats) of token r / per, tokens `stride` floats apart.
     fn l2_norm(&self, x: u64, n: usize, per: usize, stride: usize, rows: usize, eps: f32) -> anyhow::Result<()>;
     /// `heads` rows of `stride` floats, `per` per token; token t is at position step[0] + t.
-    fn rope_neox(&self, x: u64, stride: usize, heads: usize, per: usize, n_rot: usize, step: u64, rope: &RopeParams) -> anyhow::Result<()> {
-        self.rope_pairs(x, stride, heads, per, n_rot, step, rope, 0, n_rot / 2)
+    ///
+    /// Upstream-compatible scalar RoPE (plain plan, `base`). The parameterized form is
+    /// [`Self::rope_neox_with_params`]; use it for linear/YaRN plans.
+    fn rope_neox(&self, x: u64, stride: usize, heads: usize, per: usize, n_rot: usize, step: u64, base: f32) -> anyhow::Result<()> {
+        self.rope_neox_with_params(x, stride, heads, per, n_rot, step, &RopeParams::plain(base, n_rot))
+    }
+    fn rope_neox_with_params(&self, x: u64, stride: usize, heads: usize, per: usize, n_rot: usize, step: u64, rope: &RopeParams) -> anyhow::Result<()> {
+        self.rope_pairs_with_params(x, stride, heads, per, n_rot, step, rope, 0, n_rot / 2)
+    }
+    /// Upstream-compatible scalar `rope_pairs`: pairs `lo..hi` of plain RoPE with `base`.
+    fn rope_pairs(&self, x: u64, stride: usize, heads: usize, per: usize, n_rot: usize, step: u64, base: f32, lo: usize, hi: usize) -> anyhow::Result<()> {
+        self.rope_pairs_with_params(x, stride, heads, per, n_rot, step, &RopeParams::plain(base, n_rot), lo, hi)
     }
     /// `rope_neox` of pairs `lo..hi` only (M-RoPE: one call per section, each with its own position buffer).
-    fn rope_pairs(&self, x: u64, stride: usize, heads: usize, per: usize, n_rot: usize, step: u64, rope: &RopeParams, lo: usize, hi: usize) -> anyhow::Result<()>;
+    fn rope_pairs_with_params(&self, x: u64, stride: usize, heads: usize, per: usize, n_rot: usize, step: u64, rope: &RopeParams, lo: usize, hi: usize) -> anyhow::Result<()>;
+    /// Upstream-compatible scalar M-RoPE: section s of the pairs turns by position `pos[2 * s]`, plain `base`.
+    fn rope_mrope(&self, x: u64, stride: usize, heads: usize, per: usize, n_rot: usize, pos: u64, base: f32, sections: [usize; 4]) -> anyhow::Result<()> {
+        self.rope_mrope_with_params(x, stride, heads, per, n_rot, pos, &RopeParams::plain(base, n_rot), sections)
+    }
     /// M-RoPE (`ops::rope_mrope`): section s of the pairs turns by position `pos[2 * s]` (`pos`: four [position, _]
     /// i32 pairs); pairs past the sections use the last position.
-    fn rope_mrope(&self, x: u64, stride: usize, heads: usize, per: usize, n_rot: usize, pos: u64, rope: &RopeParams, sections: [usize; 4]) -> anyhow::Result<()> {
+    fn rope_mrope_with_params(&self, x: u64, stride: usize, heads: usize, per: usize, n_rot: usize, pos: u64, rope: &RopeParams, sections: [usize; 4]) -> anyhow::Result<()> {
         let (half, mut lo) = (n_rot / 2, 0);
         for (s, n) in sections.into_iter().enumerate() {
             let hi = if s == 3 { half } else { (lo + n).min(half) };
-            if hi > lo { self.rope_pairs(x, stride, heads, per, n_rot, pos + 8 * s as u64, rope, lo, hi)?; }
+            if hi > lo { self.rope_pairs_with_params(x, stride, heads, per, n_rot, pos + 8 * s as u64, rope, lo, hi)?; }
             lo = hi;
         }
         Ok(())
     }
+    /// Upstream-compatible scalar `rms_norm_rope`: plain RoPE with `base`.
+    fn rms_norm_rope(&self, x: u64, x_stride: usize, w: u64, out: u64, n: usize, rows: usize, eps: f32, per: usize, n_rot: usize, step: u64, base: f32) -> anyhow::Result<()> {
+        self.rms_norm_rope_with_params(x, x_stride, w, out, n, rows, eps, per, n_rot, step, &RopeParams::plain(base, n_rot))
+    }
     /// `rms_norm` of `rows` heads of n (output rows of n), then `rope_neox` on them.
-    fn rms_norm_rope(&self, x: u64, x_stride: usize, w: u64, out: u64, n: usize, rows: usize, eps: f32, per: usize, n_rot: usize, step: u64, rope: &RopeParams) -> anyhow::Result<()> {
+    fn rms_norm_rope_with_params(&self, x: u64, x_stride: usize, w: u64, out: u64, n: usize, rows: usize, eps: f32, per: usize, n_rot: usize, step: u64, rope: &RopeParams) -> anyhow::Result<()> {
         self.rms_norm(x, x_stride, w, out, n, n, rows, eps)?;
-        self.rope_neox(out, n, rows, per, n_rot, step, rope)
+        self.rope_neox_with_params(out, n, rows, per, n_rot, step, rope)
+    }
+    /// Upstream-compatible scalar `rms_norm_rope_kv`: plain RoPE with `base`.
+    fn rms_norm_rope_kv(&self, x: u64, x_stride: usize, w: u64, out: u64, n: usize, rows: usize, eps: f32, per: usize, n_rot: usize, step: u64, base: f32, v: u64, kc: u64, vc: u64) -> anyhow::Result<()> {
+        self.rms_norm_rope_kv_with_params(x, x_stride, w, out, n, rows, eps, per, n_rot, step, &RopeParams::plain(base, n_rot), v, kc, vc)
     }
     /// `rms_norm_rope` of the k heads (`per` per token), then `kv_store` of them and v (rows of n, like out).
-    fn rms_norm_rope_kv(&self, x: u64, x_stride: usize, w: u64, out: u64, n: usize, rows: usize, eps: f32, per: usize, n_rot: usize, step: u64, rope: &RopeParams, v: u64, kc: u64, vc: u64) -> anyhow::Result<()>;
-    /// `rms_norm_rope` of the q heads (`qrows` rows, `qper` per token), then `rms_norm_rope_kv` of the k heads (rows of n).
+    fn rms_norm_rope_kv_with_params(&self, x: u64, x_stride: usize, w: u64, out: u64, n: usize, rows: usize, eps: f32, per: usize, n_rot: usize, step: u64, rope: &RopeParams, v: u64, kc: u64, vc: u64) -> anyhow::Result<()>;
+    /// Upstream-compatible scalar `rms_norm_rope_qk`: plain RoPE with `base`.
     fn rms_norm_rope_qk(&self, q: u64, q_stride: usize, qw: u64, qo: u64, qrows: usize, qper: usize, k: u64, kw: u64, ko: u64, krows: usize, kper: usize,
+                        n: usize, eps: f32, n_rot: usize, step: u64, base: f32, v: u64, kc: u64, vc: u64) -> anyhow::Result<()> {
+        self.rms_norm_rope_qk_with_params(q, q_stride, qw, qo, qrows, qper, k, kw, ko, krows, kper, n, eps, n_rot, step, &RopeParams::plain(base, n_rot), v, kc, vc)
+    }
+    /// `rms_norm_rope` of the q heads (`qrows` rows, `qper` per token), then `rms_norm_rope_kv` of the k heads (rows of n).
+    fn rms_norm_rope_qk_with_params(&self, q: u64, q_stride: usize, qw: u64, qo: u64, qrows: usize, qper: usize, k: u64, kw: u64, ko: u64, krows: usize, kper: usize,
                         n: usize, eps: f32, n_rot: usize, step: u64, rope: &RopeParams, v: u64, kc: u64, vc: u64) -> anyhow::Result<()> {
-        self.rms_norm_rope(q, q_stride, qw, qo, n, qrows, eps, qper, n_rot, step, rope)?;
-        self.rms_norm_rope_kv(k, n, kw, ko, n, krows, eps, kper, n_rot, step, rope, v, kc, vc)
+        self.rms_norm_rope_with_params(q, q_stride, qw, qo, n, qrows, eps, qper, n_rot, step, rope)?;
+        self.rms_norm_rope_kv_with_params(k, n, kw, ko, n, krows, eps, kper, n_rot, step, rope, v, kc, vc)
     }
     /// x += y.
     fn add(&self, x: u64, y: u64, n: usize) -> anyhow::Result<()>;
@@ -692,9 +726,14 @@ pub trait Backend: Send {
     }
     /// Whether `rms_norm_rope_qk_rows` and `attn_rows` exist here (`GpuModel::step_batch` needs them).
     fn kv_rows(&self) -> bool { false }
+    /// Upstream-compatible scalar `rms_norm_rope_qk_rows`: plain RoPE with `base`.
+    fn rms_norm_rope_qk_rows(&self, q: u64, q_stride: usize, qw: u64, qo: u64, nh: usize, k: u64, kw: u64, ko: u64, nkv: usize, hd: usize, eps: f32, n_rot: usize,
+                             step: u64, base: f32, v: u64, kvt: u64, nt: usize) -> anyhow::Result<()> {
+        self.rms_norm_rope_qk_rows_with_params(q, q_stride, qw, qo, nh, k, kw, ko, nkv, hd, eps, n_rot, step, &RopeParams::plain(base, n_rot), v, kvt, nt)
+    }
     /// `rms_norm_rope_qk` for `nt` tokens of different sequences: token t is at position `step[2t]` and stores its K
     /// and V in the caches whose addresses are `kvt[2t]` and `kvt[2t + 1]` (u64 each).
-    fn rms_norm_rope_qk_rows(&self, _q: u64, _q_stride: usize, _qw: u64, _qo: u64, _nh: usize, _k: u64, _kw: u64, _ko: u64, _nkv: usize, _hd: usize, _eps: f32, _n_rot: usize,
+    fn rms_norm_rope_qk_rows_with_params(&self, _q: u64, _q_stride: usize, _qw: u64, _qo: u64, _nh: usize, _k: u64, _kw: u64, _ko: u64, _nkv: usize, _hd: usize, _eps: f32, _n_rot: usize,
                              _step: u64, _rope: &RopeParams, _v: u64, _kvt: u64, _nt: usize) -> anyhow::Result<()> {
         anyhow::bail!("{}: no per-row KV kernels", self.name())
     }
