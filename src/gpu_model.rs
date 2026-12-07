@@ -5703,6 +5703,80 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    /// Issue #55: a genuinely batched prefill (non-unified, more slots than `STEP_ROWS`) must seed every job's
+    /// n-gram drafter from that job's own prompt, even after `between` ran other slots' forwards over the shared
+    /// hidden-row slab. Five distinct repeating cycles give each slot a known, different `draft(1, 4)`.
+    #[test]
+    fn batched_prefill_seeds_each_slot_ngram_after_interleaving_forwards() {
+        let dir = std::env::temp_dir().join(format!("strata_batch_ngram_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("tiny.gguf");
+        crate::testutil::make_qwen3(&path, 0);
+        let g = Gguf::open(&path).unwrap();
+        let m = Model::load(&g).unwrap();
+        let Ok(bk) = crate::backend::open(None, 0) else {
+            eprintln!("SKIP: batched_prefill_seeds_each_slot_ngram_after_interleaving_forwards: no GPU backend");
+            std::fs::remove_dir_all(&dir).ok();
+            return;
+        };
+        // Six slots: jobs take 0..4, slot 5 is free for an interleaved forward in `between`. `k=0`, no MTP and no
+        // unified KV keep the batched path; chunk 8 and ctx 64 hold five 16-token prompts (CLI: --parallel 6,
+        // --chunk 8, --ctx 64, --mtp 0, --spec-type ngram-simple, without --kv-unified).
+        let mut gm = GpuModel::load_slots(&m, bk, 64, 8, 0, 6).unwrap();
+        assert_eq!(gm.slots(), 6, "six slots must fit to exercise the batched path");
+        assert!(gm.batch_cap() >= 5, "no batched prefill: capacity {}", gm.batch_cap());
+        assert!(!gm.mtp_active(), "the tiny fixture must not load an MTP head");
+        assert!(!gm.kv_unified(), "unified KV serializes prefill admission");
+
+        let cycles: [[u32; 4]; 5] = [[1, 2, 3, 4], [1, 3, 4, 5], [1, 4, 5, 6], [1, 5, 6, 7], [1, 6, 7, 2]];
+        let prompts: Vec<Vec<u32>> = cycles.iter().map(|c| c.repeat(4)).collect();
+        // For each 16-token prompt the last earlier `[cycle[3], 1]` match leaves three tail tokens; `draft(1, 4)`
+        // must be exactly those, and they differ per prompt.
+        let wanted: [[u32; 3]; 5] = [[2, 3, 4], [3, 4, 5], [4, 5, 6], [5, 6, 7], [6, 7, 2]];
+
+        // Drafters start empty: without the batched `ngram.begin` below, every history stays empty and this fails.
+        for sl in 0..5 {
+            let cfg = NgramConfig {
+                types: vec![SpecType::NgramSimple], draft_max: 4, size_n: 2, size_m: 4, ..Default::default()
+            };
+            gm.set_slot_ngram(sl, Some(NgramDrafter::new(cfg, None).unwrap()));
+        }
+        let jobs: Vec<(usize, u64, Option<&str>, &[u32], usize, usize)> = prompts.iter().enumerate()
+            .map(|(i, p)| (i, 0, None, &p[..], 0, 0)).collect();
+        let mut between_calls = 0;
+        let out = gm.prefill_slots(&jobs, &mut |g| {
+            between_calls += 1;
+            // A real forward on a non-job slot overwrites the shared hidden rows; the prefill must still restore
+            // the job slot and keep its own drafter, not a draft seeded from the interfering forward.
+            g.use_slot(5);
+            g.step(1).unwrap();
+            Ok(())
+        }).unwrap();
+        assert!(between_calls > 0, "one forward took every row: `between` never ran");
+        assert_eq!(out.len(), prompts.len());
+
+        for i in 0..prompts.len() {
+            let d = gm.slot_ngram(i).expect("a job slot lost its n-gram drafter");
+            assert_eq!(d.history, prompts[i], "slot {i} history is not its own prompt");
+            assert_eq!(d.draft(1, 4), wanted[i], "slot {i} draft is not its own prompt's");
+        }
+
+        // Batched logits must still match a fresh single-prompt prefill of the very same tokens.
+        let bk2 = crate::backend::open(None, 0).unwrap();
+        let mut fresh = GpuModel::load_slots(&m, bk2, 64, 8, 0, 1).unwrap();
+        for (i, p) in prompts.iter().enumerate() {
+            fresh.reset().unwrap();
+            let want = fresh.prefill(p).unwrap();
+            let diff = out[i].0.iter().zip(&want).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+            // The batched GEMM and the single-slot prefill round differently; a dense model stays within 0.5
+            // (the same bound the other batched-vs-single regression uses) and picks the same greedy token.
+            assert!(diff < 0.5, "slot {i}: batched logits differ from a fresh prefill by {diff}");
+            assert_eq!(crate::ops::argmax(&out[i].0), crate::ops::argmax(&want), "slot {i} greedy token");
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     /// R1: a layer's routing gives the hit rate its numbers; a slot < 0 is an expert left on the CPU.
     #[test]
     fn routing_tally_of_a_partial_cache_counts_every_miss() {

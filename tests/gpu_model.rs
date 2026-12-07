@@ -516,6 +516,160 @@ fn hybrid_spec_matches_greedy() {
     }
 }
 
+/// Issue #55: parallel MTP-only and MTP + K4v hybrid slots. Three slots are prefilled with distinct prompts, then
+/// spec steps run round-robin so every other slot's forward overwrites the shared hidden rows. Each stream must still
+/// produce the fresh no-spec greedy tokens, propose drafts, and match that prompt's same-mode single-slot run.
+fn parallel_spec_interleaving(hybrid: bool) {
+    let mode = if hybrid { "hybrid" } else { "MTP-only" };
+    // Fixed experts and no MTP adaptation keep the pass/fail independent of earlier tests' expert profiles.
+    unsafe {
+        std::env::set_var("STRATA_FIXED_EXPERTS", "1");
+        std::env::set_var("STRATA_MTP_ADAPT", "0");
+    }
+    let Some(p) = common::model_path() else {
+        eprintln!("SKIP: parallel {mode}: MTP fixture unavailable (set STRATA_MODEL to an MTP-capable GGUF)");
+        unsafe { std::env::remove_var("STRATA_FIXED_EXPERTS"); std::env::remove_var("STRATA_MTP_ADAPT") };
+        return;
+    };
+    let g = Gguf::open(&p).unwrap();
+    let m = Model::load(&g).unwrap();
+    if m.cfg.n_nextn == 0 {
+        eprintln!("SKIP: parallel {mode}: {} has no MTP head", p.display());
+        unsafe { std::env::remove_var("STRATA_FIXED_EXPERTS"); std::env::remove_var("STRATA_MTP_ADAPT") };
+        return;
+    }
+    let tok = Tokenizer::from_gguf(&g).unwrap();
+    let Some((bk, gpu)) = common::backends().into_iter().next() else {
+        eprintln!("SKIP: parallel {mode}: no GPU backend available");
+        unsafe { std::env::remove_var("STRATA_FIXED_EXPERTS"); std::env::remove_var("STRATA_MTP_ADAPT") };
+        return;
+    };
+    eprintln!("parallel {mode} on {bk} with {}", p.display());
+
+    let (k, n, steps, ctx) = (2usize, 3usize, 16usize, 512usize);
+    let mut gm = GpuModel::load_slots_kv_mtp(&m, gpu, ctx, 16, 512 << 20, k, n, false).unwrap();
+    gm.adapt_every = 0;
+    assert!(!gm.kv_unified(), "parallel MTP needs separate slots, not unified KV");
+    assert!(gm.mtp_active(), "{mode}: no MTP head loaded");
+    let texts = [
+        "Repeat exactly: alpha beta gamma delta epsilon zeta eta theta. ".repeat(2),
+        "fn add(a: i32, b: i32) -> i32 { let sum = a + b; sum } ".repeat(2),
+        "The old lighthouse kept a ledger of ships on every winter morning. ".repeat(2),
+    ];
+    let prompts: Vec<Vec<u32>> = texts.iter().map(|s| tok.encode(s).unwrap()).collect();
+    for (i, ids) in prompts.iter().enumerate() { assert!(ids.len() >= 16, "prompt {i} is only {} tokens", ids.len()); }
+
+    // Shared dispatch: both functions take (token, MTP row, sampler) and return (tokens, next token, row).
+    let step_slot = |g: &mut GpuModel<'_>, t: u32, row: usize, s: &mut ops::Sampler| {
+        if hybrid { g.hybrid_spec_step(t, row, s).unwrap() } else { g.spec_step(t, row, s).unwrap() }
+    };
+
+    // On this fixture the first prefill of a freshly loaded model can differ from every later one; warm up once
+    // with a throwaway run so the oracle and the spec runs see the same one-time setup state.
+    gm.use_slot(0);
+    gm.prefill(&prompts[0]).unwrap();
+    for _ in 0..4 { let t = ops::argmax(&gm.step(1).unwrap()) as u32; let _ = gm.step(t).unwrap(); }
+    gm.reset().unwrap();
+
+    // Fresh no-spec greedy oracle for each prompt, in the same model instance (one slot at a time).
+    let mut oracle = Vec::new();
+    for ids in &prompts {
+        gm.use_slot(0);
+        gm.reset().unwrap();
+        let mut t = ops::argmax(&gm.prefill(ids).unwrap()) as u32;
+        let mut out = Vec::new();
+        for _ in 0..steps { out.push(t); t = ops::argmax(&gm.step(t).unwrap()) as u32; }
+        oracle.push(out);
+    }
+
+    if hybrid {
+        // Each slot's K4v drafter starts with that slot's own prompt: prefill's ngram.begin seeds the current slot.
+        let cfg = rusting_strata::ngram::NgramConfig {
+            types: vec![rusting_strata::ngram::SpecType::NgramMapK4v],
+            draft_max: 2, size_n: 16, size_m: 24, min_hits: 1,
+            n_vocab: m.cfg.n_vocab, ..rusting_strata::ngram::NgramConfig::default()
+        };
+        for s in 0..n {
+            gm.set_slot_ngram(s, Some(rusting_strata::ngram::NgramDrafter::new(cfg.clone(), Some(&tok)).unwrap()));
+        }
+    }
+
+    // Prefill the three slots with their own prompts; MTP disables batched prefill, so this is serial.
+    let mut next = Vec::new();
+    let mut row = vec![0usize; n];
+    for (s, ids) in prompts.iter().enumerate() {
+        gm.use_slot(s);
+        gm.reset().unwrap();
+        let logits = gm.prefill(ids).unwrap();
+        if hybrid {
+            assert_eq!(gm.slot_ngram(s).unwrap().history, *ids, "slot {s} drafter did not start with its own prompt");
+        }
+        next.push(ops::argmax(&logits) as u32);
+    }
+
+    let mut outs = vec![Vec::new(); n];
+    let mut counts = vec![(0usize, 0usize); n];
+    for _ in 0..steps {
+        // Round-robin: between two steps of slot s, both other slots run a forward on the shared buffers.
+        for s in 0..n {
+            gm.use_slot(s);
+            let before = gm.drafts;
+            let (toks, nx, rw) = step_slot(&mut gm, next[s], row[s], &mut ops::Sampler::greedy());
+            (next[s], row[s]) = (nx, rw);
+            counts[s].0 += gm.drafts.0 - before.0;
+            counts[s].1 += gm.drafts.1 - before.1;
+            outs[s].extend(toks);
+        }
+    }
+
+    for s in 0..n {
+        outs[s].truncate(steps);
+        assert_eq!(outs[s], oracle[s], "{mode} slot {s} interleaved tokens differ from fresh no-spec greedy");
+        assert!(counts[s].0 > 0, "{mode} slot {s} made no drafts");
+        eprintln!("{mode} slot {s}: drafts accepted {}/{}", counts[s].1, counts[s].0);
+
+        // The same mode, alone in one slot with the same prompt and step count: identical tokens and draft counts.
+        gm.use_slot(s);
+        gm.reset().unwrap();
+        let mut t = ops::argmax(&gm.prefill(&prompts[s]).unwrap()) as u32;
+        let mut solo_row = 0;
+        let before = gm.drafts;
+        let mut solo = Vec::new();
+        for _ in 0..steps {
+            let (toks, nx, rw) = step_slot(&mut gm, t, solo_row, &mut ops::Sampler::greedy());
+            (t, solo_row) = (nx, rw);
+            solo.extend(toks);
+        }
+        solo.truncate(steps);
+        let solo_counts = (gm.drafts.0 - before.0, gm.drafts.1 - before.1);
+        assert_eq!(solo, oracle[s], "{mode} single-slot run disagrees with the no-spec oracle on slot {s}");
+        // Proposals are exactly k per step in both runs. Acceptance can shift by a few near a tie: a rejected draft
+        // whose token the next plain step picks still yields the same output tokens, so bound that difference.
+        assert_eq!(counts[s].0, solo_counts.0, "{mode} slot {s} proposal count differs from its single-slot run");
+        assert!(counts[s].1 > 0 && solo_counts.1 > 0, "{mode} slot {s} accepted no drafts");
+        assert!(counts[s].1.abs_diff(solo_counts.1) <= steps / 2,
+            "{mode} slot {s} accepted {} drafts interleaved vs {} alone", counts[s].1, solo_counts.1);
+    }
+
+    unsafe { std::env::remove_var("STRATA_FIXED_EXPERTS"); std::env::remove_var("STRATA_MTP_ADAPT") };
+    eprintln!("PASS: parallel {mode}: {n} slots x {steps} interleaved steps, drafts {:?}", counts);
+}
+
+/// Issue #55: MTP-only speculation in three slots with interleaved forwards, independent of any n-gram drafter.
+#[test]
+fn parallel_mtp_only_interleaving_matches_fresh_greedy() {
+    let _gpu = common::gpu_lock();
+    parallel_spec_interleaving(false);
+}
+
+/// Issue #55: hybrid (MTP + K4v n-gram) speculation in three slots with interleaved forwards; each drafter starts
+/// with its own slot's prompt.
+#[test]
+fn parallel_hybrid_interleaving_matches_fresh_greedy() {
+    let _gpu = common::gpu_lock();
+    parallel_spec_interleaving(true);
+}
+
 /// `rollback` to the first token of a 2-token verify leaves the same state as stepping that token alone.
 #[test]
 fn rollback_matches_step() {

@@ -8,8 +8,11 @@
 # request with the same seed. It requires a byte-identical greedy reply, a
 # non-zero accepted-draft count and a decode speed no worse than the no-spec
 # run (within a small tolerance for timer noise). On the spec server it also
-# sends three concurrent requests, which must all return 200 with a non-empty
-# reply, proving that the slots work independently.
+# sends three concurrent requests, which must be byte-identical to per-stream
+# no-spec baselines. It then repeats the same checks with explicit MTP-only
+# (--mtp 2) and hybrid (--mtp 2 plus K4v) servers: an MTP setting and a real
+# draft summary must appear in each log, not merely HTTP 200. All three modes
+# keep --parallel 3: they test parallel MTP, not batched prefill.
 #
 # Usage: tools/test_parallel_spec.sh MODEL BIN SERVER_DIR [PORT]
 #
@@ -241,6 +244,10 @@ echo "== no-spec server on port $PORT =="
 start_server "$TMP/nospec.log" "$PORT"
 NOSPEC=$(send_request "$PORT" 64 42 "" "$TMP/nospec-reply.txt") || fail "no-spec request failed"
 read -r _ NOSPEC_WALL NOSPEC_TOKENS <<<"$NOSPEC"
+# Per-stream baselines for the same three requests the spec servers receive below, while this server is still up.
+mkdir -p "$TMP/nospec-streams"
+send_concurrent "$PORT" "$TMP/nospec-streams" || fail "no-spec concurrent baseline requests failed"
+ok "3 no-spec concurrent baseline replies recorded"
 stop_server
 NOSPEC_SPEED=$(log_number "$TMP/nospec.log" 'decode [0-9.]+ tok/s|decode [0-9.]+')
 [[ -n "$NOSPEC_SPEED" ]] || fail "no-spec log has no decode speed"
@@ -302,8 +309,71 @@ for f in "$TMP"/stream-*.txt; do
   [[ -s "$f" ]] || fail "empty concurrent reply: $f"
 done
 ok "3 concurrent spec requests returned 200 with replies"
+for i in 0 1 2; do
+  cmp -s "$TMP/nospec-streams/stream-$i.txt" "$TMP/stream-$i.txt" \
+    || fail "ngram stream $i differs from its no-spec baseline"
+done
+ok "3 concurrent ngram replies match per-stream no-spec baselines"
 
 stop_server
+
+# verify_mode NAME LOG REPLY STREAMS_DIR EVIDENCE_REGEX [SETTINGS_REGEX]: a spec mode must give byte-identical
+# greedy replies (single and three concurrent streams) and a real draft/MTP summary in the log -- not just HTTP 200.
+verify_mode() {
+  local name=$1 log=$2 reply=$3 streams=$4 evidence=$5 settings=${6:-}
+  [[ -s "$reply" ]] || fail "$name: empty single reply"
+  cmp -s "$TMP/nospec-reply.txt" "$reply" || fail "$name: single greedy reply differs from the no-spec baseline"
+  ok "$name: single greedy reply matches no-spec baseline"
+  local i
+  for i in 0 1 2; do
+    [[ -s "$streams/stream-$i.txt" ]] || fail "$name: empty stream $i reply"
+    cmp -s "$TMP/nospec-streams/stream-$i.txt" "$streams/stream-$i.txt" \
+      || fail "$name: stream $i differs from its no-spec baseline"
+  done
+  ok "$name: 3 concurrent streams match per-stream no-spec baselines"
+  if [[ -n "$settings" ]]; then
+    grep -Eq "$settings" "$log" || fail "$name: log has no '$settings' setting: MTP mode was not active"
+    ok "$name: MTP setting active"
+  fi
+  local line
+  line=$(grep -E "$evidence" "$log" | tail -1)
+  [[ -n "$line" ]] || fail "$name: log has no '$evidence' summary"
+  if [[ "$line" =~ accepted\ ([0-9]+)/([0-9]+) ]]; then
+    local accepted=${BASH_REMATCH[1]} drafted=${BASH_REMATCH[2]}
+    (( drafted > 0 )) || fail "$name: no drafts were proposed"
+    (( accepted > 0 )) || fail "$name: no drafts were accepted"
+    (( accepted <= drafted )) || fail "$name: accepted $accepted exceeds drafted $drafted"
+    ok "$name: drafts accepted $accepted/$drafted"
+    printf '  %s\n' "$line"
+  else
+    fail "$name: cannot parse draft summary: $line"
+  fi
+}
+
+# run_mode NAME EVIDENCE_REGEX PORT FLAGS...: one fresh three-slot server with the given spec flags; checks the
+# single reply, three concurrent streams and the draft evidence after shutdown.
+run_mode() {
+  local name=$1 evidence=$2 port=$3 log=$4
+  shift 4
+  local safe=${name// /-}
+  local reply="$TMP/$safe-reply.txt" streams="$TMP/$safe-streams"
+  mkdir -p "$streams"
+  echo
+  echo "== $name server on port $port =="
+  start_server "$log" "$port" "$@"
+  local req wall tokens
+  req=$(send_request "$port" 64 42 "" "$reply") || fail "$name single request failed"
+  read -r _ wall tokens <<<"$req"
+  [[ "$tokens" == 64 ]] || fail "$name returned $tokens tokens, expected 64"
+  ok "$name reply: 64 tokens in ${wall}s"
+  send_concurrent "$port" "$streams" || fail "$name concurrent requests failed"
+  stop_server
+  verify_mode "$name" "$log" "$reply" "$streams" "$evidence" 'settings: .*mtp 2 \(flag\)'
+}
+
+run_mode "MTP-only" 'MTP drafts accepted' "$PORT2" "$TMP/mtp-only.log" --mtp 2
+run_mode "hybrid" 'speculative ngram drafts accepted' "$PORT2" "$TMP/hybrid.log" \
+  --mtp 2 "${SPEC_FLAGS[@]}"
 
 echo
 echo "PASS: $PASS checks"
