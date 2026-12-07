@@ -1,8 +1,28 @@
 //! No GPU or model load: the context handed to a GGUF `tokenizer.chat_template` and a small render of it.
 
+use rusting_strata::chat::Template;
 use rusting_strata::jinja::JinjaTemplate;
 use rusting_strata::serve::chat_request;
 use serde_json::json;
+
+/// Issue 42: an external template controls *prompt rendering* only. Rendering the recorded Qwen3.8 "sharp"
+/// request through the real request parser with `/apply-template`'s defaults reproduces the recorded prompt
+/// byte for byte. The reply parser is the built-in one selected from the GGUF (this fixture's format is XML);
+/// it is paired explicitly here and is never inferred from the external file.
+#[test]
+fn qwen38_sharp_request_renders_byte_identically_to_recorded_apply_template() {
+    let parser = Template::detect(None); // no GGUF chat template → the XML family
+    assert!(matches!(parser, Template::Xml), "the fixture's reply format is XML");
+
+    let req = chat_request(include_bytes!("data/qwen38-sharp.context.json")).unwrap();
+    let tpl = JinjaTemplate::new(include_str!("data/qwen38-sharp.jinja")).unwrap();
+    // `/apply-template` renders with thinking on, earlier thinking preserved, and the generation prompt added
+    // unless the body sets add_generation_prompt=false (src/main.rs, /apply-template route).
+    let ctx = req.jinja_context(true, true, true).unwrap();
+    let actual = tpl.render(&ctx).unwrap();
+    let expected = include_str!("data/qwen38-sharp.prompt.txt");
+    assert_eq!(actual.as_bytes(), expected.as_bytes(), "external template prompt must match the recorded render");
+}
 
 const BODY: &str = r#"{
   "messages": [

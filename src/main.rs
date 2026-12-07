@@ -1385,6 +1385,34 @@ fn call_deltas(calls: &[(String, String)], sent: &mut Vec<String>, i: impl std::
     v
 }
 
+/// The OpenAI finish reason and recognized tool calls of a finished reply (issue 42). Pure seam shared by the
+/// response writer and its tests: no I/O, no model state, no behavior change. `tools_enabled` mirrors the request's
+/// tool choice (absent/`none` disables parsing); `stop` says the reply ended naturally rather than at a token cap.
+fn tool_outcome(text: &str, tpl: &Template, tools: &[rusting_strata::chat::Json], tools_enabled: bool, stop: bool)
+    -> (&'static str, Option<(String, Vec<(String, String)>)>) {
+    let full = if tools_enabled { tpl.parse_calls(text, tools) } else { None };
+    let whole = full.is_some();
+    let calls = full.or_else(|| tpl.finished_calls(text, tools).filter(|_| tools_enabled));
+    let called = calls.is_some() && (whole || stop);
+    let finish = if called { "tool_calls" } else if stop { "stop" } else { "length" };
+    (finish, calls)
+}
+
+/// OpenAI assistant message for recognized tool calls (issue 42), used by the non-stream response writer. Pure so
+/// the response-mapping tests can assert the exact payload without a server or GPU. Stream deltas come from
+/// `call_deltas`, the same helper the SSE path uses.
+fn openai_calls((content, calls): &(String, Vec<(String, String)>), i: impl std::fmt::Display,
+                think_open: bool) -> serde_json::Value {
+    let c: Vec<_> = calls.iter().enumerate().map(|(k, (f, a))| {
+        json!({"id": format!("call_{i}_{k}"), "type": "function", "function": {"name": f, "arguments": a}})
+    }).collect();
+    // The text before the calls opens with reasoning when the prompt ended in an open think block.
+    let (r, a) = split_think(think_open, content);
+    let mut m = json!({"role": "assistant", "content": if a.is_empty() { None } else { Some(a) }, "tool_calls": c});
+    if !r.is_empty() { m["reasoning_content"] = r.into(); }
+    m
+}
+
 #[cfg(test)]
 mod call_id_tests {
     use super::*;
@@ -1420,6 +1448,105 @@ mod call_id_tests {
         assert_eq!(out[1]["tool_calls"][1]["id"], "call_7_1");
         assert_eq!(out[2]["tool_call_id"], "call_7_0");
         assert_eq!(out[3]["tool_call_id"], "call_7_1");
+    }
+}
+
+/// Issue 42: response-mapping contract for structured tool replies on the main engine. CPU-only, no server or model:
+/// the tests go through the same pure seams (`tool_outcome`, `openai_calls`, `call_deltas`) the response writer uses.
+#[cfg(test)]
+mod tool_reply_tests {
+    use super::*;
+    use rusting_strata::chat::{Json, Template};
+
+    /// One tool whose `x` is an integer, so XML values parse as JSON numbers (`chat::xml_value`).
+    fn tools() -> Vec<Json> {
+        vec![serde_json::from_str(
+            r#"{"type":"function","function":{"name":"calc","parameters":{"type":"object","properties":{"x":{"type":"integer"}}}}}"#,
+        ).unwrap()]
+    }
+
+    #[test]
+    fn xml_tool_call_maps_to_non_stream_openai_message() {
+        let text = "Here you go.\n<tool_call>\n<function=calc>\n<parameter=x>\n2\n</parameter>\n</function>\n</tool_call>";
+        let (finish, calls) = tool_outcome(text, &Template::Xml, &tools(), true, true);
+        assert_eq!(finish, "tool_calls");
+        let calls = calls.unwrap();
+        assert_eq!(calls.0, "Here you go.");
+        assert_eq!(calls.1, vec![("calc".to_string(), r#"{"x": 2}"#.to_string())]);
+
+        let message = openai_calls(&calls, 7, false);
+        assert_eq!(message["role"], serde_json::json!("assistant"));
+        assert_eq!(message["content"], serde_json::json!("Here you go."));
+        assert_eq!(message["tool_calls"][0]["id"], serde_json::json!("call_7_0"));
+        assert_eq!(message["tool_calls"][0]["type"], serde_json::json!("function"));
+        assert_eq!(message["tool_calls"][0]["function"]["name"], serde_json::json!("calc"));
+        assert_eq!(message["tool_calls"][0]["function"]["arguments"], serde_json::json!(r#"{"x": 2}"#));
+    }
+
+    #[test]
+    fn json_tool_call_maps_to_non_stream_openai_message() {
+        let text = "Here you go.\n<tool_call>\n{\"name\": \"calc\", \"arguments\": {\"x\": 2}}\n</tool_call>";
+        let tpl = Template::Json { reasoning: false, hybrid: false };
+        let (finish, calls) = tool_outcome(text, &tpl, &tools(), true, true);
+        assert_eq!(finish, "tool_calls");
+        let calls = calls.unwrap();
+        assert_eq!(calls.1, vec![("calc".to_string(), r#"{"x": 2}"#.to_string())]);
+
+        let message = openai_calls(&calls, 3, false);
+        assert_eq!(message["tool_calls"][0]["id"], serde_json::json!("call_3_0"));
+        assert_eq!(message["tool_calls"][0]["function"]["name"], serde_json::json!("calc"));
+        assert_eq!(message["tool_calls"][0]["function"]["arguments"], serde_json::json!(r#"{"x": 2}"#));
+    }
+
+    #[test]
+    fn tool_calls_emit_structured_openai_stream_deltas_for_xml_and_json() {
+        for (text, tpl) in [
+            ("<tool_call>\n<function=calc>\n<parameter=x>\n2\n</parameter>\n</function>\n</tool_call>", Template::Xml),
+            ("<tool_call>\n{\"name\": \"calc\", \"arguments\": {\"x\": 2}}\n</tool_call>", Template::Json { reasoning: false, hybrid: false }),
+        ] {
+            let (finish, calls) = tool_outcome(text, &tpl, &tools(), true, true);
+            assert_eq!(finish, "tool_calls");
+            let mut sent = Vec::new();
+            let deltas = call_deltas(&calls.unwrap().1, &mut sent, 5);
+            let first = &deltas[0];
+            assert_eq!(first["index"], serde_json::json!(0));
+            assert_eq!(first["id"], serde_json::json!("call_5_0"));
+            assert_eq!(first["function"]["name"], serde_json::json!("calc"));
+            assert_eq!(first["function"]["arguments"], serde_json::json!(""));
+            let joined: String = deltas.iter()
+                .filter(|d| d["index"] == serde_json::json!(0))
+                .filter_map(|d| d["function"]["arguments"].as_str())
+                .collect();
+            assert_eq!(serde_json::from_str::<serde_json::Value>(&joined).unwrap(), serde_json::json!({"x": 2}));
+            // The handler wraps each delta as {"tool_calls": [delta]} in the SSE chunk.
+            let payload = json!({"tool_calls": [first]});
+            assert_eq!(payload["tool_calls"][0]["id"], serde_json::json!("call_5_0"));
+        }
+    }
+
+    /// An unrecognized reply format is not an HTTP error: the markup goes out as assistant content and the
+    /// finish reason stays `stop`/`length` (JSON inside `<tool_call>` while the XML parser is selected).
+    #[test]
+    fn unrecognized_reply_format_falls_back_to_plain_content() {
+        let text = "Here is the result: <tool_call>{\"name\":\"calc\",\"arguments\":{\"x\":2}}</tool_call>";
+        for stop in [true, false] {
+            let (finish, calls) = tool_outcome(text, &Template::Xml, &tools(), true, stop);
+            assert!(calls.is_none(), "the XML parser must not read JSON-in-<tool_call> as a call");
+            assert_eq!(finish, if stop { "stop" } else { "length" });
+            // What the non-stream branch sends when `calls` is None (hold.text via split_think).
+            let (_, answer) = split_think(false, text);
+            assert_eq!(answer, text);
+            assert!(answer.contains("<tool_call>"), "the markup is returned as content");
+        }
+    }
+
+    /// With tool parsing disabled (no tools / tool_choice none) a well-formed XML call stays plain content.
+    #[test]
+    fn tool_parsing_disabled_keeps_calls_as_content() {
+        let text = "<tool_call>\n<function=calc>\n<parameter=x>\n2\n</parameter>\n</function>\n</tool_call>";
+        let (finish, calls) = tool_outcome(text, &Template::Xml, &tools(), false, true);
+        assert!(calls.is_none());
+        assert_eq!(finish, "stop");
     }
 }
 
@@ -7698,32 +7825,13 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, mut l: Option<&mu
             // A malformed call goes out as plain text. A reply that broke off inside a later call (max_tokens, a stop
             // string) or that went on past its calls keeps the calls that finished, which a stream already sent, and
             // drops the rest. One cut by max_tokens still says "length".
-            let full = if tools { tpl.parse_calls(&hold.text, &req.tools) } else { None };
-            let whole = full.is_some();
-            let calls = full.or_else(|| tpl.finished_calls(&hold.text, &req.tools).filter(|_| tools));
-            let called = calls.is_some() && (whole || stop);
+            let (finish, calls) = tool_outcome(&hold.text, &tpl, &req.tools, tools, stop);
+            let called = finish == "tool_calls";
             last.completion_tokens = out.len();
-            last.finish = if called { "tool_calls" } else if stop { "stop" } else { "length" }.into();
+            last.finish = finish.into();
             let timings = llama_timings(&last);
             log(&last, &experts, &drafts);
             s.stats.lock().unwrap().record(last);
-            let calls_json = |(content, calls): &(String, Vec<(String, String)>), stream: bool| {
-                let c: Vec<_> = calls.iter().enumerate().map(|(k, (f, a))| {
-                    let mut c = json!({"id": format!("call_{i}_{k}"), "type": "function", "function": {"name": f, "arguments": a}});
-                    if stream { c["index"] = k.into(); }
-                    c
-                }).collect();
-                if stream {
-                    // A stream sent the reasoning already, as `reasoning_content` deltas before the calls.
-                    json!({"tool_calls": c})
-                } else {
-                    // The text before the calls opens with the reasoning when the prompt ended in an open think block.
-                    let (r, a) = split_think(think_open, content);
-                    let mut m = json!({"role": "assistant", "content": if a.is_empty() { None } else { Some(a) }, "tool_calls": c});
-                    if !r.is_empty() { m["reasoning_content"] = r.into(); }
-                    m
-                }
-            };
             if anth {
                 let reason = if called { "tool_use" } else if stop { "end_turn" } else { "max_tokens" };
                 let usage = json!({"input_tokens": ids.len() - cached, "cache_read_input_tokens": cached, "cache_creation_input_tokens": 0, "output_tokens": out.len()});
@@ -7748,7 +7856,6 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, mut l: Option<&mu
                 sse(&mut w, json!({"type": "message_delta", "delta": {"stop_reason": reason, "stop_sequence": null}, "usage": {"output_tokens": out.len()}, "timings": timings}))?;
                 return sse(&mut w, json!({"type": "message_stop"}));
             }
-            let finish = if called { "tool_calls" } else if stop { "stop" } else { "length" };
             let usage = json!({"prompt_tokens": ids.len(), "completion_tokens": out.len(), "total_tokens": ids.len() + out.len(),
                 "prompt_tokens_details": {"cached_tokens": cached}});
             if req.stream {
@@ -7766,7 +7873,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, mut l: Option<&mu
                 last["timings"] = timings;
                 Ok(write!(w, "data: {last}\n\ndata: [DONE]\n\n")?)
             } else {
-                let message = match &calls { Some(c) => calls_json(c, false), None => {
+                let message = match &calls { Some(c) => openai_calls(c, i, think_open), None => {
                     let (r, a) = split_think(think_open, &hold.text);
                     if r.is_empty() { json!({"role": "assistant", "content": a}) } else { json!({"role": "assistant", "content": a, "reasoning_content": r}) }
                 } };
