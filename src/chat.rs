@@ -156,6 +156,25 @@ pub struct Msg {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Call { pub id: Option<String>, pub name: String, pub args: Json }
 
+impl Call {
+    /// A call without a client ID (the Jinja context assigns `call_{i}` by position). `id` can be set
+    /// afterwards, e.g. `Call { id: Some("call_1".into()), ..Call::new("f", args) }`.
+    pub fn new(name: impl Into<String>, args: Json) -> Self { Self { id: None, name: name.into(), args } }
+
+    /// `new` with an explicit client ID.
+    pub fn with_id(id: impl Into<String>, name: impl Into<String>, args: Json) -> Self {
+        Self { id: Some(id.into()), name: name.into(), args }
+    }
+}
+
+/// Empty message. Lets downstream code write `Msg { role, content, ..Msg::default() }` instead of
+/// listing every fork-added field (`reasoning`, `calls`, `images`, `tool_call_id`).
+impl Default for Msg {
+    fn default() -> Self {
+        Self { role: String::new(), content: String::new(), reasoning: None, calls: vec![], images: vec![], tool_call_id: None }
+    }
+}
+
 impl Msg {
     pub fn new(role: &str, content: &str) -> Msg { Msg { role: role.into(), content: content.into(), reasoning: None, calls: vec![], images: vec![], tool_call_id: None } }
 
