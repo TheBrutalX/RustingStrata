@@ -223,8 +223,10 @@ struct Engine {
     #[arg(long = "think", default_value_t = true, action = clap::ArgAction::Set, num_args = 0..=1, default_missing_value = "true")]
     think_default: bool,
     /// Render prompts with the model's own `tokenizer.chat_template` (llama.cpp's `--jinja`) instead of the
-    /// built-in renderer. Off by default. `serve` also exposes `POST /apply-template` from that template, whether
-    /// or not this flag is on. Tool calls in replies are still parsed from `<tool_call>` XML.
+    /// built-in renderer. Off by default. `serve` also exposes `POST /apply-template`, which always renders the
+    /// selected Jinja source (`--chat-template-file` when set, else the GGUF template), with or without this
+    /// flag. Reply parsing is separate: the parser comes from the GGUF (`Template::detect`), so `<tool_call>`
+    /// XML is only one of several formats and neither this flag nor `--chat-template-file` selects it.
     #[arg(long)]
     jinja: bool,
     /// Read the Jinja chat template from this file instead of the GGUF's `tokenizer.chat_template` (llama.cpp's
