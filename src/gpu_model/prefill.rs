@@ -9,6 +9,7 @@ use crate::expert_cache::{ExpertCache, MATS};
 use crate::model::Model;
 use crate::weights::Prefetch;
 use rayon::prelude::*;
+use std::sync::atomic::{AtomicU64, Ordering};
 use super::pf_prof::{self, Pp};
 
 /// What one part of a pipelined prefill hands the next: the chunk's `n` hidden-row values in `buf` (pinned, reused)
@@ -20,6 +21,66 @@ pub(super) struct HandOut {
     pe: Vec<f32>,
     n: usize,
 }
+
+/// How this part made the chunk's host embedding rows. The raw `Tensor::row` fast path is bit-identical to
+/// `Model::embed` only without a dense Hadamard unrotation; every other local path uses `Model::embed` itself.
+/// `Hidden` is a handoff from the previous part (or an unrecognized path): its rows are hidden states, not embeddings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EmbedLayout { Raw, Generic, Hidden }
+
+impl EmbedLayout {
+    fn choose(input_is_some: bool, hcn: usize, has_ple: bool, dense: bool) -> Self {
+        if input_is_some { Self::Hidden }
+        else if hcn == 1 && !has_ple && !dense { Self::Raw }
+        else { Self::Generic }
+    }
+
+    fn with_rows<'a>(self, rows: &'a [f32]) -> Prepared<'a> {
+        match self {
+            Self::Raw => Prepared::Raw(rows),
+            Self::Generic => Prepared::Generic(rows),
+            Self::Hidden => Prepared::Hidden,
+        }
+    }
+}
+
+/// The prepared host rows while they are still embeddings. Never read from `pf.slab` here: after the trunk its
+/// `x` region holds hidden states.
+#[derive(Clone, Copy, Debug)]
+enum Prepared<'a> { Raw(&'a [f32]), Generic(&'a [f32]), Hidden }
+
+impl<'a> Prepared<'a> {
+    /// Compact `[token, hc_n, n_embd]` (or `[token, n_embd]`) rows to the `[token, n_embd]` rows the MTP head
+    /// consumes, with the same first-token skip and token order. `None` means the rows cannot be proven equal
+    /// to `Model::embed` and the caller must fall back.
+    fn compact(self, toks: &[u32], skip: usize, ne: usize, hcn: usize) -> Option<Vec<f32>> {
+        let rows = match self { Self::Raw(r) | Self::Generic(r) => r, Self::Hidden => return None };
+        // Raw rows are `[token, n_embd]` (hcn == 1); generic rows are `[token, hcn, n_embd]`. In both cases the
+        // first stream's row is exactly `Model::embed` for that token.
+        let stride = ne.checked_mul(hcn)?;
+        if skip > toks.len() || rows.len() != toks.len().checked_mul(stride)? { return None; }
+        let mut out = Vec::with_capacity((toks.len() - skip) * ne);
+        for i in skip..toks.len() {
+            let off = i * stride;
+            out.extend_from_slice(&rows[off..off + ne]);
+        }
+        Some(out)
+    }
+}
+
+/// MTP chunk rows, and whether they came from the already prepared embeddings rather than a second `Model::embed`.
+fn mtp_embed_rows(prepared: Prepared<'_>, m: &Model, toks: &[u32], skip: usize, ne: usize, hcn: usize) -> (Vec<f32>, bool) {
+    match prepared.compact(toks, skip, ne, hcn) {
+        Some(rows) => (rows, true),
+        None => (toks[skip..].iter().flat_map(|&tk| m.embed(tk)).collect(), false),
+    }
+}
+
+/// Diagnostic: MTP chunk fills that reused the prepared embeddings instead of calling `Model::embed` again.
+pub static MTP_EMBED_REUSE: AtomicU64 = AtomicU64::new(0);
+
+/// Diagnostic count of MTP embedding reuses (test/observability only; no runtime behavior depends on it).
+pub fn mtp_embed_reuse_count() -> u64 { MTP_EMBED_REUSE.load(Ordering::Relaxed) }
 
 /// Experts staged per group when a layer routes to experts outside the cache. Staging holds three groups.
 const STAGE: usize = 16;
@@ -723,8 +784,9 @@ impl GpuModel<'_> {
         let anon = pre.as_ref().map(|_| self.m.w.g.anon_spans()).unwrap_or_default();
         let tl1 = std::time::Instant::now();
         let owned: (Vec<f32>, Vec<f32>);
+        let prepared: Prepared<'_>;
         let (emb, pe): (&[f32], &[f32]) = match input {
-            Some(v) => v,
+            Some(v) => { prepared = Prepared::Hidden; v },
             None => {
                 let hcn = self.m.cfg.hc_n.max(1);
                 let pe = if self.ple_ring.is_some() { toks.iter().flat_map(|&tk| self.m.ple_embed(&mut self.ple_prev, tk)).collect() } else { vec![] };
@@ -733,7 +795,8 @@ impl GpuModel<'_> {
                 // hyper-connection stack, PLE input or dense Hadamard rotation (that one is applied by `embed`).
                 // The rows are written in token order, so the output is bit-identical to the serial path.
                 let dense = self.m.cfg.hadamard.as_ref().is_some_and(|r| r.dense);
-                if hcn == 1 && pe.is_empty() && !dense {
+                let layout = EmbedLayout::choose(false, hcn, !pe.is_empty(), dense);
+                if layout == EmbedLayout::Raw {
                     let w = self.m.w.get("token_embd.weight")?;
                     let nv = self.m.cfg.n_vocab;
                     let mut emb = vec![0f32; toks.len() * ne];
@@ -753,6 +816,9 @@ impl GpuModel<'_> {
                     });
                     owned = (e, pe);
                 }
+                // Keep the host rows while they are still embeddings: after the trunk, slab row `x` holds hidden
+                // states, and a split handoff (`input`) carries hidden rows rather than the original tokens.
+                prepared = layout.with_rows(&owned.0);
                 (&owned.0, &owned.1)
             }
         };
@@ -877,7 +943,8 @@ impl GpuModel<'_> {
                 // stack is row skip + r - 1 (row 0 of `x` before the chunk when skip = 0).
                 let skip = (self.pos == 0) as usize;
                 let tm = t - skip;
-                let emb: Vec<f32> = toks[skip..].iter().flat_map(|&tk| self.m.embed(tk)).collect();
+                let (emb, reused) = mtp_embed_rows(prepared, model, toks, skip, ne, c.hc_n.max(1));
+                if reused { MTP_EMBED_REUSE.fetch_add(1, Ordering::Relaxed); }
                 g.put(&emb, &pf.slab, l.emb)?;
                 g.rms_norm(at(l.emb), ne, mh.enorm.ptr, at(l.a), 2 * ne, ne, tm, eps)?;
                 for s in 0..c.hc_n {
@@ -906,7 +973,8 @@ impl GpuModel<'_> {
                 if skip == 0 { g.dtod(&self.x, 0, &pf.slab, 4 * l.h, 4 * ne)?; }
                 g.dtod(&pf.slab, 0, &pf.slab, 4 * (l.h + (1 - skip) * ne), 4 * (t - 1) * ne)?;
                 g.dtod(&pf.slab, 4 * (t - 1) * ne, &self.x, 0, 4 * ne)?;
-                let emb: Vec<f32> = toks[skip..].iter().flat_map(|&tk| self.m.embed(tk)).collect();
+                let (emb, reused) = mtp_embed_rows(prepared, model, toks, skip, ne, c.hc_n.max(1));
+                if reused { MTP_EMBED_REUSE.fetch_add(1, Ordering::Relaxed); }
                 g.put(&emb, &pf.slab, 0)?;
                 t -= skip;
                 g.rms_norm(x, ne, mh.enorm.ptr, at(l.a), 2 * ne, ne, t, eps)?;
@@ -1677,7 +1745,7 @@ impl GpuModel<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::{GpuModel, pack_expert_rows, split_cpu_experts};
+    use super::{EmbedLayout, GpuModel, Prepared, mtp_embed_rows, pack_expert_rows, split_cpu_experts};
     use crate::backend::{Backend, Buf, GpuTensor};
     use crate::gguf::Gguf;
     use crate::model::Model;
@@ -1757,7 +1825,7 @@ mod tests {
         fn drop(&mut self) { let _ = std::fs::remove_file(&self.0); }
     }
 
-    fn write_tiny_qwen3_gguf(tag: &str) -> TempFile {
+    fn write_tiny_qwen3_gguf(tag: &str, hc_n: u32, embed_seed: bool) -> TempFile {
         let mut kvs = Vec::new();
         let w_s = |b: &mut Vec<u8>, s: &str| { b.extend((s.len() as u64).to_le_bytes()); b.extend(s.as_bytes()); };
         let w_kv = |b: &mut Vec<u8>, k: &str, t: u32, p: &[u8]| { w_s(b, k); b.extend(t.to_le_bytes()); b.extend(p); };
@@ -1770,6 +1838,7 @@ mod tests {
         w_kv(&mut kvs, "qwen3.attention.head_count", 4, &1u32.to_le_bytes());
         w_kv(&mut kvs, "qwen3.attention.head_count_kv", 4, &1u32.to_le_bytes());
         w_kv(&mut kvs, "qwen3.attention.key_length", 4, &64u32.to_le_bytes());
+        if hc_n > 0 { w_kv(&mut kvs, "qwen3.hyper_connection.count", 4, &hc_n.to_le_bytes()); }
         w_kv(&mut kvs, "qwen3.attention.layer_norm_rms_epsilon", 6, &1e-6f32.to_le_bytes());
 
         let mut hdr = Vec::new();
@@ -1798,12 +1867,20 @@ mod tests {
         add_t("blk.0.ffn_gate.weight", &[64, 64]);
         add_t("blk.0.ffn_up.weight", &[64, 64]);
         add_t("blk.0.ffn_down.weight", &[64, 64]);
+        // token_embd.weight is the first tensor. Distinct nonzero rows make bitwise parity against Model::embed
+        // meaningful (all-zero embeddings would pass even with the wrong token order or stride).
+        if embed_seed {
+            for (i, v) in body[..64 * 16 * 4].chunks_exact_mut(4).enumerate() {
+                v.copy_from_slice(&(0.25 + (i as f32) * 0.013).to_le_bytes());
+            }
+        }
 
         let mut gg = Vec::new();
         gg.extend(b"GGUF");
         gg.extend(3u32.to_le_bytes());
         gg.extend(14u64.to_le_bytes());
-        gg.extend(8u64.to_le_bytes());
+        let kv_count: u64 = if hc_n > 0 { 9 } else { 8 };
+        gg.extend(kv_count.to_le_bytes());
         gg.extend(kvs);
         gg.extend(hdr);
         while gg.len() % 32 != 0 { gg.push(0); }
@@ -1843,7 +1920,7 @@ mod tests {
     /// job slot current again before calling `batch_rows` for the next chunk.
     #[test]
     fn prefill_slots_restores_unshifted_slot_after_between_switches_to_shifted_slot() {
-        let path = write_tiny_qwen3_gguf("shifted");
+        let path = write_tiny_qwen3_gguf("shifted", 0, false);
         let gg = Gguf::open(&path.0).unwrap();
         let m = Model::load(&gg).unwrap();
         // ns > STEP_ROWS (4) enables `Batch` (`batch_cap() > 0`) for `prefill_slots`.
@@ -1876,5 +1953,92 @@ mod tests {
         assert_eq!(dec.len(), 2);
         assert_eq!(gm.slot_pos(1), p1.len() + 1);
         assert_eq!(gm.slot_pos(2), p2.len() + 1);
+    }
+
+    fn bits(v: &[f32]) -> Vec<u32> { v.iter().map(|f| f.to_bits()).collect() }
+
+    /// The MTP head skips the sequence's first token: reused rows must start at the same offset as `Model::embed`.
+    #[test]
+    fn mtp_reuse_raw_rows_match_embed_bitwise_with_first_token_skip() {
+        let path = write_tiny_qwen3_gguf("mtp-raw", 0, true);
+        let gg = Gguf::open(&path.0).unwrap();
+        let m = Model::load(&gg).unwrap();
+        let ne = m.cfg.n_embd;
+        let toks = [0u32, 3, 7, 15, 2];
+        assert_eq!(EmbedLayout::choose(false, 1, false, false), EmbedLayout::Raw);
+        let w = m.w.get("token_embd.weight").unwrap();
+        let mut raw = Vec::with_capacity(toks.len() * ne);
+        for &tk in &toks {
+            let mut row = vec![0f32; ne];
+            w.row((tk as usize).min(m.cfg.n_vocab - 1), &mut row);
+            raw.extend_from_slice(&row);
+        }
+        let prepared = EmbedLayout::Raw.with_rows(&raw);
+        for skip in [0usize, 1] {
+            let (got, reused) = mtp_embed_rows(prepared, &m, &toks, skip, ne, 1);
+            assert!(reused, "raw prepared rows must be reused (skip {skip})");
+            let want: Vec<f32> = toks[skip..].iter().flat_map(|&tk| m.embed(tk)).collect();
+            assert_eq!(bits(&got), bits(&want), "bitwise parity, skip {skip}");
+        }
+    }
+
+    /// Hyper-connection rows are `[token, stream, n_embd]`; the head needs one stream per token, not a contiguous
+    /// slice with the wrong stride. Hidden handoffs and mismatched layouts must keep the `Model::embed` fallback.
+    #[test]
+    fn mtp_reuse_compacts_hc_streams_and_falls_back_on_hidden_or_bad_layout() {
+        let path = write_tiny_qwen3_gguf("mtp-hc", 4, true);
+        let gg = Gguf::open(&path.0).unwrap();
+        let m = Model::load(&gg).unwrap();
+        assert_eq!(m.cfg.hc_n, 4);
+        let ne = m.cfg.n_embd;
+        let toks = [1u32, 5, 9, 4, 12];
+        assert_eq!(EmbedLayout::choose(false, m.cfg.hc_n, false, false), EmbedLayout::Generic);
+        let mut generic = Vec::new();
+        for &tk in &toks {
+            let x = m.embed(tk);
+            for _ in 0..m.cfg.hc_n { generic.extend_from_slice(&x); }
+        }
+        for skip in [0usize, 1] {
+            let (got, reused) = mtp_embed_rows(EmbedLayout::Generic.with_rows(&generic), &m, &toks, skip, ne, m.cfg.hc_n);
+            assert!(reused, "generic rows must be reused (skip {skip})");
+            let want: Vec<f32> = toks[skip..].iter().flat_map(|&tk| m.embed(tk)).collect();
+            assert_eq!(bits(&got), bits(&want), "one stream per token, skip {skip}");
+        }
+        // A split/device handoff carries hidden rows, never embeddings.
+        let fallback = EmbedLayout::Hidden.with_rows(&generic);
+        assert!(matches!(fallback, Prepared::Hidden));
+        let (got, reused) = mtp_embed_rows(fallback, &m, &toks, 0, ne, m.cfg.hc_n);
+        assert!(!reused, "hidden handoff must fall back");
+        let want: Vec<f32> = toks.iter().flat_map(|&tk| m.embed(tk)).collect();
+        assert_eq!(bits(&got), bits(&want));
+        for hcn in [1usize, 2, 5] {
+            let (_, reused) = mtp_embed_rows(EmbedLayout::Generic.with_rows(&generic), &m, &toks, 0, ne, hcn);
+            assert!(!reused, "hcn {hcn} layout mismatch must fall back");
+        }
+        let (_, reused) = mtp_embed_rows(EmbedLayout::Generic.with_rows(&generic[..ne]), &m, &toks, 0, ne, m.cfg.hc_n);
+        assert!(!reused, "truncated rows must fall back");
+    }
+
+    /// Dense Hadamard needs `Model::embed`'s unrotate, and PLE is a separate upload; neither may be folded into
+    /// the reused embedding rows.
+    #[test]
+    fn mtp_reuse_excludes_dense_raw_rows_and_keeps_ple_separate() {
+        let path = write_tiny_qwen3_gguf("mtp-ple", 0, true);
+        let gg = Gguf::open(&path.0).unwrap();
+        let m = Model::load(&gg).unwrap();
+        let ne = m.cfg.n_embd;
+        let toks = [2u32, 6, 1, 14];
+        assert_eq!(EmbedLayout::choose(false, 1, false, true), EmbedLayout::Generic);
+        assert_eq!(EmbedLayout::choose(false, 1, true, false), EmbedLayout::Generic);
+        assert_eq!(EmbedLayout::choose(true, 1, false, false), EmbedLayout::Hidden);
+        let ple = vec![9.5f32; toks.len() * ne];
+        let mut generic = Vec::new();
+        for &tk in &toks { generic.extend_from_slice(&m.embed(tk)); }
+        let (got, reused) = mtp_embed_rows(EmbedLayout::Generic.with_rows(&generic), &m, &toks, 1, ne, 1);
+        assert!(reused, "generic unrotated rows must be reused");
+        let want: Vec<f32> = toks[1..].iter().flat_map(|&tk| m.embed(tk)).collect();
+        assert_eq!(bits(&got), bits(&want));
+        assert!(got.iter().all(|&v| v != 9.5), "PLE values must not leak into embedding rows");
+        assert!(ple.iter().all(|&v| v == 9.5));
     }
 }

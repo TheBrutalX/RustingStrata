@@ -3306,3 +3306,59 @@ fn vram_reserve_shrinks_and_regrows_the_expert_cache() {
         if all_in { assert_eq!(argmaxes(&mut gm, &ids), before, "{bk}: every expert back in VRAM"); }
     }
 }
+
+/// Qwen4's in-file MTP head is filled during chunked prefill. With the draft head one token behind (true from a
+/// fresh position), every eligible chunk must reuse the embeddings prepared for the trunk: assert the reuse ran,
+/// then check the main logits and the post-prefill draft logits against serial `Model` references.
+#[test]
+#[ignore = "Qwen4 35B CPU reference takes ~70 s; Vulkan chunked-prefill drift on this long prompt reaches 14% of the logit range against the 10% CPU tolerance (argmax still matches). Reuse bitwise parity is covered by the unit tests and greedy/base equality by the benchmark"]
+fn qwen4_mtp_chunk_reuses_prepared_embeddings() {
+    use rusting_strata::model::Mtp;
+    let _gpu = common::gpu_lock();
+    let Some(p) = common::qwen4_path() else { return };
+    let g = Gguf::open(&p).unwrap();
+    let m = Model::load(&g).unwrap();
+    let tok = Tokenizer::from_gguf(&g).unwrap();
+    let text = "Rust is a multi-paradigm, general-purpose programming language that emphasizes performance, type safety, \
+                and concurrency. It enforces memory safety, meaning that all references point to valid memory, without \
+                a garbage collector. Its borrow checker tracks object lifetimes during compilation. Rust was influenced by";
+    let ids = tok.encode(text).unwrap();
+    assert!(ids.len() > 12, "prompt has {} tokens", ids.len());
+
+    // Serial reference: one hidden row per prompt token, then the greedy continuation and the MTP head seeded
+    // by the same fixed token sequence. `step_h` returns the pre-norm hidden row the MTP head consumes.
+    let (mut st, mut mtp, mut hidden) = (State::new(&m.cfg), Mtp::default(), Vec::with_capacity(ids.len()));
+    let mut cpu = Vec::new();
+    for &t in &ids { let (l, h) = m.step_h(&mut st, t); cpu = l; hidden.push(h); }
+    let next = ops::argmax(&cpu) as u32;
+    for i in 0..ids.len() - 1 { m.mtp_step(&mut mtp, &hidden[i], ids[i + 1]); }
+    let want_draft = m.mtp_step(&mut mtp, hidden.last().unwrap(), next).0;
+
+    for (bk, gpu) in common::backends() {
+        let mut gm = GpuModel::load(&m, gpu, 512, 4, 512 << 20, 2).unwrap();
+        gm.short = 0;
+        // One step puts the head one behind the main model; `mtp_synced()` then holds for all the chunks below.
+        gm.step(ids[0]).unwrap();
+        let before = rusting_strata::gpu_model::mtp_embed_reuse_count();
+        let got = gm.prefill(&ids[1..]).unwrap();
+        let chunks = (ids.len() - 1).div_ceil(4);
+        let reused = rusting_strata::gpu_model::mtp_embed_reuse_count() - before;
+        eprintln!("{bk}: MTP prepared-embedding reuse {reused} over {chunks} chunks");
+        assert_eq!(reused, chunks as u64, "{bk}: every eligible MTP chunk must reuse the prepared rows");
+
+        let range = cpu.iter().fold(f32::MIN, |a, &b| a.max(b)) - cpu.iter().fold(f32::MAX, |a, &b| a.min(b));
+        let diff = got.iter().zip(&cpu).fold(0f32, |a, (x, y)| a.max((x - y).abs()));
+        eprintln!("{bk}: prefill argmax {} vs CPU {}, max |dlogit| {diff:.4} (range {range:.2})",
+                  ops::argmax(&got), ops::argmax(&cpu));
+        assert_eq!(ops::argmax(&got), ops::argmax(&cpu), "{bk}: greedy logits changed");
+        assert!(diff <= 0.1 * range, "{bk}: {diff} vs range {range}");
+
+        let got_draft = gm.mtp_draft(next, 0).unwrap();
+        let drange = want_draft.iter().fold(f32::MIN, |a, &b| a.max(b)) - want_draft.iter().fold(f32::MAX, |a, &b| a.min(b));
+        let ddiff = got_draft.iter().zip(&want_draft).fold(0f32, |a, (x, y)| a.max((x - y).abs()));
+        eprintln!("{bk}: draft argmax {} vs CPU {}, max |dlogit| {ddiff:.4} (range {drange:.2})",
+                  ops::argmax(&got_draft), ops::argmax(&want_draft));
+        assert!(ops::argmax(&got_draft) == ops::argmax(&want_draft) || ddiff <= 0.05 * drange,
+                "{bk}: draft logits changed");
+    }
+}

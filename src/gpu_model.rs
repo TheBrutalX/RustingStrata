@@ -41,6 +41,8 @@ mod host_share;
 mod prefill;
 mod slot;
 
+pub use prefill::mtp_embed_reuse_count;
+
 /// The archive segmented-restore source abstraction (see [`GpuModel::restore_segmented_from`]).
 pub use slot::SegmentSource;
 /// The sink trait behind [`GpuModel::save_segmented_to`]; the archive's channel sink implements it.
