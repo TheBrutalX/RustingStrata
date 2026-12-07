@@ -270,6 +270,13 @@ markers split across output pieces).
 
 #### Chat templates
 
+**Prompt rendering and reply parsing are separate.** `--jinja` and `--chat-template-file` choose how an outgoing
+*prompt* is rendered. They do **not** choose the parser that turns an incoming *reply* into `tool_calls`: that
+parser is built in and is selected from the model's own GGUF `tokenizer.chat_template` by `Template::detect`
+(`src/chat.rs`), regardless of any external file. A valid external template can therefore render correctly while
+the model emits a tool-call format the built-in parser cannot structure; in that case the reply goes out as plain
+assistant text. See [Tool-call reply formats](#tool-call-reply-formats-main-engine) below.
+
 - `--jinja` (`chat` and `serve`, off by default) renders prompts with the model's own `tokenizer.chat_template`
   from the GGUF, like llama.cpp's `--jinja`. Without it the built-in renderer picks a format from markers in the
   template text and produces exactly the prompts it did before. With it every `chat_template_kwargs` key is put at
@@ -278,16 +285,18 @@ markers split across output pieces).
   `add_generation_prompt`. `enable_thinking` and `preserve_thinking` come from the request when it sets them,
   else from `--think`/`--preserve-thinking`; `reasoning_effort` comes from the request (top level or kwarg).
   Qwen3.8 "sharp"/"froggeric" templates rendered this way are byte-identical to llama-server's `/apply-template`;
-  other model families still use the built-in renderer unless the flag is given. Tool calls in replies are parsed
-  from `<tool_call>` XML on both paths. Prefix reuse works with the flag too: the reusable system and history
-  prefixes are the shared prefixes of renders with and without the generation prompt, so
-  `usage.prompt_tokens_details.cached_tokens` keeps working. Assistant `tool_calls` keep the client's `id`
-  byte-for-byte, so every `tool` message's `tool_call_id` matches the call it answers; a call sent without an `id`
-  gets the stable fallback `call_{i}` (zero-based position in that assistant message). The fallback is never used
-  to rename a supplied ID.
+  other model families still use the built-in renderer unless the flag is given. Reply parsing still uses the
+  built-in parser selected from the GGUF on both paths (never the external file). Prefix reuse works with the flag
+  too: the reusable system and history prefixes are the shared prefixes of renders with and without the generation
+  prompt, so `usage.prompt_tokens_details.cached_tokens` keeps working. Assistant `tool_calls` keep the client's
+  `id` byte-for-byte, so every `tool` message's `tool_call_id` matches the call it answers; a call sent without an
+  `id` gets the stable fallback `call_{i}` (zero-based position in that assistant message). The fallback is never
+  used to rename a supplied ID.
 - `--chat-template-file PATH` (`chat` and `serve`) reads the Jinja template from a file instead of the GGUF's
   `tokenizer.chat_template`, like llama.cpp's `--chat-template-file`. It implies `--jinja`, and `serve` serves that
   template from `/apply-template` too; use it for a model whose GGUF embeds an outdated or unwanted template.
+  It changes **only the prompt**: the reply parser is still the one `Template::detect` picked from the GGUF, so a
+  file that renders another tool-call style does not make that style parse.
 
 ### Speed
 
@@ -478,10 +487,15 @@ reply comes after the model is freed: `{"status":"ok","success":true,"unloaded":
 - `GET /props` answers like llama-server's (`default_generation_settings.n_ctx`, `n_ctx_train`, `model_alias`,
   `total_slots`), for clients with a llama.cpp provider that read the context size there.
 - `POST /apply-template` mirrors llama-server's route: it takes the same body as `/v1/chat/completions`
-  (`messages`, `tools`, `chat_template_kwargs`) and answers `{"prompt": "<rendered prompt>"}`. It always uses the
-  GGUF's template, even without `--jinja`, with `add_generation_prompt` true unless the body sets it to `false`;
-  it needs a loaded model with `tokenizer.chat_template`. Customer keys may call it, so a client can check the
-  prompt a request will produce before sending it (and compare with llama.cpp).
+  (`messages`, `tools`, `chat_template_kwargs`) and answers `{"prompt": "<rendered prompt>"}`. It renders with the
+  template selected for prompt rendering: the file given by `--chat-template-file` when set, otherwise the GGUF's
+  `tokenizer.chat_template` — independently of `--jinja` (a loaded model with a template is required). The route
+  always renders the Jinja template: with `--jinja` or `--chat-template-file`, a chat request renders from the same
+  source, so a customer key sees the exact prompt that request will produce (and can compare with llama.cpp).
+  Without those flags the chat request uses the built-in renderer, which this route does not show, so its prompt
+  can differ. `add_generation_prompt` is true unless the body sets it to `false`.
+  It only renders the prompt: it does **not** validate a template's tool-call format or select/change the reply
+  parser, which is picked from the GGUF as described in [Tool-call reply formats](#tool-call-reply-formats-main-engine).
 - `grammar` and `logit_bias` match the reply outside a `<think>` block; reasoning tokens are neither penalised nor
   constrained. With a grammar or a bias the GPU drafts (`--mtp`, `--spec-type`) are off for that request. When the
   grammar refuses the token the model picked, the whole vocabulary is checked against it (10 to 200 ms for a
@@ -503,6 +517,36 @@ reply comes after the model is freed: `{"status":"ok","success":true,"unloaded":
   `predicted_n`, `predicted_ms`, `predicted_per_second`, `cache_n`. llama-swap shows the speeds from it.
 - A streamed reply sends its response head before the prompt runs. While the prompt runs, and while a tool call is
   held back, it sends the SSE comment `: keep-alive` every 15 s.
+
+#### Tool-call reply formats (main engine)
+
+The main engine picks its reply parser from markers in the model's own GGUF `tokenizer.chat_template`
+(`Template::detect` in `src/chat.rs`) — not from `--jinja` or `--chat-template-file`. The conventions it actually
+recognizes are:
+
+| Selected parser | GGUF marker | Reply convention |
+|---|---|---|
+| `Xml` (default) or `Qwen4` | no other marker (e.g. an XML template using `<function=...>`); for Qwen4 all of `Reasoning effort is set to`, `<think>` and `content` | `<tool_call><function=name><parameter=key>value</parameter>...</function></tool_call>` (`xml_call` in `src/chat.rs`) |
+| `Json` | template contains `<tool_call>` but no `<function=` | JSON `{"name": ..., "arguments": {...}}` inside `<tool_call>`; `arguments` may also be a JSON string (`json_call` in `src/chat.rs`) |
+| `Flint` | `<|observation|>` and `<|begin_of_text|>` | `<tool_call>name<arg_key>key</arg_key><arg_value>value</arg_value>...</tool_call>` (`flint_calls` in `src/chat.rs`) |
+| `Ds` | `｜DSML｜` | a `<｜DSML｜ calls>` block of `invoke`/`parameter` items (`markup_calls` in `src/chat.rs`), served through the dedicated DeepSeek path in `src/deepseek/chat.rs` |
+
+`Runner::Own` models have their own model-specific reply paths (`src/main.rs`), so these main-engine formats are
+not universal. Only `Xml`/`Qwen4` emit partial call arguments while decoding (`partial_calls`); `Json` emits whole
+calls, and `Ds`/`Flint` do not expose partial calls (`src/chat.rs`).
+
+If neither the full parser nor the finished-call recovery (`parse_calls` / `finished_calls`) recognizes a call, the
+reply is **not** an HTTP error: the markup goes out as ordinary assistant content with the normal `stop` or
+`length` finish reason. In a stream, call arguments may already have been sent as `tool_calls` deltas; when the
+call then fails to parse, the markup is also sent as text content, so a client can end up with both (`src/main.rs`).
+
+**Checking a template for compatibility.** Render a request with `POST /apply-template` and inspect the prompt,
+then send a tool-enabled `/v1/chat/completions` request and inspect the reply. A structured reply has
+`finish_reason: "tool_calls"` and `message.tool_calls` (or `delta.tool_calls` in a stream); plain content with the
+tool markup as text means the parser did not recognize the format, and the finish reason stays `stop`/`length`.
+`tool_choice: "required"` is not enforced (`src/serve.rs`), so always inspect the result rather than relying on
+it. **Render parity does not imply structured tool calls**: a byte-identical `/apply-template` prompt proves only
+that the prompt matches the reference — the reply format is a separate contract.
 
 ### Parallel requests
 
