@@ -38,6 +38,65 @@ pub fn gpu_lock() -> std::sync::MutexGuard<'static, ()> {
 }
 
 use rusting_strata::backend::{Backend, Buf, Plain};
+use rusting_strata::config::{LayerKind, ModelConfig};
+use rusting_strata::gguf::Gguf;
+
+/// The model kind a tail-rewind fixture must actually be. A *configured* fixture of the wrong kind is a hard failure;
+/// only an unset selector prints an explicit `SKIP` (there is no pure-attention GGUF in the local inventory).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RewindKind { AttentionOnly, DeltaNet, Auxiliary }
+
+pub struct RewindFixture {
+    pub path: std::path::PathBuf,
+    pub cfg: ModelConfig,
+}
+
+/// Open and validate the GGUF selected by `env` for `kind`. `env` unset -> loud skip; set but missing, unreadable or
+/// of the wrong kind -> panic, so a misconfigured GPU run can never silently pass.
+pub fn rewind_fixture(env: &str, kind: RewindKind) -> Option<RewindFixture> {
+    let Some(v) = std::env::var_os(env).filter(|v| !v.is_empty()) else {
+        eprintln!("SKIP: {env} is unset; set it to a {} GGUF to run this test", match kind {
+            RewindKind::AttentionOnly => "pure-attention (only LayerKind::Attn, no PLE/QSA/draft)",
+            RewindKind::DeltaNet => "DeltaNet-containing",
+            RewindKind::Auxiliary => "PLE+QSA (qwen4exp)",
+        });
+        return None;
+    };
+    let path = std::path::PathBuf::from(v);
+    assert!(path.exists(), "{env}={} does not exist", path.display());
+    Some(validate_fixture(env, path, kind))
+}
+
+/// The auxiliary PLE/QSA fixture is the released Qwen4; reuse `STRATA_QWEN4`/`qwen4_path()` for its path, but make a
+/// configured-but-missing file a failure (the generic `qwen4_path` skip is for tests where Qwen4 is optional).
+pub fn auxiliary_fixture() -> Option<RewindFixture> {
+    if std::env::var_os("STRATA_QWEN4").is_none() {
+        eprintln!("SKIP: STRATA_QWEN4 is unset; set it to a qwen4exp GGUF (PLE + QSA) to run this test");
+        return None;
+    }
+    let path = qwen4_path().unwrap_or_else(|| panic!("STRATA_QWEN4 is set but its GGUF is missing"));
+    Some(validate_fixture("STRATA_QWEN4", path, RewindKind::Auxiliary))
+}
+
+fn validate_fixture(env: &str, path: std::path::PathBuf, kind: RewindKind) -> RewindFixture {
+    let g = Gguf::open(&path).unwrap_or_else(|e| panic!("{env}={} cannot be opened: {e:#}", path.display()));
+    let cfg = ModelConfig::from_gguf(&g).unwrap_or_else(|e| panic!("{env}={} has no usable config: {e:#}", path.display()));
+    let delta = cfg.layers.iter().any(|&k| k == LayerKind::Delta);
+    let ple = cfg.n_embd_ple > 0;
+    let qsa = cfg.idx_top_k > 0;
+    let draft = cfg.n_nextn > 0 || cfg.dflash.is_some();
+    let ok = match kind {
+        RewindKind::AttentionOnly => cfg.layers.iter().all(|&k| k == LayerKind::Attn) && !delta && !ple && !qsa && !draft,
+        RewindKind::DeltaNet => delta,
+        RewindKind::Auxiliary => ple && qsa,
+    };
+    assert!(ok, "{env}={} is not a {kind:?} fixture: arch {} ({} layers, {} delta), ple {ple}, qsa {qsa}, draft {draft}; \
+                 set {env} to a fixture of the required kind", path.display(), cfg.arch, cfg.n_layer,
+             cfg.layers.iter().filter(|&&k| k == LayerKind::Delta).count());
+    eprintln!("fixture {env}={}: arch {} ({} layers, {} delta), ple {ple}, qsa {qsa}, draft {draft}",
+              path.display(), cfg.arch, cfg.n_layer, cfg.layers.iter().filter(|&&k| k == LayerKind::Delta).count());
+    RewindFixture { path, cfg }
+}
 
 /// The backend names in `STRATA_TEST_BACKENDS` (comma-separated, case-insensitive), or `None` when it is absent or
 /// empty. A selection lets GPU tests run on one backend while another cannot open (the CUDA sm_70 NVRTC panic).
