@@ -21,7 +21,7 @@ Reviewed fork revision `6594a6c6`; upstream 1.6.1 `f7375279`, merged into the fo
 - `tests/api_migration.rs`, a compile-only external fixture for all of the above and for the documented slot
   calls. It needs no GPU, model or service.
 
-### Changed — source breaks (no aliases)
+### Changed — source breaks
 
 - **RoPE is plan-based.** The scalar `base: f32` parameters were replaced by `&RopeParams`
   ([`src/rope.rs`](src/rope.rs)), and `ModelConfig::rope_base: f32` by `ModelConfig::rope: RopeParams`.
@@ -30,10 +30,11 @@ Reviewed fork revision `6594a6c6`; upstream 1.6.1 `f7375279`, merged into the fo
   `Eagle3Config` and `DFlashConfig` gained a `rope` field alongside `rope_base`.
 - **Slot API names, ownership, results and snapshot semantics.** The fork uses `save_slot_file`,
   `save_slot_file_as`, `restore_slot_file`, `restore_slot_file_async` and `erase_slot`. Upstream's
-  `save_slot`/`restore_slot` are not aliased: the fork saves the full *live* state, takes the owner from the file
-  header on restore (or from `save_slot_file_as` on save), returns file bytes rather than token counts, and
-  `erase_slot` counts the full live history rather than a cached prompt. See
-  [`docs/API-MIGRATION.md`](docs/API-MIGRATION.md#slot-api) and
+  `save_slot`/`restore_slot` are thin wrappers over the `*_file` methods, kept for source compatibility but with
+  documented differences: the fork saves the full *live* state (`STRATASLOT` v1) instead of a cached prompt, the
+  returned token count is the full live history, the owner comes from the file header on restore (or from
+  `save_slot_file_as` on save) and the wrapper implies `allow_evict = true`, and `erase_slot` counts the full live
+  history rather than a cached prompt. See [`docs/API-MIGRATION.md`](docs/API-MIGRATION.md#slot-api) and
   [`docs/SLOT-SAVE.md`](docs/SLOT-SAVE.md) for the mapping and the separate on-disk format.
 - **Chat structs gained fields.** `Msg::tool_call_id: Option<String>` and `Call::id: Option<String>` are new;
   complete struct literals written against upstream no longer compile until they use `..Msg::default()` or the

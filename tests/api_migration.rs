@@ -41,13 +41,15 @@ fn parameterized_rope(g: &dyn Backend) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Fork slot names, owners and result types. No `save_slot`/`restore_slot` aliases exist: see
-/// `docs/API-MIGRATION.md` for the snapshot/owner/result differences.
+/// Fork slot names, owners and result types. The upstream `save_slot`/`restore_slot` names are thin
+/// wrappers over the `*_file` methods; see `docs/API-MIGRATION.md` for the snapshot/owner/result differences.
 #[allow(dead_code)]
 fn slot_api(m: &mut GpuModel<'_>, slot: usize, path: &Path) -> anyhow::Result<()> {
     let _: u64 = m.save_slot_file(slot, path)?;
     let _: u64 = m.save_slot_file_as(slot, path, 42)?;
     let _: u64 = m.restore_slot_file(slot, path, false)?;
+    let _: (usize, u64) = m.save_slot(slot, path)?;
+    let _: usize = m.restore_slot(slot, path, 42)?;
     let _: usize = m.erase_slot(slot)?;
     Ok(())
 }

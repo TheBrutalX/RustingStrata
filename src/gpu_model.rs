@@ -3400,58 +3400,6 @@ impl<'a> GpuModel<'a> {
         Ok(loaded)
     }
 
-    /// Write slot `s`'s saved state (its cached prompt) in the state-file format to `path`; returns its tokens and
-    /// the file size. The fork's `serve --slot-save-path` uses the `STRATASLOT` stream in `gpu_model/slot.rs`; this
-    /// helper is kept for the state-file format (`write_states`/`read_states`).
-    pub fn save_slot(&mut self, s: usize, path: &std::path::Path) -> anyhow::Result<(usize, u64)> {
-        ensure!(s < self.slots().max(1), "no slot {s}");
-        self.use_slot(s);
-        let pk = self.snapshot_saved(usize::MAX)?.context("the slot holds no cached prompt")?;
-        // The stash the saved state continues (the history before a kept reply) goes too: its KV rows are the
-        // saved state's first ones, so a restored slot can also answer that history again (a regenerate).
-        // ponytail: written as a second state with its KV rows again; a stash-only record would be smaller.
-        let mut stash = None;
-        if let Some(s) = self.sys.as_ref().filter(|s| self.sys_scope == self.saved_scope && s.3.len() < pk.ids.len() && pk.ids.starts_with(&s.3)) {
-            let n = s.3.len();
-            let (mut parts, mut p) = (vec![], Some(&*self));
-            while let Some(q) = p {
-                let s = q.sys.as_ref().context("stash missing in a part")?;
-                let kv = pk.parts[parts.len()].kv.iter().zip(q.kv_bufs()).map(|(d, (b, r))| d[..b.len() / r * n].to_vec()).collect();
-                parts.push(PartCopy { ple_prev: s.2, slot: s.0.clone(), kv });
-                p = q.next.as_deref();
-            }
-            stash = Some(Parked { ids: s.3.clone(), scope: self.saved_scope.clone(), parts, sys: false });
-        }
-        self.write_states(path, &[Some(&pk), stash.as_ref()].into_iter().flatten().collect::<Vec<_>>())?;
-        Ok((pk.ids.len(), std::fs::metadata(path)?.len()))
-    }
-
-    /// Make the state in `path` (`save_slot`) slot `s`'s saved state, owned by `owner`: the next prompt that
-    /// continues it starts from there. Returns its tokens.
-    pub fn restore_slot(&mut self, s: usize, path: &std::path::Path, owner: u64) -> anyhow::Result<usize> {
-        ensure!(s < self.slots().max(1), "no slot {s}");
-        let mut states = self.read_states(path)?.into_iter();
-        let mut pk = states.next().context("no saved state in the file")?;
-        self.use_slot(s);
-        pk.scope = Scope::new(owner, None);
-        let n = pk.ids.len();
-        self.parked.insert(0, pk);
-        if let Err(e) = self.unpark(0) { self.reset()?; return Err(e); }
-        // The history the saved state continues (`save_slot`) becomes the stash: its KV rows are in place. An
-        // older stash is gone with the KV rows it named.
-        let mut q = Some(&mut *self);
-        while let Some(m) = q { m.sys = None; q = m.next.as_deref_mut(); }
-        if let Some(st) = states.next().filter(|st| st.ids.len() < n && self.saved_ids.starts_with(&st.ids) && st.parts.len() == self.parts().count()) {
-            let mut q = Some(&mut *self);
-            for c in st.parts {
-                let Some(m) = q else { break };
-                (m.sys, m.sys_owner, m.sys_scope) = (Some((c.slot, st.ids.len(), c.ple_prev, st.ids.clone())), owner, st.scope.clone());
-                q = m.next.as_deref_mut();
-            }
-        }
-        Ok(n)
-    }
-
     /// Make parked state `i` the saved state and return to it; the saved state is parked in its place.
     fn unpark(&mut self, i: usize) -> anyhow::Result<()> {
         let p = self.parked.remove(i);
