@@ -489,9 +489,11 @@ reply comes after the model is freed: `{"status":"ok","success":true,"unloaded":
 - `POST /apply-template` mirrors llama-server's route: it takes the same body as `/v1/chat/completions`
   (`messages`, `tools`, `chat_template_kwargs`) and answers `{"prompt": "<rendered prompt>"}`. It renders with the
   template selected for prompt rendering: the file given by `--chat-template-file` when set, otherwise the GGUF's
-  `tokenizer.chat_template` — independently of `--jinja` (a loaded model with a template is required). This is
-  the same source a chat request renders with, so customer keys may call it to see the exact prompt a request will
-  produce (and compare with llama.cpp). `add_generation_prompt` is true unless the body sets it to `false`.
+  `tokenizer.chat_template` — independently of `--jinja` (a loaded model with a template is required). The route
+  always renders the Jinja template: with `--jinja` or `--chat-template-file`, a chat request renders from the same
+  source, so a customer key sees the exact prompt that request will produce (and can compare with llama.cpp).
+  Without those flags the chat request uses the built-in renderer, which this route does not show, so its prompt
+  can differ. `add_generation_prompt` is true unless the body sets it to `false`.
   It only renders the prompt: it does **not** validate a template's tool-call format or select/change the reply
   parser, which is picked from the GGUF as described in [Tool-call reply formats](#tool-call-reply-formats-main-engine).
 - `grammar` and `logit_bias` match the reply outside a `<think>` block; reasoning tokens are neither penalised nor
@@ -524,7 +526,7 @@ recognizes are:
 
 | Selected parser | GGUF marker | Reply convention |
 |---|---|---|
-| `Xml` (default) or `Qwen4` | no other marker (e.g. an XML template using `<function=...>`); `Reasoning effort is set to ...` for Qwen4 | `<tool_call><function=name><parameter=key>value</parameter>...</function></tool_call>` (`xml_call` in `src/chat.rs`) |
+| `Xml` (default) or `Qwen4` | no other marker (e.g. an XML template using `<function=...>`); for Qwen4 all of `Reasoning effort is set to`, `<think>` and `content` | `<tool_call><function=name><parameter=key>value</parameter>...</function></tool_call>` (`xml_call` in `src/chat.rs`) |
 | `Json` | template contains `<tool_call>` but no `<function=` | JSON `{"name": ..., "arguments": {...}}` inside `<tool_call>`; `arguments` may also be a JSON string (`json_call` in `src/chat.rs`) |
 | `Flint` | `<|observation|>` and `<|begin_of_text|>` | `<tool_call>name<arg_key>key</arg_key><arg_value>value</arg_value>...</tool_call>` (`flint_calls` in `src/chat.rs`) |
 | `Ds` | `｜DSML｜` | a `<｜DSML｜ calls>` block of `invoke`/`parameter` items (`markup_calls` in `src/chat.rs`), served through the dedicated DeepSeek path in `src/deepseek/chat.rs` |
@@ -535,8 +537,8 @@ calls, and `Ds`/`Flint` do not expose partial calls (`src/chat.rs`).
 
 If neither the full parser nor the finished-call recovery (`parse_calls` / `finished_calls`) recognizes a call, the
 reply is **not** an HTTP error: the markup goes out as ordinary assistant content with the normal `stop` or
-`length` finish reason. In a stream, text already emitted as partial deltas is not taken back if the call later
-fails to parse (`src/main.rs`).
+`length` finish reason. In a stream, call arguments may already have been sent as `tool_calls` deltas; when the
+call then fails to parse, the markup is also sent as text content, so a client can end up with both (`src/main.rs`).
 
 **Checking a template for compatibility.** Render a request with `POST /apply-template` and inspect the prompt,
 then send a tool-enabled `/v1/chat/completions` request and inspect the reply. A structured reply has

@@ -1387,7 +1387,8 @@ fn call_deltas(calls: &[(String, String)], sent: &mut Vec<String>, i: impl std::
 
 /// The OpenAI finish reason and recognized tool calls of a finished reply (issue 42). Pure seam shared by the
 /// response writer and its tests: no I/O, no model state, no behavior change. `tools_enabled` mirrors the request's
-/// tool choice (absent/`none` disables parsing); `stop` says the reply ended naturally rather than at a token cap.
+/// tool choice: an absent choice enables parsing, only `"none"` (or no tools) disables it; `stop` says the reply
+/// ended naturally rather than at a token cap.
 fn tool_outcome(text: &str, tpl: &Template, tools: &[rusting_strata::chat::Json], tools_enabled: bool, stop: bool)
     -> (&'static str, Option<(String, Vec<(String, String)>)>) {
     let full = if tools_enabled { tpl.parse_calls(text, tools) } else { None };
