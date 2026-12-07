@@ -75,13 +75,18 @@ be in the file.
 `chat_template_kwargs` object is passed to the template at the top level (unknown keys included), with the
 OpenAI `tools` array, `enable_thinking`/`preserve_thinking` from the request or the server flags, `reasoning_effort`
 from the request, and `add_generation_prompt`. Qwen3.8 "sharp"/"froggeric" templates then match llama-server's
-output; other families still use the built-in renderer unless the flag is set. Tool calls in replies are parsed
-from `<tool_call>` XML on both paths. Prefix reuse and `cached_tokens` still work with the flag.
+output; other families still use the built-in renderer unless the flag is set. Prompt rendering and reply parsing
+are separate: the reply parser is built in and is picked from the GGUF by `Template::detect`, independent of
+`--jinja`/`--chat-template-file`, so `<tool_call>` XML is only one of several formats (see
+[Tool-call reply formats](USAGE.md#tool-call-reply-formats-main-engine)). Prefix reuse and `cached_tokens` still
+work with the flag.
 
-`POST /apply-template` takes the same body as `/v1/chat/completions` and returns `{"prompt": "..."}`. It uses the
-GGUF template regardless of `--jinja`, and customer keys may call it; a client can use it to verify the exact
-prompt before sending a chat request, or to compare against llama-server. It answers `400` when no model with a
-`tokenizer.chat_template` is loaded.
+`POST /apply-template` takes the same body as `/v1/chat/completions` and returns `{"prompt": "..."}`. It always
+renders the Jinja template selected for prompts: the file given by `--chat-template-file` when set, else the
+GGUF's `tokenizer.chat_template`, regardless of `--jinja`; customer keys may call it. It shows the exact chat
+prompt only when the request also uses Jinja (`--jinja` or `--chat-template-file`); without those flags the chat
+request uses the built-in renderer, which this route does not show, so its prompt can differ. A client can use it
+to compare against llama-server. It answers `400` when no model with a `tokenizer.chat_template` is loaded.
 
 A changed file applies from the next request. Rename the new file over the old one, so it is never read half written:
 
