@@ -473,6 +473,7 @@ impl GpuModel<'_> {
         if self.tail().mtp.is_some() { self.stash_draft_rows(0)?; }
         self.ext_draft_sync_prompt(tokens)?;
         if let Some(ng) = self.ngram.as_mut() { ng.begin(tokens); }
+        self.reply_base = tokens.to_vec();
         Ok((logits, reused))
     }
 
@@ -486,6 +487,7 @@ impl GpuModel<'_> {
         let live = self.reuse_live(tokens, keep)?;
         // A text prompt: positions are KV rows again (after an image prompt they were offset).
         self.rope_offset = 0;
+        self.reply_base.clear();
         // A slot whose K/V slid (`kv_reserve`) holds no prefix any prompt could reuse: it starts over.
         if self.windowed(self.cur) { self.reset()?; }
         let (hit, scope) = (self.saved_ids.len(), self.request_scope());

@@ -668,6 +668,8 @@ pub struct GpuModel<'a> {
     saved_ids: Vec<u32>,
     /// The full token history of the current slot (prompt and generated tokens), one per KV row in use.
     history: Vec<u32>,
+    /// The prompt of the last `prefill_cached`, which `keep_reply` extends with the reply (empty after another prefill).
+    reply_base: Vec<u32>,
     /// Host copy of the saved state at the end of the system prompt (`stash`): buffers, position, PLE tokens, the
     /// tokens behind it. A request whose history no longer extends the saved one (a rewritten or compacted
     /// conversation) restarts from it.
@@ -1769,7 +1771,7 @@ impl<'a> GpuModel<'a> {
         let keep_decode_set = std::env::var_os("STRATA_RESET_COUNTS").is_some();
         let _ = &mut ext_draft;
         crate::weights::trim_working_set();
-        Ok(GpuModel { m, gpu, layers, output_norm, output_hc, output, ple_ring, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, x, worker, logits, amax, ids, slots, step_buf, rope_buf, rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, snap_start: 0, snap_nt: 0, saved, saved_pos: 0, saved_ids: vec![], history: vec![], sys: None, parked: vec![], owner: 0, conversation: None, saved_owner: 0, sys_owner: 0, live_scope: Scope::default(), saved_scope: Scope::default(), sys_scope: Scope::default(), cache_ram: 0, cache, adapt_every, adapt_swaps, keep_decode_set, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, host_exp, hc_defer: Default::default(), hc_pend: Default::default(), hc_cnt, cpu_time: Duration::ZERO, resumed: Default::default(), lora_applied: Default::default(), lora_down, lora_tmp, lora_host, lora_host_deltas: lora_host || std::env::var_os("STRATA_LORA_HOST").is_some(), drafts: (0, 0), split_time: Default::default(), k, nsnap, short: 32, pf, prompt_cache_path: None, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), mhc_ones, graph_tag: 0, ngram: None, ngrams: (0..ns).map(|_| None).collect(), ngram_cur: 0, first: range.start, next: None, vram_margin,
+        Ok(GpuModel { m, gpu, layers, output_norm, output_hc, output, ple_ring, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, x, worker, logits, amax, ids, slots, step_buf, rope_buf, rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, snap_start: 0, snap_nt: 0, saved, saved_pos: 0, saved_ids: vec![], history: vec![], reply_base: vec![], sys: None, parked: vec![], owner: 0, conversation: None, saved_owner: 0, sys_owner: 0, live_scope: Scope::default(), saved_scope: Scope::default(), sys_scope: Scope::default(), cache_ram: 0, cache, adapt_every, adapt_swaps, keep_decode_set, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, host_exp, hc_defer: Default::default(), hc_pend: Default::default(), hc_cnt, cpu_time: Duration::ZERO, resumed: Default::default(), lora_applied: Default::default(), lora_down, lora_tmp, lora_host, lora_host_deltas: lora_host || std::env::var_os("STRATA_LORA_HOST").is_some(), drafts: (0, 0), split_time: Default::default(), k, nsnap, short: 32, pf, prompt_cache_path: None, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), mhc_ones, graph_tag: 0, ngram: None, ngrams: (0..ns).map(|_| None).collect(), ngram_cur: 0, first: range.start, next: None, vram_margin,
                       cur: 0, seqs, kv_cap: if grow { vec![kv0; ns] } else { vec![] },
                       kv_invalid: if grow { vec![false; ns] } else { vec![] }, kv0,
                       kv_win: if grow { vec![0; ns] } else { vec![] }, kv_drop: if grow { vec![0; ns] } else { vec![] },
@@ -1790,6 +1792,7 @@ impl<'a> GpuModel<'a> {
         self.saved_owner = 0;
         self.sys_owner = 0;
         self.saved_ple_prev = [-1, -1];
+        self.reply_base.clear();
         self.sys = None;
         if let Some(h) = self.mtp.as_mut() {
             h.pos = 0; h.pend.clear(); h.nrows = 0; h.adapt_window = 0x0FFF; h.adapt_skip = 0;
@@ -3032,6 +3035,59 @@ impl<'a> GpuModel<'a> {
         self.saved_pos = self.pos;
         self.saved_ids.clear();
         if let Some(n) = self.next.as_mut() { n.save_state()?; }
+        Ok(())
+    }
+
+    /// After a reply to a `prefill_cached` prompt: make the state after prompt + `fed` (the tokens decode fed) the
+    /// saved one, so the next turn, whose history holds the reply, does not prefill it again. The state saved at the
+    /// end of the history moves to the host stash (its KV rows stay in place): a next prompt that renders the reply
+    /// differently (reasoning dropped) restarts from there, as before. `row` is the hidden row of the last token fed
+    /// (decode's `row`, which the next `spec_step` would read).
+    pub fn keep_reply(&mut self, fed: &[u32], row: usize) -> anyhow::Result<()> {
+        let n = self.reply_base.len() + fed.len();
+        if self.reply_base.is_empty() || fed.is_empty() || self.pos != n || self.windowed(self.cur) {
+            crate::detail!("reply cache: not kept (prompt {}, fed {}, pos {})", self.reply_base.len(), fed.len(), self.pos);
+            return Ok(());
+        }
+        // The draft head: the entries of the drafts accepted last (made from draft hidden states) are redone from
+        // the main rows, and the saved row is the last token's, as `spec_step` would do next. A head that fell
+        // behind (plain steps near the context end) keeps no reply: `restore_state` takes it as filled.
+        let pos = self.pos;
+        let t = self.tail_mut();
+        if let Some(h) = t.mtp.as_mut() {
+            let pend = std::mem::take(&mut h.pend);
+            if !pend.is_empty() && pend.len() == row { let hid = t.row_ptr(0); t.mtp_run(&pend, hid, false)?; }
+            if t.mtp.as_ref().unwrap().pos + 1 != pos {
+                crate::detail!("reply cache: not kept (draft head behind)");
+                return Ok(());
+            }
+        }
+        // The history before the reply belongs to the scope that produced the saved prompt: keep that scope on the
+        // stash, so a next request from another conversation cannot reuse the reply's earlier rows.
+        let scope = self.request_scope();
+        if !self.saved_ids.is_empty() && self.saved_pos == self.saved_ids.len() && self.saved_scope == scope {
+            let ids = self.saved_ids.clone();
+            let saved_scope = self.saved_scope.clone();
+            let mut p = Some(&mut *self);
+            while let Some(q) = p {
+                let data = q.slot().iter().map(|b| q.gpu.get::<u8>(b, 0, b.len())).collect::<anyhow::Result<_>>()?;
+                q.sys = Some((data, q.saved_pos, q.saved_ple_prev, ids.clone()));
+                q.sys_owner = saved_scope.owner;
+                q.sys_scope = saved_scope.clone();
+                p = q.next.as_deref_mut();
+            }
+        }
+        self.save_state()?;
+        let t = self.tail();
+        if let Some(h) = t.mtp.as_ref().filter(|_| row > 0) {
+            let src = h.eagle.as_ref().map_or(&t.x, |e| &e.cur_g);
+            t.gpu.dtod(src, 4 * row * t.row_width(), &h.saved_x, 0, h.saved_x.len())?;
+        }
+        let mut ids = std::mem::take(&mut self.reply_base);
+        ids.extend_from_slice(fed);
+        crate::detail!("reply cache: kept {} tokens ({} of reply)", ids.len(), fed.len());
+        self.saved_ids = ids;
+        self.set_saved_scope_all(&scope);
         Ok(())
     }
 
@@ -4294,8 +4350,9 @@ impl<'a> GpuModel<'a> {
         let (stored, saved) = (h.nrows >= nf && row + 1 == nf, h.rows.addr());
         let hits12 = (h.adapt_window & 0x0FFF).count_ones();
         let hits6 = (h.adapt_window & 0x3F).count_ones();
-        if partial_moe && h.adapt_skip > 0 {
-            h.adapt_skip -= 1;
+        // `k` 0 (`decode` near its token limit): the head takes the tokens, nothing is drafted.
+        if k == 0 || partial_moe && h.adapt_skip > 0 {
+            if k > 0 { h.adapt_skip -= 1; }
             let hid = if stored { saved } else { self.row_ptr(row + 1 - nf) };
             self.mtp_run(&first, hid, false)?;
             self.tail_mut().mtp.as_mut().unwrap().pos = hp + 1;

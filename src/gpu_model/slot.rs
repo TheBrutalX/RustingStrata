@@ -834,6 +834,23 @@ impl GpuModel<'_> {
         self.save_slot_file_as(slot, path, self.owner)
     }
 
+    /// Upstream-compatible name for [`Self::save_slot_file`]. It writes the slot's **complete live state**
+    /// (`STRATASLOT` v1), not only its cached prompt, and returns `(tokens in the slot, bytes written)`.
+    /// Upstream returns the cached-prompt token count; here it is the full live history.
+    pub fn save_slot(&mut self, slot: usize, path: &Path) -> Result<(usize, u64)> {
+        let bytes = self.save_slot_file(slot, path)?;
+        Ok((self.slot_tokens(slot).len(), bytes))
+    }
+
+    /// Upstream-compatible name for [`Self::restore_slot_file`] with `allow_evict = true`. The `owner`
+    /// argument is **ignored**: a `STRATASLOT` file carries its owner in the header (written by
+    /// `save_slot_file_as`), and the fork never re-labels a state on restore. Returns the tokens restored.
+    pub fn restore_slot(&mut self, slot: usize, path: &Path, owner: u64) -> Result<usize> {
+        let _ = owner;
+        self.restore_slot_file(slot, path, true)?;
+        Ok(self.slot_tokens(slot).len())
+    }
+
     /// `save_slot_file` with an explicit conversation owner. The archive uses `slot_owner` here, not the owner of
     /// the request that triggered the checkpoint: an eviction caused by another key must not re-label the state. The
     /// caller's request owner is restored on success, error and unwind.

@@ -93,23 +93,24 @@ expects when the client supplied no ID (it assigns `call_{i}` by position).
 
 ## Slot API
 
-There are **no aliases** for upstream's `save_slot` / `restore_slot`. Their contracts differ, not just their
-names, so an alias would silently change ownership or what is saved.
+Upstream's `save_slot` / `restore_slot` names exist as **thin wrappers** over the fork's `*_file` methods. They keep
+the upstream call shapes, not upstream's semantics: the fork saves the slot's complete live `STRATASLOT` v1 state
+and never re-labels a state on restore. Read the difference column before using a wrapper in migrated code.
 
-| Upstream | Fork | Difference |
-|---|---|---|
-| `save_slot(s, path) -> Result<(usize, u64)>` (tokens, file size) | `save_slot_file(slot, path) -> Result<u64>` (bytes written) | The fork serializes the slot's **complete live state** into a `STRATASLOT` stream; upstream saves only the cached prompt. The owner is `GpuModel::owner`. |
-| — | `save_slot_file_as(slot, path, owner) -> Result<u64>` | Explicit conversation owner written to the file header; the request owner is restored on success, error and unwind. |
-| `restore_slot(s, path, owner) -> Result<usize>` (tokens) | `restore_slot_file(slot, path, allow_evict) -> Result<u64>` (bytes consumed) | The fork takes the owner from the file header; `allow_evict` controls replacement of non-empty slots. |
-| `erase_slot(s) -> Result<usize>` (cached prompt tokens) | `erase_slot(slot) -> Result<usize>` | Same name and shape, but the fork counts the **full live history** it clears. |
+| Upstream name | Wrapper | Underlying fork method | Difference |
+|---|---|---|---|
+| `save_slot(s, path) -> Result<(usize, u64)>` (tokens, file size) | `save_slot(slot, path) -> Result<(usize, u64)>` | `save_slot_file(slot, path) -> Result<u64>` (bytes written) | The fork serializes the slot's **complete live state**, not only the cached prompt; the first result is the number of tokens in the live history, not upstream's cached-prompt token count. The owner is `GpuModel::owner`. |
+| — | — | `save_slot_file_as(slot, path, owner) -> Result<u64>` | Explicit conversation owner written to the file header; the request owner is restored on success, error and unwind. |
+| `restore_slot(s, path, owner) -> Result<usize>` (tokens) | `restore_slot(slot, path, owner) -> Result<usize>` | `restore_slot_file(slot, path, allow_evict) -> Result<u64>` (bytes consumed) | `owner` is ignored: the owner comes from the file header and a restored state is never re-labelled. The wrapper implies `allow_evict = true` and returns the number of live-history tokens restored, not upstream's cached-prompt count. |
+| `erase_slot(s) -> Result<usize>` (cached prompt tokens) | `erase_slot(slot) -> Result<usize>` | `erase_slot(slot) -> Result<usize>` | Same name and shape, but the fork counts the **full live history** it clears. |
 
 The fork also exposes `save_slot_file_async` / `save_slot_file_async_as`, `save_slot_to` / `restore_slot_from`
 (stream forms) and their `_with` resumable variants. Ownership and result meanings are documented on the methods
 in [`src/gpu_model/slot.rs`](../src/gpu_model/slot.rs) and in [`SLOT-SAVE.md`](SLOT-SAVE.md).
 
 **Rust source compatibility and slot-file compatibility are separate questions.** The fork's `STRATASLOT` v1
-stream is not upstream's `save_slot` file format; do not assume a file written by one can be read by the other.
-No on-disk format changed in 1.6.1.
+stream is not upstream's cached-prompt state-file format; do not assume a file written by one can be read by the
+other. No on-disk format changed in 1.6.1.
 
 ## `#[non_exhaustive]`
 
@@ -120,8 +121,8 @@ new public fields break complete literals, as described above.
 ## Checking a migration
 
 `tests/api_migration.rs` is an external integration crate that type-checks the scalar RoPE shims, the
-parameterized API, `Msg { ..Msg::default() }`, `Call::new`, and the four documented slot calls without a GPU,
-model or service:
+parameterized API, `Msg { ..Msg::default() }`, `Call::new`, and the documented slot calls (including both upstream
+wrappers) without a GPU, model or service:
 
 ```bash
 cargo test --locked --test api_migration --no-run
