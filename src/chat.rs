@@ -1,11 +1,12 @@
 //! Chat templates. Renders OpenAI-style messages and tools as llama.cpp's Jinja engine renders the model's
-//! `tokenizer.chat_template`, and parses tool calls out of a reply. Two template families are covered, picked by
-//! markers in the template text: Qwen3.6 (`<function=..>` XML calls) and Qwen3 2507 / Qwen3-Next (JSON calls).
-//! `tests/serve.rs` checks the output byte for byte against llama-server's `/apply-template`.
+//! `tokenizer.chat_template`, and parses tool calls out of a reply. The parser family is picked by markers in the
+//! model's own GGUF template (`Template::detect`): XML (the default, also Qwen4), JSON inside `<tool_call>`, Flint
+//! `<arg_key>/<arg_value>` and DeepSeek `<｜DSML｜ calls>`. `tests/serve.rs` checks prompt output byte for byte
+//! against llama-server's `/apply-template`.
 //!
-//! Tool-call *parsing* of a reply always uses this built-in renderer, including with `serve --jinja`: the custom
-//! templates that the GGUF renderer matches (Qwen3.8 "sharp"/"froggeric") emit `<tool_call>` XML calls. Only prompt
-//! rendering is switched by `--jinja`.
+//! Tool-call *parsing* of a reply always uses these built-in parsers, selected from the GGUF template — including
+//! with `serve --jinja` or `--chat-template-file`: an external file changes only prompt rendering, never the reply
+//! parser, and render parity does not imply the model emits a format the selected parser understands.
 
 use anyhow::{Context, bail};
 use serde::de::{Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
