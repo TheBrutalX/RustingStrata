@@ -165,7 +165,7 @@ impl Scratch {
             feat: if c.eagle3.is_some() { Some(gpu.zeros::<f32>(3 * ne * chunk)?) } else { None },
             dflash_feat: c.dflash.as_ref().map(|dc| gpu.zeros::<f32>(dc.target_layer_ids.len() * ne * chunk)).transpose()?,
             dflash_mean: if c.dflash.is_some() && c.hc_n > 0 { Some(gpu.zeros::<f32>(ne * chunk)?) } else { None },
-            ints: gpu.zeros::<i32>(3 * chunk * k)?, tiles: gpu.zeros::<u64>(2 * n_tiles)?,
+            ints: gpu.zeros::<i32>(4 * chunk * k)?, tiles: gpu.zeros::<u64>(2 * n_tiles)?,
             staging: gpu.zeros::<u8>(if c.is_moe() { STAGE_GROUPS * STAGE * stage_bytes } else { 0 })?,
         })
     }
@@ -217,7 +217,8 @@ impl GpuModel<'_> {
         let Some(chunk) = self.pf.as_ref().map(|p| p.chunk) else { return short(self) };
         if tokens.len() < self.short { return short(self); }
         anyhow::ensure!(self.pos + tokens.len() <= self.ctx, "context full ({} tokens; raise --ctx)", self.ctx);
-        self.kv_need(self.cur, self.pos + tokens.len())?;
+        // The whole prompt's K/V at once, or a window when it does not fit (each chunk then makes its own room).
+        self.kv_reserve(self.pos + tokens.len())?;
         // STRATA_PF_ADAPT=N: place the hot experts after every N-th chunk of a long prompt, not only after all of it,
         // so the later chunks run with the placement the first ones showed (0 = off, the default; untested on real hardware).
         let every = std::env::var("STRATA_PF_ADAPT").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
@@ -227,6 +228,7 @@ impl GpuModel<'_> {
         } else {
             for (i, ch) in tokens.chunks(chunk).enumerate() {
                 if i > 0 { let cur = self.cur; between(self)?; self.use_slot(cur); }
+                self.kv_room(ch.len())?;
                 self.prefill_chunk(ch, None, None)?;
                 crate::term::prefilled(ch.len());
                 if every > 0 && (i + 1) % every == 0 && i + 1 < nchunks { self.adapt_experts()?; }
@@ -483,6 +485,8 @@ impl GpuModel<'_> {
         let live = self.reuse_live(tokens, keep)?;
         // A text prompt: positions are KV rows again (after an image prompt they were offset).
         self.rope_offset = 0;
+        // A slot whose K/V slid (`kv_reserve`) holds no prefix any prompt could reuse: it starts over.
+        if self.windowed(self.cur) { self.reset()?; }
         let (hit, scope) = (self.saved_ids.len(), self.request_scope());
         let stashed = self.sys.as_ref().filter(|_| self.sys_scope.matches(scope.owner, scope.conversation.as_deref()))
             .map_or(0, |s| if tokens[..keep].starts_with(&s.3) { s.3.len() } else { 0 });
@@ -766,7 +770,7 @@ impl GpuModel<'_> {
         let pos0 = self.pos;
         g.put(emb, &pf.slab, 0)?;
         if !pe.is_empty() { g.put(pe, &pf.slab, pf.lay.emb)?; }
-        g.put(&[self.pos as i32, 0], &self.step_buf, 0)?;
+        g.put(&[self.kv_row(self.pos) as i32, 0], &self.step_buf, 0)?;
         g.put(&[self.pos as i32 + self.rope_offset, 0], &self.rope_buf, 0)?;
         let mut step = self.step_buf.addr();
         let mut rope = self.rope_buf.addr();
@@ -782,6 +786,15 @@ impl GpuModel<'_> {
         let (dv, channels) = (c.ssm_dv(), c.ssm_d_inner + 2 * nk * dk);
         let (hd, nh, nkv) = (c.head_dim, c.n_head, c.n_head_kv);
         let kv = nkv * hd;
+        // The QSA rows of this chunk are cell lists and the gather kernel attends them, from `QSA_GATHER_MIN` prompt
+        // positions on (a shorter prompt is faster on the tile sweep). `STRATA_QSA_GATHER=N` moves the threshold and
+        // `STRATA_QSA_GATHER=0` turns the gather off; that switch is the same-binary A/B instrument. A backend without
+        // a gather launch (Vulkan, CUDA) keeps the sweep at every depth, as with `STRATA_QSA_GATHER=0`.
+        let gather = self.gpu.has_qsa_gather() && match std::env::var("STRATA_QSA_GATHER").ok().and_then(|v| v.trim().parse::<usize>().ok()) {
+            Some(0) => false,
+            Some(n) => self.pos + t >= n,
+            None => self.pos + t >= super::QSA_GATHER_MIN,
+        } && self.kv_window().0 == 0;  // the gather kernel has no window: a windowed slot takes the mask path
         // The draft head runs as one more layer on the chunk while it is in step with the main model.
         // Skip during M-RoPE image chunks (matching `step_embed`, which does not feed placeholder tokens to MTP).
         let fill = self.mtp_synced() && self.pf_mrope.is_none();
@@ -1027,6 +1040,9 @@ impl GpuModel<'_> {
                     g.gemm_dense(o, t, rot(at(l.d), nh * hd, 0, t)?, nh * hd, mx, ne, mact | BATCHED)?;
                 }
                 Mixer::Attn { q, k, v, qn, kn, o, kc, vc, qsa, sink } => {
+                    // A sliding K/V window (`kv_reserve`): `step` holds rows. None opens with an MTP head, so the draft layer has none.
+                    let (kw, kd) = if il < c.n_layer { self.kv_window() } else { (0, 0) };
+                    let win = super::win_min(c.swa.get(il).copied().unwrap_or(false).then_some(c.n_swa).unwrap_or(0), kw);
                     let (kraw, kk, vv) = (at(l.c), at(l.c + n * kv), at(l.c + 2 * n * kv));
                     let qs = if c.q_gate { 2 * hd } else { hd };
                     let use_rope = c.rope_layer.get(il).copied().unwrap_or(true);
@@ -1040,30 +1056,40 @@ impl GpuModel<'_> {
                     g.kv_store(kk, vv, kc[self.cur].addr(), vc[self.cur].addr(), kv, t, step, hd)?;
                     pp.mark(&**g, pf_prof::ATTN_PROJ)?;
                     // QSA: region c (free after kv_store) holds the raw indexer keys, raw queries and normed queries.
-                    let (qm, mw) = match (qsa, &self.qsa) {
+                    // Under `gather` the QSA rows are prefill's own cell lists instead of a block mask (same binary,
+                    // the mask path as the default A/B side).
+                    // A layer the gather kernel has no variant for, or with a sink or window, keeps the mask.
+                    let gather = gather && sink.is_none() && win == 0 && crate::cuda::attn_prefill_gather_fits(nh, nkv, hd);
+                    let (qm, mw, qsel) = match (qsa, &self.qsa) {
                         (Some(a), Some(b)) => {
                             let (ik, iq, iqn) = (at(l.c), at(l.c + n * super::QSA_D), at(l.c + n * (1 + super::QSA_H) * super::QSA_D));
                             let (dq, nq) = (super::QSA_D, super::QSA_H * super::QSA_D);
                             g.gemm_dense(&a.kp, t, h, ne, ik, dq, 0)?;
                             g.gemm_dense(&a.qp, t, h, ne, iq, nq, SAME_X)?;
-                            g.qsa_pool(ik, b.ring[self.cur].addr() + a.ring, a.pool[self.cur].addr(), a.kn.ptr, step, t, c.n_rot, c.rope.base, eps)?;
+                            // A sliding K/V window (`kv_reserve`): `step` holds rows, so the pool's RoPE turns by row + `kd`.
+                            g.qsa_pool(ik, b.ring[self.cur].addr() + a.ring, a.pool[self.cur].addr(), a.kn.ptr, step, t, c.n_rot, c.rope.base, eps, kd)?;
                             // Rows with at most `top` complete blocks attend densely: no mask while all of them do.
                             if self.pos + t >= super::QSA_POOL * (b.top + 1) {
                                 g.rms_norm(iq, dq, a.qn.ptr, iqn, dq, dq, t * super::QSA_H, eps)?;
                                 self.rope_chunk(iqn, dq, t, super::QSA_H, rope)?;
                                 pp.mark(&**g, pf_prof::QSA_IDX)?;
                                 for r0 in (0..t).step_by(super::QSA_ROWS) {
-                                    g.qsa_select(iqn + (4 * r0 * nq) as u64, a.pool[self.cur].addr(), b.score.addr(), 0, b.mask.addr() + (4 * r0 * b.mw) as u64,
-                                                 step, r0, super::QSA_ROWS.min(t - r0), b.nbs, b.top, 0, b.mw)?;
+                                    let rows = super::QSA_ROWS.min(t - r0);
+                                    if gather {
+                                        g.qsa_select(iqn + (4 * r0 * nq) as u64, a.pool[self.cur].addr(), b.score.addr(), b.sel.addr() + (4 * r0 * b.sst) as u64,
+                                                     0, step, r0, rows, b.nbs, b.top, b.sst, 0, kw)?;
+                                    } else {
+                                        g.qsa_select(iqn + (4 * r0 * nq) as u64, a.pool[self.cur].addr(), b.score.addr(), 0, b.mask.addr() + (4 * r0 * b.mw) as u64,
+                                                     step, r0, rows, b.nbs, b.top, 0, b.mw, kw)?;
+                                    }
                                 }
                                 pp.mark(&**g, pf_prof::QSA_SEL)?;
-                                (b.mask.addr(), b.mw)
-                            } else { pp.mark(&**g, pf_prof::QSA_IDX)?; (0, 0) }
+                                if gather { (0, 0, (b.sel.addr(), b.sst)) } else { (b.mask.addr(), b.mw, (0, 0)) }
+                            } else { pp.mark(&**g, pf_prof::QSA_IDX)?; (0, 0, (0, 0)) }
                         }
-                        _ => (0, 0),
+                        _ => (0, 0, (0, 0)),
                     };
                     let sink_addr = sink.as_ref().map_or(0, |s| s.ptr);
-                    let win = c.swa.get(il).copied().unwrap_or(false).then_some(c.n_swa).unwrap_or(0);
                     let (kca, vca) = match &self.kv_stage {
                         Some((sk, sv)) if crate::host_attn::on_host(il) => {
                             let bytes = (g.kv_words((self.pos + t) * kv) * 2).min(sk.len());
@@ -1073,7 +1099,12 @@ impl GpuModel<'_> {
                         }
                         _ => (kc[self.cur].addr(), vc[self.cur].addr()),
                     };
-                    if rows.is_none() {
+                    if qsel.0 != 0 {
+                        // `gather` held for this layer; a batch step keeps the mask path (its KV lives in the per-row
+                        // table, not this slot's cache, and rows never take the gather gate).
+                        g.attn_prefill_gather(at(l.b), kca, vca, if c.q_gate { at(l.a) } else { 0 }, at(l.d), step, t, nh, nkv, hd,
+                                              1.0 / (hd as f32).sqrt(), qsel.0, qsel.1)?;
+                    } else if rows.is_none() {
                         g.attn_prefill_m_at(at(l.b), kca, vca, if c.q_gate { at(l.a) } else { 0 }, at(l.d), step, t, nh, nkv, hd, 1.0 / (hd as f32).sqrt(), qm, mw, sink_addr, win, self.pos)?;
                     } else {
                         g.attn_prefill_m(at(l.b), kca, vca, if c.q_gate { at(l.a) } else { 0 }, at(l.d), step, t, nh, nkv, hd, 1.0 / (hd as f32).sqrt(), qm, mw, sink_addr, win)?;
@@ -1171,7 +1202,7 @@ impl GpuModel<'_> {
                     for &e in &ids { off[e as usize + 1] += 1; }
                     for e in 0..c.n_expert { off[e + 1] += off[e]; }
                     let lx = cache.layer(il).unwrap();
-                    let (pool, stride) = cache.base(lx);
+                    let wa = cache.mat_addrs(lx);
                     let used = |e: &usize| off[e + 1] > off[*e];
                     let mut missed: Vec<usize> = (0..c.n_expert).filter(used).filter(|&e| cache.slot(il, e) < 0).collect();
                     let probe_cpu = cpu_enabled && fixed_cpu_frac.is_none() && self.cpu_unsampled >= 7;
@@ -1275,7 +1306,7 @@ impl GpuModel<'_> {
                     // Without overlap (Vulkan without a transfer queue) one chunk: more, smaller GEMMs only cost there.
                     let ns = if g.beside_overlaps() { staged.len().max(1) } else { 1 };
                     let res: Vec<(usize, [u64; 3])> = (0..c.n_expert).filter(used)
-                        .filter_map(|e| { let s = cache.slot(il, e); (s >= 0).then(|| (e, lx.mats.each_ref().map(|m| pool + (s as usize * stride + m.off) as u64))) }).collect();
+                        .filter_map(|e| { let s = cache.slot(il, e); (s >= 0).then(|| (e, wa.map(|(w, st)| w + (s as usize * st) as u64))) }).collect();
                     let total = res.iter().map(|r| off[r.0 + 1] - off[r.0]).sum::<usize>().max(1);
                     let mut chunks = vec![Vec::new(); ns];
                     let mut acc = 0;
@@ -1418,6 +1449,19 @@ impl GpuModel<'_> {
                         let experts = plan_early(cache, il + 1, t, frac, early_utilization, true);
                         stage_early(cache, il + 1, &experts)?;
                         ahead = Some(experts);
+                    }
+                    // Routed-expert LoRA on the resident rows of `ye` (unweighted, before the combine). The CPU rows
+                    // (expert -1 here) come from `expert_rows` with their delta added.
+                    if let Some(ds) = self.lora_down.get(&il) {
+                        let mut rexp = vec![-1i32; t * k];
+                        for e in (0..c.n_expert).filter(|e| cpu_experts.binary_search(e).is_err()) {
+                            for s in row_ranges[e].clone() { rexp[s] = e as i32; }
+                        }
+                        g.put(&rexp, &pf.ints, 3 * n * k)?;
+                        let (re, tmp) = (pf.ints.addr() + 4 * (3 * n * k) as u64, self.lora_tmp.as_ref().unwrap().addr());
+                        for d in ds {
+                            g.lora_rows(d.a.addr(), d.b.addr(), d.rank, c.n_ff_exp, ne, d.nexp, at(l.ge), 0, t * k, re, re, 0, d.mult, tmp, 1, at(l.ye))?;
+                        }
                     }
                     g.moe_combine_seq(fx, at(l.ye), at(l.wts), pf.ints.addr() + 4 * (2 * n * k) as u64, k, sh, sg, ne, t)?;
                     if ly.hc.is_some() { g.hc_write(x, fx, at(l.inj), ne, c.hc_n, t, true)?; }
@@ -1576,6 +1620,8 @@ impl GpuModel<'_> {
         anyhow::ensure!(!self.bt.as_ref().is_some_and(|b| b.dense) || !self.m.cfg.hadamard.as_ref().is_some_and(|r| r.dense), "step_batch: dense Hadamard needs recurrent layers");
         let pos: Vec<usize> = rows.iter().enumerate().map(|(r, &(s, ..))| self.slot_pos(s) + rows[..r].iter().filter(|x| x.0 == s).count()).collect();
         let heads: Vec<usize> = (0..t).filter(|&r| all || rows[r].2).collect();
+        // The batched forwards address K/V by position: a slot with a sliding window steps alone (`slot_shifted`).
+        anyhow::ensure!(rows.iter().all(|r| !self.windowed(r.0)), "step_batch: a slot with a sliding K/V window");
         for (&(s, ..), &p) in rows.iter().zip(&pos) { self.kv_need(s, p + 1)?; }
         // Recurrent layers or experts: the layers of `prefill_chunk` in rows mode (`Batch::dense` is the forward below).
         if self.bt.as_ref().is_some_and(|b| !b.dense) {
