@@ -28,6 +28,7 @@ pub fn ready_healthy(response: &str) -> bool {
 }
 
 static SEQ: AtomicUsize = AtomicUsize::new(0);
+static SERVER_SEQ: AtomicUsize = AtomicUsize::new(0);
 
 /// A fresh directory per test invocation: parallel tests never share state, keys or log files.
 pub fn unique_dir(label: &str) -> PathBuf {
@@ -129,7 +130,8 @@ where
 }
 
 /// A spawned server and everything needed to clean it up. `Drop` always kills, waits and checks the port,
-/// including when the test panics or returns early.
+/// including when the test panics or returns early. The temp directory belongs to the caller's `TempDir`, not
+/// to the guard: two servers can use the same directory across loop iterations (#149 review F1).
 pub struct TestServer {
     child: Mutex<Child>,
     addr: String,
@@ -146,15 +148,16 @@ impl TestServer {
         label: &str,
         ready: fn(&str) -> bool,
         timeout: Duration,
-        dir: &Path,
+        dir: &TempDir,
         make: F,
     ) -> Self
     where
         F: Fn(&str) -> Command,
     {
+        let server_seq = SERVER_SEQ.fetch_add(1, Ordering::Relaxed);
         for attempt in 0..3 {
             let addr = free_addr();
-            let log = dir.join(format!("server-{attempt}.stderr"));
+            let log = dir.path().join(format!("server-{server_seq}-{attempt}.stderr"));
             let stderr = File::create(&log).unwrap();
             let mut child = make(&addr)
                 .stderr(Stdio::from(stderr))
@@ -163,7 +166,7 @@ impl TestServer {
             let mut exited = || child.try_wait().unwrap();
             match wait_ready(&mut exited, &addr, ready, timeout, &log) {
                 Ok(()) => {
-                    return TestServer { child: Mutex::new(child), addr, dir: dir.to_path_buf(), log, label: label.to_string(), reaped: AtomicBool::new(false) }
+                    return TestServer { child: Mutex::new(child), addr, dir: dir.path().to_path_buf(), log, label: label.to_string(), reaped: AtomicBool::new(false) }
                 }
                 Err(e) => {
                     let _ = child.kill();
@@ -179,11 +182,11 @@ impl TestServer {
     }
 
     /// Adopt an already spawned child (used by the forced-unwind regression).
-    pub fn adopt(child: Child, label: &str, addr: &str, dir: &Path, log: &Path) -> Self {
+    pub fn adopt(child: Child, label: &str, addr: &str, dir: &TempDir, log: &Path) -> Self {
         TestServer {
             child: Mutex::new(child),
             addr: addr.to_string(),
-            dir: dir.to_path_buf(),
+            dir: dir.path().to_path_buf(),
             log: log.to_path_buf(),
             label: label.to_string(),
             reaped: AtomicBool::new(false),
@@ -251,10 +254,6 @@ impl TestServer {
         self.reaped.store(true, Ordering::SeqCst);
     }
 
-    /// Remove the per-test state directory; called explicitly on success, best-effort on drop.
-    pub fn cleanup(&self) {
-        let _ = std::fs::remove_dir_all(&self.dir);
-    }
 }
 
 impl Drop for TestServer {
@@ -273,6 +272,6 @@ impl Drop for TestServer {
         if port_open(&self.addr) {
             eprintln!("{}: port {} is still listening after the child was reaped", self.label, self.addr);
         }
-        let _ = std::fs::remove_dir_all(&self.dir);
+        // The caller's TempDir owns this directory; only the child is ours to reap.
     }
 }

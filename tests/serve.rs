@@ -506,7 +506,7 @@ fn per_key_holds() {
 #[test]
 fn serve_allows_configured_host_names() {
     let dir = TempDir::new("host");
-    let server = TestServer::start("host", ready_no_model, Duration::from_secs(30), dir.path(), |addr| {
+    let server = TestServer::start("host", ready_no_model, Duration::from_secs(30), &dir, |addr| {
         let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_rustingstrata"));
         cmd.args(["serve", "--addr", addr, "--allowed-hosts", "ai-server.lan"])
             .arg("--models-dir").arg(dir.path())
@@ -527,7 +527,7 @@ fn serve_without_a_model() {
     use std::io::Write;
     let dir = TempDir::new("serve");
     std::fs::write(dir.path().join("keys.txt"), "acme acme-0123456789abcdef\n").unwrap();
-    let server = TestServer::start("serve", ready_no_model, Duration::from_secs(30), dir.path(), |addr| {
+    let server = TestServer::start("serve", ready_no_model, Duration::from_secs(30), &dir, |addr| {
         let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_rustingstrata"));
         cmd.args(["serve", "--addr", addr, "--api-key", "root-0123456789abcdef", "--api-keys"]).arg(dir.path().join("keys.txt"))
             .arg("--models-dir").arg(dir.path()).current_dir(dir.path());
@@ -715,7 +715,7 @@ fn readiness_waits_for_a_valid_health_response() {
 fn guard_reaps_the_child_on_unwind() {
     use serve_support::{port_open, process_alive};
     let dir = TempDir::new("unwind");
-    let server = TestServer::start("unwind", ready_no_model, Duration::from_secs(30), dir.path(), |addr| {
+    let server = TestServer::start("unwind", ready_no_model, Duration::from_secs(30), &dir, |addr| {
         let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_rustingstrata"));
         cmd.args(["serve", "--addr", addr, "--models-dir"]).arg(dir.path());
         cmd
@@ -729,6 +729,33 @@ fn guard_reaps_the_child_on_unwind() {
     assert!(unwound.is_err());
     assert!(!process_alive(pid), "child {pid} was left running by the unwind");
     assert!(!port_open(&addr), "port {addr} was left listening by the unwind");
+}
+
+/// #149 review F1 regression: the guard must not delete a caller-owned temp dir. The five model-gated tests
+/// start one server per `--parallel` iteration from the same `TempDir` (keys.txt and slot files live there),
+/// so iteration 1's Drop must leave the dir, its fixtures and its stderr logs intact for iteration 2.
+#[test]
+fn servers_keep_a_caller_owned_temp_dir() {
+    let dir = TempDir::new("shared-dir");
+    std::fs::write(dir.path().join("keys.txt"), "acme acme-0123456789abcdef\n").unwrap();
+    let mut logs = Vec::new();
+    for iteration in 0..2 {
+        let server = TestServer::start("shared-dir", ready_no_model, Duration::from_secs(30), &dir, |addr| {
+            let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_rustingstrata"));
+            cmd.args(["serve", "--addr", addr, "--models-dir"]).arg(dir.path());
+            cmd
+        });
+        logs.push(server.log().to_path_buf());
+        let raw = format!("GET /health HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n", server.addr());
+        assert!(server.request(&raw).contains("no model"), "iteration {iteration}: no health response");
+        assert!(dir.path().join("keys.txt").exists(), "iteration {iteration}: the guard removed keys.txt");
+        assert!(dir.path().exists(), "iteration {iteration}: the guard removed the caller-owned dir");
+        drop(server); // end of a loop iteration: no explicit stop(), the guard takes the panic-safe path
+    }
+    for log in logs {
+        assert!(log.exists(), "stderr log {} did not survive the other iteration", log.display());
+    }
+    assert!(dir.path().join("keys.txt").exists(), "keys.txt did not survive both iterations");
 }
 
 /// `--slot-save-path`: the slot of prompt A saved and erased, B asked, the file restored into another slot: A is
@@ -746,7 +773,7 @@ fn serve_slot_save_restore() {
     let _gpu = GPU.lock().unwrap_or_else(|e| e.into_inner());
     let dir = TempDir::new("slots");
     for parallel in ["1", "2"] {
-        let server = TestServer::start("slots", ready_healthy, Duration::from_secs(300), dir.path(), |addr| {
+        let server = TestServer::start("slots", ready_healthy, Duration::from_secs(300), &dir, |addr| {
             let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_rustingstrata"));
             cmd.args(["serve", "--model"]).arg(&model)
                 .args(["--gpu", "--backend", "cuda", "--ctx", "1024", "--parallel", parallel, "--fixed-experts", "--cache-ram", "0", "--addr", addr, "--slot-save-path"]).arg(dir.path());
@@ -817,7 +844,7 @@ fn serve_cache_scope_by_owner_and_conversation() {
         for d in [&saves, &archive] { let _ = std::fs::remove_dir_all(d); }
         std::fs::create_dir_all(&saves).unwrap();
         std::fs::create_dir_all(&archive).unwrap();
-        let server = TestServer::start("cache-scope", ready_healthy, Duration::from_secs(300), dir.path(), |addr| {
+        let server = TestServer::start("cache-scope", ready_healthy, Duration::from_secs(300), &dir, |addr| {
             let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_rustingstrata"));
             cmd.args(["serve", "--model"]).arg(&model)
                 .args(["--gpu", "--backend", "cuda", "--ctx", "1024", "--parallel", parallel, "--fixed-experts", "--cache-ram", "0",
@@ -1063,7 +1090,7 @@ fn serve_slot_actions_reject_invalid_ids() {
     let _gpu = GPU.lock().unwrap_or_else(|e| e.into_inner());
     let dir = TempDir::new("slots-bad-id");
     for parallel in ["1", "2"] {
-        let server = TestServer::start("slots-bad-id", ready_healthy, Duration::from_secs(300), dir.path(), |addr| {
+        let server = TestServer::start("slots-bad-id", ready_healthy, Duration::from_secs(300), &dir, |addr| {
             let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_rustingstrata"));
             cmd.args(["serve", "--model"]).arg(&model)
                 .args(["--gpu", "--backend", "cuda", "--ctx", "1024", "--parallel", parallel, "--fixed-experts", "--cache-ram", "0", "--addr", addr, "--slot-save-path"]).arg(dir.path());
@@ -1113,7 +1140,7 @@ fn serve_parallel_smoke() {
     }
     let _gpu = GPU.lock().unwrap_or_else(|e| e.into_inner());
     let dir = TempDir::new("parallel-smoke");
-    let server = TestServer::start("parallel-smoke", ready_healthy, Duration::from_secs(300), dir.path(), |addr| {
+    let server = TestServer::start("parallel-smoke", ready_healthy, Duration::from_secs(300), &dir, |addr| {
         let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_rustingstrata"));
         cmd.args(["serve", "--model"]).arg(&model)
             .args(["--gpu", "--backend", "cuda", "--kv", "q8", "--ctx", "512", "--parallel", "2", "--addr", addr]);
@@ -1179,7 +1206,7 @@ fn serve_mcp_routes() {
     std::fs::write(dir.path().join("keys.txt"), "acme acme-0123456789abcdef\n").unwrap();
     let echo = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/mcp_echo.py");
     std::fs::write(dir.path().join("mcp.json"), serde_json::json!({"mcpServers": {"echo": {"command": "python3", "args": [echo]}}}).to_string()).unwrap();
-    let server = TestServer::start("mcp", ready_no_model, Duration::from_secs(30), dir.path(), |addr| {
+    let server = TestServer::start("mcp", ready_no_model, Duration::from_secs(30), &dir, |addr| {
         let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_rustingstrata"));
         cmd.args(["serve", "--addr", addr, "--api-key", "root-0123456789abcdef", "--api-keys"]).arg(dir.path().join("keys.txt"))
             .arg("--models-dir").arg(dir.path()).arg("--mcp").arg(dir.path().join("mcp.json"));
@@ -1221,7 +1248,7 @@ fn serve_project_routes() {
     let dir = TempDir::new("projects");
     let real = TempDir::new("projects-real");
     std::fs::write(dir.path().join("keys.txt"), "acme acme-0123456789abcdef\n").unwrap();
-    let server = TestServer::start("projects", ready_no_model, Duration::from_secs(30), dir.path(), |addr| {
+    let server = TestServer::start("projects", ready_no_model, Duration::from_secs(30), &dir, |addr| {
         let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_rustingstrata"));
         cmd.args(["serve", "--addr", addr, "--api-key", "root-0123456789abcdef", "--api-keys"]).arg(dir.path().join("keys.txt"))
             .arg("--models-dir").arg(dir.path()).arg("--mcp").arg(dir.path().join("mcp.json"));
@@ -1267,7 +1294,7 @@ fn serve_project_routes() {
 #[test]
 fn keyless_mcp_routes_refuse_a_proxy() {
     let dir = TempDir::new("mcp-keyless");
-    let server = TestServer::start("mcp-keyless", ready_no_model, Duration::from_secs(30), dir.path(), |addr| {
+    let server = TestServer::start("mcp-keyless", ready_no_model, Duration::from_secs(30), &dir, |addr| {
         let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_rustingstrata"));
         cmd.args(["serve", "--addr", addr, "--allowed-hosts", "chat.example.com", "--models-dir"]).arg(dir.path()).arg("--mcp").arg(dir.path().join("mcp.json"));
         cmd
@@ -1402,7 +1429,7 @@ fn serve_auto_unload_loads_again_on_a_chat() {
     let _gpu = GPU.lock().unwrap_or_else(|e| e.into_inner());
     let dir = TempDir::new("auto-unload");
     for parallel in ["1", "2"] {
-    let server = TestServer::start("auto-unload", ready_healthy, Duration::from_secs(300), dir.path(), |addr| {
+    let server = TestServer::start("auto-unload", ready_healthy, Duration::from_secs(300), &dir, |addr| {
         let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_rustingstrata"));
         cmd.args(["serve", "--model"]).arg(&model)
             .args(["--gpu", "--backend", "cuda", "--ctx", "512", "--auto-unload", "2", "--parallel", parallel, "--addr", addr]);
@@ -1450,7 +1477,7 @@ fn serve_manual_unload_loads_again_on_a_chat() {
     use std::io::{Read, Write};
     let dir = TempDir::new("manual-unload");
     for parallel in ["1", "2"] {
-        let server = TestServer::start("manual-unload", ready_healthy, Duration::from_secs(300), dir.path(), |addr| {
+        let server = TestServer::start("manual-unload", ready_healthy, Duration::from_secs(300), &dir, |addr| {
             let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_rustingstrata"));
             cmd.args(["serve", "--model"]).arg(&model)
                 .args(["--gpu", "--backend", "cuda", "--ctx", "512", "--parallel", parallel, "--addr", addr,
@@ -1598,7 +1625,7 @@ fn serve_answers_an_image_it_cannot_use_with_a_400() {
         eprintln!("SKIP: no STRATA_MODEL"); return
     };
     let dir = TempDir::new("image-400");
-    let server = TestServer::start("image-400", ready_healthy, Duration::from_secs(300), dir.path(), |addr| {
+    let server = TestServer::start("image-400", ready_healthy, Duration::from_secs(300), &dir, |addr| {
         let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_rustingstrata"));
         cmd.args(["serve", "--model"]).arg(&model)
             .args(["--mmproj", "none", "--ctx", "512", "--addr", addr]);
