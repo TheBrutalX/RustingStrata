@@ -1,5 +1,9 @@
+mod serve_support;
+
 use rusting_strata::chat::{Hold, Json, Msg, Template};
 use rusting_strata::serve::{Deadline, Keys, Who, chat_request, host_ok, hub_models, key_ok, list_models, messages_body, models, read_request};
+use serve_support::{TempDir, TestServer, ready_healthy, ready_no_model};
+use std::time::Duration;
 
 /// Every request in tests/fixtures/chat renders byte-identical to llama.cpp's Jinja rendering of the model's own
 /// template (tools/gen_chat_fixtures.py); a request llama.cpp rejects must be rejected too.
@@ -501,51 +505,40 @@ fn per_key_holds() {
 /// A server with no keys checks `Host`; `--allowed-hosts` adds a LAN name without opening it to other names.
 #[test]
 fn serve_allows_configured_host_names() {
-    use std::io::{Read, Write};
-    let dir = std::env::temp_dir().join(format!("strata-host-test-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let addr = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().to_string();
-    let mut p = std::process::Command::new(env!("CARGO_BIN_EXE_rustingstrata"))
-        .args(["serve", "--addr", &addr, "--allowed-hosts", "ai-server.lan"])
-        .arg("--models-dir").arg(&dir)
-        .env_remove("STRATA_API_KEY").env_remove("STRATA_ALLOWED_HOSTS")
-        .stderr(std::process::Stdio::null()).spawn().unwrap();
+    let dir = TempDir::new("host");
+    let server = TestServer::start("host", ready_no_model, Duration::from_secs(30), &dir, |addr| {
+        let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_rustingstrata"));
+        cmd.args(["serve", "--addr", addr, "--allowed-hosts", "ai-server.lan"])
+            .arg("--models-dir").arg(dir.path())
+            .env_remove("STRATA_API_KEY").env_remove("STRATA_ALLOWED_HOSTS");
+        cmd
+    });
     let get = |host: &str| -> String {
-        let mut c = (0..100).find_map(|_| std::net::TcpStream::connect(&addr).ok().or_else(|| { std::thread::sleep(std::time::Duration::from_millis(50)); None }))
-            .expect("server up");
-        c.write_all(format!("GET / HTTP/1.1\r\nHost: {host}\r\n\r\n").as_bytes()).unwrap();
-        let mut s = String::new();
-        c.read_to_string(&mut s).unwrap();
-        s.lines().next().unwrap_or_default().to_string()
+        server.request(&format!("GET / HTTP/1.1\r\nHost: {host}\r\n\r\n")).lines().next().unwrap_or_default().to_string()
     };
-    assert!(get("ai-server.lan:8080").contains("200"));
-    assert!(get("evil.example:8080").contains("403"));
-    let _ = p.kill();
-    let _ = p.wait();
-    let _ = std::fs::remove_dir_all(&dir);
+    assert!(get("ai-server.lan:8080").contains("200"), "server stderr: {}", server.stderr());
+    assert!(get("evil.example:8080").contains("403"), "server stderr: {}", server.stderr());
 }
 
 /// `strata serve` without a model, over HTTP: what the connection threads answer before the queue, a customer key
 /// refused an admin route by `handle`, and a SIGTERM that exits.
 #[test]
 fn serve_without_a_model() {
-    use std::io::{Read, Write};
-    let dir = std::env::temp_dir().join(format!("strata-serve-test-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join("keys.txt"), "acme acme-0123456789abcdef\n").unwrap();
-    let addr = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().to_string();
-    let mut p = std::process::Command::new(env!("CARGO_BIN_EXE_rustingstrata"))
-        .args(["serve", "--addr", &addr, "--api-key", "root-0123456789abcdef", "--api-keys"]).arg(dir.join("keys.txt"))
-        .arg("--models-dir").arg(&dir).current_dir(&dir).stderr(std::process::Stdio::null()).spawn().unwrap();
-    // The status line and body of one request.
+    use std::io::Write;
+    let dir = TempDir::new("serve");
+    std::fs::write(dir.path().join("keys.txt"), "acme acme-0123456789abcdef\n").unwrap();
+    let server = TestServer::start("serve", ready_no_model, Duration::from_secs(30), &dir, |addr| {
+        let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_rustingstrata"));
+        cmd.args(["serve", "--addr", addr, "--api-key", "root-0123456789abcdef", "--api-keys"]).arg(dir.path().join("keys.txt"))
+            .arg("--models-dir").arg(dir.path()).current_dir(dir.path());
+        cmd
+    });
+    let addr = server.addr();
+    // The status line and body of one request. Readiness has already been established: no request is retried here.
     let get = |raw: &str| -> (String, String) {
-        let mut c = (0..100).find_map(|_| std::net::TcpStream::connect(&addr).ok().or_else(|| { std::thread::sleep(std::time::Duration::from_millis(50)); None }))
-            .expect("server up");
-        c.write_all(raw.as_bytes()).unwrap();
-        let mut s = String::new();
-        c.read_to_string(&mut s).unwrap();
-        let (head, body) = s.split_once("\r\n\r\n").unwrap();
-        (head.lines().next().unwrap().to_string(), body.to_string())
+        let s = server.request(raw);
+        let (head, body) = s.split_once("\r\n\r\n").unwrap_or_else(|| panic!("no HTTP header in {s:?}; stderr: {}", server.stderr()));
+        (head.lines().next().unwrap_or_default().to_string(), body.to_string())
     };
     let req = |method: &str, path: &str, key: &str| {
         get(&format!("{method} {path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {key}\r\nContent-Length: 0\r\n\r\n"))
@@ -614,14 +607,15 @@ fn serve_without_a_model() {
         let body = serde_json::json!({"path": path}).to_string();
         get(&format!("POST /api/load HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {key}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len()))
     };
-    assert!(load(&dir.join("keys.txt"), "acme-0123456789abcdef").0.contains("403"));
-    let (s, b) = load(&dir.join("keys.txt"), "root-0123456789abcdef");
+    assert!(load(&dir.path().join("keys.txt"), "acme-0123456789abcdef").0.contains("403"));
+    let (s, b) = load(&dir.path().join("keys.txt"), "root-0123456789abcdef");
     assert!(s.contains("400") && b.contains("not a GGUF file"), "{s} {b}");
     let (s, b) = load("model.gguf".as_ref(), "root-0123456789abcdef");
     assert!(s.contains("400") && b.contains("full path"), "{s} {b}");
-    assert!(load(&dir.join("none.gguf"), "root-0123456789abcdef").0.contains("400"));
+    assert!(load(&dir.path().join("none.gguf"), "root-0123456789abcdef").0.contains("400"));
     // A file outside the models folder that has the magic joins the list, even though this one then fails to load.
-    let far = std::env::temp_dir().join(format!("strata-serve-far-{}.gguf", std::process::id()));
+    let far_dir = TempDir::new("serve-far");
+    let far = far_dir.path().join("far.gguf");
     std::fs::write(&far, b"GGUFjunk").unwrap();
     let (s, b) = load(&far, "root-0123456789abcdef");
     assert!(!s.contains("200"), "{s} {b}");
@@ -643,18 +637,8 @@ fn serve_without_a_model() {
     assert!(s.contains("503") && b.contains("no model loaded"), "{s} {b}");
     assert!(req("GET", "/health", "").1.contains("no model"));
     let _ = std::fs::remove_file(&far);
-    #[cfg(unix)]
-    {
-        std::process::Command::new("kill").args(["-TERM", &p.id().to_string()]).status().unwrap();
-        let t = std::time::Instant::now();
-        while p.try_wait().unwrap().is_none() {
-            assert!(t.elapsed().as_secs() < 15, "no exit after SIGTERM");
-            std::thread::sleep(std::time::Duration::from_millis(100));
-        }
-        assert!(p.wait().unwrap().success());
-    }
-    let _ = p.kill();
-    let _ = std::fs::remove_dir_all(&dir);
+    // The guard's Drop reaps and verifies the port on every other exit path, including a panic.
+    server.stop();
 }
 
 /// `--parallel` outside 1..=255 is an invalid request: the server exits non-zero before it loads a model, naming the
@@ -671,6 +655,109 @@ fn serve_rejects_a_bad_parallel_count() {
     }
 }
 
+/// #149 regression: a listener that accepts TCP but withholds a valid `/health` response is not "ready". The fake
+/// peer closes the first probes without answering and only starts answering after a delay; `wait_ready` must not
+/// return early (the connect-only helper did).
+#[test]
+fn readiness_waits_for_a_valid_health_response() {
+    use std::io::{Read, Write};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc;
+    let dir = TempDir::new("readiness");
+    let log = dir.path().join("fake.stderr");
+    std::fs::write(&log, "fake peer: answering only after release\n").unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let answering = std::sync::Arc::new(AtomicBool::new(false));
+    let stop = std::sync::Arc::new(AtomicBool::new(false));
+    let (started_tx, started_rx) = mpsc::channel();
+    let (answer, quit, peer) = (answering.clone(), stop.clone(), answering.clone());
+    let thread = std::thread::spawn(move || {
+        let _ = started_tx.send(());
+        for stream in listener.incoming() {
+            if quit.load(Ordering::Relaxed) { break }
+            let Ok(mut stream) = stream else { break };
+            if !peer.load(Ordering::Relaxed) { continue } // failed/closed probe: no valid response
+            let mut request = [0u8; 256];
+            let _ = stream.read(&mut request);
+            let _ = stream.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 7\r\nConnection: close\r\n\r\nno model");
+        }
+    });
+    started_rx.recv().unwrap();
+    let before = (|| -> String {
+        let mut c = std::net::TcpStream::connect(&addr).unwrap();
+        let _ = c.write_all(b"GET /health HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+        let mut s = String::new();
+        let _ = c.read_to_string(&mut s);
+        s
+    })();
+    assert!(!ready_no_model(&before), "a TCP connection alone must not mean ready: {before:?}");
+    let delay = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(300));
+        answer.store(true, Ordering::Relaxed);
+    });
+    let mut exited = || -> Option<std::process::ExitStatus> { None };
+    let start = std::time::Instant::now();
+    serve_support::wait_ready(&mut exited, &addr, ready_no_model, Duration::from_secs(3), &log)
+        .unwrap_or_else(|e| panic!("delayed health was never accepted: {e}"));
+    assert!(start.elapsed() >= Duration::from_millis(250), "readiness returned {elapsed:?} before the delayed health response", elapsed = start.elapsed());
+    stop.store(true, Ordering::Relaxed);
+    let _ = std::net::TcpStream::connect(&addr); // unblock `incoming()`
+    let _ = std::net::TcpStream::connect(&addr); // unblock the probe that may already be accepted
+    delay.join().unwrap();
+    thread.join().unwrap();
+}
+
+/// #149 regression: a child that belongs to a test which panics must be killed and waited for during unwinding,
+/// and its listening port must be free once the guard is gone.
+#[cfg(unix)]
+#[test]
+fn guard_reaps_the_child_on_unwind() {
+    use serve_support::{port_open, process_alive};
+    let dir = TempDir::new("unwind");
+    let server = TestServer::start("unwind", ready_no_model, Duration::from_secs(30), &dir, |addr| {
+        let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_rustingstrata"));
+        cmd.args(["serve", "--addr", addr, "--models-dir"]).arg(dir.path());
+        cmd
+    });
+    let (pid, addr) = (server.pid(), server.addr().to_string());
+    assert!(process_alive(pid) && port_open(&addr));
+    let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        let _guard = server; // dropped while the panic is unwinding
+        panic!("forced test failure");
+    }));
+    assert!(unwound.is_err());
+    assert!(!process_alive(pid), "child {pid} was left running by the unwind");
+    assert!(!port_open(&addr), "port {addr} was left listening by the unwind");
+}
+
+/// #149 review F1 regression: the guard must not delete a caller-owned temp dir. The five model-gated tests
+/// start one server per `--parallel` iteration from the same `TempDir` (keys.txt and slot files live there),
+/// so iteration 1's Drop must leave the dir, its fixtures and its stderr logs intact for iteration 2.
+#[test]
+fn servers_keep_a_caller_owned_temp_dir() {
+    let dir = TempDir::new("shared-dir");
+    std::fs::write(dir.path().join("keys.txt"), "acme acme-0123456789abcdef\n").unwrap();
+    let mut logs = Vec::new();
+    for iteration in 0..2 {
+        let server = TestServer::start("shared-dir", ready_no_model, Duration::from_secs(30), &dir, |addr| {
+            let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_rustingstrata"));
+            cmd.args(["serve", "--addr", addr, "--models-dir"]).arg(dir.path());
+            cmd
+        });
+        logs.push(server.log().to_path_buf());
+        let raw = format!("GET /health HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n", server.addr());
+        assert!(server.request(&raw).contains("no model"), "iteration {iteration}: no health response");
+        assert!(dir.path().join("keys.txt").exists(), "iteration {iteration}: the guard removed keys.txt");
+        assert!(dir.path().exists(), "iteration {iteration}: the guard removed the caller-owned dir");
+        drop(server); // end of a loop iteration: no explicit stop(), the guard takes the panic-safe path
+    }
+    for log in logs {
+        assert!(log.exists(), "stderr log {} did not survive the other iteration", log.display());
+    }
+    assert!(dir.path().join("keys.txt").exists(), "keys.txt did not survive both iterations");
+}
+
 /// `--slot-save-path`: the slot of prompt A saved and erased, B asked, the file restored into another slot: A is
 /// answered with its prompt cached (no prefill of it), with one slot and with `--parallel 2`. Model- and GPU-gated like
 /// `serve_parallel_smoke`.
@@ -684,36 +771,20 @@ fn serve_slot_save_restore() {
         return
     }
     let _gpu = GPU.lock().unwrap_or_else(|e| e.into_inner());
-    use std::io::{Read, Write};
-    let dir = std::env::temp_dir().join(format!("strata-slots-test-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = TempDir::new("slots");
     for parallel in ["1", "2"] {
-        let addr = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().to_string();
-        let mut p = std::process::Command::new(env!("CARGO_BIN_EXE_rustingstrata"))
-            .args(["serve", "--model"]).arg(&model)
-            .args(["--gpu", "--backend", "cuda", "--ctx", "1024", "--parallel", parallel, "--fixed-experts", "--cache-ram", "0", "--addr", &addr, "--slot-save-path"]).arg(&dir)
-            .spawn().unwrap();
+        let server = TestServer::start("slots", ready_healthy, Duration::from_secs(300), &dir, |addr| {
+            let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_rustingstrata"));
+            cmd.args(["serve", "--model"]).arg(&model)
+                .args(["--gpu", "--backend", "cuda", "--ctx", "1024", "--parallel", parallel, "--fixed-experts", "--cache-ram", "0", "--addr", addr, "--slot-save-path"]).arg(dir.path());
+            cmd
+        });
+        let addr = server.addr();
         let post = |path: &str, body: &str| -> String {
-            let mut c = std::net::TcpStream::connect(&addr).unwrap();
-            write!(c, "POST {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
-            let mut s = String::new();
-            c.read_to_string(&mut s).unwrap();
-            s
+            server.request(&format!("POST {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len()))
         };
         let json = |r: &str| -> serde_json::Value { serde_json::from_str(r.split_once("\r\n\r\n").map_or("", |x| x.1)).unwrap_or_default() };
         let result = (|| -> Result<(), String> {
-            let mut up = false;
-            for _ in 0..3000 {
-                if let Ok(mut c) = std::net::TcpStream::connect(&addr) {
-                    let _ = write!(c, "GET /health HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
-                    let mut s = String::new();
-                    let _ = c.read_to_string(&mut s);
-                    if s.starts_with("HTTP/1.1 200") { up = true; break; }
-                }
-                if p.try_wait().unwrap().is_some() { return Err("server exited before it loaded the model".into()) }
-                std::thread::sleep(std::time::Duration::from_millis(100));
-            }
-            if !up { return Err("server did not become healthy within 300 s".into()) }
             let chat = |text: &str| {
                 let body = serde_json::json!({"messages": [{"role": "user", "content": text}], "max_tokens": 4, "temperature": 0}).to_string();
                 json(&post("/v1/chat/completions", &body))
@@ -743,13 +814,9 @@ fn serve_slot_save_restore() {
             }
             Ok(())
         })();
-        #[cfg(unix)]
-        let _ = std::process::Command::new("kill").args(["-TERM", &p.id().to_string()]).status();
-        let _ = p.kill();
-        let _ = p.wait();
-        if let Err(e) = result { let _ = std::fs::remove_dir_all(&dir); panic!("--parallel {parallel}: {e}") }
+        server.stop();
+        if let Err(e) = result { panic!("--parallel {parallel}: {e}") }
     }
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// RAM cache reuse is scoped by API-key owner and `conversation_id`, in the single-slot path (`--parallel 1`) and the
@@ -766,45 +833,37 @@ fn serve_cache_scope_by_owner_and_conversation() {
         return
     }
     let _gpu = GPU.lock().unwrap_or_else(|e| e.into_inner());
-    use std::io::{Read, Write};
-    let dir = std::env::temp_dir().join(format!("strata-cache-scope-test-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join("keys.txt"), "acme acme-0123456789abcdef\n").unwrap();
+    let dir = TempDir::new("cache-scope");
+    std::fs::write(dir.path().join("keys.txt"), "acme acme-0123456789abcdef\n").unwrap();
     let (root, acme) = ("root-0123456789abcdef", "acme-0123456789abcdef");
     for parallel in ["1", "2"] {
         // Separate slot-file and archive directories per mode, empty at the start of each iteration. The archive's
         // thresholds are lowered so a small synthetic conversation crosses them deterministically.
-        let saves = dir.join(format!("saves-{parallel}"));
-        let archive = dir.join(format!("archive-{parallel}"));
+        let saves = dir.path().join(format!("saves-{parallel}"));
+        let archive = dir.path().join(format!("archive-{parallel}"));
         for d in [&saves, &archive] { let _ = std::fs::remove_dir_all(d); }
         std::fs::create_dir_all(&saves).unwrap();
         std::fs::create_dir_all(&archive).unwrap();
-        let addr = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().to_string();
-        let mut p = std::process::Command::new(env!("CARGO_BIN_EXE_rustingstrata"))
-            .args(["serve", "--model"]).arg(&model)
-            .args(["--gpu", "--backend", "cuda", "--ctx", "1024", "--parallel", parallel, "--fixed-experts", "--cache-ram", "0",
-                   "--addr", &addr, "--api-key", root, "--api-keys"]).arg(dir.join("keys.txt"))
-            .arg("--slot-save-path").arg(&saves)
-            .arg("--slot-archive-dir").arg(&archive)
-            .args(["--slot-archive-gb", "8", "--slot-archive-min-tokens", "1", "--slot-archive-min-delta", "1",
-                   "--slot-archive-versions", "4"])
-            .spawn().unwrap();
+        let server = TestServer::start("cache-scope", ready_healthy, Duration::from_secs(300), &dir, |addr| {
+            let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_rustingstrata"));
+            cmd.args(["serve", "--model"]).arg(&model)
+                .args(["--gpu", "--backend", "cuda", "--ctx", "1024", "--parallel", parallel, "--fixed-experts", "--cache-ram", "0",
+                       "--addr", addr, "--api-key", root, "--api-keys"]).arg(dir.path().join("keys.txt"))
+                .arg("--slot-save-path").arg(&saves)
+                .arg("--slot-archive-dir").arg(&archive)
+                .args(["--slot-archive-gb", "8", "--slot-archive-min-tokens", "1", "--slot-archive-min-delta", "1",
+                       "--slot-archive-versions", "4"]);
+            cmd
+        });
+        let addr = server.addr();
         let post = |path: &str, body: &str, key: &str| -> String {
-            let mut c = std::net::TcpStream::connect(&addr).unwrap();
-            write!(c, "POST {path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {key}\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
-            let mut s = String::new();
-            c.read_to_string(&mut s).unwrap();
-            s
+            server.request(&format!("POST {path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {key}\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len()))
         };
         let json = |r: &str| -> serde_json::Value { serde_json::from_str(r.split_once("\r\n\r\n").map_or("", |x| x.1)).unwrap_or_default() };
         // Read-only admin routes expose the slot histories and the archive; `slot_file::read_header` is the library's
         // own decoder, so the exact token vector comes from the same format the server writes.
         let get = |path: &str| -> String {
-            let mut c = std::net::TcpStream::connect(&addr).unwrap();
-            write!(c, "GET {path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {root}\r\nConnection: close\r\n\r\n").unwrap();
-            let mut s = String::new();
-            c.read_to_string(&mut s).unwrap();
-            s
+            server.request(&format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {root}\r\nConnection: close\r\n\r\n"))
         };
         let get_json = |path: &str| -> serde_json::Value { json(&get(path)) };
         let npast = |id: usize| -> Result<usize, String> {
@@ -835,18 +894,6 @@ fn serve_cache_scope_by_owner_and_conversation() {
             Ok(json(&post("/detokenize", &body, root))["content"].as_str().unwrap_or_default().to_string())
         };
         let result = (|| -> Result<(), String> {
-            let mut up = false;
-            for _ in 0..3000 {
-                if let Ok(mut c) = std::net::TcpStream::connect(&addr) {
-                    let _ = write!(c, "GET /health HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
-                    let mut s = String::new();
-                    let _ = c.read_to_string(&mut s);
-                    if s.starts_with("HTTP/1.1 200") { up = true; break; }
-                }
-                if p.try_wait().unwrap().is_some() { return Err("server exited before it loaded the model".into()) }
-                std::thread::sleep(std::time::Duration::from_millis(100));
-            }
-            if !up { return Err("server did not become healthy within 300 s".into()) }
             let prompt = format!("Here is a list of numbers: {}. Reply with one word.", (0..120).map(|i| i.to_string()).collect::<Vec<_>>().join(", "));
             let send = |key: &str, conversation: Option<&str>, messages: serde_json::Value| -> serde_json::Value {
                 let mut body = serde_json::json!({"messages": messages, "max_tokens": 8, "temperature": 0,
@@ -1021,13 +1068,9 @@ fn serve_cache_scope_by_owner_and_conversation() {
             }
             Ok(())
         })();
-        #[cfg(unix)]
-        let _ = std::process::Command::new("kill").args(["-TERM", &p.id().to_string()]).status();
-        let _ = p.kill();
-        let _ = p.wait();
-        if let Err(e) = result { let _ = std::fs::remove_dir_all(&dir); panic!("--parallel {parallel}: {e}") }
+        server.stop();
+        if let Err(e) = result { panic!("--parallel {parallel}: {e}") }
     }
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// `POST /slots/{id}` with an out-of-range ID is a 400 `Invalid slot ID`, writes no file and leaves the server
@@ -1045,39 +1088,23 @@ fn serve_slot_actions_reject_invalid_ids() {
         return
     }
     let _gpu = GPU.lock().unwrap_or_else(|e| e.into_inner());
-    use std::io::{Read, Write};
-    let dir = std::env::temp_dir().join(format!("strata-slots-bad-id-test-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = TempDir::new("slots-bad-id");
     for parallel in ["1", "2"] {
-        let addr = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().to_string();
-        let mut p = std::process::Command::new(env!("CARGO_BIN_EXE_rustingstrata"))
-            .args(["serve", "--model"]).arg(&model)
-            .args(["--gpu", "--backend", "cuda", "--ctx", "1024", "--parallel", parallel, "--fixed-experts", "--cache-ram", "0", "--addr", &addr, "--slot-save-path"]).arg(&dir)
-            .spawn().unwrap();
+        let server = TestServer::start("slots-bad-id", ready_healthy, Duration::from_secs(300), &dir, |addr| {
+            let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_rustingstrata"));
+            cmd.args(["serve", "--model"]).arg(&model)
+                .args(["--gpu", "--backend", "cuda", "--ctx", "1024", "--parallel", parallel, "--fixed-experts", "--cache-ram", "0", "--addr", addr, "--slot-save-path"]).arg(dir.path());
+            cmd
+        });
+        let addr = server.addr();
         let post = |path: &str, body: &str| -> String {
-            let Ok(mut c) = std::net::TcpStream::connect(&addr) else { return String::new() };
-            if write!(c, "POST {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len()).is_err() {
-                return String::new()
-            }
-            let mut s = String::new();
-            let _ = c.read_to_string(&mut s);
-            s
+            server.request(&format!("POST {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len()))
         };
-        let health = |addr: &str| -> bool {
-            let Ok(mut c) = std::net::TcpStream::connect(addr) else { return false };
-            if write!(c, "GET /health HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n").is_err() { return false }
-            let mut s = String::new();
-            let _ = c.read_to_string(&mut s);
-            s.starts_with("HTTP/1.1 200")
+        let health = || -> bool {
+            server.try_request(&format!("GET /health HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"))
+                .is_ok_and(|s| s.starts_with("HTTP/1.1 200"))
         };
         let result = (|| -> Result<(), String> {
-            let mut up = false;
-            for _ in 0..3000 {
-                if health(&addr) { up = true; break; }
-                if p.try_wait().unwrap().is_some() { return Err("server exited before it loaded the model".into()) }
-                std::thread::sleep(std::time::Duration::from_millis(100));
-            }
-            if !up { return Err("server did not become healthy within 300 s".into()) }
             let slots = parallel.parse::<usize>().unwrap();
             for id in [slots, slots + 1, 999] {
                 for (action, body) in [("save", r#"{"filename":"bad.bin"}"#), ("restore", r#"{"filename":"bad.bin"}"#), ("erase", "{}")] {
@@ -1087,20 +1114,16 @@ fn serve_slot_actions_reject_invalid_ids() {
                     if v["error"]["type"] != "invalid_request_error" || !v["error"]["message"].as_str().is_some_and(|m| m.contains("Invalid slot ID")) {
                         return Err(format!("--parallel {parallel}: {action} id {id}: {v}"))
                     }
-                    if p.try_wait().unwrap().is_some() { return Err(format!("--parallel {parallel}: server exited on {action} id {id}")) }
+                    if server.exited().is_some() { return Err(format!("--parallel {parallel}: server exited on {action} id {id}")) }
                 }
             }
-            if dir.join("bad.bin").exists() { return Err(format!("--parallel {parallel}: an invalid request wrote bad.bin")) }
-            if !health(&addr) { return Err(format!("--parallel {parallel}: /health is not 200 after the invalid requests")) }
+            if dir.path().join("bad.bin").exists() { return Err(format!("--parallel {parallel}: an invalid request wrote bad.bin")) }
+            if !health() { return Err(format!("--parallel {parallel}: /health is not 200 after the invalid requests")) }
             Ok(())
         })();
-        #[cfg(unix)]
-        let _ = std::process::Command::new("kill").args(["-TERM", &p.id().to_string()]).status();
-        let _ = p.kill();
-        let _ = p.wait();
-        if let Err(e) = result { let _ = std::fs::remove_dir_all(&dir); panic!("{e}") }
+        server.stop();
+        if let Err(e) = result { panic!("{e}") }
     }
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// `serve --parallel 2 --kv q8` answers two concurrent chat requests (end to end through the binary). Model- and
@@ -1116,42 +1139,22 @@ fn serve_parallel_smoke() {
         return
     }
     let _gpu = GPU.lock().unwrap_or_else(|e| e.into_inner());
-    use std::io::{Read, Write};
-    let addr = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().to_string();
-    let mut p = std::process::Command::new(env!("CARGO_BIN_EXE_rustingstrata"))
-        .args(["serve", "--model"]).arg(&model)
-        .args(["--gpu", "--backend", "cuda", "--kv", "q8", "--ctx", "512", "--parallel", "2", "--addr", &addr])
-        .spawn().unwrap();
-    let result = (|| -> Result<Vec<String>, String> {
-        // The listener opens before the model is loaded: wait until `/health` answers 200.
-        let mut up = false;
-        for _ in 0..3000 {
-            if let Ok(mut c) = std::net::TcpStream::connect(&addr) {
-                let _ = write!(c, "GET /health HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
-                let mut s = String::new();
-                let _ = c.read_to_string(&mut s);
-                if s.starts_with("HTTP/1.1 200") { up = true; break; }
-            }
-            if p.try_wait().unwrap().is_some() { return Err("server exited before it loaded the model".into()) }
-            std::thread::sleep(std::time::Duration::from_millis(100));
-        }
-        if !up { return Err("server did not become healthy within 300 s".into()) }
-        let body = r#"{"messages":[{"role":"user","content":"Reply with one word."}],"max_tokens":4}"#;
-        let ask = |i: usize| -> String {
-            let mut c = std::net::TcpStream::connect(&addr).unwrap();
-            write!(c, "POST /v1/chat/completions HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
-            let mut s = String::new();
-            c.read_to_string(&mut s).unwrap();
-            format!("request {i}: {s}")
-        };
-        Ok(std::thread::scope(|sc| (0..2).map(|i| sc.spawn(move || ask(i))).collect::<Vec<_>>()
-            .into_iter().map(|t| t.join().unwrap()).collect()))
-    })();
-    #[cfg(unix)]
-    let _ = std::process::Command::new("kill").args(["-TERM", &p.id().to_string()]).status();
-    let _ = p.kill();
-    let _ = p.wait();
-    let replies = result.unwrap_or_else(|e| panic!("{e}"));
+    let dir = TempDir::new("parallel-smoke");
+    let server = TestServer::start("parallel-smoke", ready_healthy, Duration::from_secs(300), &dir, |addr| {
+        let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_rustingstrata"));
+        cmd.args(["serve", "--model"]).arg(&model)
+            .args(["--gpu", "--backend", "cuda", "--kv", "q8", "--ctx", "512", "--parallel", "2", "--addr", addr]);
+        cmd
+    });
+    let addr = server.addr();
+    let body = r#"{"messages":[{"role":"user","content":"Reply with one word."}],"max_tokens":4}"#;
+    let ask = |i: usize| -> String {
+        let raw = format!("POST /v1/chat/completions HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+        format!("request {i}: {}", server.request(&raw))
+    };
+    let replies = std::thread::scope(|sc| (0..2).map(|i| sc.spawn(move || ask(i))).collect::<Vec<_>>()
+        .into_iter().map(|t| t.join().unwrap()).collect::<Vec<String>>());
+    server.stop();
     assert_eq!(replies.len(), 2);
     for r in replies {
         assert!(r.contains("200 OK"), "{r}");
@@ -1198,23 +1201,20 @@ fn gpu_dead_matches_only_unrecoverable_errors() {
 /// The MCP routes: admin only, JSON only, and a tool call reaches the server of the config file.
 #[test]
 fn serve_mcp_routes() {
-    use std::io::{Read, Write};
     if !std::process::Command::new("python3").arg("--version").output().is_ok_and(|o| o.status.success()) { eprintln!("skip: no python3"); return; }
-    let dir = std::env::temp_dir().join(format!("strata-serve-mcp-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join("keys.txt"), "acme acme-0123456789abcdef\n").unwrap();
+    let dir = TempDir::new("mcp");
+    std::fs::write(dir.path().join("keys.txt"), "acme acme-0123456789abcdef\n").unwrap();
     let echo = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/mcp_echo.py");
-    std::fs::write(dir.join("mcp.json"), serde_json::json!({"mcpServers": {"echo": {"command": "python3", "args": [echo]}}}).to_string()).unwrap();
-    let addr = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().to_string();
-    let mut p = std::process::Command::new(env!("CARGO_BIN_EXE_rustingstrata"))
-        .args(["serve", "--addr", &addr, "--api-key", "root-0123456789abcdef", "--api-keys"]).arg(dir.join("keys.txt"))
-        .arg("--models-dir").arg(&dir).arg("--mcp").arg(dir.join("mcp.json")).stderr(std::process::Stdio::null()).spawn().unwrap();
+    std::fs::write(dir.path().join("mcp.json"), serde_json::json!({"mcpServers": {"echo": {"command": "python3", "args": [echo]}}}).to_string()).unwrap();
+    let server = TestServer::start("mcp", ready_no_model, Duration::from_secs(30), &dir, |addr| {
+        let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_rustingstrata"));
+        cmd.args(["serve", "--addr", addr, "--api-key", "root-0123456789abcdef", "--api-keys"]).arg(dir.path().join("keys.txt"))
+            .arg("--models-dir").arg(dir.path()).arg("--mcp").arg(dir.path().join("mcp.json"));
+        cmd
+    });
+    let addr = server.addr();
     let req = |method: &str, path: &str, key: &str, ctype: &str, body: &str| -> (String, String) {
-        let mut c = (0..100).find_map(|_| std::net::TcpStream::connect(&addr).ok().or_else(|| { std::thread::sleep(std::time::Duration::from_millis(50)); None }))
-            .expect("server up");
-        write!(c, "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {key}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
-        let mut s = String::new();
-        c.read_to_string(&mut s).unwrap();
+        let s = server.request(&format!("{method} {path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {key}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\n\r\n{body}", body.len()));
         let (head, body) = s.split_once("\r\n\r\n").unwrap_or((&s, ""));
         (head.lines().next().unwrap_or_default().to_string(), body.to_string())
     };
@@ -1239,31 +1239,24 @@ fn serve_mcp_routes() {
         assert!(req("POST", "/api/mcp/call", root, js, r#"{"server": "nope", "tool": "x", "arguments": {}}"#).0.contains("502"));
         assert!(req("POST", "/api/mcp/reload", root, js, "{}").0.contains("200"));
     }));
-    let _ = p.kill();
-    let _ = p.wait();
-    let _ = std::fs::remove_dir_all(&dir);
     r.unwrap();
 }
 
 /// The project routes: admin only; a project's chats share its folder; deleting it keeps its chats and a real folder.
 #[test]
 fn serve_project_routes() {
-    use std::io::{Read, Write};
-    let dir = std::env::temp_dir().join(format!("strata-serve-projects-{}", std::process::id()));
-    let real = std::env::temp_dir().join(format!("strata-serve-projects-real-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    std::fs::create_dir_all(&real).unwrap();
-    std::fs::write(dir.join("keys.txt"), "acme acme-0123456789abcdef\n").unwrap();
-    let addr = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().to_string();
-    let mut p = std::process::Command::new(env!("CARGO_BIN_EXE_rustingstrata"))
-        .args(["serve", "--addr", &addr, "--api-key", "root-0123456789abcdef", "--api-keys"]).arg(dir.join("keys.txt"))
-        .arg("--models-dir").arg(&dir).arg("--mcp").arg(dir.join("mcp.json")).stderr(std::process::Stdio::null()).spawn().unwrap();
+    let dir = TempDir::new("projects");
+    let real = TempDir::new("projects-real");
+    std::fs::write(dir.path().join("keys.txt"), "acme acme-0123456789abcdef\n").unwrap();
+    let server = TestServer::start("projects", ready_no_model, Duration::from_secs(30), &dir, |addr| {
+        let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_rustingstrata"));
+        cmd.args(["serve", "--addr", addr, "--api-key", "root-0123456789abcdef", "--api-keys"]).arg(dir.path().join("keys.txt"))
+            .arg("--models-dir").arg(dir.path()).arg("--mcp").arg(dir.path().join("mcp.json"));
+        cmd
+    });
+    let addr = server.addr();
     let req = |method: &str, path: &str, key: &str, body: &str| -> (String, serde_json::Value) {
-        let mut c = (0..100).find_map(|_| std::net::TcpStream::connect(&addr).ok().or_else(|| { std::thread::sleep(std::time::Duration::from_millis(50)); None }))
-            .expect("server up");
-        write!(c, "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {key}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
-        let mut s = String::new();
-        c.read_to_string(&mut s).unwrap();
+        let s = server.request(&format!("{method} {path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {key}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len()));
         let (head, body) = s.split_once("\r\n\r\n").unwrap_or((&s, ""));
         (head.lines().next().unwrap_or_default().to_string(), serde_json::from_str(body).unwrap_or_default())
     };
@@ -1277,47 +1270,39 @@ fn serve_project_routes() {
         assert_eq!(ok("GET", "/api/chats", serde_json::json!(null))["chats"][0]["project"], "proj0001");
         // The project key reaches the project's folder from the file routes.
         ok("POST", "/api/sandbox/file", serde_json::json!({"chat": "proj0001", "path": "a.txt", "content": "A"}));
-        assert!(dir.join("workspaces/proj0001/a.txt").exists());
+        assert!(dir.path().join("workspaces/proj0001/a.txt").exists());
         // A real folder: the store and the disk root are refused, a test folder is used and never emptied whole.
-        for f in ["/".to_string(), dir.display().to_string()] {
+        for f in ["/".to_string(), dir.path().display().to_string()] {
             assert!(req("POST", "/api/project", root, &serde_json::json!({"id": "proj0002", "at": 3, "folder": f}).to_string()).0.contains("400"), "{f}");
         }
-        ok("POST", "/api/project", serde_json::json!({"id": "proj0002", "name": "Real", "at": 3, "folder": real}));
+        ok("POST", "/api/project", serde_json::json!({"id": "proj0002", "name": "Real", "at": 3, "folder": real.path()}));
         ok("POST", "/api/sandbox/file", serde_json::json!({"chat": "proj0002", "path": "b.txt", "content": "B"}));
-        assert!(real.join("b.txt").exists());
+        assert!(real.path().join("b.txt").exists());
         assert!(req("POST", "/api/sandbox/delete", root, r#"{"chat": "proj0002"}"#).0.contains("400"));
         ok("POST", "/api/project/delete", serde_json::json!({"id": "proj0002"}));
-        assert!(real.join("b.txt").exists());
+        assert!(real.path().join("b.txt").exists());
         // Deleting a project deletes its managed folder; its chat stays, without a project.
         ok("POST", "/api/project/delete", serde_json::json!({"id": "proj0001"}));
-        assert!(!dir.join("workspaces/proj0001").exists());
+        assert!(!dir.path().join("workspaces/proj0001").exists());
         assert!(ok("GET", "/api/chat?id=chat0001", serde_json::json!(null)).get("project").is_none());
         assert_eq!(ok("GET", "/api/projects", serde_json::json!(null))["projects"], serde_json::json!([]));
     }));
-    let _ = p.kill();
-    let _ = p.wait();
-    let _ = std::fs::remove_dir_all(&dir);
-    let _ = std::fs::remove_dir_all(&real);
     r.unwrap();
 }
 
 /// Without an API key the MCP routes answer only a loopback peer that names a loopback host and came through no proxy.
 #[test]
 fn keyless_mcp_routes_refuse_a_proxy() {
-    use std::io::{Read, Write};
-    let dir = std::env::temp_dir().join(format!("strata-serve-mcp-keyless-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let addr = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().to_string();
-    let mut p = std::process::Command::new(env!("CARGO_BIN_EXE_rustingstrata"))
-        .args(["serve", "--addr", &addr, "--allowed-hosts", "chat.example.com", "--models-dir"]).arg(&dir).arg("--mcp").arg(dir.join("mcp.json"))
-        .stderr(std::process::Stdio::null()).spawn().unwrap();
+    let dir = TempDir::new("mcp-keyless");
+    let server = TestServer::start("mcp-keyless", ready_no_model, Duration::from_secs(30), &dir, |addr| {
+        let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_rustingstrata"));
+        cmd.args(["serve", "--addr", addr, "--allowed-hosts", "chat.example.com", "--models-dir"]).arg(dir.path()).arg("--mcp").arg(dir.path().join("mcp.json"));
+        cmd
+    });
+    let addr = server.addr();
     let get = |headers: &str| -> String {
-        let mut c = (0..100).find_map(|_| std::net::TcpStream::connect(&addr).ok().or_else(|| { std::thread::sleep(std::time::Duration::from_millis(50)); None }))
-            .expect("server up");
-        write!(c, "{}{headers}\r\n\r\n", if headers.starts_with("POST ") { "" } else { "GET /api/mcp HTTP/1.1\r\n" }).unwrap();
-        let mut s = String::new();
-        c.read_to_string(&mut s).unwrap();
-        s.lines().next().unwrap_or_default().to_string()
+        let raw = format!("{}{headers}\r\n\r\n", if headers.starts_with("POST ") { "" } else { "GET /api/mcp HTTP/1.1\r\n" });
+        server.request(&raw).lines().next().unwrap_or_default().to_string()
     };
     let port = addr.rsplit_once(':').unwrap().1;
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -1333,9 +1318,6 @@ fn keyless_mcp_routes_refuse_a_proxy() {
         assert!(unload("", "").contains("415"));
         assert!(unload("Content-Type: application/json\r\n", "{}").contains("200"));
     }));
-    let _ = p.kill();
-    let _ = p.wait();
-    let _ = std::fs::remove_dir_all(&dir);
     r.unwrap();
 }
 
@@ -1445,42 +1427,36 @@ fn serve_auto_unload_loads_again_on_a_chat() {
         return
     }
     let _gpu = GPU.lock().unwrap_or_else(|e| e.into_inner());
-    use std::io::{Read, Write};
+    let dir = TempDir::new("auto-unload");
     for parallel in ["1", "2"] {
-    let addr = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().to_string();
-    let mut p = std::process::Command::new(env!("CARGO_BIN_EXE_rustingstrata"))
-        .args(["serve", "--model"]).arg(&model)
-        .args(["--gpu", "--backend", "cuda", "--ctx", "512", "--auto-unload", "2", "--parallel", parallel, "--addr", &addr])
-        .spawn().unwrap();
+    let server = TestServer::start("auto-unload", ready_healthy, Duration::from_secs(300), &dir, |addr| {
+        let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_rustingstrata"));
+        cmd.args(["serve", "--model"]).arg(&model)
+            .args(["--gpu", "--backend", "cuda", "--ctx", "512", "--auto-unload", "2", "--parallel", parallel, "--addr", addr]);
+        cmd
+    });
+    let addr = server.addr();
     let send = |raw: String| -> String {
-        let Ok(mut c) = std::net::TcpStream::connect(&addr) else { return String::new() };
-        let _ = c.write_all(raw.as_bytes());
-        let mut s = String::new();
-        let _ = c.read_to_string(&mut s);
-        s
+        server.try_request(&raw).unwrap_or_default()
     };
     let health = || send(format!("GET /health HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"));
     let body = r#"{"messages":[{"role":"user","content":"Reply with one word."}],"max_tokens":4}"#;
     let chat = || send(format!("POST /v1/chat/completions HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len()));
     // Polls `/health` (which must not count as use) until `want` holds, for at most 300 s.
-    let mut until = |want: &dyn Fn(&str) -> bool| (0..3000).any(|_| {
+    let until = |want: &dyn Fn(&str) -> bool| (0..3000).any(|_| {
         if want(&health()) { return true; }
-        assert!(p.try_wait().unwrap().is_none(), "server exited");
+        assert!(server.exited().is_none(), "server exited");
         std::thread::sleep(std::time::Duration::from_millis(100));
         false
     });
     let result = (|| -> Result<(String, String), String> {
-        if !until(&|h| h.starts_with("HTTP/1.1 200")) { return Err("server did not become healthy".into()) }
         let first = chat();
         if !until(&|h| h.contains("\"unloaded\":true")) { return Err("the model was not unloaded".into()) }
         let second = chat();
         if health().contains("unloaded") { return Err("the model is still unloaded after a chat".into()) }
         Ok((first, second))
     })();
-    #[cfg(unix)]
-    let _ = std::process::Command::new("kill").args(["-TERM", &p.id().to_string()]).status();
-    let _ = p.kill();
-    let _ = p.wait();
+    server.stop();
     let (first, second) = result.unwrap_or_else(|e| panic!("--parallel {parallel}: {e}"));
     for r in [first, second] { assert!(r.contains("200 OK") && r.contains("\"choices\""), "--parallel {parallel}: {r}"); }
     }
@@ -1499,19 +1475,18 @@ fn serve_manual_unload_loads_again_on_a_chat() {
     }
     let _gpu = GPU.lock().unwrap_or_else(|e| e.into_inner());
     use std::io::{Read, Write};
+    let dir = TempDir::new("manual-unload");
     for parallel in ["1", "2"] {
-        let addr = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().to_string();
-        let mut p = std::process::Command::new(env!("CARGO_BIN_EXE_rustingstrata"))
-            .args(["serve", "--model"]).arg(&model)
-            .args(["--gpu", "--backend", "cuda", "--ctx", "512", "--parallel", parallel, "--addr", &addr,
-                "--api-key", "root-0123456789abcdef", "--alias", "manual-test"])
-            .spawn().unwrap();
+        let server = TestServer::start("manual-unload", ready_healthy, Duration::from_secs(300), &dir, |addr| {
+            let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_rustingstrata"));
+            cmd.args(["serve", "--model"]).arg(&model)
+                .args(["--gpu", "--backend", "cuda", "--ctx", "512", "--parallel", parallel, "--addr", addr,
+                    "--api-key", "root-0123456789abcdef", "--alias", "manual-test"]);
+            cmd
+        });
+        let addr = server.addr().to_string();
         let send = |raw: String| -> String {
-            let Ok(mut c) = std::net::TcpStream::connect(&addr) else { return String::new() };
-            let _ = c.write_all(raw.as_bytes());
-            let mut s = String::new();
-            let _ = c.read_to_string(&mut s);
-            s
+            server.try_request(&raw).unwrap_or_default()
         };
         let health = || send(format!("GET /health HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"));
         let form_unload = || {
@@ -1520,14 +1495,7 @@ fn serve_manual_unload_loads_again_on_a_chat() {
         let malformed_unload = || send(format!("POST /api/unload HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer root-0123456789abcdef\r\nContent-Type: application/json\r\nContent-Length: 4\r\nConnection: close\r\n\r\nnope"));
         let body = r#"{"model":"manual-test","messages":[{"role":"user","content":"Reply with one word."}],"max_tokens":4}"#;
         let chat = || send(format!("POST /v1/chat/completions HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer root-0123456789abcdef\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len()));
-        let mut until = |want: &dyn Fn(&str) -> bool| (0..3000).any(|_| {
-            if want(&health()) { return true; }
-            assert!(p.try_wait().unwrap().is_none(), "server exited");
-            std::thread::sleep(std::time::Duration::from_millis(100));
-            false
-        });
         let result = (|| -> Result<(), String> {
-            if !until(&|h| h.starts_with("HTTP/1.1 200")) { return Err("server did not become healthy".into()) }
             let first = chat();
             if !first.contains("200 OK") || !first.contains("\"choices\"") { return Err(format!("first chat failed: {first}")) }
             let bad = malformed_unload();
@@ -1610,10 +1578,7 @@ fn serve_manual_unload_loads_again_on_a_chat() {
             }
             Ok(())
         })();
-        #[cfg(unix)]
-        let _ = std::process::Command::new("kill").args(["-TERM", &p.id().to_string()]).status();
-        let _ = p.kill();
-        let _ = p.wait();
+        server.stop();
         result.unwrap_or_else(|e| panic!("--parallel {parallel}: {e}"));
     }
 }
@@ -1659,27 +1624,15 @@ fn serve_answers_an_image_it_cannot_use_with_a_400() {
     let Some(model) = std::env::var_os("STRATA_MODEL").filter(|p| std::path::Path::new(p).exists()) else {
         eprintln!("SKIP: no STRATA_MODEL"); return
     };
-    use std::io::{Read, Write};
-    let addr = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().to_string();
-    let mut p = std::process::Command::new(env!("CARGO_BIN_EXE_rustingstrata"))
-        .args(["serve", "--model"]).arg(&model)
-        .args(["--mmproj", "none", "--ctx", "512", "--addr", &addr])
-        .spawn().unwrap();
-    // The whole reply; empty when the server closes the connection without one.
-    let send = |raw: String| -> String {
-        let Ok(mut c) = std::net::TcpStream::connect(&addr) else { return String::new() };
-        let _ = c.write_all(raw.as_bytes());
-        let mut s = String::new();
-        let _ = c.read_to_string(&mut s);
-        s
-    };
+    let dir = TempDir::new("image-400");
+    let server = TestServer::start("image-400", ready_healthy, Duration::from_secs(300), &dir, |addr| {
+        let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_rustingstrata"));
+        cmd.args(["serve", "--model"]).arg(&model)
+            .args(["--mmproj", "none", "--ctx", "512", "--addr", addr]);
+        cmd
+    });
+    let addr = server.addr();
     let result = (|| -> Result<(), String> {
-        // The listener opens before the model is loaded: wait until `/health` answers 200.
-        for i in 0.. {
-            if send(format!("GET /health HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n")).starts_with("HTTP/1.1 200") { break; }
-            if i == 3000 || p.try_wait().unwrap().is_some() { return Err("server exited, or not healthy within 300 s".into()) }
-            std::thread::sleep(std::time::Duration::from_millis(100));
-        }
         // A 1x1 PNG, as an OpenAI `image_url` part and as an Anthropic `image` block.
         let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
         let chat = serde_json::json!({"messages": [{"role": "user", "content": [{"type": "text", "text": "What is this?"},
@@ -1688,15 +1641,12 @@ fn serve_answers_an_image_it_cannot_use_with_a_400() {
             {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": png}}]}]});
         for (path, body) in [("/v1/chat/completions", chat), ("/v1/messages/count_tokens", count)] {
             let body = body.to_string();
-            let r = send(format!("POST {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len()));
+            let r = server.request(&format!("POST {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len()));
             if !r.starts_with("HTTP/1.1 400") || !r.contains("--mmproj") { return Err(format!("{path}: {r:?}")) }
         }
         Ok(())
     })();
-    #[cfg(unix)]
-    let _ = std::process::Command::new("kill").args(["-TERM", &p.id().to_string()]).status();
-    let _ = p.kill();
-    let _ = p.wait();
+    server.stop();
     result.unwrap_or_else(|e| panic!("{e}"));
 }
 
