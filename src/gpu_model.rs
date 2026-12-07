@@ -2235,6 +2235,25 @@ impl<'a> GpuModel<'a> {
         out
     }
 
+    /// Test/diagnostic accessor: the DeltaNet snapshot depth of this model part (`0` when snapshots are off).
+    /// Read-only; the depth is `min(k, SNAP_MAX, verify_rows - 1)` (or `SNAP_MAX` with `STRATA_SPEC_SNAP`).
+    pub fn snapshot_depth(&self) -> usize { self.nsnap }
+
+    /// Test/diagnostic accessor: the bytes of slot `s`'s per-slot DeltaNet snapshot buffers (`sc`, `ss`, `y`, `b`, `g`),
+    /// one entry per DeltaNet layer in layer order. No allocation, no state change; empty when there are no snapshots.
+    /// Patterned on `kv_slot_rows`: the exact `Buf::len()` sums, not an estimate.
+    pub fn slot_snapshot_bytes(&self, s: usize) -> Vec<usize> {
+        let mut out = Vec::new();
+        for l in &self.layers {
+            if let Mixer::Delta { snap: Some(v), .. } = &l.mixer {
+                if let Some(b) = v.get(s) {
+                    out.push(b.sc.len() + b.ss.len() + b.y.len() + b.b.len() + b.g.len());
+                }
+            }
+        }
+        out
+    }
+
     /// Whether the slots share one `--ctx` budget (`--kv-unified`).
     pub fn kv_unified(&self) -> bool { self.kv_budget > 0 }
 

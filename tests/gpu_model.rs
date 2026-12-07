@@ -3512,3 +3512,193 @@ fn gpu_lora_matches_cpu_reference() {
         }
     }
 }
+
+// Issue #57: live-tail rewind parity against a clean prefill, with explicit, validated fixtures.
+
+/// Stage slot 0 with a prompt and (optionally) a 4-token verify, then run a forward on slot 1. A rewind that used
+/// one global snapshot set instead of the current slot's would see slot 1's verify here.
+fn stage_tail_rewind(gm: &mut GpuModel, ids: &[u32], n: usize, verify_tail: bool) {
+    gm.use_slot(0);
+    gm.reset().unwrap();
+    gm.prefill(&ids[..n]).unwrap();
+    if verify_tail { gm.verify(&ids[n..n + 4]).unwrap(); }
+    gm.use_slot(1);
+    gm.reset().unwrap();
+    gm.prefill(&ids[..200]).unwrap();
+    gm.verify(&ids[200..204]).unwrap();
+    gm.use_slot(0);
+}
+
+/// Divergence at `diverge`, a `prefill_cached` boundary one token before the end, and a clean full prefill with the
+/// same chunk boundaries on the same backend. `expected` is the reused prefix: the first token that differs is
+/// `ids[diverge]`, so a correct rewind reuses exactly `diverge` tokens (or zero when the state cannot be rewound).
+/// Greedy parity must be exact; a verify batch writes DeltaNet state through different kernels than a prefill chunk,
+/// so the documented logit tolerance is 1% of the fresh logit range (~0.5% measured on V100), not a fixed 1e-4.
+fn assert_tail_rewind_case(gm: &mut GpuModel, ids: &[u32], other: &[u32], diverge: usize, expected: usize, label: &str) {
+    assert_ne!(other[0], ids[diverge], "{label}: divergent token collides at {diverge}");
+    let mut second = ids[..diverge].to_vec();
+    second.extend_from_slice(other);
+    second.extend_from_slice(&ids[diverge + other.len()..diverge + other.len() + 8]);
+    let keep = second.len() - 1;
+    assert_eq!(gm.slot_live_match(0, &second, keep), expected, "{label}: slot_live_match disagrees with the window");
+
+    let (got, reused) = gm.prefill_cached(&second, 0, keep).unwrap();
+    assert_eq!(reused, expected, "{label}: reused {reused} tokens, expected {expected}");
+    assert_eq!(gm.slot_tokens(0), &second[..], "{label}: history after the cached continuation");
+
+    gm.reset().unwrap();
+    if expected > 0 {
+        let _ = gm.prefill(&second[..expected]).unwrap();
+        let _ = gm.prefill(&second[expected..keep]).unwrap();
+    } else {
+        let _ = gm.prefill(&second[..keep]).unwrap();
+    }
+    let want = gm.prefill(&second[keep..]).unwrap();
+    let diff = got.iter().zip(&want).fold(0f32, |a, (x, y)| a.max((x - y).abs()));
+    let range = want.iter().fold(f32::MIN, |a, &b| a.max(b)) - want.iter().fold(f32::MAX, |a, &b| a.min(b));
+    eprintln!("{label}: reused {reused}, max |dlogit| {diff:.3e}, logit range {range:.3}, relative {:.2}%", 100.0 * diff / range);
+    assert_eq!(ops::argmax(&got), ops::argmax(&want), "{label}: cached/fresh argmax differs");
+    assert!(diff <= 0.01 * range, "{label}: cached/fresh logits differ by {diff} ({:.2}% of range {range})", 100.0 * diff / range);
+}
+
+/// A pure-attention model can rewind an arbitrary tail: the cached continuation must match a clean prefill even
+/// after another slot verified. Only an unset `STRATA_REWIND_ATTN_MODEL` skips; a configured wrong-kind fixture fails.
+#[test]
+fn tail_rewind_attention_only_matches_full_prefill() {
+    let _gpu = common::gpu_lock();
+    let Some(fx) = common::rewind_fixture("STRATA_REWIND_ATTN_MODEL", common::RewindKind::AttentionOnly) else { return };
+    let g = Gguf::open(&fx.path).unwrap();
+    let m = Model::load(&g).unwrap();
+    let tok = Tokenizer::from_gguf(&g).unwrap();
+    let ids = tok.encode(&"The quick brown fox jumps over the lazy dog. ".repeat(50)).unwrap();
+    assert!(ids.len() >= 400, "the test prompt produced {} tokens, need 400", ids.len());
+    let other = tok.encode("Zebra quantum xylophone").unwrap();
+    for (bk, gpu) in common::backends() {
+        eprintln!("{bk}");
+        let mut gm = GpuModel::load_slots_kv(&m, gpu, 1024, 64, 512 << 20, 2, false).unwrap();
+        gm.adapt_every = 0;
+        assert_eq!(gm.snapshot_depth(), 0, "{bk}: an attention-only fixture has no DeltaNet snapshots");
+        for off in [1usize, 3] {
+            let diverge = 344 - off;
+            stage_tail_rewind(&mut gm, &ids, 340, true);
+            assert_tail_rewind_case(&mut gm, &ids, &other, diverge, diverge, &format!("{bk} attention off {off}"));
+        }
+    }
+}
+
+/// A DeltaNet model may only rewind inside the last verify's snapshot window (`1..=nsnap` after `snap_start`).
+/// With `k = 2`, offsets 1 and 2 are inside; offset 3 is inside the verify but outside the window; a divergence
+/// before `snap_start` has no usable state. The latter two must fall back to a full prefill and stay exact.
+#[test]
+fn tail_rewind_deltanet_snapshot_window_matches_full_prefill() {
+    let _gpu = common::gpu_lock();
+    let Some(fx) = common::rewind_fixture("STRATA_REWIND_DELTA_MODEL", common::RewindKind::DeltaNet) else { return };
+    let g = Gguf::open(&fx.path).unwrap();
+    let m = Model::load(&g).unwrap();
+    let tok = Tokenizer::from_gguf(&g).unwrap();
+    let ids = tok.encode(&"The quick brown fox jumps over the lazy dog. ".repeat(50)).unwrap();
+    assert!(ids.len() >= 400, "the test prompt produced {} tokens, need 400", ids.len());
+    let other = tok.encode("Zebra quantum xylophone").unwrap();
+    for (bk, gpu) in common::backends() {
+        let tmax = gpu.verify_rows();
+        let k = 2.min(rusting_strata::gpu_model::SNAP_MAX).min(tmax.saturating_sub(1));
+        let mut gm = GpuModel::load_slots_kv_mtp(&m, gpu, 1024, 64, 512 << 20, k, 2, false).unwrap();
+        gm.adapt_every = 0;
+        let d = gm.snapshot_depth();
+        if d < 2 || d >= 4 {
+            eprintln!("SKIP: {bk}: snapshot depth {d} (verify rows {tmax}) cannot exercise 1, nsnap and an out-of-window offset inside the 4-token verify");
+            continue;
+        }
+        for (what, diverge, expected) in [("offset 1", 341, 341usize), ("offset nsnap", 340 + d, 340 + d),
+                                          ("outside window", 341 + d, 0), ("before snap_start", 339, 0)] {
+            let label = format!("{bk} DeltaNet {what}");
+            stage_tail_rewind(&mut gm, &ids, 340, true);
+            assert_tail_rewind_case(&mut gm, &ids, &other, diverge, expected, &label);
+        }
+    }
+}
+
+/// Auxiliary state (Qwen4's PLE ring and QSA) cannot be truncated with `pos`. With no usable snapshots on slot 0
+/// the cached path must return `reused == 0` and match a clean prefill: stale auxiliary state cannot pass silently.
+#[test]
+fn tail_rewind_auxiliary_state_falls_back_to_full_prefill() {
+    let _gpu = common::gpu_lock();
+    let Some(fx) = common::auxiliary_fixture() else { return };
+    let g = Gguf::open(&fx.path).unwrap();
+    let m = Model::load(&g).unwrap();
+    let tok = Tokenizer::from_gguf(&g).unwrap();
+    let ids = tok.encode(&"The quick brown fox jumps over the lazy dog. ".repeat(50)).unwrap();
+    assert!(ids.len() >= 400, "the test prompt produced {} tokens, need 400", ids.len());
+    let other = tok.encode("Zebra quantum xylophone").unwrap();
+    for (bk, gpu) in common::backends() {
+        eprintln!("{bk}");
+        let mut gm = GpuModel::load_slots_kv(&m, gpu, 1024, 64, 512 << 20, 2, false).unwrap();
+        gm.adapt_every = 0;
+        stage_tail_rewind(&mut gm, &ids, 340, false);
+        assert_tail_rewind_case(&mut gm, &ids, &other, 339, 0, &format!("{bk} auxiliary"));
+    }
+}
+
+/// GPU measurement (ignored): exact per-slot DeltaNet snapshot bytes at several depths and two context budgets.
+/// Cross-checks the allocation formula from `load_part`, verifies context independence, and reports the VRAM budget.
+/// `mem_info` is only a cross-check; the acceptance counter is the sum of `Buf::len()` for each `Snap`.
+#[test]
+#[ignore = "GPU measurement: set STRATA_REWIND_DELTA_MODEL and run under strata-gpu-lock"]
+fn snapshot_bytes_by_depth_and_context() {
+    let _gpu = common::gpu_lock();
+    let Some(fx) = common::rewind_fixture("STRATA_REWIND_DELTA_MODEL", common::RewindKind::DeltaNet) else { return };
+    let g = Gguf::open(&fx.path).unwrap();
+    let m = Model::load(&g).unwrap();
+    let c = &m.cfg;
+    let n_delta = c.layers.iter().filter(|&&k| k == rusting_strata::config::LayerKind::Delta).count();
+    assert!(n_delta > 0, "the DeltaNet fixture has no DeltaNet layers");
+    let (dk, nk, nv) = (c.ssm_d_state, c.ssm_n_group, c.ssm_dt_rank);
+    let channels = c.ssm_d_inner + 2 * nk * dk;
+    for (bk, _) in common::backends() {
+        let Some(gpu) = common::backend(bk) else { continue };
+        let tmax = gpu.verify_rows();
+        let stride = gpu.delta_snap_stride().max(1);
+        let max_depth = rusting_strata::gpu_model::SNAP_MAX.min(tmax.saturating_sub(1));
+        let mut by_depth: std::collections::BTreeMap<usize, Vec<usize>> = std::collections::BTreeMap::new();
+        for (ctx_name, ctx) in [("small", 1024usize), ("larger", 8192)] {
+            for depth in 1..=max_depth {
+                let Some(gpu) = common::backend(bk) else { break };
+                let (free, total) = gpu.mem_info().unwrap();
+                let mut gm = GpuModel::load_slots_kv_mtp(&m, gpu, ctx, 64, 512 << 20, depth, 2, false).unwrap();
+                gm.adapt_every = 0;
+                let d = gm.snapshot_depth();
+                assert_eq!(d, depth.min(rusting_strata::gpu_model::SNAP_MAX).min(tmax.saturating_sub(1)),
+                           "{bk}: snapshot depth {d} for requested depth {depth}");
+                // load_part: sc = nsnap*(conv-1)*channels, ss = ceil(nsnap/stride)*d_inner*d_state,
+                // y = TMAX*channels, b = g = TMAX*dt_rank floats, four bytes each, per DeltaNet layer and slot.
+                let per_layer = 4 * (d * (c.ssm_conv - 1) * channels
+                    + d.div_ceil(stride) * c.ssm_d_inner * dk
+                    + rusting_strata::cpu_worker::TMAX * (channels + 2 * nv));
+                let expect = per_layer * n_delta;
+                let mut slots = Vec::new();
+                for s in 0..gm.slots() {
+                    let layers = gm.slot_snapshot_bytes(s);
+                    assert_eq!(layers.len(), n_delta, "{bk} ctx {ctx_name} depth {d}: slot {s} has {} snapshot layers, expected {n_delta}", layers.len());
+                    assert!(layers.iter().all(|&b| b == per_layer), "{bk} ctx {ctx_name} depth {d}: slot {s} layer sizes {layers:?} != {per_layer} B");
+                    let sum: usize = layers.iter().sum();
+                    assert_eq!(sum, expect, "{bk} ctx {ctx_name} depth {d}: slot {s} has {sum} B, formula says {expect} B");
+                    slots.push(sum);
+                }
+                assert!(slots.iter().all(|&b| b == slots[0]), "{bk} ctx {ctx_name} depth {d}: slots differ: {slots:?}");
+                let total_bytes: usize = slots.iter().sum();
+                assert!(total_bytes <= total, "{bk}: snapshots {total_bytes} B exceed the {total} B device");
+                by_depth.entry(d).or_default().push(slots[0]);
+                eprintln!("{bk}: ctx {ctx_name} ({ctx}), depth {d}, slots {}: per-slot {:.2} MiB, total {:.2} MiB ({} B); VRAM free/total {:.0}/{:.0} MiB",
+                          slots.len(), slots[0] as f64 / 1048576.0, total_bytes as f64 / 1048576.0, total_bytes,
+                          free as f64 / 1048576.0, total as f64 / 1048576.0);
+                eprintln!("  formula per Delta layer: 4*({d}*({}-1)*{channels} + ceil({d}/{stride})*{}*{dk} + TMAX({})*({channels}+2*{nv})) = {per_layer} B; layers {n_delta}",
+                          c.ssm_conv, c.ssm_d_inner, rusting_strata::cpu_worker::TMAX);
+            }
+        }
+        for (depth, v) in &by_depth {
+            assert_eq!(v.len(), 2, "{bk}: depth {depth} was not measured at both contexts");
+            assert_eq!(v[0], v[1], "{bk}: snapshot bytes at depth {depth} changed with context: {v:?}");
+        }
+        eprintln!("{bk}: snapshot bytes are context-independent at fixed depth; the slot-fit estimate counts KV/live state but not these buffers");
+    }
+}
