@@ -533,6 +533,9 @@ impl GpuModel<'_> {
         let shifted = self.rope_offset != 0;
         let live = self.reuse_live(tokens, keep)?;
         self.rope_offset = 0;
+        // As `cache_begin`: a new sequence starts a new reply, so a mark left by the previous one cannot match.
+        self.reply_base.clear();
+        self.reply_mark = 0;
         let hit = self.saved_ids.len();
         let scope = self.request_scope();
         let extends = !shifted && hit > 0 && hit <= keep && hit <= self.kv_rows() && self.saved_pos == hit
@@ -1976,6 +1979,32 @@ mod tests {
         assert_eq!(dec.len(), 2);
         assert_eq!(gm.slot_pos(1), p1.len() + 1);
         assert_eq!(gm.slot_pos(2), p2.len() + 1);
+    }
+
+    /// The unified prefill entry (`--kv-unified`, `kv_budget > 0`) resets the reply state like `cache_begin`: a mark
+    /// left by the previous reply must not survive into the next sequence, or `keep_reply` could match it against a
+    /// later reply (F7 of the 1.7.0 sync). The saved prefix is extended (not reset), so only the entry's own reset
+    /// clears the fields: without it `reply_mark` keeps its stale value.
+    #[test]
+    fn unified_prefill_entry_resets_reply_state() {
+        let path = write_tiny_qwen3_gguf("reply_reset");
+        let gg = Gguf::open(&path.0).unwrap();
+        let m = Model::load(&gg).unwrap();
+        let mut gm = GpuModel::load_slots_kv(&m, StubBackend::new(), 1024, 4, 0, 2, true).unwrap();
+        assert!(gm.kv_unified());
+        // A previous reply left a mark behind.
+        gm.reply_base = vec![9, 9];
+        gm.reply_mark = 7;
+        // A saved prefix the next prompt extends: the unified entry restores it without resetting the slot.
+        let saved = vec![1u32, 2, 3];
+        gm.saved_ids = saved.clone();
+        gm.saved_pos = saved.len();
+        gm.saved_scope = gm.request_scope();
+        let tokens = [1u32, 2, 3, 4, 5];
+        let (_, reused) = gm.prefill_cached(&tokens, 0, 3).unwrap();
+        assert_eq!(reused, saved.len(), "the saved prefix is reused");
+        assert_eq!(gm.reply_mark, 0, "the unified prefill entry must reset the reply mark");
+        assert_eq!(gm.reply_base, tokens.to_vec(), "the reply base is rebuilt from the prompt");
     }
 
     fn write_tiny_mtp_gguf(tag: &str, hc_n: usize) -> TempFile {
