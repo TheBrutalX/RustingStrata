@@ -525,6 +525,7 @@ impl<'a> Model<'a> {
             anyhow::ensure!(int("ngram_size")? == PLE_NGRAM as u64 && heads_per_ngram > 0
                 && int("conv_kernel")? == PLE_KERNEL as u64, "unsupported PLE geometry");
             let t = w.get("per_layer_token_embd.weight")?;
+            crate::weights::random_access(t.data);
             let direct = g.tensors.get("per_layer_token_embd.weight").and_then(|i| {
                 let (f, at) = g.file_of(i);
                 crate::weights::DirectRows::open(f, at, t.row_bytes())
@@ -574,8 +575,19 @@ impl<'a> Model<'a> {
                     continue;
                 }
                 let mult = if lora.alpha > 0.0 { lora.scale * lora.alpha / e.rank as f32 } else { lora.scale };
-                self.lora_rt.entry(base.data.as_ptr() as usize).or_default()
-                    .push(RtLora { mult, rank: e.rank, a: e.a[0].clone(), b: e.b[0].clone() });
+                if let Some(prefix) = name.strip_suffix(".attn_qkv_gate.weight")
+                    && let (Ok(qkv), Ok(gate)) = (self.w.get(&format!("{prefix}.attn_qkv.weight")), self.w.get(&format!("{prefix}.attn_gate.weight")))
+                    && qkv.rows + gate.rows == e.out_dim
+                {
+                    let split = qkv.rows * e.rank;
+                    self.lora_rt.entry(qkv.data.as_ptr() as usize).or_default()
+                        .push(RtLora { mult, rank: e.rank, a: e.a[0].clone(), b: e.b[0][..split].to_vec() });
+                    self.lora_rt.entry(gate.data.as_ptr() as usize).or_default()
+                        .push(RtLora { mult, rank: e.rank, a: e.a[0].clone(), b: e.b[0][split..].to_vec() });
+                } else {
+                    self.lora_rt.entry(base.data.as_ptr() as usize).or_default()
+                        .push(RtLora { mult, rank: e.rank, a: e.a[0].clone(), b: e.b[0].clone() });
+                }
             }
         }
         if !self.lora_rt.is_empty() { crate::say!("lora: {} tensors take their deltas at run time", self.lora_rt.len()); }
@@ -631,10 +643,15 @@ impl<'a> Model<'a> {
 
     pub fn embed(&self, token: u32) -> Vec<f32> {
         let mut x = vec![0f32; self.cfg.n_embd];
-        let idx = (token as usize).min(self.cfg.n_vocab.saturating_sub(1));
-        self.w.get("token_embd.weight").unwrap().row(idx, &mut x);
-        if let Some(r) = self.cfg.hadamard.as_ref().filter(|r| r.dense) { r.unrotate(&mut x); }
+        self.embed_into(token, &mut x);
         x
+    }
+
+    pub fn embed_into(&self, token: u32, out: &mut [f32]) {
+        debug_assert_eq!(out.len(), self.cfg.n_embd);
+        let idx = (token as usize).min(self.cfg.n_vocab.saturating_sub(1));
+        self.w.get("token_embd.weight").unwrap().row(idx, out);
+        if let Some(r) = self.cfg.hadamard.as_ref().filter(|r| r.dense) { r.unrotate(out); }
     }
 
     /// Run one token; returns logits over the vocabulary.
@@ -867,19 +884,24 @@ impl<'a> Model<'a> {
     pub fn ple_embed(&self, prev: &mut [i64; 2], token: u32) -> Vec<f32> {
         let rows = self.ple_rows(prev, token);
         if rows.is_empty() { return Vec::new() }
-        let (table, d) = (self.w.get("per_layer_token_embd.weight").unwrap(), self.cfg.n_embd_ple);
         let mut emb = vec![0f32; self.cfg.n_embd];
+        self.ple_read(&rows, &mut emb);
+        emb
+    }
+
+    pub fn ple_read(&self, rows: &[u64], out: &mut [f32]) {
+        let (table, d) = (self.w.get("per_layer_token_embd.weight").unwrap(), self.cfg.n_embd_ple);
+        debug_assert_eq!(out.len(), rows.len() * d, "ple_read: {} rows into {} values", rows.len(), out.len());
         let direct = self.ple.as_ref().and_then(|p| p.direct.as_ref());
         // ponytail: no row cache; each token reads its 16 rows from the drive. Cache hot rows if a drive is too slow.
         let mut buf = Vec::new();
-        for (r, e) in rows.into_iter().zip(emb.chunks_exact_mut(d)) {
-            match direct.map(|f| f.read(r as usize, &mut buf)) {
+        for (r, e) in rows.iter().zip(out.chunks_exact_mut(d)) {
+            match direct.map(|f| f.read(*r as usize, &mut buf)) {
                 Some(Ok(b)) => table.row_of(b, e),
-                Some(Err(err)) => { crate::say!("PLE row {r}: {err}; read through the map"); table.row(r as usize, e) }
-                None => table.row(r as usize, e),
+                Some(Err(err)) => { crate::say!("PLE row {r}: {err}; read through the map"); table.row(*r as usize, e) }
+                None => table.row(*r as usize, e),
             }
         }
-        emb
     }
 
     /// The PLE block (`build_ple`) on the stack `r`: a per-stream gate from key·query scales the value, and the

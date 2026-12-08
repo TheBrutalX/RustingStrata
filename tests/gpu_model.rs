@@ -65,6 +65,10 @@ fn prefill_matches_reference() {
     let slack = if common::is_default_model(&p) { 1.5 } else { 3.0 };
     for (bk, gpu) in common::backends() {
         eprintln!("backend {bk}");
+        // TU11x's dp4a path also takes IQ2_XS to the int8 GEMM, which int8 tensor cores keep on f16: on a GTX 1660 SUPER
+        // the next step's prefill error is 1.64x its decode error (2.20 against 1.34), 1.45x with IQ2_XS on f16 and 1.12x
+        // with no int8 GEMM, with the experts in layer order.
+        let slack = if gpu.mmq(rusting_strata::quant::GgmlType::IQ2XS) { f32::max(slack, 2.0) } else { slack };
         let mut gm = GpuModel::load(&m, gpu, 512, chunk, 512 << 20, 0).unwrap();
         // Fixed expert placement: adaptive moves change the decode yardstick from run to run (it differed inside the
         // full suite and failed once).
@@ -174,6 +178,30 @@ fn verify_matches_steps() {
                 assert_eq!(ops::argmax(&next), ops::argmax(&seq[nt]));
             }
         }
+    }
+}
+
+/// `verify` rows are bit for bit the same however the tokens are cut into forwards (one at a time, 4 at a time, all
+/// at once), so prefill and drafts may use any row count without changing greedy output.
+#[test]
+fn verify_rows_any_chunking() {
+    let _gpu = common::gpu_lock();
+    let Some(p) = common::model_path() else { return };
+    let g = Gguf::open(&p).unwrap();
+    let m = Model::load(&g).unwrap();
+    let tok = Tokenizer::from_gguf(&g).unwrap();
+    let ids = tok.encode("The capital of France is Paris, the capital of Spain is Madrid, and the capital of Italy is Rome.").unwrap();
+    for (bk, gpu) in common::backends() {
+        let mut gm = GpuModel::load(&m, gpu, 256, 0, 512 << 20, 0).unwrap();
+        gm.adapt_every = 0;
+        let ids = &ids[..ids.len().min(2 * gm.tmax())];
+        let mut runs = vec![];
+        for n in [1, 4, gm.tmax()] {
+            gm.reset().unwrap();
+            runs.push(ids.chunks(n).flat_map(|ch| gm.verify(ch).unwrap()).collect::<Vec<_>>());
+        }
+        eprintln!("{bk}: {} tokens, tmax {}", ids.len(), gm.tmax());
+        assert!(runs[1] == runs[0] && runs[2] == runs[0], "{bk}: verify rows depend on the chunking");
     }
 }
 
@@ -830,9 +858,10 @@ fn reply_kept_for_next_turn() {
         let next = enc("<|im_end|>\n<|im_start|>user\nAnd lakes?<|im_end|>\n");
         let p1 = [&h1[..], &tail].concat();
         // Greedy decode as `decode` runs it: the tokens fed and the hidden row of the last one.
-        let reply = |gm: &mut GpuModel, logits: &[f32], n: usize| {
+        // `n` < 0: at least -n tokens, then on to a step whose verify kept a draft (`row` > 0), if one comes soon.
+        let reply = |gm: &mut GpuModel, logits: &[f32], n: isize| {
             let (mut t, mut row, mut fed) = (ops::argmax(logits) as u32, 0, vec![]);
-            while fed.len() < n {
+            while fed.len() < n.unsigned_abs() || n < 0 && row == 0 && fed.len() < 96 {
                 let (toks, nx, r) = gm.spec_step(t, row, &mut ops::Sampler::greedy()).unwrap();
                 (t, row) = (nx, r);
                 fed.extend(toks);
@@ -842,7 +871,7 @@ fn reply_kept_for_next_turn() {
 
         let (l1, _) = gm.prefill_cached(&p1, 0, h1.len()).unwrap();
         let (fed, row) = reply(&mut gm, &l1, 24);
-        gm.keep_reply(&fed, row).unwrap();
+        gm.keep_reply(&fed, row, 0).unwrap();
         let h2 = [&p1[..], &fed, &next].concat();
         let p2 = [&h2[..], &tail].concat();
         let (l2, r2) = gm.prefill_cached(&p2, 0, h2.len()).unwrap();
@@ -860,7 +889,7 @@ fn reply_kept_for_next_turn() {
         gm.reset().unwrap();
         let (l1, _) = gm.prefill_cached(&p1, 0, h1.len()).unwrap();
         let (fed, row) = reply(&mut gm, &l1, 24);
-        gm.keep_reply(&fed, row).unwrap();
+        gm.keep_reply(&fed, row, 0).unwrap();
         let h3 = [&h1[..], &enc("<|im_start|>assistant\nRivers carve valleys."), &next].concat();
         let (l3, r3) = gm.prefill_cached(&[&h3[..], &tail].concat(), 0, h3.len()).unwrap();
         assert_eq!(r3, h1.len(), "{bk}: restart after the earlier history");
@@ -868,6 +897,51 @@ fn reply_kept_for_next_turn() {
         gm.prefill(&h1).unwrap();
         gm.prefill(&h3[h1.len()..]).unwrap();
         assert_eq!(l3, gm.prefill(&tail).unwrap(), "{bk}: restart logits");
+
+        // The next history trims the reply's last token (trailing whitespace): with MTP the state goes back before it
+        // (`rollback`), and turn 2 has the logits of a run that rolls back the same way and prefills the rest.
+        gm.reset().unwrap();
+        let (l1, _) = gm.prefill_cached(&p1, 0, h1.len()).unwrap();
+        let (fed, row) = reply(&mut gm, &l1, -24);
+        gm.keep_reply(&fed, row, 1).unwrap();
+        let h4 = [&p1[..], &fed[..fed.len() - 1], &next].concat();
+        let (l4, r4) = gm.prefill_cached(&[&h4[..], &tail].concat(), 0, h4.len()).unwrap();
+        gm.reset().unwrap();
+        let (l1, _) = gm.prefill_cached(&p1, 0, h1.len()).unwrap();
+        assert_eq!(reply(&mut gm, &l1, -24), (fed.clone(), row));
+        eprintln!("{bk}: trimmed reply, row {row}, reused {r4}");
+        if row > 0 {
+            assert_eq!(r4, p1.len() + fed.len() - 1, "{bk}: the trimmed reply is reused");
+            gm.rollback(gm.pos - row - 1, row).unwrap();
+            gm.prefill(&next).unwrap();
+        } else {
+            // A last plain step (no MTP) leaves no snapshot: the whole reply was kept, so back to the end of h1.
+            assert_eq!(r4, h1.len(), "{bk}: restart after the earlier history");
+            gm.reset().unwrap();
+            gm.prefill(&h1).unwrap();
+            gm.prefill(&h4[h1.len()..]).unwrap();
+        }
+        assert_eq!(l4, gm.prefill(&tail).unwrap(), "{bk}: turn 2 after the trimmed reply");
+
+        // The trailing whitespace began before the last step (decode fed it first, with no draft kept after it):
+        // the state `mark_reply` saved before it is kept, and turn 2 has the logits of the first case.
+        gm.reset().unwrap();
+        let (l1, _) = gm.prefill_cached(&p1, 0, h1.len()).unwrap();
+        let (fed, row) = reply(&mut gm, &l1, 24);
+        gm.mark_reply(fed.len(), row).unwrap();
+        let ws = enc("\n\n");
+        let k = std::mem::replace(&mut gm.k, 0);
+        let (mut fed5, mut row5) = (fed.clone(), row);
+        for &w in &ws {
+            let (toks, _, r) = gm.spec_step(w, row5, &mut ops::Sampler::greedy()).unwrap();
+            fed5.extend(toks);
+            row5 = r;
+        }
+        gm.k = k;
+        gm.keep_reply(&fed5, row5, ws.len()).unwrap();
+        let (l5, r5) = gm.prefill_cached(&p2, 0, h2.len()).unwrap();
+        assert_eq!(r5, p1.len() + fed.len(), "{bk}: the reply before its whitespace is reused");
+        assert_eq!(l5, l2, "{bk}: turn 2 after the reply before its whitespace");
     }
 }
 
@@ -1358,6 +1432,10 @@ fn gpu_image_prefill_matches_cpu() {
     let _gpu = common::gpu_lock();
     let Some(p) = common::model_path() else { return };
     let Some(mm) = common::mmproj_path() else { return };
+    // Place experts in layer order, as prefill_matches_reference does: from the routing profile that earlier runs
+    // write, this test's error depended on what ran before (on a card that holds part of the experts, one commit
+    // measured 4.9% or 7.25% of the range). Put back when the test ends, so later tests keep their own placement.
+    let _fixed = common::EnvVar::set(&_gpu, "STRATA_FIXED_EXPERTS", "1");
     let g = Gguf::open(&p).unwrap();
     let m = Model::load(&g).unwrap();
     let tok = Tokenizer::from_gguf(&g).unwrap();
@@ -1383,6 +1461,7 @@ fn gpu_image_prefill_matches_cpu() {
     for ((bk, gpu), chunk) in [0, 16].into_iter().flat_map(|c| common::backends().into_iter().map(move |b| (b, c))) {
         let bk = format!("{bk} chunk {chunk}");
         eprintln!("backend {bk}");
+        let lax = gpu.volta();
         let mut gm = GpuModel::load(&m, gpu, 256, chunk, 512 << 20, 0).unwrap();
         gm.adapt_every = 0;
         let got = gm.prefill_image(&p, &[feats.clone()]).unwrap();
@@ -1391,8 +1470,10 @@ fn gpu_image_prefill_matches_cpu() {
         let diff = got.iter().zip(&want).fold(0f32, |a, (x, y)| a.max((x - y).abs()));
         eprintln!("backend {bk}: argmax {} vs {}, max |dlogit| {diff:.4} (range {range:.2})", ops::argmax(&got), ops::argmax(&want));
         assert_eq!(ops::argmax(&got), ops::argmax(&want), "backend {bk}");
-        // qwen4exp (hyper-connections, PLE) drifts further from the CPU; qwen4exp_gpu_matches_cpu allows 10% too.
-        let tol = if m.cfg.hc_n > 0 { 0.1 } else { 0.05 };
+        // qwen4exp (hyper-connections, PLE) drifts further from the CPU; qwen4exp_gpu_matches_cpu allows 10% too. So do
+        // GPUs below sm_80 (`volta`): with the experts in layer order the default model is off by 5.5% of the range at
+        // one token a forward and 6.4% batched on a GTX 1660 SUPER, and by 8.0% and 7.0% on a T4.
+        let tol = if m.cfg.hc_n > 0 || lax { 0.1 } else { 0.05 };
         assert!(diff <= tol * range, "backend {bk}: {diff} vs range {range}");
 
         let mut next = ops::argmax(&got) as u32;

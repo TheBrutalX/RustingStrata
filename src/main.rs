@@ -546,14 +546,12 @@ impl Runner<'_> {
         }
     }
     /// Feed a chat prompt as a fresh sequence, reusing the earlier request's state for the shared message history
-    /// (GPU; `history` is the prompt without the assistant header, `system` its system and tools block, kept for
+    /// (GPU; `h` is the prompt without the assistant header, `system` its system and tools block, kept for
     /// later requests that rewrite the history). Returns the logits and the number of tokens reused.
-    fn chat(&mut self, tok: &Tokenizer, prompt: &str, history: &str, system: &str, live: &mut term::Live) -> anyhow::Result<(Vec<u32>, Vec<f32>, usize)> {
-        let ids = tok.encode(prompt)?;
-        let h = tok.encode(history)?;
-        let keep = if ids.starts_with(&h) { h.len() } else { 0 };
-        let s = if system.is_empty() { vec![] } else { tok.encode(system)? };
-        let sys = if ids.starts_with(&s) && s.len() <= keep { s.len() } else { 0 };
+    /// `ids`, `h`, `s`: the prompt, the history and the system block, tokenized.
+    fn chat(&mut self, ids: Vec<u32>, h: &[u32], s: &[u32], live: &mut term::Live) -> anyhow::Result<(Vec<u32>, Vec<f32>, usize)> {
+        let keep = if ids.starts_with(h) { h.len() } else { 0 };
+        let sys = if ids.starts_with(s) && s.len() <= keep { s.len() } else { 0 };
         live.prefill_total(ids.len().saturating_sub(keep));
         live.prefill_cached(keep);
         let (logits, reused) = match self {
@@ -813,9 +811,9 @@ impl Engine {
     /// --ctx look implicit to the main engine's runner.
     fn own_calib(&self, model: &Path) {
         restore_calib_env();
-        let Ok(g) = Gguf::open(model) else { return };
-        let arch = g.get("general.architecture").ok().and_then(|v| v.as_str()).unwrap_or("");
-        if !rusting_strata::config::OWN_ARCHS.contains(&arch) { return; }
+        // The header only: a full open maps the other shards and `--ple` and says so, and `open_model` says it again.
+        let Some(arch) = Gguf::arch(model) else { return };
+        if !rusting_strata::config::OWN_ARCHS.contains(&arch.as_str()) { return; }
         // Like `runner`, look up the file under the backend that really opened: with no --backend, CUDA may fall
         // back to Vulkan, and `calibrate` writes the file under that name.
         let Some(&d) = self.device.first() else { return };
@@ -1472,12 +1470,13 @@ fn build_image_prompt(tok: &Tokenizer, input: &ImageInput, images: &[String], pr
         tok.token_id("<|image_pad|>").context("tokenizer has no <image_pad|>")?,
     );
     let tokens = "<|vision_start|><|image_pad|><|vision_end|>";
-    let n_mark = prompt.matches("<image>").count();
+    let mark = rusting_strata::chat::image_mark(prompt);
+    let n_mark = if images.is_empty() { 0 } else { prompt.matches(mark).count() };
     let text = if n_mark == 0 {
         format!("{}{}", tokens.repeat(images.len()), prompt)
     } else {
         anyhow::ensure!(n_mark == images.len(), "prompt has {n_mark} <image> placeholder(s) for {} --image(s)", images.len());
-        prompt.replace("<image>", tokens)
+        prompt.replace(mark, tokens)
     };
     let ids = tok.encode(&text)?;
     vision::expand_images(&ids, start, end, pad, &input.grids)
@@ -3023,7 +3022,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                             Some(j) => j.render(&serve::jinja_context(&msgs, &Value::Array(vec![]), &Default::default(), think, engine.preserve_thinking, false)?)?,
                             None => tpl.render(&msgs, &[], think, engine.preserve_thinking, false),
                         };
-                        let (ids, logits, _) = r.chat(&tok, &prompt, &history, "", &mut _live)?;
+                        let (ids, logits, _) = r.chat(tok.encode(&prompt)?, &tok.encode(&history)?, &[], &mut _live)?;
                         (ids, logits)
                     }
                 };
@@ -4677,11 +4676,38 @@ fn decode(r: &mut Runner, tok: &Tokenizer, mtp: bool, smp: &mut Sampler, mut log
     let mut fed = Vec::new();  // the tokens the GPU model took, for `keep_reply`
     // With a logit_bias or grammar every token is picked from the logits here: no speculation, no argmax on the GPU.
     let free = smp.limit.is_none();
+    // A token's text out (once it ends on a whole character); true: stop. The think block is tracked by the
+    // sampler's boundary tracker (`smp.boundary`), fed from every accepted token, so this only decodes and emits.
+    macro_rules! out_text { () => {{
+        let s = tok.decode(&out[start..])?;
+        let mut stop = false;
+        if !s.ends_with('\u{fffd}') {
+            stop = emit(&s)?;
+            start = out.len();
+        }
+        stop
+    }} }
     'outer: while out.len() < n {
         if let Some(b) = &smp.boundary { smp.in_think = b.in_think; }
         let next = match ahead.take() { Some(t) => t, None => smp.pick(&logits)? as u32 };
         if eos.contains(&next) { stopped = true; break; }
         let mut feed = false;
+        // The first token goes out before the forward that feeds it (time to first token); each step below returns
+        // it first. A stop on it leaves it unfed, so no reply is kept. Not for `--parallel`, which has its own order.
+        let first = out.is_empty() && !matches!(r, Runner::Slot(_));
+        if first {
+            out.push(next);
+            term::decoded(1);
+            if out_text!() { stopped = true; break; }
+        }
+        // Near the token limit, whitespace after text may end the reply, and the next history trims it: save the
+        // state before it, as the last `spec_step` may not reach back that far (`keep_reply`).
+        // ponytail: a trailing run longer than 16 tokens still keeps the whole reply (the next turn misses).
+        if let Runner::Gpu(g) = r && n - out.len() <= 16 && !fed.is_empty()
+            && tok.decode(&[next]).is_ok_and(|s| !s.is_empty() && s.trim().is_empty())
+            && !tok.decode(&fed[fed.len().saturating_sub(4)..])?.ends_with(char::is_whitespace) {
+            g.mark_reply(fed.len(), row)?;
+        }
         let toks = match r {
             Runner::Gpu(g) if free && mtp && g.ngram.is_some() => {
                 let (toks, nx, rw) = g.hybrid_spec_step(next, row, smp)?;
@@ -4691,6 +4717,15 @@ fn decode(r: &mut Runner, tok: &Tokenizer, mtp: bool, smp: &mut Sampler, mut log
             Runner::Gpu(g) if free && mtp => {
                 // No drafts past the token limit: the state kept for the next turn ends where the reply does.
                 let cap = if g.has_dflash() || g.has_ext_draft() { g.k } else { g.k.min(n - out.len() - 1) };
+                // The last token, whitespace: the next history trims it, so the state kept for it stays before it.
+                if cap == 0 && !g.has_dflash() && !g.has_ext_draft() && tok.decode(&[next]).is_ok_and(|s| !s.is_empty() && s.trim().is_empty()) {
+                    if !first {
+                        out.push(next);
+                        term::decoded(1);
+                        if emit(&tok.decode(&out[start..])?)? { stopped = true; }
+                    }
+                    break 'outer;
+                }
                 let k = std::mem::replace(&mut g.k, cap);
                 let r = g.spec_step(next, row, smp);
                 g.k = k;
@@ -4734,7 +4769,7 @@ fn decode(r: &mut Runner, tok: &Tokenizer, mtp: bool, smp: &mut Sampler, mut log
             Runner::Slot(c) if free && smp.temp <= 0.0 => ahead = Some(c.step(next, false)?.0),
             _ => logits = r.step(next)?,
         } } } }
-        for t in toks {
+        for t in toks.into_iter().skip(first as usize) {
             if eos.contains(&t) { stopped = true; break 'outer; }
             if out.len() == n { break; }
             out.push(t);
@@ -4747,11 +4782,7 @@ fn decode(r: &mut Runner, tok: &Tokenizer, mtp: bool, smp: &mut Sampler, mut log
                     b.observe(id);
                 }
             }
-            let s = tok.decode(&out[start..])?;
-            if !s.ends_with('\u{fffd}') {
-                if emit(&s)? { stopped = true; if feed { r.step(next)?; } break 'outer; }
-                start = out.len();
-            }
+            if out_text!() { stopped = true; if feed { r.step(next)?; } break 'outer; }
         }
         feed!();
         let (in_think, saw_close, tail_nl) = match &smp.boundary {
@@ -4794,7 +4825,14 @@ fn decode(r: &mut Runner, tok: &Tokenizer, mtp: bool, smp: &mut Sampler, mut log
     if let Runner::Gpu(g) = r && let Some(ng) = g.ngram.as_mut() {
         let _ = ng.save_dynamic();
     }
-    if let Runner::Gpu(g) = r { g.keep_reply(&fed, row)?; }
+    if let Runner::Gpu(g) = r {
+        // Templates trim the reply: its trailing whitespace is not in the next history.
+        let mut keep = fed.len();
+        if !fed.last().is_some_and(|t| eos.contains(t)) {
+            while keep > 0 && tok.decode(&fed[..keep])?.ends_with(char::is_whitespace) { keep -= 1; }
+        }
+        g.keep_reply(&fed, row, fed.len() - keep)?;
+    }
     Ok((out, stopped))
 }
 
@@ -7938,9 +7976,15 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, mut l: Option<&mu
             let (prompt, system, render_history) = render_chat(tpl, jinja, &req, req.think.unwrap_or(e.think_default), preserve)?;
             let images: Vec<String> = req.messages.iter().flat_map(|m| m.images.iter().cloned()).collect();
             // An image the server cannot use (no projector, a URL that is not an image) gets a 400, not a dropped connection.
+            let mut hist_ids = Vec::new();
             let (image_input, vision_prompt, ids) = match (|| -> anyhow::Result<_> {
                 if images.is_empty() {
-                    return Ok((None, None, tok.encode(&prompt)?));
+                    // The history (for the tokens `chat` reuses) beside the prompt: each is ~30 ms at 64K tokens.
+                    // `render_history` is the jinja-aware renderer that produced `prompt`, so it stays a prefix of it and the
+                    // rows `chat` reuses are kept correct with --jinja.
+                    let (ids, h) = rayon::join(|| tok.encode(&prompt), || tok.encode(&render_history));
+                    hist_ids = h?;
+                    return Ok((None, None, ids?));
                 }
                 let mmproj = e.mmproj_for(&l.path);
                 let mmproj = mmproj.as_deref().context("image input needs --mmproj")?;
@@ -8027,7 +8071,8 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, mut l: Option<&mu
             if think_open && let (Some(c), Some(close)) = (smp.limit.as_mut(), tok.token_id("</think>")) { c.after_think(close); }
             let mut think = Think::new(think_open);
             let mut blocks = AnthStream::new(think_open);  // a Messages API stream's content blocks
-            let n_system = tok.encode(&system)?.len();
+            let sys_ids = tok.encode(&system)?;
+            let n_system = sys_ids.len();
             let (mut t0, mut t1) = (Instant::now(), Instant::now());
             // Under `--parallel` a request is busy (and its prefill timed) from when the model takes it, not while it
             // waits for a slot.
@@ -8054,7 +8099,8 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, mut l: Option<&mu
                         let (logits, reused) = r.chat_image(p, &input.embeddings, &input.hashes, *keep, &mut _live)?;
                         (p.ids.clone(), logits, reused)
                     }
-                    None => r.chat(tok, &prompt, &chat_history, &system, &mut _live)?,
+                    None => r.chat(ids.clone(), &hist_ids,
+                                   if system.is_empty() { &[] } else { &sys_ids }, &mut _live)?,
                 }))?;
                 (_, logits, cached) = (chat_ids, chat_logits, chat_cached);
                 _live.prefill_cached(cached);
@@ -8131,6 +8177,13 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, mut l: Option<&mu
                         let sent = send(&mut w, "500 Internal Server Error", json!({"error": {"message": format!("{err:#}"), "type": "server_error"}}));
                         serve::exit_if_gpu_dead(&err);
                         return sent;
+                    }
+                    // A stream that already started ends with an error event, so the client shows the message
+                    // instead of a stream that just stops (as llama-server does).
+                    if req.stream && !gone {
+                        let msg = format!("{err:#}");
+                        let _ = if anth { sse(&mut w, json!({"type": "error", "error": {"type": "api_error", "message": msg}})) }
+                            else { write!(w, "data: {}\n\n", json!({"error": {"message": msg, "type": "server_error"}})).map_err(Into::into) };
                     }
                     return Err(err);
                 }

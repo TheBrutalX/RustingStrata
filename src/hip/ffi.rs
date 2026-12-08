@@ -25,6 +25,8 @@ pub const MEMCPY_D2D: c_int = 3;
 pub const HOST_MALLOC_PORTABLE: u32 = 1;
 pub const HOST_MALLOC_MAPPED: u32 = 2;
 pub const HOST_REGISTER_PORTABLE: u32 = 1;
+/// `hipHostRegisterMapped` (bit 1): the pages get a device address `hipHostGetDevicePointer` returns.
+pub const HOST_REGISTER_MAPPED: u32 = 2;
 pub const HOST_REGISTER_READ_ONLY: u32 = 8;
 pub const EVENT_DISABLE_TIMING: u32 = 2;
 pub const STREAM_NON_BLOCKING: u32 = 1;
@@ -187,6 +189,7 @@ pub struct Hip {
     pub init: unsafe extern "C" fn(c_int) -> c_int,
     pub device_count: unsafe extern "C" fn(*mut c_int) -> c_int,
     pub set_device: unsafe extern "C" fn(c_int) -> c_int,
+    pub set_device_flags: unsafe extern "C" fn(std::ffi::c_uint) -> c_int,
     pub device_name: unsafe extern "C" fn(*mut c_char, c_int, c_int) -> c_int,
     pub device_attribute: unsafe extern "C" fn(*mut c_int, c_int, c_int) -> c_int,
     pub mem_get_info: unsafe extern "C" fn(*mut usize, *mut usize) -> c_int,
@@ -250,6 +253,7 @@ impl Hip {
             init: g!("hipInit"),
             device_count: g!("hipGetDeviceCount"),
             set_device: g!("hipSetDevice"),
+            set_device_flags: g!("hipSetDeviceFlags"),
             device_name: g!("hipDeviceGetName"),
             device_attribute: g!("hipDeviceGetAttribute"),
             mem_get_info: g!("hipMemGetInfo"),
