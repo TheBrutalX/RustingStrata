@@ -560,7 +560,7 @@ pub(crate) fn dyn_shmem_need(name: &str) -> Option<(&'static str, usize)> {
     let family = if name.starts_with("attn_prefill_gather") { "attn_prefill_gather" }
         else if name.starts_with("attn_prefill") { "attn_prefill_*" }
         else if name.starts_with("attn_decode_gqa") { "attn_decode_gqa*" }
-        else if name.starts_with("gemvn") { "gemvn_*" }
+        else if name.starts_with("gemvn") || name.starts_with("gemvr") { "gemvn_*" }
         else if name.starts_with("mla_attn") { "mla_attn*" }
         else { return None };
     let need = match family {
@@ -666,6 +666,7 @@ pub(crate) fn kernel_names_with(sm80: bool, dp4a: bool) -> Vec<String> {
     KERNELS.iter().map(|s| s.to_string())
         .chain(QTYPES.iter().flat_map(|&t| ["dequant", "dequant_h", "dequant_hg", "gemv", "gemvn", "moe_gemv", "gemm", "gemms", "gemmm"].map(|p| kname(p, t))))
         .chain(QTYPES.iter().flat_map(|&t| ["gemv", "gemvn", "moe_gemv"].map(|p| kname(p, t) + "_p")))
+        .chain(QTYPES.iter().filter(|t| !t.float_x()).flat_map(|&t| [kname("gemvr", t), kname("gemvr", t) + "_p"]))
         .chain(QTYPES.iter().filter(int8_i).flat_map(|&t| [kname("gemmi", t), kname("gemmis", t)]))
         .chain(QTYPES.iter().filter(int8_d).map(|&t| kname("gemmd", t)))
         .chain([64, 128, 256, 512].iter().flat_map(|h| [format!("attn_decode_{h}"), format!("attn_decode_gqa_{h}")]))
@@ -1774,6 +1775,8 @@ impl Backend for Gpu {
 
     fn beside_overlaps(&self) -> bool { true }
 
+    fn batch_overlaps(&self) -> bool { true }
+
     fn beside(&self, f: &mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()> {
         self.side.join(&self.stream)?;
         self.nb.store(BESIDE, Relaxed);
@@ -1783,6 +1786,8 @@ impl Backend for Gpu {
         if let Some(p) = self.lag.lock().unwrap().replace(e) { self.stream.wait(&p)?; }
         r
     }
+
+    fn copy_beside_overlaps(&self) -> bool { true }
 
     fn copy_beside(&self, f: &mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()> {
         self.copy.join(&self.stream)?;
@@ -2007,6 +2012,31 @@ impl Backend for Gpu {
         c.grid_dim.2 = if pair.is_some() { 2 } else { 1 };
         if xq != 0 { c.shared_mem_bytes = 0; }
         launch!(self, &kn, c, w, ids, stride as i64, x, x_stride as i32, xg as i32, y, rows as i32, ncols, rpw as i32, w2, y2, xq);
+        Ok(())
+    }
+
+    fn supports_gemv_rows(&self) -> bool { true }
+
+    fn gemv_rows(&self, w: &GpuTensor, x: u64, ids: u64, n_rows: usize, y: u64) -> anyhow::Result<()> {
+        self.gemv_rows_n(w, x, w.cols, 0, ids, n_rows, y, 1)
+    }
+
+    /// `y[t * n_rows + i] = W[ids[i]] x[t]`: gemvn's launch over the rows named by `ids` (i32), four inputs a launch.
+    fn gemv_rows_n(&self, w: &GpuTensor, x: u64, x_stride: usize, xq: u64, ids: u64, n_rows: usize, y: u64, nt: usize) -> anyhow::Result<()> {
+        if Self::float_ty(w.ty) { bail!("gemv_rows: float weights unsupported"); }
+        if nt == 0 { bail!("gemv_rows_n: no inputs"); }
+        if n_rows == 0 { return Ok(()); }
+        let (ncols, kn) = Self::gemv_cols("gemvr", w.ty, w.cols)?;
+        let (mut c, rpw) = Self::gemv_cfg(w.ty, n_rows, w.cols, 1);
+        let per = c.shared_mem_bytes;
+        for t0 in (0..nt).step_by(4) {
+            let n = (nt - t0).min(4);
+            let (xt, yt) = (x + 4 * (t0 * x_stride) as u64, y + 4 * (t0 * n_rows) as u64);
+            let (xqt, xdo) = if xq == 0 { (0, 0) } else { (xq + (t0 * w.cols) as u64, ((nt - t0) * w.cols + t0 * w.cols / 8) as i64) };
+            c.shared_mem_bytes = if xq == 0 { per * n as u32 } else { 0 };
+            if c.shared_mem_bytes > self.max_smem { bail!("gemv_rows: {} columns need {} B of shared memory", w.cols, c.shared_mem_bytes); }
+            launch!(self, &kn, c, w.ptr, ids, xt, x_stride as i32, yt, n_rows as i32, ncols, rpw, n as i32, xqt, xdo, w.scale);
+        }
         Ok(())
     }
 
@@ -2532,6 +2562,8 @@ impl Backend for Gpu {
         Ok(())
     }
 
+    // gemvq runs more than 4 rows 4 at a time; each row's sums are the same either way.
+    fn verify_rows(&self) -> usize { crate::cpu_worker::TMAX }
     fn host_share(&self) -> bool { true }
 
     fn host_is_pinned(&self, data: &[u8]) -> bool {
@@ -2874,9 +2906,9 @@ mod tests {
     #[test]
     fn kernel_names() {
         let (sm70, sm80) = (super::kernel_names_with(false, false), super::kernel_names_with(true, false));
-        // +3 over upstream's 542/470: the fork's cuBLASLt dequant helpers in KERNELS.
-        assert_eq!(sm80.len(), 545);
-        assert_eq!(sm70.len(), 473);
+        // +3 over upstream's 590/518: the fork's cuBLASLt dequant helpers in KERNELS.
+        assert_eq!(sm80.len(), 593);
+        assert_eq!(sm70.len(), 521);
         assert!(sm70.iter().all(|n| !n.starts_with("gemmi") && !n.starts_with("gemmd")),
             "sm_70 must not load the int8 prefill GEMM: {:?}",
             sm70.iter().filter(|n| n.starts_with("gemmi")).collect::<Vec<_>>());
@@ -2887,7 +2919,7 @@ mod tests {
     #[test]
     fn kernel_names_tu11x_dp4a() {
         let tu11x = super::kernel_names_with(false, true);
-        assert_eq!(tu11x.len(), 521); // +3 fork cuBLASLt dequant kernels
+        assert_eq!(tu11x.len(), 569); // +3 fork cuBLASLt dequant kernels
         assert!(tu11x.contains(&"gemmi_q4_k".to_string()));
         assert!(tu11x.contains(&"gemmis_q8_0".to_string()));
         assert!(tu11x.iter().all(|n| !n.starts_with("gemmd")),

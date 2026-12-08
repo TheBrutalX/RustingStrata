@@ -240,6 +240,9 @@ pub trait Backend: Send {
     /// Queue the ops of `f`, none of which reads what another writes, with no ordering among them (Vulkan: no
     /// barriers between them); ops after the batch see all their results.
     fn batch(&self, f: &mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()> { f() }
+    /// Whether the ops of a `batch` run beside each other (CUDA: two streams, Vulkan: no barriers). Where they do not,
+    /// the forward may merge a batched GEMV into an earlier launch instead.
+    fn batch_overlaps(&self) -> bool { false }
     /// Queue the ops of `f` in order, its host copies beside its other ops (CUDA: on a side stream), so none of
     /// those ops may read what a copy writes. The copies see the ops before `f`. Ops after `f` see the copies of the
     /// `beside` before this one, not yet these: they run on beside the next `beside` too (`beside_join` waits).
@@ -249,6 +252,8 @@ pub trait Backend: Send {
     /// The host copies of `f` on a stream of their own (CUDA), after the ops queued before and beside every op queued
     /// after, until `copy_join`. Unlike `beside`, the kernels `batch` puts on its second stream do not wait for them.
     fn copy_beside(&self, f: &mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()> { f() }
+    /// Whether `copy_beside` puts its copies on a queue of their own, beside the ops queued after them.
+    fn copy_beside_overlaps(&self) -> bool { false }
     /// Like `copy_beside`, for transfers whose buffers are already safe to write beside outstanding work.
     fn copy_independent(&self, f: &mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()> { f() }
     /// Ops after this see the copies of the last `copy_beside` or `copy_independent`.
@@ -610,6 +615,9 @@ pub trait Backend: Send {
         self.swiglu(g, u, rows * n)?;
         Ok(0)
     }
+    /// `swiglu_q` of two (g, u, n, rows, xq) sets into their xq in one launch where the backend can (true); false:
+    /// nothing ran. Only for a backend whose `swiglu_q` quantizes (returns its xq).
+    fn swiglu_q2(&self, _a: (u64, u64, usize, usize, u64), _b: (u64, u64, usize, usize, u64)) -> anyhow::Result<bool> { Ok(false) }
     fn ssm_gates(&self, beta: u64, g: u64, dt_bias: u64, a: u64, n: usize, nv: usize) -> anyhow::Result<()>;
     /// One token's causal conv and SiLU; then the first `nn` groups of 128 channels are l2-normalized as `l2_norm` does.
     fn conv_silu(&self, qkv: u64, state: u64, w: u64, y: u64, ch: usize, kw: usize, nn: usize, eps: f32) -> anyhow::Result<()>;
