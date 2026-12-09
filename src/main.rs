@@ -725,6 +725,33 @@ fn parse_cpu_frac(value: &str) -> Result<f64, String> {
         .ok_or_else(|| "CPU fraction must be between 0 and 1".into())
 }
 
+/// `--kv-unified` shares one budget across slots, so it needs more than one. Pure so the rule is testable without a
+/// model or a server.
+fn kv_unified_slots_ok(kv_unified: bool, parallel: usize) -> bool { !kv_unified || parallel > 1 }
+
+#[cfg(test)]
+mod kv_unified_chunk_tests {
+    use super::{kv_unified_slots_ok, ChunkArg, Cli, Cmd};
+    use clap::Parser;
+
+    /// CPU-only: `--kv-unified` keeps `--parallel` above one, and more than one slot cannot hold the per-prompt
+    /// dynamic arena, so `--chunk dynamic` falls back to a fixed chunk (the load says so). No behaviour change.
+    #[test]
+    fn kv_unified_keeps_multiple_slots_and_a_fixed_chunk() {
+        assert!(!kv_unified_slots_ok(true, 1));
+        for n in 2..=4 { assert!(kv_unified_slots_ok(true, n), "parallel {n}"); }
+        assert!(kv_unified_slots_ok(false, 1));
+        assert!(rusting_strata::gpu_model::GpuModel::dynamic_arena_slots_ok(1));
+        for n in 2..=4 { assert!(!rusting_strata::gpu_model::GpuModel::dynamic_arena_slots_ok(n), "arena at {n} slots"); }
+        let Some(Cmd::Serve { host, engine, .. }) = Cli::try_parse_from([
+            "rustingstrata", "serve", "--kv-unified", "--parallel", "3", "--chunk", "dynamic",
+        ]).unwrap().cmd else { panic!("serve expected") };
+        assert!(host.kv_unified);
+        assert_eq!(host.parallel, 3);
+        assert_eq!(engine.chunk, Some(ChunkArg::Dynamic));
+    }
+}
+
 /// `--reasoning-effort`: a level name, or Inkling 2's number from 0 to 0.99 (what a request may send).
 fn parse_effort(value: &str) -> Result<String, String> {
     const NAMES: [&str; 8] = ["none", "off", "minimal", "low", "medium", "high", "xhigh", "max"];
@@ -3209,7 +3236,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             engine.kv_unified = host.kv_unified;
             // Before the model is loaded: a slot count outside 1..=255 is an invalid request, not a downgrade.
             anyhow::ensure!((1..=255).contains(&engine.parallel), "--parallel {}: 1 to 255 slots", engine.parallel);
-            anyhow::ensure!(!engine.kv_unified || engine.parallel > 1, "--kv-unified needs --parallel greater than 1");
+            anyhow::ensure!(kv_unified_slots_ok(engine.kv_unified, engine.parallel), "--kv-unified needs --parallel greater than 1");
             if let Some(p) = &host.slot_save_path {
                 anyhow::ensure!(p.is_dir(), "--slot-save-path {} is not a directory", p.display());
             }

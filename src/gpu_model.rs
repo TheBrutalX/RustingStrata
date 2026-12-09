@@ -3126,12 +3126,16 @@ impl<'a> GpuModel<'a> {
         self.pf_auto.map_or_else(|| self.pf.as_ref().map_or(0, |p| p.chunk), |a| a.max)
     }
 
+    /// The dynamic arena is per prompt, so more than one slot keeps a fixed chunk (`--kv-unified` needs more than
+    /// one slot and therefore always falls back). Kept pure so the rule can be tested without loading a model.
+    pub fn dynamic_arena_slots_ok(ns: usize) -> bool { ns == 1 }
+
     /// Whether a load of `m` can hold the dynamic arena. `--parallel` above 1, a LoRA, a multi-stream model, the
     /// mapped experts and the growing KV cache keep a fixed chunk instead, and only those loads run at a chunk other
     /// than the resting one.
     pub fn arena_possible(m: &Model, ns: usize) -> bool {
         let c = &m.cfg;
-        c.is_moe() && c.mhc_streams == 0 && ns == 1 && m.loras.is_empty()
+        c.is_moe() && c.mhc_streams == 0 && Self::dynamic_arena_slots_ok(ns) && m.loras.is_empty()
             && !crate::expert_cache::map_wanted(m)
             && !std::env::var_os("STRATA_KV_GROW_MOE").is_some_and(|v| v != "0")
     }
