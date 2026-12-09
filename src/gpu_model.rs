@@ -3002,6 +3002,60 @@ impl<'a> GpuModel<'a> {
             self.kv_cap[s] = new;
             return Ok(());
         }
+        // A unified slot shrinking (reset/erase back to base, or a victim reclaimed to one token) must never hold
+        // the old and the new buffers at once: at full VRAM even a smaller replacement would not fit alongside
+        // the old set, and the old fall-through allocated first and reported a misleading "no VRAM to grow"
+        // error for a shrink (issue #174). Release the old set before allocating the smaller one, and publish
+        // the new capacity only after every replacement is ready. A shrink has no room for the old rows, so
+        // `keep` does not apply here.
+        if self.kv_budget > 0 && new < cap && cap > 0 {
+            // Graphs embed raw buffer addresses: clear them before any buffer is replaced.
+            self.gpu.graph_clear()?;
+            let targets = self.slot_kv_targets();
+            // Byte sizes come from the installed buffers, so they honour the backend's KV layout/quantization.
+            let mut sizes = Vec::with_capacity(targets.len());
+            for t in &targets {
+                let (kc, vc) = self.kv_pair(*t, s);
+                sizes.push((kc.len() / cap * new, vc.len() / cap * new));
+            }
+            // Allocate every placeholder before touching a real buffer: a failure here changes nothing.
+            let mut placeholders = Vec::with_capacity(2 * targets.len());
+            for _ in 0..2 * targets.len() { placeholders.push(self.gpu.alloc(1)?); }
+            let mut ph = placeholders.drain(..);
+            let mut old = Vec::with_capacity(2 * targets.len());
+            for t in &targets {
+                let (kc, vc) = self.kv_pair_mut(*t, s);
+                old.push(std::mem::replace(kc, ph.next().unwrap()));
+                old.push(std::mem::replace(vc, ph.next().unwrap()));
+            }
+            drop(old);
+            // Allocate the whole smaller set before installing any of it. If one allocation fails the slot holds
+            // only placeholders: poison it so `kv_need` refuses it until `reset` rebuilds it at base capacity,
+            // and drop the state that described rows that no longer exist.
+            let install = (|| -> anyhow::Result<Vec<(KvTarget, Buf, Buf)>> {
+                let mut fresh = Vec::with_capacity(targets.len());
+                for (t, (kb, vb)) in targets.iter().zip(&sizes) {
+                    fresh.push((*t, self.gpu.alloc(*kb)?, self.gpu.alloc(*vb)?));
+                }
+                self.gpu.sync()?;
+                Ok(fresh)
+            })();
+            let fresh = match install {
+                Ok(f) => f,
+                Err(e) => {
+                    self.kv_cap[s] = 1;
+                    if let Some(v) = self.kv_invalid.get_mut(s) { *v = true; }
+                    self.drop_slot_cache(s);
+                    let _ = self.gpu.graph_clear();
+                    return Err(e.context(format!(
+                        "unified KV shrink to {new} failed after the old buffers were freed; slot {s} is invalid until reset")));
+                }
+            };
+            self.kv_swap_in(s, fresh);
+            self.kv_cap[s] = new;
+            if let Some(v) = self.kv_invalid.get_mut(s) { *v = false; }
+            return Ok(());
+        }
         // Non-unified growth: a `KvNoRoom` (real or injected in tests) is what `kv_reserve` turns into a sliding
         // window. Upstream also gives the expert cache back VRAM and retries once before failing.
         #[cfg(test)]
