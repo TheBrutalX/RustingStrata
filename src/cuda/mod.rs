@@ -819,7 +819,7 @@ fn ptx(src: &str, arch: &'static str, cc: (i32, i32)) -> anyhow::Result<Ptx> {
     // Recheck under the lock: another process may have published the cubin while we waited for it.
     if let Some(b) = read_cached_cubin(&path) { return Ok(Ptx::from_binary(b)); }
     prune_ptx(&dir, Duration::from_secs(7 * 86400));
-    crate::say!("compiling CUDA kernels for {arch} with NVRTC {tag} (first run only, ~15 s)");
+    crate::say!("compiling CUDA kernels for {arch} with NVRTC {tag} (first run only)");
     let b = nvrtc::cubin(src, arch)?;
     let b = cached_or_publish(&dir, &path, b);
     drop(lock);
@@ -3017,8 +3017,9 @@ mod tests {
     }
 
     /// The distinct full-source variants the two NVRTC tests compile, plus the sm_70 q4 source the active service
-    /// builds through `Gpu::new` (`device_source(4, 4, false, false)`). Any further variant seen in a compile trace
-    /// belongs here; its identity must be confirmed from the trace, never inferred from a cubin count.
+    /// builds through `Gpu::new` (`device_source(2, 2, true, false)`: `q4` is mode 2, and Volta takes the
+    /// tensor-core branch). Any further variant seen in a compile trace belongs here; its identity must be
+    /// confirmed from the trace, never inferred from a cubin count.
     fn warmup_variants() -> Vec<WarmupVariant> {
         let def = super::Tune::def();
         let c23 = super::Tune { gemm_bk: 32, gemm_min_blocks: 2, ..def };
@@ -3037,7 +3038,7 @@ mod tests {
             v("sm75-q2", super::source(3, 3, false), "sm_75", (7, 5)),
             v("sm75-turbo4", super::source(4, 4, false), "sm_75", (7, 5)),
             v("sm75-mma-fma", super::device_source(0, 0, false, true), "sm_75", (7, 5)),
-            v("sm70-q4", super::device_source(4, 4, false, false), "sm_70", (7, 0)),
+            v("sm70-q4", super::device_source(2, 2, true, false), "sm_70", (7, 0)),
         ]
     }
 
@@ -3136,6 +3137,20 @@ mod tests {
         let v = warmup_variants();
         assert_eq!(v.len(), 13);
         assert_eq!(unique_variants(&v, &tag).len(), 13, "two variants share a cubin key");
+        // Derive the active q4 service source the same way `Gpu::new` does: `--kv q4` is mode 2 (not turbo4's 4),
+        // Volta takes the tensor-core branch, and no Turing CUDA-core define. Require it by source bytes and arch,
+        // so the cold run provably seeds the service's cubin and not just thirteen distinct keys.
+        let q4 = super::parse_kv_mode("q4");
+        assert_eq!(q4, 2, "q4 must be the mode-2 cache, not turbo4");
+        let cc = (7, 0);
+        let gemm_fma = false; // the active profile does not set STRATA_GEMM_FMA
+        let gemm_tc = !gemm_fma && cc < (7, 5);
+        assert!(gemm_tc, "sm_70 must compile the tensor-core source");
+        let mma_fma = super::turing_fma("Tesla V100-SXM2-32GB", cc, gemm_fma, false);
+        assert!(!mma_fma, "Volta never takes the Turing CUDA-core branch");
+        let service_src = super::device_source(q4, q4, gemm_tc, mma_fma);
+        assert!(v.iter().any(|x| x.arch == "sm_70" && x.src == service_src),
+            "the manifest must contain the active q4 service source");
         let mut with_dup = v.clone();
         with_dup.push(WarmupVariant { name: "duplicate", src: v[0].src.clone(), arch: v[0].arch, cc: v[0].cc });
         assert_eq!(unique_variants(&with_dup, &tag).len(), 13, "a repeated key must be deduplicated");
