@@ -1848,21 +1848,59 @@ impl GpuModel<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::{GpuModel, pack_expert_rows, split_cpu_experts};
+    use super::{GpuModel, Mixer, pack_expert_rows, split_cpu_experts};
     use crate::backend::{Backend, Buf, GpuTensor};
     use crate::gguf::Gguf;
     use crate::model::Model;
     use crate::quant::GgmlType;
     use crate::rope::RopeParams;
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
+    /// The owner of a stub `Buf`: returns its bytes to the backend's live counter when the buffer is dropped.
+    struct LiveBytes {
+        live: std::sync::Arc<AtomicUsize>,
+        bytes: usize,
+    }
+    impl Drop for LiveBytes {
+        fn drop(&mut self) { self.live.fetch_sub(self.bytes, Ordering::Relaxed); }
+    }
+
+    /// Handle to a stub's live-byte counter and ceiling, so a test can model a full card: `ceiling == 0` is unlimited.
+    #[derive(Clone)]
+    struct StubControl {
+        live: std::sync::Arc<AtomicUsize>,
+        ceiling: std::sync::Arc<AtomicUsize>,
+        fail_min: std::sync::Arc<AtomicUsize>,
+    }
+    impl StubControl {
+        fn live_bytes(&self) -> usize { self.live.load(Ordering::Relaxed) }
+        fn set_ceiling(&self, bytes: usize) { self.ceiling.store(bytes, Ordering::Relaxed); }
+        /// Fail any allocation of at least `bytes`; `0` disables. The shrink's placeholders are tiny, so a
+        /// threshold above them targets only the real replacement buffers allocated after the old set is freed.
+        fn arm_fail_min(&self, bytes: usize) { self.fail_min.store(bytes, Ordering::Relaxed); }
+        fn disarm(&self) { self.fail_min.store(0, Ordering::Relaxed); }
+    }
 
     struct StubBackend {
         next_addr: AtomicU64,
+        live: std::sync::Arc<AtomicUsize>,
+        ceiling: std::sync::Arc<AtomicUsize>,
+        fail_min: std::sync::Arc<AtomicUsize>,
     }
 
     impl StubBackend {
-        fn new() -> Box<dyn Backend> {
-            Box::new(StubBackend { next_addr: AtomicU64::new(0x1000) })
+        fn new() -> Box<dyn Backend> { Self::new_with_control().0 }
+        fn new_with_control() -> (Box<dyn Backend>, StubControl) {
+            let live = std::sync::Arc::new(AtomicUsize::new(0));
+            let ceiling = std::sync::Arc::new(AtomicUsize::new(0));
+            let fail_min = std::sync::Arc::new(AtomicUsize::new(0));
+            let backend = Box::new(StubBackend {
+                next_addr: AtomicU64::new(0x1000),
+                live: std::sync::Arc::clone(&live),
+                ceiling: std::sync::Arc::clone(&ceiling),
+                fail_min: std::sync::Arc::clone(&fail_min),
+            });
+            (backend, StubControl { live, ceiling, fail_min })
         }
     }
 
@@ -1871,8 +1909,26 @@ mod tests {
         fn device(&self) -> String { "stub".into() }
         fn alloc(&self, bytes: usize) -> anyhow::Result<Buf> {
             let len = bytes.max(1);
+            let fail_min = self.fail_min.load(Ordering::Relaxed);
+            if fail_min != 0 && len >= fail_min {
+                anyhow::bail!("stub backend injected allocation failure for {len} bytes");
+            }
+            let ceiling = self.ceiling.load(Ordering::Relaxed);
+            if ceiling != 0 {
+                let mut cur = self.live.load(Ordering::Relaxed);
+                loop {
+                    anyhow::ensure!(cur.saturating_add(len) <= ceiling,
+                        "stub backend ceiling: {len} more bytes over {cur} of {ceiling}");
+                    match self.live.compare_exchange_weak(cur, cur + len, Ordering::Relaxed, Ordering::Relaxed) {
+                        Ok(_) => break,
+                        Err(actual) => cur = actual,
+                    }
+                }
+            } else {
+                self.live.fetch_add(len, Ordering::Relaxed);
+            }
             let addr = self.next_addr.fetch_add((len as u64).next_multiple_of(256), Ordering::Relaxed);
-            Ok(Buf::new(addr, len, ()))
+            Ok(Buf::new(addr, len, LiveBytes { live: std::sync::Arc::clone(&self.live), bytes: len }))
         }
         fn htod(&self, _src: &[u8], _dst: &Buf, _off: usize) -> anyhow::Result<()> { Ok(()) }
         fn dtoh(&self, _src: &Buf, _off: usize, dst: &mut [u8]) -> anyhow::Result<()> { dst.fill(0); Ok(()) }
@@ -2098,6 +2154,70 @@ mod tests {
         assert_eq!(reused, saved.len(), "the saved prefix is reused");
         assert_eq!(gm.reply_mark, 0, "the unified prefill entry must reset the reply mark");
         assert_eq!(gm.reply_base, tokens.to_vec(), "the reply base is rebuilt from the prompt");
+    }
+
+    /// A grown unified slot shrinks back to its base capacity when only the smaller replacement buffers fit.
+    /// The bug (issue #174) allocated the new set while the old, larger set was still live, so a shrink needed
+    /// old+new VRAM and reported the misleading "no VRAM to grow" error. The stub's live-byte ceiling models a
+    /// full card: with only a few bytes of slack above the current live total, the smaller set fits only if the
+    /// old buffers are released first.
+    #[test]
+    fn unified_kv_shrink_succeeds_when_only_new_buffers_fit() {
+        let path = write_tiny_qwen3_gguf("shrink");
+        let gg = Gguf::open(&path.0).unwrap();
+        let m = Model::load(&gg).unwrap();
+        let (backend, control) = StubBackend::new_with_control();
+        let mut gm = GpuModel::load_slots_kv(&m, backend, 1024, 4, 0, 2, true).unwrap();
+        assert!(gm.kv_unified());
+        let base = gm.kv0;
+        assert_eq!(gm.kv_cap[0], base);
+
+        // Grow slot 0 through the normal staged path while VRAM is still unlimited.
+        gm.kv_resize(0, base * 2, true).unwrap();
+        assert_eq!(gm.kv_cap[0], base * 2);
+        let grown = match &gm.layers[0].mixer {
+            Mixer::Attn { kc, .. } => kc[0].len(),
+            _ => unreachable!(),
+        };
+
+        // Model a full card: the only free bytes are a small slack for the two placeholder buffers used while
+        // the old set is released. The smaller set fits only after the larger one is freed.
+        control.set_ceiling(control.live_bytes() + 64);
+
+        gm.erase_slot(0).expect("a unified shrink must not need old+new buffers at once");
+        assert_eq!(gm.kv_cap[0], base, "the slot returns to its base capacity");
+        let shrunk = match &gm.layers[0].mixer {
+            Mixer::Attn { kc, .. } => kc[0].len(),
+            _ => unreachable!(),
+        };
+        assert_eq!(shrunk, grown / 2, "kv_cap and the installed buffers agree");
+    }
+
+    /// If the smaller set cannot be allocated after the old buffers were released, the slot must be poisoned
+    /// (`kv_cap = 1`, invalid) instead of claiming buffers/capacity it no longer has. A later `reset` rebuilds it.
+    #[test]
+    fn unified_kv_shrink_failure_after_release_poisons_slot() {
+        let path = write_tiny_qwen3_gguf("shrink_fail");
+        let gg = Gguf::open(&path.0).unwrap();
+        let m = Model::load(&gg).unwrap();
+        let (backend, control) = StubBackend::new_with_control();
+        let mut gm = GpuModel::load_slots_kv(&m, backend, 1024, 4, 0, 2, true).unwrap();
+        let base = gm.kv0;
+        gm.kv_resize(0, base * 2, true).unwrap();
+
+        // The fixed path allocates tiny placeholders, releases the old set, then allocates the real buffers.
+        // Failing any allocation of at least 1 KiB targets only those real, post-release buffers.
+        control.arm_fail_min(1024);
+        let err = gm.erase_slot(0).unwrap_err();
+        assert!(err.to_string().contains("invalid until reset"),
+            "a post-release failure must report a poisoned slot, got: {err:#}");
+        assert_eq!(gm.kv_cap[0], 1, "a poisoned slot claims no real capacity");
+        assert!(gm.kv_invalid[0], "the slot is invalid until reset");
+
+        control.disarm();
+        gm.erase_slot(0).expect("reset rebuilds a poisoned slot at its base capacity");
+        assert_eq!(gm.kv_cap[0], base);
+        assert!(!gm.kv_invalid[0], "the rebuilt slot is usable again");
     }
 
     fn write_tiny_mtp_gguf(tag: &str, hc_n: usize) -> TempFile {
