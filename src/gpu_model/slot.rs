@@ -2120,8 +2120,8 @@ impl GpuModel<'_> {
             if let Some(qsa) = &q.qsa { qsa.ring[q.cur].len().hash(&mut h); }
             q.kv_bufs().len().hash(&mut h);
             for (b, rows) in q.kv_bufs() { (b.len() / rows.max(1)).hash(&mut h); }
-            q.gpu.kv_words(q.ctx).hash(&mut h);
-            q.gpu.kv_words_v(q.ctx).hash(&mut h);
+            q.gpu.kv_words(q.ctx, q.m.cfg.head_dim).hash(&mut h);
+            q.gpu.kv_words_v(q.ctx, q.m.cfg.head_dim).hash(&mut h);
             p = q.next.as_deref();
         }
         h.finish()
