@@ -11,6 +11,17 @@ pub fn step_rows_max() -> usize {
     static N: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| std::env::var("STRATA_STEP_ROWS").ok().and_then(|v| v.parse().ok()).unwrap_or(STEP_ROWS).clamp(1, TMAX - 1));
     *N
 }
+/// Lazily grown scratch that does not depend on the model's shapes: the CUDA gemmd slot (16 MiB) and split-K slot (16 MiB).
+const LAZY_FIXED: usize = 32 << 20;
+
+/// VRAM the expert slots leave beyond `--vram-margin` for scratch the backend allocates lazily after them: the fixed
+/// slots plus the int8 activation buffer of `q8_x`, which holds `rows x cols x 11/8` bytes for the widest GEMM input
+/// (a Qwen4-35B-A3B part reaches 8192 columns: 44 MiB at a 4096-token chunk), and as much again for the MoE gate's copy.
+fn lazy_scratch(c: &crate::config::ModelConfig, chunk_rows: usize) -> usize {
+    let cols = [c.n_embd, c.n_head * c.head_dim, c.n_ff, c.n_ff_exp, c.n_ff_shexp, c.ssm_d_inner].into_iter().max().unwrap_or(0);
+    LAZY_FIXED + (chunk_rows * cols * 11).div_ceil(8) * 2
+}
+
 /// Positions a slot's attention KV starts with when it grows on demand (`GpuModel::kv_need`).
 const KV_START: usize = 512;
 /// The start when the slots do not all fit at `KV_START`.
@@ -250,6 +261,23 @@ struct PartCopy { ple_prev: [i64; 2], slot: Vec<Vec<u8>>, kv: Vec<Vec<u8>> }
 
 impl Parked {
     fn bytes(&self) -> usize { self.parts.iter().flat_map(|p| p.slot.iter().chain(&p.kv)).map(Vec::len).sum() }
+
+    /// Whether two states hold the same buffers. A draft head present or set aside changes which the model has, so a
+    /// state parked with one must not replace or shadow a state parked without it. Slot buffers are whole copies and
+    /// their lengths compare directly; a KV copy holds one row per token of its own state, so what must match is the
+    /// per-row width (the two states may hold different numbers of tokens).
+    fn same_shape(&self, other: &Parked) -> bool {
+        // A state with no tokens holds no rows, so a copy length says nothing about its width.
+        if self.ids.is_empty() || other.ids.is_empty() { return false }
+        self.parts.len() == other.parts.len()
+            && self.parts.iter().zip(&other.parts).all(|(x, y)| {
+                x.slot.len() == y.slot.len() && x.slot.iter().zip(&y.slot).all(|(m, n)| m.len() == n.len())
+                    && x.kv.len() == y.kv.len()
+                    && x.kv.iter().zip(&y.kv).all(|(m, n)| m.len() % self.ids.len() == 0
+                        && n.len() % other.ids.len() == 0
+                        && m.len() / self.ids.len() == n.len() / other.ids.len())
+            })
+    }
 }
 
 /// Standalone EAGLE3 1-layer GPU weights and scratch buffers.
@@ -702,7 +730,7 @@ impl MtpHead {
 #[derive(Default)]
 struct Seq { pos: usize, rope: i32, saved: Vec<(Buf, Buf)>, saved_pos: usize, saved_ids: Vec<u32>, history: Vec<u32>, live_scope: Scope, saved_scope: Scope,
              sys: Option<Stash>, sys_scope: Scope, snap_start: usize, snap_nt: usize,
-             saved_owner: u64, sys_owner: u64, ple_prev: [i64; 2], saved_ple_prev: [i64; 2], ple_undo: ([i64; 2], Vec<u32>) }
+             saved_owner: u64, sys_owner: u64, reply_kept: bool, ple_prev: [i64; 2], saved_ple_prev: [i64; 2], ple_undo: ([i64; 2], Vec<u32>) }
 
 /// See `GpuModel::sys`.
 type Stash = (Vec<Vec<u8>>, usize, [i64; 2], Vec<u32>);
@@ -769,6 +797,8 @@ pub struct GpuModel<'a> {
     /// Position of the state `mark_reply` saved inside the reply (0: none), which `keep_reply` takes when the reply's
     /// trailing whitespace starts there.
     reply_mark: usize,
+    /// The saved state is a reply `keep_reply` kept on top of the stash (the history before it). Swapped per slot.
+    reply_kept: bool,
     /// Host copy of the saved state at the end of the system prompt (`stash`): buffers, position, PLE tokens, the
     /// tokens behind it. A request whose history no longer extends the saved one (a rewritten or compacted
     /// conversation) restarts from it.
@@ -1273,6 +1303,11 @@ impl<'a> GpuModel<'a> {
     fn load_part(m: &'a Model<'a>, gpu: Box<dyn Backend>, ctx: usize, chunk: usize, vram_margin: usize, k: usize, range: std::ops::Range<usize>, ns: usize, unified: bool, auto: Option<(usize, usize)>) -> anyhow::Result<GpuModel<'a>> {
         ensure!((1..=255).contains(&ns), "--parallel {ns}: 1 to 255 slots");
         let last = range.end == m.cfg.n_layer;
+        // Every allocation on this device keeps the margin free, the K/V growth and scratch after the load included.
+        // A margin larger than the card asks for no resident experts (the tests pass `usize::MAX / 2` for it); as a floor
+        // it would refuse the weights and scratch too, so it only sets the budget there, and the after-load check below skips.
+        let floor_on = crate::backend::margin_floor() && gpu.mem_info().is_ok_and(|(_, total)| vram_margin < total);
+        if floor_on { gpu.set_vram_margin(vram_margin); }
         if let Some(t) = m.w.g.tensors.values().find(|t| !cpu_only(&t.name)
             && GgmlType::from_u32(t.ty).is_ok_and(|ty| !ty.gpu(gpu.name()) && !f32_up(&t.name, ty))) {
             anyhow::bail!("tensor {} has type {}, which the {} backend does not support yet", t.name, GgmlType::from_u32(t.ty)?.name(), gpu.name());
@@ -1806,7 +1841,7 @@ impl<'a> GpuModel<'a> {
         }
         if arena_bytes > pf_slab_rest + (64 << 20) && !(want > 0 && evict == 0) {
             match gpu.zeros::<u8>(arena_bytes) {
-                Ok(a) => match ExpertCache::new_in(m, &*gpu, 0, range.start..range.end + (mtp && c.eagle3.is_none()) as usize, Some((&a, ((a.addr() + a.len() as u64 - pf_slab_rest as u64) & !15).saturating_sub(a.addr()) as usize))) {
+                Ok(a) => match ExpertCache::new_in(m, &*gpu, 0, vram_margin, range.start..range.end + (mtp && c.eagle3.is_none()) as usize, Some((&a, ((a.addr() + a.len() as u64 - pf_slab_rest as u64) & !15).saturating_sub(a.addr()) as usize))) {
                     Ok(mut c) => {
                         c.uncap();
                         if evict > 0 && evict < want {
@@ -1919,8 +1954,10 @@ impl<'a> GpuModel<'a> {
         };
         let (free1, _) = gpu.mem_info()?;
         // Past the budget the driver spills buffers to system memory: RADV then runs a long prefill slowly enough to
-        // hit amdgpu's job timeout and lose the device. A margin above 512 MB only leaves fewer expert slots.
-        let floor = vram_margin.min(512 << 20);
+        // hit amdgpu's job timeout and lose the device. The check now holds the whole margin, as the backend's `alloc`
+        // floor does: a cap at 512 MB here let a run start below the margin it was asked to keep free.
+        // Without a `--vram-margin` on the command line only the first 512 MB are checked, as before the floor.
+        let floor = if floor_on { vram_margin } else if crate::backend::margin_floor() { 0 } else { vram_margin.min(512 << 20) };
         ensure!(free1 >= floor, "the model, KV cache and prefill scratch leave {} MB of VRAM free, under the {} MB \
             margin: lower --ctx or --parallel, use --kv q8 or a smaller --chunk (--vram-margin 0 skips this check)", free1 >> 20, floor >> 20);
 
@@ -1939,10 +1976,12 @@ impl<'a> GpuModel<'a> {
                 }
                 // The buffers that follow the slots have no budget: without their room the slots end at the margin
                 // and the check below refuses by a few MB (Qwen3.6 on HIP at 512 MB, once the dense weights stopped
-                // leaving rounding slack).
-                None => free1.saturating_sub(vram_margin).saturating_sub(after_pools(&*gpu, m)),
+                // leaving rounding slack). `after_pools` counts the ones that are known; the backend also grows some
+                // scratch lazily after the slots (the int8 activation buffer of `q8_x`, which `lazy_scratch` sizes from the chunk
+                // and the widest GEMM input), and the floor refuses it when the slots took free minus margin to the byte.
+                None => free1.saturating_sub(vram_margin + if floor_on { lazy_scratch(c, pf.as_ref().map_or(0, |p| p.chunk)) } else { 0 }).saturating_sub(after_pools(&*gpu, m)),
             };
-            Some(ExpertCache::new(m, &*gpu, budget, range.start..range.end + (mtp && c.eagle3.is_none()) as usize)?)
+            Some(ExpertCache::new(m, &*gpu, budget, vram_margin, range.start..range.end + (mtp && c.eagle3.is_none()) as usize)?)
         } else { None };
         // STRATA_MLOCK_EXPERTS has locked the experts' pages already; registering them with the device (`pin_host`)
         // lets a prompt's staging copies DMA from the mapped file instead of a host copy through the pinned ring, which
@@ -2019,7 +2058,7 @@ impl<'a> GpuModel<'a> {
         let pf_auto = pf.is_some().then_some(PfAuto { min: pf_min, max: pf_max }).filter(|_| auto.is_some() && pf_arena.is_some());
         let _ = &mut ext_draft;
         crate::weights::trim_working_set();
-        Ok(GpuModel { m, gpu, layers, output_norm, output_hc, output, ple_ring, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, x, worker, logits, amax, ids, slots, step_buf, rope_buf, rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, snap_start: 0, snap_nt: 0, saved, saved_pos: 0, saved_ids: vec![], history: vec![], reply_base: vec![], reply_mark: 0, sys: None, parked: vec![], owner: 0, conversation: None, saved_owner: 0, sys_owner: 0, live_scope: Scope::default(), saved_scope: Scope::default(), sys_scope: Scope::default(), cache_ram: 0, cache, adapt_every, adapt_swaps, keep_decode_set, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, host_exp, hc_defer: Default::default(), hc_pend: Default::default(), hc_cnt, cpu_time: Duration::ZERO, resumed: Default::default(), lora_applied: Default::default(), lora_down, lora_tmp, lora_host, lora_host_deltas: lora_host || std::env::var_os("STRATA_LORA_HOST").is_some(), drafts: (0, 0), split_time: Default::default(), k, nsnap, short: 32, pf, pf_auto, pf_arena, prompt_cache_path: None, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), drafts_off: None, mhc_ones, graph_tag: 0, ngram: None, ngrams: (0..ns).map(|_| None).collect(), ngram_cur: 0, first: range.start, next: None, vram_margin,
+        Ok(GpuModel { m, gpu, layers, output_norm, output_hc, output, ple_ring, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, x, worker, logits, amax, ids, slots, step_buf, rope_buf, rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, snap_start: 0, snap_nt: 0, saved, saved_pos: 0, saved_ids: vec![], history: vec![], reply_base: vec![], reply_mark: 0, reply_kept: false, sys: None, parked: vec![], owner: 0, conversation: None, saved_owner: 0, sys_owner: 0, live_scope: Scope::default(), saved_scope: Scope::default(), sys_scope: Scope::default(), cache_ram: 0, cache, adapt_every, adapt_swaps, keep_decode_set, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, host_exp, hc_defer: Default::default(), hc_pend: Default::default(), hc_cnt, cpu_time: Duration::ZERO, resumed: Default::default(), lora_applied: Default::default(), lora_down, lora_tmp, lora_host, lora_host_deltas: lora_host || std::env::var_os("STRATA_LORA_HOST").is_some(), drafts: (0, 0), split_time: Default::default(), k, nsnap, short: 32, pf, pf_auto, pf_arena, prompt_cache_path: None, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), drafts_off: None, mhc_ones, graph_tag: 0, ngram: None, ngrams: (0..ns).map(|_| None).collect(), ngram_cur: 0, first: range.start, next: None, vram_margin,
                       cur: 0, seqs, kv_cap: if grow { vec![kv0; ns] } else { vec![] },
                       kv_invalid: if grow { vec![false; ns] } else { vec![] }, kv0,
                       kv_win: if grow { vec![0; ns] } else { vec![] }, kv_drop: if grow { vec![0; ns] } else { vec![] },
@@ -2030,6 +2069,7 @@ impl<'a> GpuModel<'a> {
 
     /// Clear KV and recurrent state (and forget the `prefill_cached` prefix, whose KV this zeroes).
     pub fn reset(&mut self) -> anyhow::Result<()> {
+        crate::detail!("reset: slot {} drops {} saved ids and its stash", self.cur, self.saved_ids.len());
         self.saved_ids.clear();
         self.history.clear();
         self.snap_nt = 0;
@@ -2042,6 +2082,7 @@ impl<'a> GpuModel<'a> {
         self.saved_ple_prev = [-1, -1];
         self.reply_base.clear();
         self.reply_mark = 0;
+        self.reply_kept = false;
         self.sys = None;
         if let Some(h) = self.mtp.as_mut() {
             h.pos = 0; h.pend.clear(); h.nrows = 0; h.adapt_window = 0x0FFF; h.adapt_skip = 0;
@@ -2091,6 +2132,20 @@ impl<'a> GpuModel<'a> {
 
     pub fn has_dflash(&self) -> bool { self.tail().dflash.is_some() }
     pub fn has_ext_draft(&self) -> bool { self.tail().ext_draft.is_some() }
+    /// Whether any pipeline part has an expert cache that is not fully resident in VRAM.
+    pub fn has_offloaded_experts(&self) -> bool {
+        self.parts().any(|p| p.cache.as_ref().is_some_and(|c| !c.fully_resident()))
+    }
+    /// Lower the speculative draft count uniformly across every part (never raises past the loaded cap).
+    pub fn cap_k(&mut self, max_k: usize) -> usize {
+        let eff = self.parts().fold(max_k, |k, p| k.min(p.k));
+        let mut p = Some(self);
+        while let Some(q) = p {
+            q.k = eff;
+            p = q.next.as_deref_mut();
+        }
+        eff
+    }
 
     fn verify_gemm(&self, nt: usize) -> bool {
         let min = std::env::var("STRATA_VERIFY_GEMM").ok().and_then(|s| s.parse::<usize>().ok()).unwrap_or(0);
@@ -2165,9 +2220,13 @@ impl<'a> GpuModel<'a> {
         }
         self.tail_mut().ext_draft_pend.clear();
         // The host copies of saved states (parked, stashed) hold the head's buffers too, so they no longer fit.
-        if head { self.forget_saved(); }
+        if head {
+            crate::detail!("forget_saved: an image prompt takes the drafters aside ({} parked, {} saved ids)", self.parked.len(), self.saved_ids.len());
+            self.forget_saved();
+        }
         // Without a hash per image the prompt is not keyed: no reuse, nothing saved.
         let keep = if hashes.len() == p.images.len() { keep.min(p.ids.len() - 1) } else { 0 };
+        crate::detail!("prefill_image: {} ids, {} images, {} hashes, keep {keep}", p.ids.len(), p.images.len(), hashes.len());
         if let Err(e) = self.pf_grow(p.ids.len()) { crate::say!("prefill buffer: {e:#}; the image prompt runs in the buffer it has"); }
         let keys = p.cache_keys(hashes);
         let reused = self.cache_begin(&keys, keep)?;
@@ -2194,19 +2253,42 @@ impl<'a> GpuModel<'a> {
         let Some((mtp, dflash, ext)) = self.tail_mut().drafts_off.take() else { return Ok(()) };
         let head = mtp.is_some() || dflash.is_some();
         // Back to the start size first, which the head's KV cache kept.
-        if head { self.reset()?; self.forget_saved(); }
+        if head {
+            crate::detail!("forget_saved: taking the drafters back after an image prompt ({} parked, {} saved ids)", self.parked.len(), self.saved_ids.len());
+            self.reset()?;
+            self.forget_saved();
+        }
         let t = self.tail_mut();
         (t.mtp, t.dflash, t.ext_draft) = (mtp, dflash, ext);
         Ok(())
     }
 
-    /// Drop the saved, parked and stashed states.
+    /// Drop the saved state and the stashes whose buffers an image prompt is about to change, so nothing is taken
+    /// back that no longer fits (`unstash` copies by position). The parked states stay: an image prompt takes the
+    /// draft head aside, which changes its own buffers, but a parked state belongs to whichever conversation parked
+    /// it, and `parked_fits` skips one whose buffers do not match rather than letting `unpark` fail the request.
     fn forget_saved(&mut self) {
         self.saved_ids.clear();
-        self.parked.clear();
         let mut p = Some(&mut *self);
         while let Some(q) = p { q.sys = None; p = q.next.as_deref_mut(); }
     }
+
+    /// Whether `parts` fits this model's buffers for a state of `n` tokens. `unpark` enforces this before it copies
+    /// anything; the selection asks it first, so a state that does not fit is skipped and left parked for a prompt
+    /// whose shape does fit, instead of being chosen and failing the whole request.
+    fn parts_fit(&self, parts: &[PartCopy], n: usize) -> bool {
+        if parts.len() != self.parts().count() { return false }
+        let mut q = self.parts();
+        parts.iter().all(|c| {
+            let Some(m) = q.next() else { return false };
+            let (slot, kv) = (m.slot(), m.kv_bufs());
+            slot.len() == c.slot.len() && slot.iter().zip(&c.slot).all(|(b, d)| b.len() == d.len())
+                && kv.len() == c.kv.len() && kv.iter().zip(&c.kv).all(|((b, r), d)| d.len() == b.len() / r * n)
+        })
+    }
+
+    /// `parts_fit` for a parked state.
+    fn parked_fits(&self, p: &Parked) -> bool { self.parts_fit(&p.parts, p.ids.len()) }
 
     /// Rows `from..to` of an image prompt, from position `from`; returns the last row's logits.
     fn prefill_image_range(&mut self, p: &crate::vision::Prompt, embs: &[Vec<Vec<f32>>], from: usize, to: usize,
@@ -2300,6 +2382,7 @@ impl<'a> GpuModel<'a> {
         std::mem::swap(&mut self.sys_scope, &mut q.sys_scope);
         std::mem::swap(&mut self.snap_start, &mut q.snap_start);
         std::mem::swap(&mut self.snap_nt, &mut q.snap_nt);
+        std::mem::swap(&mut self.reply_kept, &mut q.reply_kept);
         std::mem::swap(&mut self.ple_prev, &mut q.ple_prev);
         std::mem::swap(&mut self.saved_ple_prev, &mut q.saved_ple_prev);
         std::mem::swap(&mut self.ple_undo, &mut q.ple_undo);
@@ -3343,6 +3426,11 @@ impl<'a> GpuModel<'a> {
 
     /// Number of prefix rows `prefill_image_with` would reuse from the saved, stashed or parked states for `tokens`
     /// and `keep`, without mutating any state. Lets callers skip encoding images whose rows are already cached.
+    ///
+    /// A lower bound, never an over-estimate: `image_reuse_keys` asks nothing of a prompt with the draft head
+    /// present, and a windowed slot's rows are not positions, so both report nothing here while `cache_begin` (which
+    /// takes the head aside, and resets a window) may still find a state. Encoding an image this misses is wasteful,
+    /// skipping one it claims is not: the fit predicate below is the same one `cache_begin` selects with.
     pub fn cached_image_prefix(&self, tokens: &[u32], keep: usize) -> usize {
         let t = self.tail();
         let keys = image_reuse_keys(tokens, keep, t.mtp.is_some() || t.dflash.is_some());
@@ -3352,7 +3440,7 @@ impl<'a> GpuModel<'a> {
         let stashed = self.sys.as_ref().filter(|_| self.sys_scope.matches(scope.owner, scope.conversation.as_deref()))
             .map_or(0, |s| if keys.starts_with(&s.3) { s.3.len() } else { 0 });
         let extends = hit > 0 && hit >= stashed && self.saved_scope == scope && keys.starts_with(&self.saved_ids);
-        let best = self.parked.iter().filter(|p| p.scope == scope && keys.starts_with(&p.ids))
+        let best = self.parked.iter().filter(|p| p.scope == scope && keys.starts_with(&p.ids) && self.parked_fits(p))
             .map(|p| p.ids.len()).max()
             .filter(|&n| n > stashed && !(extends && n <= hit));
         if let Some(n) = best { n } else if extends { hit } else { stashed }
@@ -3576,6 +3664,7 @@ impl<'a> GpuModel<'a> {
             crate::detail!("reply cache: kept {} tokens ({} of reply, {drop} trailing dropped)", ids.len(), fed.len() - drop);
             (self.saved_ids, self.saved_owner) = (ids, self.owner);
             self.set_saved_scope_all(&self.request_scope());
+            self.reply_kept = true;
             return Ok(());
         } else { (fed, row) };
         // The draft head: the entries of the drafts accepted last (made from draft hidden states) are redone from
@@ -3597,6 +3686,7 @@ impl<'a> GpuModel<'a> {
         crate::detail!("reply cache: kept {} tokens ({} of reply)", ids.len(), fed.len());
         (self.saved_ids, self.saved_owner) = (ids, self.owner);
         self.set_saved_scope_all(&self.request_scope());
+        self.reply_kept = true;
         Ok(())
     }
 
@@ -3652,6 +3742,7 @@ impl<'a> GpuModel<'a> {
     pub fn stash(&mut self, ids: &[u32]) -> anyhow::Result<()> {
         self.save_state()?;
         if self.windowed(self.cur) {
+            crate::detail!("stash: a windowed slot {} keeps no stash", self.cur);
             let mut p = Some(&mut *self);
             while let Some(q) = p { q.sys = None; p = q.next.as_deref_mut(); }
             return Ok(());
@@ -3695,14 +3786,20 @@ impl<'a> GpuModel<'a> {
     fn snapshot_saved(&self, cap: usize) -> anyhow::Result<Option<Parked>> {
         let n = self.saved_ids.len();
         // A window's rows are not the positions of its ids.
-        if n == 0 || self.windowed(self.cur) { return Ok(None) }
+        if n == 0 || self.saved_pos != n || self.windowed(self.cur) {
+            crate::detail!("park: nothing to park ({} saved ids at position {}, windowed {})", n, self.saved_pos, self.windowed(self.cur));
+            return Ok(None)
+        }
         let mut size = 0;
         let mut p = Some(self);
         while let Some(q) = p {
             size += q.kv_bufs().iter().map(|(b, r)| b.len() / r * n).sum::<usize>() + q.slot().iter().map(|b| b.len()).sum::<usize>();
             p = q.next.as_deref();
         }
-        if size > cap { return Ok(None) }
+        if size > cap {
+            crate::detail!("park: a {n}-token state needs {size} B, cache_ram is {cap} B: not parked");
+            return Ok(None)
+        }
         let mut parts = vec![];
         let mut p = Some(self);
         while let Some(q) = p {
@@ -3717,11 +3814,24 @@ impl<'a> GpuModel<'a> {
 
     fn insert_parked(&mut self, mut pk: Parked) {
         // A system-prompt state stays when a longer conversation that starts with it is parked. The scope keeps it
-        // within the API-key owner and the conversation that created it.
-        pk.sys |= self.parked.iter().any(|old| old.sys && old.scope == pk.scope && old.ids == pk.ids);
-        self.parked.retain(|old| !(old.scope == pk.scope && (old.ids == pk.ids || (!old.sys && pk.ids.starts_with(&old.ids)))));
+        // within the API-key owner and the conversation that created it. Only a state of the same shape is replaced
+        // or shadowed: one parked with the draft head aside must not drop the one parked with it, which a later
+        // text prompt can still use.
+        pk.sys |= self.parked.iter().any(|old| old.sys && old.same_shape(&pk) && old.scope == pk.scope && old.ids == pk.ids);
+        self.parked.retain(|old| !(old.same_shape(&pk) && old.scope == pk.scope
+            && (old.ids == pk.ids || (!old.sys && pk.ids.starts_with(&old.ids)))));
         self.parked.insert(0, pk);
-        while self.parked.iter().map(Parked::bytes).sum::<usize>() > self.cache_ram { self.parked.pop(); }
+        let (mut dropped, mut total) = (0, self.parked.iter().map(Parked::bytes).sum::<usize>());
+        while total > self.cache_ram {
+            match self.parked.pop() { Some(p) => { total -= p.bytes(); dropped += 1; } None => break }
+        }
+        crate::detail!("park: {} states, {total} of {} B, {dropped} evicted", self.parked.len(), self.cache_ram);
+    }
+
+    /// The saved state is a kept reply and the stash holds the history before it (as `save_slot` tests).
+    pub(super) fn reply_on_stash(&self) -> bool {
+        self.reply_kept && self.sys.as_ref().is_some_and(|s| self.sys_owner == self.saved_owner
+            && s.3.len() < self.saved_ids.len() && self.saved_ids.starts_with(&s.3))
     }
 
     /// Copy the saved state to host memory, so a later request that continues it can take it back (`unpark`); the
@@ -3739,10 +3849,19 @@ impl<'a> GpuModel<'a> {
     }
 
     /// Snapshot the current saved state into `parked` and persist to `prompt_cache_path` (Warm Start).
-    pub(crate) fn sync_saved_to_prompt_cache(&mut self) -> anyhow::Result<()> {
+    pub fn sync_saved_to_prompt_cache(&mut self) -> anyhow::Result<()> {
         // Unified KV lives in one budget and can be reclaimed; parking it would copy the whole slot to host RAM and
         // the parked prefix ownership is not tracked per slot.
-        if self.kv_budget > 0 || self.prompt_cache_path.is_none() { return Ok(()) }
+        if self.kv_budget > 0 { return Ok(()) }
+        let Some(path) = &self.prompt_cache_path else { return Ok(()) };
+        // A state parked with the draft head set aside does not fit the current buffers.
+        if self.tail().drafts_off.is_some() { return Ok(()) }
+        if !self.saved_ids.is_empty()
+            && path.exists()
+            && self.parked.first().is_some_and(|pk| pk.scope == self.saved_scope && pk.ids == self.saved_ids)
+        {
+            return Ok(());
+        }
         if let Some(pk) = self.snapshot_saved(self.cache_ram)? {
             self.insert_parked(pk);
             self.save_prompt_cache()?;
@@ -3784,7 +3903,9 @@ impl<'a> GpuModel<'a> {
         if let Some(parent) = path.parent() && !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent)?;
         }
-        let tmp = path.with_extension("tmp");
+        let mut tmp = path.as_os_str().to_os_string();
+        tmp.push(".tmp");
+        let tmp = std::path::PathBuf::from(tmp);
         let f = std::fs::File::create(&tmp)?;
         let mut w = std::io::BufWriter::with_capacity(8 << 20, f);
         w.write_all(b"STRATAPC")?;
@@ -3830,11 +3951,21 @@ impl<'a> GpuModel<'a> {
 
     /// Enable Warm Start persistence at `path` and load any existing compatible states into `self.parked`.
     pub fn load_prompt_cache(&mut self, path: &std::path::Path) -> anyhow::Result<()> {
-        self.prompt_cache_path = Some(path.to_path_buf());
+        ensure!(!path.as_os_str().is_empty(), "prompt cache path is empty");
+        ensure!(!path.is_dir(), "{}: is a directory", path.display());
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+            && parent.exists()
+            && !parent.is_dir()
+        {
+            bail!("{}: parent path {} is not a directory", path.display(), parent.display());
+        }
         if !path.exists() {
+            self.prompt_cache_path = Some(path.to_path_buf());
             return Ok(());
         }
         let loaded = self.read_states(path)?;
+        self.prompt_cache_path = Some(path.to_path_buf());
         let mut total_toks = 0usize;
         let mut total_bytes = 0usize;
         for pk in loaded.into_iter().rev() {
@@ -3950,21 +4081,14 @@ impl<'a> GpuModel<'a> {
     /// Make parked state `i` the saved state and return to it; the saved state is parked in its place.
     fn unpark(&mut self, i: usize) -> anyhow::Result<()> {
         let p = self.parked.remove(i);
+        // As `cache_begin`: park the history before a kept reply, not the reply.
+        if self.reply_on_stash() { self.unstash()?; }
         self.park()?;
         self.kv_need(self.cur, p.ids.len())?;
         // A slot that never saved has no buffers to take the state yet.
         if self.saved.is_empty() { self.save_state()?; }
         // A state read from a file must fit the buffers it goes to.
-        ensure!(p.parts.len() == self.parts().count(), "saved state does not fit this model's buffers");
-        let mut q = Some(&*self);
-        for c in &p.parts {
-            let Some(m) = q else { break };
-            let (slot, kv) = (m.slot(), m.kv_bufs());
-            ensure!(slot.len() == c.slot.len() && slot.iter().zip(&c.slot).all(|(b, d)| b.len() == d.len())
-                && kv.len() == c.kv.len() && kv.iter().zip(&c.kv).all(|((b, r), d)| d.len() == b.len() / r * p.ids.len()),
-                "saved state does not fit this model's buffers");
-            q = m.next.as_deref();
-        }
+        ensure!(self.parts_fit(&p.parts, p.ids.len()), "saved state does not fit this model's buffers");
         let mut q = Some(&mut *self);
         for c in p.parts {
             let Some(m) = q else { break };
@@ -3977,6 +4101,7 @@ impl<'a> GpuModel<'a> {
             m.history = p.ids.clone();
             q = m.next.as_deref_mut();
         }
+        self.reply_kept = false;
         self.restore_state()
     }
 
@@ -3993,6 +4118,7 @@ impl<'a> GpuModel<'a> {
             q.history = s.3.clone();
             p = q.next.as_deref_mut();
         }
+        self.reply_kept = false;
         self.restore_state()
     }
 
@@ -6140,6 +6266,28 @@ mod tests {
         let ids = [4, 5, 6];
         assert!(!super::image_reuse_keys(&ids, 2, true).starts_with(&ids[..2]));
         assert!(super::image_reuse_keys(&ids, 2, false).starts_with(&ids[..2]));
+    }
+
+    /// A parked state's shape is its buffers, not how many tokens it holds: a KV copy holds one row per token of its
+    /// own state, so the same layout parked at two lengths is one shape. A draft head set aside drops KV buffers, and
+    /// a different row width or slot buffer length is another shape.
+    #[test]
+    fn parked_shape_is_the_buffers_not_the_token_count() {
+        // `kv` is each copy's length in bytes, as `snapshot_saved` writes it (`one row per token`).
+        let parked = |ids: usize, slot: &[usize], kv: &[usize]| super::Parked { ids: vec![0; ids], scope: super::Scope::default(), sys: false,
+            parts: vec![super::PartCopy { ple_prev: [0, 0], slot: slot.iter().map(|&n| vec![0u8; n]).collect(),
+                kv: kv.iter().map(|&n| vec![0u8; n]).collect() }] };
+        let base = parked(10, &[4], &[80]);
+        assert!(base.same_shape(&parked(20, &[4], &[160])), "the same row width at twice the tokens is one shape");
+        assert!(!base.same_shape(&parked(10, &[4], &[80, 80])), "a KV buffer the head set aside changes the shape");
+        assert!(!base.same_shape(&parked(10, &[4], &[160])), "a wider KV row is another shape");
+        assert!(!base.same_shape(&parked(10, &[8], &[80])), "a longer slot buffer is another shape");
+        assert!(!base.same_shape(&parked(20, &[4], &[85])), "a copy that is not a whole row has no width");
+        assert!(!base.same_shape(&parked(0, &[4], &[])), "a state with no tokens is not a shape");
+        assert!(!base.same_shape(&parked(0, &[], &[])), "neither is one compared with an empty other");
+        // The widths are compared by dividing, so no product of two lengths can wrap into a false equality. Both
+        // lengths are real allocations, so a wrap would need an allocation no machine has; the division is what keeps
+        // that from being the reason the check holds.
     }
 
     #[test]
