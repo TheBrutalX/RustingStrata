@@ -171,6 +171,32 @@ fn turboquant_kv_modes() {
     assert_eq!((gmix.kv_words(n, hd), gmix.kv_words_v(n, hd)), (gt4.kv_words(n, hd), g16.kv_words(n, hd)));
 }
 
+/// The sm_70 tensor-core prefill epilogue must inverse-WHT a TurboQuant V before storing it, just as decode
+/// (`attn_merge`) and the non-tensor-core prefill epilogue do. Keep one half legacy so a failure localizes to the
+/// V output transform; the swapped K-turbo/V-legacy case is a control that must agree both before and after the fix.
+/// Deterministic inputs come from `run`; head width 128 selects the affected epilogue.
+#[test]
+fn turbo_hd128_mixed_kv_prefill_matches_decode() {
+    let _gpu = common::gpu_lock();
+    let (nh, nkv, hd, t, pos0) = (4usize, 2usize, 128usize, 32usize, 5usize);
+    // Control: K in the rotated WHT basis, legacy V. The PV sum is already in the output basis, so prefill and
+    // decode must agree without any V-side inverse WHT.
+    let Some(gk) = open("turbo4", "q4") else { return };
+    let (_, _, pfk, deck) = run(&gk, nh, nkv, hd, t, pos0);
+    eprintln!("mixed turbo4/q4 hd128: prefill vs decode {:.2e}", rel_l2(&pfk, &deck));
+    assert!(rel_l2(&pfk, &deck) < 5e-4, "mixed turbo4/q4 hd128 prefill vs decode");
+
+    // Target: legacy K, TurboQuant V. Before the fix the sm_70 tensor-core epilogue stored the PV sum still
+    // rotated (~1.37 relative L2 for both bit widths) while decode inverse-rotated it; K cannot explain the gap.
+    for v in ["turbo4", "turbo3"] {
+        let Some(gv) = open("q4", v) else { return };
+        let (_, _, pfv, decv) = run(&gv, nh, nkv, hd, t, pos0);
+        let e = rel_l2(&pfv, &decv);
+        eprintln!("mixed q4/{v} hd128: prefill vs decode {e:.2e}");
+        assert!(e < 5e-4, "mixed q4/{v} hd128 prefill vs decode {e}");
+    }
+}
+
 /// Inkling 2 attention at a head width that is not 128: the clip/store path must rotate and normalize K/V
 /// just like the Q rotation in attention, or prefill and decode disagree.
 fn ink_run(g: &Gpu, hd: usize, nh: usize, nkv: usize, nt: usize, pos0: usize, ring: usize) -> (Vec<f32>, Vec<f32>) {
