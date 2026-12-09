@@ -7308,6 +7308,54 @@ __device__ __forceinline__ void attn_prefill_t(const float* q, const u16* kc, co
             lT[j][p2] += __shfl_xor_sync(0xffffffff, lT[j][p2], 4);
             lT[j][p2] += __shfl_xor_sync(0xffffffff, lT[j][p2], 8);
         }
+#if V_MODE >= 4
+    // TurboQuant V is stored in the WHT basis, so this PV sum is still rotated: inverse-rotate each query row
+    // before the Q gate, exactly as attn_merge and the non-tensor-core epilogue below do. tro gathers one row's
+    // 128 dims so the 32 lanes can each rotate a contiguous group of four.
+#pragma unroll
+    for (int rr = 0; rr < 16; rr++) {
+        const int j = rr >> 3, p2 = (rr >> 1) & 1, hi_r = (rr >> 2) & 1, b = rr & 1;
+        const int row = q0 + warp * 16 + rr;
+        const float sk = sink ? sink[h] : -INFINITY;
+        const float M = fmaxf(mT[j][p2], sk);
+        const float sc = mT[j][p2] == -INFINITY ? 0.0f : expf(mT[j][p2] - M);
+        const float den = lT[j][p2] * sc + (sk == -INFINITY ? 0.0f : expf(sk - M));
+        const float inv = den > 0.0f ? sc / den : 0.0f;
+#pragma unroll
+        for (int gg = 0; gg < HD / 128; gg++) {
+            // The eight lanes with (g >> 2) == hi_r and (t4 & 1) == b own this row's 128 dims.
+            if (hi == hi_r && (t4 & 1) == b) {
+#pragma unroll
+                for (int grp = 0; grp < HD / 32; grp++)
+#pragma unroll
+                    for (int p4 = 0; p4 < 2; p4++)
+#pragma unroll
+                        for (int e = 0; e < 2; e++) {
+                            int col = 8 * (4 * grp + c) + (t4 & 2) + 4 * p4 + e;
+                            if ((col >> 7) == gg)
+                                tro[0][warp][col & 127] = o2[j][grp][4 * p4 + 2 * p2 + e] * inv;
+                        }
+            }
+            __syncthreads();
+            float4 v = make_float4(tro[0][warp][4 * lane], tro[0][warp][4 * lane + 1],
+                                   tro[0][warp][4 * lane + 2], tro[0][warp][4 * lane + 3]);
+            tq_wht4(v, lane, true);
+            tro[0][warp][4 * lane] = v.x; tro[0][warp][4 * lane + 1] = v.y;
+            tro[0][warp][4 * lane + 2] = v.z; tro[0][warp][4 * lane + 3] = v.w;
+            __syncthreads();
+            if (row < T) {
+                float* orow = out + (size_t)row * nh * HD + h * HD;
+                const float* gate = qg ? qg + (size_t)row * nh * 2 * HD + h * 2 * HD + HD : nullptr;
+#pragma unroll
+                for (int d = 0; d < 4; d++) {
+                    int col = 128 * gg + 4 * lane + d;
+                    orow[col] = tro[0][warp][col & 127] * (gate ? sigmoid(gate[col]) : 1.0f);
+                }
+            }
+            __syncthreads();  // the staging cells are free before the next group
+        }
+    }
+#else
     // gemm_q's sm_70 store loop: register i = 4*p4 + 2*p2 + e sits at row (t & 1) + 2*p2 + 4*hi and column
     // (t & 2) + 4*p4 + e of the 8x8 tile.
 #pragma unroll
@@ -7333,6 +7381,7 @@ __device__ __forceinline__ void attn_prefill_t(const float* q, const u16* kc, co
                         orow[col] = o2[j][grp][4 * p4 + 2 * p2 + e] * inv * (gate ? sigmoid(gate[col]) : 1.0f);
                     }
             }
+#endif
 #else
     for (int r = 0; r < 2; r++) {
         l[r] += __shfl_xor_sync(0xffffffff, l[r], 1);
