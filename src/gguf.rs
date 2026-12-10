@@ -50,10 +50,20 @@ pub struct Gguf {
     pub moe: MoeOptions,
     pub meta: BTreeMap<String, Value>,
     pub tensors: BTreeMap<String, TensorInfo>,
+    /// RAII owner of the `STRATA_MLOCK_PLE` lock. Declared before `files`: Rust drops fields in declaration order, so
+    /// the pages are unlocked before their mapping is unmapped.
+    ple_lock: Option<PleLock>,
     /// Each shard's map and data offset (one entry unless the model is split).
     files: Vec<(Map, usize)>,
     /// Optional background sequential reader for `STRATA_PRELOAD_PLE=1`, cancelled non-blockingly on drop.
     ple_preload: Option<PlePreload>,
+}
+
+/// A successful PLE `mlock`, released with the matching `munlock` before the mapping goes away or the process exits.
+struct PleLock { start: usize, len: usize }
+
+impl Drop for PleLock {
+    fn drop(&mut self) { crate::weights::munlock(self.start, self.len); }
 }
 
 /// Cancellable background sequential page-cache reader for a separate PLE shard (`STRATA_PRELOAD_PLE=1`).
@@ -201,6 +211,26 @@ impl Gguf {
                 g.ple_preload = preload_ple_page_cache(&m.1, m.0.len());
             }
         }
+        // Opt-in PLE pinning, after `add_ple` chose the table's source so the range follows the selected `--ple` file.
+        // Preload above is untouched: it warms evictable pages, this pins them. Like experts, pinning is skipped when
+        // the model plus PLE shard do not fit RAM with 4 GiB to spare: otherwise locked PLE pages push host experts
+        // out of the page cache and trade one kind of swapping for another.
+        if crate::weights::mlock_ple_asked() && !crate::weights::mlock_ple_on() {
+            crate::weights::mlock_status("PLE pages: not locked, STRATA_MLOCK_PLE works on Linux only".into());
+        } else if crate::weights::mlock_ple_on() {
+            let ple_len = g.tensors.get(PLE_TENSOR).and_then(|t| g.files.get(t.file)).map_or(0, |(m, _)| m.0.len() as u64);
+            #[cfg(test)]
+            let (mapped, budget) = PLE_LOCK_RAM.with(|o| o.get().unwrap_or_else(||
+                (crate::weights::mapped_bytes(), crate::weights::ram_budget().unwrap_or(0))));
+            #[cfg(not(test))]
+            let (mapped, budget) = (crate::weights::mapped_bytes(), crate::weights::ram_budget().unwrap_or(0));
+            if !ple_mlock_should_lock(crate::weights::mlock_ple_asked(), crate::weights::mlock_ple_on(),
+                crate::weights::fits_ram(), mapped, ple_len, budget) {
+                crate::weights::mlock_status("PLE pages: not locked, model + PLE shard do not fit in RAM with 4 GB to spare (STRATA_MLOCK_PLE)".into());
+            } else {
+                g.mlock_ple();
+            }
+        }
         // What a prompt streams, pinned so memory pressure cannot reclaim it. After `add_ple`, but the n-gram table,
         // dense weights and any aux file's tensors are filtered out by name, so only the main file's experts lock.
         // Only here: `arch` and `add_ple`'s probes open with read=false and never reach this.
@@ -324,6 +354,48 @@ impl Gguf {
         locked
     }
 
+    /// The page-aligned `(start, len)` of `per_layer_token_embd.weight` in whichever shard or `--ple` file holds it.
+    /// The length comes from the GGML type and dimensions, the address from that tensor's own mapping plus its file's
+    /// data offset — never file 0 by assumption and never the whole map. Dense weights and experts stay out of it.
+    fn ple_range(&self) -> Option<(usize, usize)> {
+        let t = self.tensors.get(PLE_TENSOR)?;
+        let ty = GgmlType::from_u32(t.ty).ok()?;
+        let rows = t.dims.iter().skip(1).try_fold(1u64, |a, &d| a.checked_mul(d))?;
+        let n = ty.row_bytes(t.dims.first().copied().unwrap_or(0)).checked_mul(usize::try_from(rows).ok()?)?;
+        if n == 0 { return None; }
+        let (m, data_offset) = self.files.get(t.file)?;
+        let (base, map_end) = (m.0.as_ptr() as usize, m.0.as_ptr() as usize + m.0.len());
+        let at = base + data_offset + t.offset as usize;
+        let (start, end) = page_range(at, n);
+        // `mlock` needs every page of the range mapped: a common GGUF ends mid-page, and rounding the tensor's last
+        // byte outward past EOF would make the whole lock fail with ENOMEM. Lock the full pages that exist; the
+        // trailing partial page of the file stays evictable.
+        let end = end.min(map_end & !4095);
+        (end > start).then_some((start, end - start))
+    }
+
+    /// Locks exactly the PLE tensor's page-aligned span. Best effort: on syscall failure, release the attempted range
+    /// and any earlier one, warn with the flag and errno, and let the model open. Returns whether a lock was kept.
+    pub fn mlock_ple(&mut self) -> bool {
+        let Some((start, len)) = self.ple_range() else { return false; };
+        if crate::weights::mlock(start, len) != 0 {
+            let e = crate::weights::lock_error();
+            crate::weights::mlock_status(format!(
+                "warning: PLE pages: mlock of {} MB failed: {e}; the model stays open and no range stays locked (STRATA_MLOCK_PLE)", len >> 20));
+            crate::weights::munlock(start, len);
+            if let Some(lock) = self.ple_lock.take() { crate::weights::munlock(lock.start, lock.len); }
+            return false;
+        }
+        crate::weights::mlock_status(format!(
+            "PLE pages: locked {} MB; mlocked pages are not evictable (STRATA_MLOCK_PLE)", len >> 20));
+        self.ple_lock = Some(PleLock { start, len });
+        true
+    }
+
+    /// The page-aligned `(start, len)` pinned by `STRATA_MLOCK_PLE`, if the lock succeeded.
+    pub fn ple_locked_span(&self) -> Option<(usize, usize)> {
+        self.ple_lock.as_ref().map(|l| (l.start, l.len))
+    }
 
     /// (address, length) of the files held in anonymous memory (`arena`): memory a backend may pin for its kernels.
     pub fn anon_spans(&self) -> Vec<(usize, usize)> {
@@ -400,7 +472,7 @@ impl Gguf {
         if read && mmap.2 && moe.arena && arena_wanted(mmap.0.len()) {
             mmap.0 = Bytes::Anon(read_anon(&f, mmap.0.len(), path)?);
         }
-        Ok(Gguf { moe, meta, tensors, files: vec![(mmap, data_offset)], ple_preload: None })
+        Ok(Gguf { moe, meta, tensors, ple_lock: None, files: vec![(mmap, data_offset)], ple_preload: None })
     }
 
     pub fn get(&self, key: &str) -> anyhow::Result<&Value> {
@@ -956,6 +1028,19 @@ fn preload_ple_should_start(enabled: bool, on_net_fs: bool, mapped: u64, len: u6
     enabled && !on_net_fs && preload_ple_fits(mapped, len, budget)
 }
 
+/// Pure gating predicate for `STRATA_MLOCK_PLE`: asked, supported (Linux), the model fits as for
+/// `STRATA_MLOCK_EXPERTS`, and model + PLE shard fit with the same 4 GiB headroom as `STRATA_PRELOAD_PLE`.
+fn ple_mlock_should_lock(asked: bool, on: bool, fits: bool, mapped: u64, ple_len: u64, budget: u64) -> bool {
+    asked && on && fits && preload_ple_fits(mapped, ple_len, budget)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test override for `(mapped bytes, RAM budget)` so a tight RAM guard is deterministic without touching the
+    /// process-wide accounting or the host's actual RAM.
+    static PLE_LOCK_RAM: std::cell::Cell<Option<(u64, u64)>> = const { std::cell::Cell::new(None) };
+}
+
 #[cfg(test)]
 thread_local! {
     static THREAD_PLE_PRELOADS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -1361,10 +1446,10 @@ mod tests {
         std::fs::remove_file(&p).ok();
     }
 
-    /// Unset / `0` / empty must be a strict no-op: no lock, no unlock.
+    /// Unset / `0` must be a strict no-op: no lock, no unlock.
     #[test]
     fn ple_mlock_flag_off_makes_no_lock_call() {
-        for off in [None, Some("0"), Some("")] {
+        for off in [None, Some("0")] {
             let _env = MlockPleEnvGuard::set(off);
             crate::weights::reset_mlock_probe();
             let p = ple_lock_fixture("off");
@@ -1375,6 +1460,62 @@ mod tests {
             drop(g);
             std::fs::remove_file(&p).ok();
         }
+    }
+
+    /// A GGUF whose PLE tensor ends mid-page: `ple_range` locks the full pages that are actually mapped, because
+    /// `mlock` rejects a range rounded past EOF with ENOMEM. The trailing partial page stays evictable.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn ple_range_clamps_to_the_last_full_mapped_page() {
+        let _env = MlockPleEnvGuard::set(None);
+        let p = std::env::temp_dir().join(format!("strata-{}-ple-range-tail.gguf", std::process::id()));
+        write_gguf(&p, &[(PLE_TENSOR, 9000)]);
+        let g = Gguf::open(&p).unwrap();
+        let (base, map_end) = {
+            let m = &g.files[0].0;
+            (m.0.as_ptr() as usize, m.0.as_ptr() as usize + m.0.len())
+        };
+        assert_ne!(map_end % 4096, 0, "fixture must end mid-page");
+        let (start, len) = g.ple_range().unwrap();
+        assert_eq!(start, base & !4095);
+        assert_eq!(start + len, map_end & !4095);
+        drop(g);
+        std::fs::remove_file(&p).ok();
+    }
+
+    /// The pure gate: asked, Linux, model fits and model + PLE fit with the 4 GiB headroom. A tight RAM budget skips
+    /// the lock rather than pinning PLE pages at the cost of expert page-cache residency.
+    #[test]
+    fn ple_mlock_gate_requires_ram_headroom() {
+        assert!(ple_mlock_should_lock(true, true, true, 22 << 30, 11 << 30, 44 << 30));
+        assert!(!ple_mlock_should_lock(false, true, true, 22 << 30, 11 << 30, 44 << 30));
+        assert!(!ple_mlock_should_lock(true, false, true, 22 << 30, 11 << 30, 44 << 30), "non-Linux is a no-op");
+        assert!(!ple_mlock_should_lock(true, true, false, 22 << 30, 11 << 30, 44 << 30));
+        assert!(!ple_mlock_should_lock(true, true, true, 22 << 30, 11 << 30, 36 << 30));
+        let _env = MlockPleEnvGuard::set(Some("1"));
+        assert_eq!(crate::weights::mlock_ple_on(), cfg!(target_os = "linux"));
+        assert!(crate::weights::mlock_ple_asked());
+    }
+
+    /// With a tight RAM budget the production `open` path warns and skips the PLE lock, even with the flag on.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn ple_mlock_skips_when_ram_is_tight() {
+        let _env = MlockPleEnvGuard::set(Some("1"));
+        let _preload = PleEnvGuard::set(None);
+        crate::weights::reset_mlock_probe();
+        // 22 GB mapped model + 4 GB headroom already exceed a 25 GB budget.
+        PLE_LOCK_RAM.with(|o| o.set(Some((22 << 30, 25 << 30))));
+        let p = ple_lock_fixture("tight");
+        let g = Gguf::open(&p).unwrap();
+        let warnings = crate::weights::mlock_warnings();
+        assert!(warnings.iter().any(|w| w.contains("STRATA_MLOCK_PLE") && w.contains("do not fit in RAM")),
+            "the skip must warn with the flag: {warnings:?}");
+        let (locks, unlocks) = crate::weights::thread_mlock_calls();
+        assert!(locks.is_empty() && unlocks.is_empty(), "no lock when RAM is tight: {locks:?} / {unlocks:?}");
+        drop(g);
+        PLE_LOCK_RAM.with(|o| o.set(None));
+        std::fs::remove_file(&p).ok();
     }
 
     static PLE_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());

@@ -482,6 +482,22 @@ pub fn mlock_experts_asked() -> bool {
 }
 pub fn mlock_experts_on() -> bool { cfg!(target_os = "linux") && mlock_experts_asked() }
 
+/// `STRATA_MLOCK_PLE` set and not "0". Off by default. Linux only: elsewhere the flag is a documented no-op with a
+/// clear log line, never a false success. Uses the same `mlock`/`munlock` and the same locked-memory limit as
+/// `STRATA_MLOCK_EXPERTS`.
+pub fn mlock_ple_asked() -> bool {
+    std::env::var_os("STRATA_MLOCK_PLE").is_some_and(|v| v != "0")
+}
+pub fn mlock_ple_on() -> bool { cfg!(target_os = "linux") && mlock_ple_asked() }
+
+/// Prints a lock-status line. Under `cfg(test)` it is also recorded so regressions can assert that a warning names
+/// the flag and the errno without capturing stderr.
+pub(crate) fn mlock_status(msg: String) {
+    #[cfg(test)]
+    record_mlock_warning(&msg);
+    crate::say!("{msg}");
+}
+
 /// Deterministic test seam for the lock/unlock syscalls. Production calls the real syscalls; tests record every
 /// attempted range, can force one `mlock` to fail with `ENOMEM`, and inspect the warning text without root or a
 /// raised `ulimit -l`. The seam is thread-local because `Gguf::open` locks on the calling thread.
