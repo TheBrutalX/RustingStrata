@@ -213,17 +213,17 @@ impl Gguf {
         }
         // Opt-in PLE pinning, after `add_ple` chose the table's source so the range follows the selected `--ple` file.
         // Preload above is untouched: it warms evictable pages, this pins them. Like experts, pinning is skipped when
-        // the model plus PLE shard do not fit RAM with 4 GiB to spare: otherwise locked PLE pages push host experts
-        // out of the page cache and trade one kind of swapping for another.
+        // the model does not fit RAM with 4 GiB to spare: otherwise locked PLE pages push host experts out of the page
+        // cache and trade one kind of swapping for another. An embedded table adds no charge (its bytes are already
+        // inside the counted containing file); a separate, uncounted PLE shard still adds the whole file.
         if crate::weights::mlock_ple_asked() {
-            let ple_len = g.tensors.get(PLE_TENSOR).and_then(|t| g.files.get(t.file)).map_or(0, |(m, _)| m.0.len() as u64);
             #[cfg(test)]
             let (mapped, budget) = PLE_LOCK_RAM.with(|o| o.get().unwrap_or_else(||
                 (crate::weights::mapped_bytes(), crate::weights::ram_budget().unwrap_or(0))));
             #[cfg(not(test))]
             let (mapped, budget) = (crate::weights::mapped_bytes(), crate::weights::ram_budget().unwrap_or(0));
             if ple_mlock_decide(crate::weights::mlock_ple_asked(), crate::weights::mlock_ple_on(),
-                crate::weights::fits_ram(), mapped, ple_len, budget) {
+                crate::weights::fits_ram(), mapped, g.ple_mlock_extra_bytes(), budget) {
                 g.mlock_ple();
             }
         }
@@ -348,6 +348,17 @@ impl Gguf {
                 locked >> 20, ranges.len());
         }
         locked
+    }
+
+    /// Extra RAM the PLE page lock needs on top of the mapped model (`weights::mapped_bytes()`). When the tensor's map
+    /// is already counted, the table is embedded in a model GGUF that `mapped_bytes()` charges in full: pinning its
+    /// pages keeps that same copy resident, so the additional charge is zero, not the tensor bytes and not the map.
+    /// A separate PLE shard is uncounted (`m.2 == false` after `take_ple`), so its whole file is charged as before.
+    /// The source is inferred from that counted state, never from a shard index.
+    fn ple_mlock_extra_bytes(&self) -> u64 {
+        self.tensors.get(PLE_TENSOR)
+            .and_then(|t| self.files.get(t.file))
+            .map_or(0, |(m, _)| if m.2 { 0 } else { u64::try_from(m.0.len()).unwrap_or(u64::MAX) })
     }
 
     /// The page-aligned `(start, len)` of `per_layer_token_embd.weight` in whichever shard or `--ple` file holds it.
@@ -1020,7 +1031,8 @@ fn preload_ple_should_start(enabled: bool, on_net_fs: bool, mapped: u64, len: u6
 }
 
 /// Pure gating predicate for `STRATA_MLOCK_PLE`: asked, supported (Linux), the model fits as for
-/// `STRATA_MLOCK_EXPERTS`, and model + PLE shard fit with the same 4 GiB headroom as `STRATA_PRELOAD_PLE`.
+/// `STRATA_MLOCK_EXPERTS`, and model + additional PLE charge (`ple_len`: zero for an embedded, already counted
+/// table; the whole shard for a separate, uncounted file) fit with the 4 GiB headroom used by `preload_ple_fits`.
 fn ple_mlock_should_lock(asked: bool, on: bool, fits: bool, mapped: u64, ple_len: u64, budget: u64) -> bool {
     asked && on && fits && preload_ple_fits(mapped, ple_len, budget)
 }
@@ -1385,6 +1397,34 @@ mod tests {
         p
     }
 
+    /// A split model's first shard with a dense tensor and no n-gram table. Shard 2 is deliberately absent so an
+    /// external `--ple` file must supply the table; `take_ple` then leaves that file uncounted (`m.2 == false`).
+    fn split_without_ple_fixture(tag: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+        let d = std::env::temp_dir().join(format!("strata-{}-ple-split-{tag}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let p1 = d.join("m-00001-of-00002.gguf");
+        let ple = d.join("standalone-ple.gguf");
+        let mut b = Vec::new();
+        b.extend(b"GGUF");
+        b.extend(3u32.to_le_bytes());
+        b.extend(1u64.to_le_bytes());
+        b.extend(2u64.to_le_bytes());
+        push_gguf_str(&mut b, "split.count");
+        b.extend(2u32.to_le_bytes());
+        b.extend(2u16.to_le_bytes());
+        push_gguf_str(&mut b, "blk.0.attn_norm.weight");
+        b.extend(1u32.to_le_bytes());
+        b.extend(4u64.to_le_bytes());
+        b.extend(GGML_TYPE_F32.to_le_bytes());
+        b.extend(0u64.to_le_bytes());
+        b.resize(b.len().next_multiple_of(GGUF_ALIGNMENT), 0);
+        b.resize(b.len() + 16, 0);
+        std::fs::write(&p1, &b).unwrap();
+        // `write_gguf` lays this out as one F32 dimension of 2048 elements: exactly 8192 tensor bytes.
+        write_gguf(&ple, &[(PLE_TENSOR, 8192)]);
+        (p1, ple)
+    }
+
     static PLE_MLOCK_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     /// Panic-safe RAII guard for `STRATA_MLOCK_PLE`, on its own lock (other tests mutate different variables).
@@ -1599,6 +1639,70 @@ mod tests {
         assert!(locks.is_empty() && unlocks.is_empty(), "no lock when RAM is tight: {locks:?} / {unlocks:?}");
         drop(g);
         std::fs::remove_file(&p).ok();
+    }
+
+    /// Regression for the embedded-table double count (#182). The decided additional charge for a table whose map
+    /// is already counted is zero: its bytes are inside the containing GGUF, which `mapped_bytes()` counts in full.
+    /// The mock budget is 22 GiB mapped + 4 GiB headroom + 4096 B: above `mapped + 4 GiB`, but below
+    /// `mapped + containing_file + 4 GiB`. The old guard charged the whole file again and reported TIGHT_RAM.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn ple_mlock_embedded_guard_uses_tensor_size() {
+        let _env = MlockPleEnvGuard::set(Some("1"));
+        let _preload = PleEnvGuard::set(None);
+        let _ambient = LockEnvGuard::set(Some("1"), Some("0"), Some((22 << 30, (22 << 30) + (4 << 30) + 4096)));
+        crate::weights::reset_mlock_probe();
+        let p = ple_lock_fixture("embedded-guard");
+        let file_len = std::fs::metadata(&p).unwrap().len();
+        assert!(file_len > 4096, "the guard window must be narrower than the containing file");
+        let g = Gguf::open(&p).unwrap();
+        let t = &g.tensors[PLE_TENSOR];
+        assert!(g.files[t.file].0.2, "an embedded PLE tensor lives in a counted map");
+        let want = expected_ple_span(&g);
+        let (locks, unlocks) = crate::weights::thread_mlock_calls();
+        assert_eq!(locks, vec![want],
+            "a counted PLE map adds no RAM charge: exactly the page-aligned PLE span must lock: {locks:?}");
+        assert!(unlocks.is_empty(), "no unlock before Gguf is dropped: {unlocks:?}");
+        drop(g);
+        std::fs::remove_file(&p).ok();
+    }
+
+    /// Control for #182: a separate, uncounted `--ple` file must still be charged in full. First budget fits the
+    /// tensor's own 8192 bytes but not the whole file (header included), so no lock may happen; the next one fits
+    /// the whole file exactly, so the same page-aligned span must lock. This pins the charge to the whole file.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn ple_mlock_separate_shard_guard_charges_whole_file() {
+        let _env = MlockPleEnvGuard::set(Some("1"));
+        let _preload = PleEnvGuard::set(None);
+        let (p1, ple) = split_without_ple_fixture("guard");
+        let file_len = std::fs::metadata(&ple).unwrap().len();
+        let tensor_len = 8192u64;
+        assert!(file_len > tensor_len, "the fixture header makes the whole file larger than the tensor");
+        let mapped = 1u64 << 30;
+        let margin = 4u64 << 30;
+
+        {
+            let _ambient = LockEnvGuard::set(Some("1"), Some("0"), Some((mapped, mapped + margin + tensor_len)));
+            crate::weights::reset_mlock_probe();
+            let g = Gguf::open_with_ple(&p1, MoeOptions::default(), Some(ple.clone())).unwrap();
+            assert!(!g.files[g.tensors[PLE_TENSOR].file].0.2, "external PLE file must be uncounted");
+            let (locks, unlocks) = crate::weights::thread_mlock_calls();
+            assert!(locks.is_empty() && unlocks.is_empty(), "the whole external file must still be charged: {locks:?} / {unlocks:?}");
+            let warnings = crate::weights::mlock_warnings();
+            assert!(warnings.iter().any(|w| w.contains("STRATA_MLOCK_PLE") && w.contains("do not fit in RAM")),
+                "the skip must warn with the flag: {warnings:?}");
+        }
+
+        {
+            let _ambient = LockEnvGuard::set(Some("1"), Some("0"), Some((mapped, mapped + margin + file_len)));
+            crate::weights::reset_mlock_probe();
+            let g = Gguf::open_with_ple(&p1, MoeOptions::default(), Some(ple.clone())).unwrap();
+            let want = expected_ple_span(&g);
+            let (locks, _) = crate::weights::thread_mlock_calls();
+            assert_eq!(locks, vec![want], "a whole-file charge fits exactly: {locks:?}");
+        }
+        std::fs::remove_dir_all(p1.parent().unwrap()).ok();
     }
 
     static PLE_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
