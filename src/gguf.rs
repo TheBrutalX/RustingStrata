@@ -1270,6 +1270,113 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    /// The expected PLE span, derived independently of the implementation from the tensor's GGML type/dims and the
+    /// mapping chosen by `t.file`, then rounded outward with the existing page helper.
+    fn expected_ple_span(g: &Gguf) -> (usize, usize) {
+        let t = &g.tensors[PLE_TENSOR];
+        let ty = GgmlType::from_u32(t.ty).unwrap();
+        let n = ty.row_bytes(t.dims[0]) * t.dims[1..].iter().product::<u64>() as usize;
+        let (m, data_offset) = &g.files[t.file];
+        let (s, e) = page_range(m.0.as_ptr() as usize + data_offset + t.offset as usize, n);
+        (s, e - s)
+    }
+
+    /// A synthetic multi-page GGUF: dense and expert tensors around the n-gram table, so locking the PLE span cannot
+    /// accidentally cover the whole map or an expert range.
+    fn ple_lock_fixture(tag: &str) -> std::path::PathBuf {
+        let p = std::env::temp_dir().join(format!("strata-{}-ple-mlock-{tag}.gguf", std::process::id()));
+        write_gguf(&p, &[("blk.0.attn_norm.weight", 4096), ("blk.0.ffn_gate_exps.weight", 4096),
+            (PLE_TENSOR, 9000), ("blk.1.ffn_down_exps.weight", 4096)]);
+        p
+    }
+
+    static PLE_MLOCK_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// Panic-safe RAII guard for `STRATA_MLOCK_PLE`, on its own lock (other tests mutate different variables).
+    struct MlockPleEnvGuard {
+        _lock: std::sync::MutexGuard<'static, ()>,
+        prev: Option<std::ffi::OsString>,
+    }
+
+    impl MlockPleEnvGuard {
+        fn set(val: Option<&str>) -> Self {
+            let lock = PLE_MLOCK_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let prev = std::env::var_os("STRATA_MLOCK_PLE");
+            match val {
+                Some(v) => unsafe { std::env::set_var("STRATA_MLOCK_PLE", v) },
+                None => unsafe { std::env::remove_var("STRATA_MLOCK_PLE") },
+            }
+            Self { _lock: lock, prev }
+        }
+    }
+
+    impl Drop for MlockPleEnvGuard {
+        fn drop(&mut self) {
+            match self.prev.as_deref() {
+                Some(v) => unsafe { std::env::set_var("STRATA_MLOCK_PLE", v) },
+                None => unsafe { std::env::remove_var("STRATA_MLOCK_PLE") },
+            }
+        }
+    }
+
+    /// `STRATA_MLOCK_PLE=1` locks exactly the page-aligned PLE tensor span and the matching `munlock` happens when
+    /// `Gguf` is dropped. Base-sensitive: unmodified `8d130877` records no lock call at all.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn ple_mlock_flag_locks_only_table_pages_until_drop() {
+        let _env = MlockPleEnvGuard::set(Some("1"));
+        let _preload = PleEnvGuard::set(None);
+        crate::weights::reset_mlock_probe();
+        let p = ple_lock_fixture("drop");
+        let g = Gguf::open(&p).unwrap();
+        let want = expected_ple_span(&g);
+        let (locks, unlocks) = crate::weights::thread_mlock_calls();
+        assert_eq!(locks, vec![want], "STRATA_MLOCK_PLE=1 must lock exactly the PLE span, page-aligned: {locks:?}");
+        assert!(unlocks.is_empty(), "no unlock before Gguf is dropped: {unlocks:?}");
+        drop(g);
+        let (_, unlocks) = crate::weights::thread_mlock_calls();
+        assert_eq!(unlocks, vec![want], "dropping Gguf must munlock exactly the span it locked: {unlocks:?}");
+        std::fs::remove_file(&p).ok();
+    }
+
+    /// Injected ENOMEM: the model still opens, the warning names the flag and the errno, and the attempted range is
+    /// rolled back (no range left locked). Base-sensitive: unmodified `8d130877` neither locks nor warns.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn ple_mlock_failure_is_best_effort_and_rolls_back() {
+        let _env = MlockPleEnvGuard::set(Some("1"));
+        let _preload = PleEnvGuard::set(None);
+        crate::weights::reset_mlock_probe();
+        crate::weights::with_mlock_probe(|t| t.fail_lock = Some(1));
+        let p = ple_lock_fixture("fail");
+        let g = Gguf::open(&p).unwrap();
+        let want = expected_ple_span(&g);
+        let warnings = crate::weights::mlock_warnings();
+        assert!(warnings.iter().any(|w| w.contains("STRATA_MLOCK_PLE") && w.contains("12")),
+            "the warning must name STRATA_MLOCK_PLE and the ENOMEM errno: {warnings:?}");
+        let (locks, unlocks) = crate::weights::thread_mlock_calls();
+        assert_eq!(locks, vec![want], "one PLE lock must have been attempted: {locks:?}");
+        assert_eq!(unlocks, vec![want], "the attempted range must be released, none left locked: {unlocks:?}");
+        drop(g);
+        std::fs::remove_file(&p).ok();
+    }
+
+    /// Unset / `0` / empty must be a strict no-op: no lock, no unlock.
+    #[test]
+    fn ple_mlock_flag_off_makes_no_lock_call() {
+        for off in [None, Some("0"), Some("")] {
+            let _env = MlockPleEnvGuard::set(off);
+            crate::weights::reset_mlock_probe();
+            let p = ple_lock_fixture("off");
+            let g = Gguf::open(&p).unwrap();
+            let (locks, unlocks) = crate::weights::thread_mlock_calls();
+            assert!(locks.is_empty() && unlocks.is_empty(),
+                "STRATA_MLOCK_PLE={off:?} must not lock anything: {locks:?} / {unlocks:?}");
+            drop(g);
+            std::fs::remove_file(&p).ok();
+        }
+    }
+
     static PLE_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     /// Panic-safe RAII guard serialising `STRATA_PRELOAD_PLE` mutation and restoring its prior value on drop.
