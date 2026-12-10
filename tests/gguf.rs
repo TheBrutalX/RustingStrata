@@ -284,6 +284,47 @@ fn split_shard_from_ple_standalone_ngram() {
     assert_eq!(g.file_of(&g.tensors["per_layer_token_embd.weight"]).0, ple.as_path());
 }
 
+/// `STRATA_MLOCK_PLE=1` follows an external `--ple` source: the pinned span is the page-rounded n-gram tensor in that
+/// file (file index 1, not the model shard), and it is released when `Gguf` is dropped.
+#[cfg(target_os = "linux")]
+#[test]
+fn ple_mlock_follows_external_ple_source() {
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    struct EnvGuard { _lock: std::sync::MutexGuard<'static, ()>, prev: Option<std::ffi::OsString> }
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            match self.prev.as_deref() {
+                Some(v) => unsafe { std::env::set_var("STRATA_MLOCK_PLE", v) },
+                None => unsafe { std::env::remove_var("STRATA_MLOCK_PLE") },
+            }
+        }
+    }
+    let lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let prev = std::env::var_os("STRATA_MLOCK_PLE");
+    unsafe { std::env::set_var("STRATA_MLOCK_PLE", "1") };
+    let _guard = EnvGuard { _lock: lock, prev };
+
+    let d = std::env::temp_dir().join(format!("strata-{}-ple-mlock-external", std::process::id()));
+    std::fs::create_dir_all(d.join("x")).unwrap();
+    let p1 = d.join("m-00001-of-00002.gguf");
+    let ple = d.join("x/standalone-q8-ngram.gguf");
+    std::fs::write(&p1, shard_no("a", 1.5, 0)).unwrap();
+    let mut ple_bytes = shard_meta("per_layer_token_embd.weight", 2.5, None, Some(0));
+    ple_bytes.resize(8192, 0); // a whole mapped page, so the page-rounded lock range stays inside the file
+    std::fs::write(&ple, &ple_bytes).unwrap();
+    let g = Gguf::open_with_ple(&p1, Default::default(), Some(ple.clone())).unwrap();
+    let t = &g.tensors["per_layer_token_embd.weight"];
+    assert_eq!(t.file, 1, "the table must come from the external shard");
+    assert_eq!(g.file_of(t).0, ple.as_path());
+    let b = g.bytes(t);
+    let at = b.as_ptr() as usize;
+    let (start, end) = (at & !4095, (at + b.len() + 4095) & !4095);
+    let want = (start, end - start);
+    assert_eq!(g.ple_locked_span(), Some(want), "only the table's pages in the --ple file are pinned");
+    drop(g);
+    std::fs::remove_dir_all(&d).ok();
+}
+
 /// All shards are discoverable, so `--ple` stays available: `add_ple` must filter out the PLE shard that is
 /// already open instead of opening it a second time. Its tensor keeps the shard's original file index.
 #[test]
