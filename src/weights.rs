@@ -475,18 +475,30 @@ fn madvise(p: usize, n: usize, advice: i32) {
 #[cfg(not(target_os = "linux"))]
 fn madvise(_: usize, _: usize, _: i32) {}
 
-/// `STRATA_MLOCK_EXPERTS` set and not "0". Linux only: elsewhere `mlock` is a no-op, and on Windows the expert pages
-/// registered with the device then failed their staging copies (CUDA_ERROR_INVALID_VALUE in a long prefill, #263).
+/// A lock flag asks for its pages when it is set and not exactly `"0"`. Shared by the umbrella and both specific
+/// flags, so all three follow the same opt-in convention.
+fn mlock_flag_set(name: &str) -> bool {
+    std::env::var_os(name).is_some_and(|v| v != "0")
+}
+
+/// `STRATA_MLOCK` set and not "0": the umbrella asks for both page locks at once. It is OR-ed into each specific
+/// predicate, so an explicit `STRATA_MLOCK_PLE=0` or `STRATA_MLOCK_EXPERTS=0` cannot veto it. Unset or "0", it has no
+/// effect and the two specific flags stay independent.
+pub(crate) fn mlock_umbrella_asked() -> bool { mlock_flag_set("STRATA_MLOCK") }
+
+/// `STRATA_MLOCK_EXPERTS` set and not "0", or the umbrella `STRATA_MLOCK` on. Linux only: elsewhere `mlock` is a
+/// no-op, and on Windows the expert pages registered with the device then failed their staging copies
+/// (CUDA_ERROR_INVALID_VALUE in a long prefill, #263).
 pub fn mlock_experts_asked() -> bool {
-    std::env::var_os("STRATA_MLOCK_EXPERTS").is_some_and(|v| v != "0")
+    mlock_flag_set("STRATA_MLOCK_EXPERTS") || mlock_umbrella_asked()
 }
 pub fn mlock_experts_on() -> bool { cfg!(target_os = "linux") && mlock_experts_asked() }
 
-/// `STRATA_MLOCK_PLE` set and not "0". Off by default. Linux only: elsewhere the flag is a documented no-op with a
-/// clear log line, never a false success. Uses the same `mlock`/`munlock` and the same locked-memory limit as
-/// `STRATA_MLOCK_EXPERTS`.
+/// `STRATA_MLOCK_PLE` set and not "0", or the umbrella `STRATA_MLOCK` on. Off by default. Linux only: elsewhere the
+/// flag is a documented no-op with a clear log line, never a false success. Uses the same `mlock`/`munlock` and the
+/// same locked-memory limit as `STRATA_MLOCK_EXPERTS`.
 pub fn mlock_ple_asked() -> bool {
-    std::env::var_os("STRATA_MLOCK_PLE").is_some_and(|v| v != "0")
+    mlock_flag_set("STRATA_MLOCK_PLE") || mlock_umbrella_asked()
 }
 pub fn mlock_ple_on() -> bool { cfg!(target_os = "linux") && mlock_ple_asked() }
 
