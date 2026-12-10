@@ -213,17 +213,17 @@ impl Gguf {
         }
         // Opt-in PLE pinning, after `add_ple` chose the table's source so the range follows the selected `--ple` file.
         // Preload above is untouched: it warms evictable pages, this pins them. Like experts, pinning is skipped when
-        // the model plus PLE shard do not fit RAM with 4 GiB to spare: otherwise locked PLE pages push host experts
-        // out of the page cache and trade one kind of swapping for another.
+        // the model does not fit RAM with 4 GiB to spare: otherwise locked PLE pages push host experts out of the page
+        // cache and trade one kind of swapping for another. An embedded table adds no charge (its bytes are already
+        // inside the counted containing file); a separate, uncounted PLE shard still adds the whole file.
         if crate::weights::mlock_ple_asked() {
-            let ple_len = g.tensors.get(PLE_TENSOR).and_then(|t| g.files.get(t.file)).map_or(0, |(m, _)| m.0.len() as u64);
             #[cfg(test)]
             let (mapped, budget) = PLE_LOCK_RAM.with(|o| o.get().unwrap_or_else(||
                 (crate::weights::mapped_bytes(), crate::weights::ram_budget().unwrap_or(0))));
             #[cfg(not(test))]
             let (mapped, budget) = (crate::weights::mapped_bytes(), crate::weights::ram_budget().unwrap_or(0));
             if ple_mlock_decide(crate::weights::mlock_ple_asked(), crate::weights::mlock_ple_on(),
-                crate::weights::fits_ram(), mapped, ple_len, budget) {
+                crate::weights::fits_ram(), mapped, g.ple_mlock_extra_bytes(), budget) {
                 g.mlock_ple();
             }
         }
@@ -348,6 +348,17 @@ impl Gguf {
                 locked >> 20, ranges.len());
         }
         locked
+    }
+
+    /// Extra RAM the PLE page lock needs on top of the mapped model (`weights::mapped_bytes()`). When the tensor's map
+    /// is already counted, the table is embedded in a model GGUF that `mapped_bytes()` charges in full: pinning its
+    /// pages keeps that same copy resident, so the additional charge is zero, not the tensor bytes and not the map.
+    /// A separate PLE shard is uncounted (`m.2 == false` after `take_ple`), so its whole file is charged as before.
+    /// The source is inferred from that counted state, never from a shard index.
+    fn ple_mlock_extra_bytes(&self) -> u64 {
+        self.tensors.get(PLE_TENSOR)
+            .and_then(|t| self.files.get(t.file))
+            .map_or(0, |(m, _)| if m.2 { 0 } else { u64::try_from(m.0.len()).unwrap_or(u64::MAX) })
     }
 
     /// The page-aligned `(start, len)` of `per_layer_token_embd.weight` in whichever shard or `--ple` file holds it.
@@ -1020,7 +1031,8 @@ fn preload_ple_should_start(enabled: bool, on_net_fs: bool, mapped: u64, len: u6
 }
 
 /// Pure gating predicate for `STRATA_MLOCK_PLE`: asked, supported (Linux), the model fits as for
-/// `STRATA_MLOCK_EXPERTS`, and model + PLE shard fit with the same 4 GiB headroom as `STRATA_PRELOAD_PLE`.
+/// `STRATA_MLOCK_EXPERTS`, and model + additional PLE charge (`ple_len`: zero for an embedded, already counted
+/// table; the whole shard for a separate, uncounted file) fit with the 4 GiB headroom used by `preload_ple_fits`.
 fn ple_mlock_should_lock(asked: bool, on: bool, fits: bool, mapped: u64, ple_len: u64, budget: u64) -> bool {
     asked && on && fits && preload_ple_fits(mapped, ple_len, budget)
 }
