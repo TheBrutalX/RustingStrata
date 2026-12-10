@@ -482,14 +482,103 @@ pub fn mlock_experts_asked() -> bool {
 }
 pub fn mlock_experts_on() -> bool { cfg!(target_os = "linux") && mlock_experts_asked() }
 
+/// `STRATA_MLOCK_PLE` set and not "0". Off by default. Linux only: elsewhere the flag is a documented no-op with a
+/// clear log line, never a false success. Uses the same `mlock`/`munlock` and the same locked-memory limit as
+/// `STRATA_MLOCK_EXPERTS`.
+pub fn mlock_ple_asked() -> bool {
+    std::env::var_os("STRATA_MLOCK_PLE").is_some_and(|v| v != "0")
+}
+pub fn mlock_ple_on() -> bool { cfg!(target_os = "linux") && mlock_ple_asked() }
+
+/// Prints a lock-status line. Under `cfg(test)` it is also recorded so regressions can assert that a warning names
+/// the flag and the errno without capturing stderr.
+pub(crate) fn mlock_status(msg: String) {
+    #[cfg(test)]
+    record_mlock_warning(&msg);
+    crate::say!("{msg}");
+}
+
+/// Deterministic test seam for the lock/unlock syscalls. Production calls the real syscalls; tests record every
+/// attempted range, can force one `mlock` to fail with `ENOMEM`, and inspect the warning text without root or a
+/// raised `ulimit -l`. The seam is thread-local because `Gguf::open` locks on the calling thread.
+#[cfg(test)]
+#[derive(Clone, Debug)]
+pub(crate) struct MlockProbe {
+    /// `(address, length)` of every attempted `mlock`, in order (a failed attempt is recorded too).
+    pub locks: Vec<(usize, usize)>,
+    /// `(address, length)` of every `munlock`, in order.
+    pub unlocks: Vec<(usize, usize)>,
+    /// 1-based `mlock` call index forced to fail with `ENOMEM`.
+    pub fail_lock: Option<usize>,
+    /// errno reported by `lock_error()` after an injected failure.
+    errno: Option<i32>,
+}
+
+#[cfg(test)]
+impl MlockProbe {
+    const fn empty() -> Self {
+        Self { locks: Vec::new(), unlocks: Vec::new(), fail_lock: None, errno: None }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static THREAD_MLOCK: std::cell::RefCell<MlockProbe> = const { std::cell::RefCell::new(MlockProbe::empty()) };
+    static THREAD_MLOCK_WARNINGS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(test)]
+pub(crate) fn with_mlock_probe<T>(f: impl FnOnce(&mut MlockProbe) -> T) -> T {
+    THREAD_MLOCK.with(|p| f(&mut p.borrow_mut()))
+}
+
+#[cfg(test)]
+pub(crate) fn thread_mlock_calls() -> (Vec<(usize, usize)>, Vec<(usize, usize)>) {
+    THREAD_MLOCK.with(|p| { let p = p.borrow(); (p.locks.clone(), p.unlocks.clone()) })
+}
+
+#[cfg(test)]
+pub(crate) fn reset_mlock_probe() {
+    THREAD_MLOCK.with(|p| *p.borrow_mut() = MlockProbe::empty());
+    THREAD_MLOCK_WARNINGS.with(|w| w.borrow_mut().clear());
+}
+
+#[cfg(test)]
+pub(crate) fn record_mlock_warning(msg: &str) {
+    THREAD_MLOCK_WARNINGS.with(|w| w.borrow_mut().push(msg.to_owned()));
+}
+
+#[cfg(test)]
+pub(crate) fn mlock_warnings() -> Vec<String> { THREAD_MLOCK_WARNINGS.with(|w| w.borrow().clone()) }
+
+/// The errno of a failed lock: the real `errno` in production, the injected one in tests.
+pub(crate) fn lock_error() -> std::io::Error {
+    #[cfg(test)]
+    if let Some(e) = THREAD_MLOCK.with(|p| p.borrow().errno) {
+        return std::io::Error::from_raw_os_error(e);
+    }
+    std::io::Error::last_os_error()
+}
+
 /// Pins mapped pages in RAM (`mlock`): the kernel cannot reclaim them, so memory pressure leaves them in place and a
 /// prompt that streams them does not fault them back in. Returns 0, or -1 with the errno in
 /// `std::io::Error::last_os_error()` (`ENOMEM` when the pages would exceed the `ulimit -l` locked-memory limit). The
 /// lock lasts until the process exits or `munlock` releases it. A no-op elsewhere.
 #[cfg(target_os = "linux")]
 pub fn mlock(p: usize, n: usize) -> i32 {
-    unsafe extern "C" { fn mlock(addr: *mut std::ffi::c_void, len: usize) -> i32; }
-    unsafe { mlock(p as *mut _, n) }
+    #[cfg(test)]
+    {
+        return with_mlock_probe(|t| {
+            let call = t.locks.len() + 1;
+            t.locks.push((p, n));
+            if t.fail_lock == Some(call) { t.errno = Some(12); -1 } else { 0 }
+        });
+    }
+    #[cfg(not(test))]
+    {
+        unsafe extern "C" { fn mlock(addr: *mut std::ffi::c_void, len: usize) -> i32; }
+        unsafe { mlock(p as *mut _, n) }
+    }
 }
 #[cfg(not(target_os = "linux"))]
 pub fn mlock(_: usize, _: usize) -> i32 { 0 }
@@ -497,8 +586,16 @@ pub fn mlock(_: usize, _: usize) -> i32 { 0 }
 /// Releases an `mlock`.
 #[cfg(target_os = "linux")]
 pub fn munlock(p: usize, n: usize) {
-    unsafe extern "C" { fn munlock(addr: *const std::ffi::c_void, len: usize) -> i32; }
-    unsafe { munlock(p as *const _, n); }
+    #[cfg(test)]
+    {
+        with_mlock_probe(|t| t.unlocks.push((p, n)));
+        return;
+    }
+    #[cfg(not(test))]
+    {
+        unsafe extern "C" { fn munlock(addr: *const std::ffi::c_void, len: usize) -> i32; }
+        unsafe { munlock(p as *const _, n); }
+    }
 }
 #[cfg(not(target_os = "linux"))]
 pub fn munlock(_: usize, _: usize) {}
