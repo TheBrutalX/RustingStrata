@@ -1425,68 +1425,44 @@ mod tests {
         (p1, ple)
     }
 
-    static PLE_MLOCK_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    /// One mutex serialises every mutation of the lock/preload env vars in these unit tests, including `PleEnvGuard`
+    /// below: the environment is process-wide and tests run on parallel threads.
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-    /// Panic-safe RAII guard for `STRATA_MLOCK_PLE`, on its own lock (other tests mutate different variables).
-    struct MlockPleEnvGuard {
+    /// Pins all page-lock state at once and restores it on drop: `STRATA_MLOCK`, `STRATA_MLOCK_PLE`,
+    /// `STRATA_MLOCK_EXPERTS`, `STRATA_PRELOAD` (which drives `fits_ram()`) and the thread-local `(mapped, budget)`
+    /// override of the RAM-fit guard. `None` means "unset": an ambient developer setting must never decide a test.
+    struct MlockEnvGuard {
         _lock: std::sync::MutexGuard<'static, ()>,
-        prev: Option<std::ffi::OsString>,
+        prev: Vec<(&'static str, Option<std::ffi::OsString>)>,
     }
 
-    impl MlockPleEnvGuard {
-        fn set(val: Option<&str>) -> Self {
-            let lock = PLE_MLOCK_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-            let prev = std::env::var_os("STRATA_MLOCK_PLE");
-            match val {
-                Some(v) => unsafe { std::env::set_var("STRATA_MLOCK_PLE", v) },
-                None => unsafe { std::env::remove_var("STRATA_MLOCK_PLE") },
-            }
-            Self { _lock: lock, prev }
-        }
-    }
-
-    impl Drop for MlockPleEnvGuard {
-        fn drop(&mut self) {
-            match self.prev.as_deref() {
-                Some(v) => unsafe { std::env::set_var("STRATA_MLOCK_PLE", v) },
-                None => unsafe { std::env::remove_var("STRATA_MLOCK_PLE") },
-            }
-        }
-    }
-
-    static LOCK_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-    /// Pins the ambient RAM/expert flags for the lock tests: `STRATA_PRELOAD=0` makes `fits_ram()` false (no lock)
-    /// and `STRATA_MLOCK_EXPERTS=1` adds expert lock calls. Both are valid developer settings, so the tests must not
-    /// depend on them. The `(mapped, budget)` override is local and restored on drop.
-    struct LockEnvGuard {
-        _lock: std::sync::MutexGuard<'static, ()>,
-        prev_preload: Option<std::ffi::OsString>,
-        prev_experts: Option<std::ffi::OsString>,
-    }
-
-    impl LockEnvGuard {
-        fn set(preload: Option<&str>, experts: Option<&str>, ram: Option<(u64, u64)>) -> Self {
-            let lock = LOCK_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-            let prev_preload = std::env::var_os("STRATA_PRELOAD");
-            let prev_experts = std::env::var_os("STRATA_MLOCK_EXPERTS");
-            for (name, val) in [("STRATA_PRELOAD", preload), ("STRATA_MLOCK_EXPERTS", experts)] {
+    impl MlockEnvGuard {
+        fn set(umbrella: Option<&str>, ple: Option<&str>, experts: Option<&str>, preload: Option<&str>,
+               ram: Option<(u64, u64)>) -> Self {
+            let lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let vars = [("STRATA_MLOCK", umbrella), ("STRATA_MLOCK_PLE", ple),
+                ("STRATA_MLOCK_EXPERTS", experts), ("STRATA_PRELOAD", preload)];
+            let prev = vars.iter().map(|&(name, _)| (name, std::env::var_os(name))).collect();
+            for (name, val) in vars {
                 match val {
                     Some(v) => unsafe { std::env::set_var(name, v) },
                     None => unsafe { std::env::remove_var(name) },
                 }
             }
             PLE_LOCK_RAM.with(|o| o.set(ram));
-            Self { _lock: lock, prev_preload, prev_experts }
+            Self { _lock: lock, prev }
         }
+
+        /// Changes only the thread-local RAM override, e.g. between two budgets in one test.
+        fn set_ram(&self, ram: Option<(u64, u64)>) { PLE_LOCK_RAM.with(|o| o.set(ram)); }
     }
 
-    impl Drop for LockEnvGuard {
+    impl Drop for MlockEnvGuard {
         fn drop(&mut self) {
             PLE_LOCK_RAM.with(|o| o.set(None));
-            for (name, prev) in [("STRATA_PRELOAD", self.prev_preload.as_deref()),
-                ("STRATA_MLOCK_EXPERTS", self.prev_experts.as_deref())] {
-                match prev {
+            for (name, prev) in self.prev.drain(..) {
+                match prev.as_deref() {
                     Some(v) => unsafe { std::env::set_var(name, v) },
                     None => unsafe { std::env::remove_var(name) },
                 }
@@ -1499,9 +1475,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn ple_mlock_flag_locks_only_table_pages_until_drop() {
-        let _env = MlockPleEnvGuard::set(Some("1"));
-        let _preload = PleEnvGuard::set(None);
-        let _ambient = LockEnvGuard::set(Some("1"), Some("0"), Some((0, 1 << 62)));
+        let _env = MlockEnvGuard::set(Some("0"), Some("1"), Some("0"), Some("1"), Some((0, 1 << 62)));
         crate::weights::reset_mlock_probe();
         let p = ple_lock_fixture("drop");
         let g = Gguf::open(&p).unwrap();
@@ -1520,9 +1494,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn ple_mlock_failure_is_best_effort_and_rolls_back() {
-        let _env = MlockPleEnvGuard::set(Some("1"));
-        let _preload = PleEnvGuard::set(None);
-        let _ambient = LockEnvGuard::set(Some("1"), Some("0"), Some((0, 1 << 62)));
+        let _env = MlockEnvGuard::set(Some("0"), Some("1"), Some("0"), Some("1"), Some((0, 1 << 62)));
         crate::weights::reset_mlock_probe();
         crate::weights::with_mlock_probe(|t| t.fail_lock = Some(1));
         let p = ple_lock_fixture("fail");
@@ -1542,8 +1514,7 @@ mod tests {
     #[test]
     fn ple_mlock_flag_off_makes_no_lock_call() {
         for off in [None, Some("0")] {
-            let _env = MlockPleEnvGuard::set(off);
-            let _ambient = LockEnvGuard::set(Some("1"), Some("0"), Some((0, 1 << 62)));
+            let _env = MlockEnvGuard::set(Some("0"), off, Some("0"), Some("1"), Some((0, 1 << 62)));
             crate::weights::reset_mlock_probe();
             let p = ple_lock_fixture("off");
             let g = Gguf::open(&p).unwrap();
@@ -1560,8 +1531,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn ple_range_locks_the_full_span_at_eof() {
-        let _env = MlockPleEnvGuard::set(None);
-        let _ambient = LockEnvGuard::set(Some("1"), Some("0"), Some((0, 1 << 62)));
+        let _env = MlockEnvGuard::set(Some("0"), None, Some("0"), Some("1"), Some((0, 1 << 62)));
         crate::weights::reset_mlock_probe();
         let p = std::env::temp_dir().join(format!("strata-{}-ple-range-eof.gguf", std::process::id()));
         write_gguf(&p, &[(PLE_TENSOR, 9000)]);
@@ -1593,8 +1563,7 @@ mod tests {
         assert!(!ple_mlock_should_lock(true, false, true, 22 << 30, 11 << 30, 44 << 30));
         assert!(!ple_mlock_should_lock(true, true, false, 22 << 30, 11 << 30, 44 << 30));
         assert!(!ple_mlock_should_lock(true, true, true, 22 << 30, 11 << 30, 36 << 30));
-        let _env = MlockPleEnvGuard::set(Some("1"));
-        let _ambient = LockEnvGuard::set(Some("1"), Some("0"), Some((0, 1 << 62)));
+        let _env = MlockEnvGuard::set(Some("0"), Some("1"), Some("0"), Some("1"), Some((0, 1 << 62)));
         crate::weights::reset_mlock_probe();
         assert_eq!(crate::weights::mlock_ple_on(), cfg!(target_os = "linux"));
         assert!(crate::weights::mlock_ple_asked());
@@ -1609,8 +1578,7 @@ mod tests {
     #[cfg(not(target_os = "linux"))]
     #[test]
     fn ple_mlock_non_linux_open_logs_noop() {
-        let _env = MlockPleEnvGuard::set(Some("1"));
-        let _ambient = LockEnvGuard::set(Some("1"), Some("0"), Some((0, 1 << 62)));
+        let _env = MlockEnvGuard::set(Some("0"), Some("1"), Some("0"), Some("1"), Some((0, 1 << 62)));
         crate::weights::reset_mlock_probe();
         let p = ple_lock_fixture("nonlinux");
         let g = Gguf::open(&p).unwrap();
@@ -1625,10 +1593,8 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn ple_mlock_skips_when_ram_is_tight() {
-        let _env = MlockPleEnvGuard::set(Some("1"));
-        let _preload = PleEnvGuard::set(None);
         // Explicit local override: 22 GB mapped model + 4 GB headroom exceed a 25 GB budget. Restored on drop.
-        let _ambient = LockEnvGuard::set(Some("1"), Some("0"), Some((22 << 30, 25 << 30)));
+        let _env = MlockEnvGuard::set(Some("0"), Some("1"), Some("0"), Some("1"), Some((22 << 30, 25 << 30)));
         crate::weights::reset_mlock_probe();
         let p = ple_lock_fixture("tight");
         let g = Gguf::open(&p).unwrap();
@@ -1648,9 +1614,8 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn ple_mlock_embedded_guard_uses_tensor_size() {
-        let _env = MlockPleEnvGuard::set(Some("1"));
-        let _preload = PleEnvGuard::set(None);
-        let _ambient = LockEnvGuard::set(Some("1"), Some("0"), Some((22 << 30, (22 << 30) + (4 << 30) + 4096)));
+        let _env = MlockEnvGuard::set(Some("0"), Some("1"), Some("0"), Some("1"),
+            Some((22 << 30, (22 << 30) + (4 << 30) + 4096)));
         crate::weights::reset_mlock_probe();
         let p = ple_lock_fixture("embedded-guard");
         let file_len = std::fs::metadata(&p).unwrap().len();
@@ -1673,8 +1638,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn ple_mlock_separate_shard_guard_charges_whole_file() {
-        let _env = MlockPleEnvGuard::set(Some("1"));
-        let _preload = PleEnvGuard::set(None);
+        let _env = MlockEnvGuard::set(Some("0"), Some("1"), Some("0"), Some("1"), None);
         let (p1, ple) = split_without_ple_fixture("guard");
         let file_len = std::fs::metadata(&ple).unwrap().len();
         let tensor_len = 8192u64;
@@ -1683,7 +1647,7 @@ mod tests {
         let margin = 4u64 << 30;
 
         {
-            let _ambient = LockEnvGuard::set(Some("1"), Some("0"), Some((mapped, mapped + margin + tensor_len)));
+            _env.set_ram(Some((mapped, mapped + margin + tensor_len)));
             crate::weights::reset_mlock_probe();
             let g = Gguf::open_with_ple(&p1, MoeOptions::default(), Some(ple.clone())).unwrap();
             assert!(!g.files[g.tensors[PLE_TENSOR].file].0.2, "external PLE file must be uncounted");
@@ -1695,7 +1659,7 @@ mod tests {
         }
 
         {
-            let _ambient = LockEnvGuard::set(Some("1"), Some("0"), Some((mapped, mapped + margin + file_len)));
+            _env.set_ram(Some((mapped, mapped + margin + file_len)));
             crate::weights::reset_mlock_probe();
             let g = Gguf::open_with_ple(&p1, MoeOptions::default(), Some(ple.clone())).unwrap();
             let want = expected_ple_span(&g);
@@ -1705,9 +1669,98 @@ mod tests {
         std::fs::remove_dir_all(p1.parent().unwrap()).ok();
     }
 
-    static PLE_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    /// Umbrella regression: `STRATA_MLOCK=1` with both specific variables explicitly `0` must ask for both locks,
+    /// attempt the PLE span first and then the expert ranges through the test probe. Base-sensitive: the unmodified
+    /// `bd2e1dc8` reads no umbrella variable, so it attempts no lock at all.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn umbrella_mlock_locks_ple_and_experts_with_specific_flags_zero() {
+        let _env = MlockEnvGuard::set(Some("1"), Some("0"), Some("0"), Some("1"), Some((0, 1 << 62)));
+        crate::weights::reset_mlock_probe();
+        let p = ple_lock_fixture("umbrella");
+        let g = Gguf::open(&p).unwrap();
+        let want_ple = expected_ple_span(&g);
+        let experts: Vec<(usize, usize)> = g.expert_ranges().into_iter().map(|(_, s, n)| (s, n)).collect();
+        assert!(!experts.is_empty(), "the synthetic fixture must contain expert tensors");
+        let mut want = vec![want_ple];
+        want.extend(experts);
+        let (locks, unlocks) = crate::weights::thread_mlock_calls();
+        assert_eq!(locks, want, "umbrella must attempt PLE first, then the expert ranges: {locks:?}");
+        assert!(unlocks.is_empty(), "no unlock before Gguf is dropped: {unlocks:?}");
+        assert!(crate::weights::mlock_ple_asked() && crate::weights::mlock_experts_asked());
+        drop(g);
+        let (_, unlocks) = crate::weights::thread_mlock_calls();
+        assert_eq!(unlocks, vec![want_ple], "only the RAII PLE lock is released on drop: {unlocks:?}");
+        std::fs::remove_file(&p).ok();
+    }
 
-    /// Panic-safe RAII guard serialising `STRATA_PRELOAD_PLE` mutation and restoring its prior value on drop.
+    /// Best effort under the umbrella: a failed PLE attempt warns with the specific PLE flag name and errno, rolls
+    /// back that range, still attempts the experts and never aborts the model load.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn umbrella_mlock_failure_warns_with_specific_flag_and_rolls_back() {
+        let _env = MlockEnvGuard::set(Some("1"), Some("0"), Some("0"), Some("1"), Some((0, 1 << 62)));
+        crate::weights::reset_mlock_probe();
+        crate::weights::with_mlock_probe(|t| t.fail_lock = Some(1));
+        let p = ple_lock_fixture("umbrella-fail");
+        let g = Gguf::open(&p).unwrap();
+        let want_ple = expected_ple_span(&g);
+        let warnings = crate::weights::mlock_warnings();
+        assert!(warnings.iter().any(|w| w.contains("STRATA_MLOCK_PLE") && w.contains("12")),
+            "the warning must name the specific flag and the ENOMEM errno: {warnings:?}");
+        let (locks, unlocks) = crate::weights::thread_mlock_calls();
+        assert_eq!(locks.first(), Some(&want_ple), "PLE must be attempted first: {locks:?}");
+        assert!(locks.len() > 1, "the experts must still be attempted: {locks:?}");
+        assert_eq!(unlocks, vec![want_ple], "the failed range must be released: {unlocks:?}");
+        drop(g);
+        std::fs::remove_file(&p).ok();
+    }
+
+    /// Gate matrix: every flag is set-and-not-"0", the two specific flags stay independent when the umbrella is
+    /// unset or "0", and the umbrella wins over an explicit specific `0`. `*_on()` stays Linux-only throughout.
+    #[test]
+    fn mlock_flag_gate_matrix() {
+        // (umbrella, PLE, experts, want PLE asked, want experts asked)
+        let cases: &[(Option<&str>, Option<&str>, Option<&str>, bool, bool)] = &[
+            (None, None, None, false, false),
+            (Some("0"), Some("0"), Some("0"), false, false),
+            (None, Some("1"), None, true, false),
+            (None, None, Some("1"), false, true),
+            (None, Some("1"), Some("1"), true, true),
+            (Some("0"), Some("1"), Some("0"), true, false),
+            (Some("0"), Some("0"), Some("1"), false, true),
+            (Some("0"), Some("yes"), None, true, false),
+            (Some("1"), None, None, true, true),
+            (Some("1"), Some("0"), Some("0"), true, true),
+            (Some("1"), Some("1"), Some("1"), true, true),
+        ];
+        for &(umbrella, ple, experts, want_ple, want_experts) in cases {
+            let _env = MlockEnvGuard::set(umbrella, ple, experts, Some("1"), Some((0, 1 << 62)));
+            let ctx = format!("umbrella={umbrella:?}, ple={ple:?}, experts={experts:?}");
+            assert_eq!(crate::weights::mlock_ple_asked(), want_ple, "{ctx}");
+            assert_eq!(crate::weights::mlock_experts_asked(), want_experts, "{ctx}");
+            assert_eq!(crate::weights::mlock_ple_on(), cfg!(target_os = "linux") && want_ple, "{ctx}");
+            assert_eq!(crate::weights::mlock_experts_on(), cfg!(target_os = "linux") && want_experts, "{ctx}");
+        }
+    }
+
+    /// Off Linux the umbrella is still a no-op with an explicit log line and no syscall attempt.
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn umbrella_mlock_non_linux_open_logs_noop() {
+        let _env = MlockEnvGuard::set(Some("1"), Some("0"), Some("0"), Some("1"), Some((0, 1 << 62)));
+        crate::weights::reset_mlock_probe();
+        let p = ple_lock_fixture("umbrella-nonlinux");
+        let g = Gguf::open(&p).unwrap();
+        let warnings = crate::weights::mlock_warnings();
+        assert!(warnings.iter().any(|w| w == PLE_MLOCK_UNSUPPORTED), "logged no-op: {warnings:?}");
+        assert!(crate::weights::thread_mlock_calls().0.is_empty(), "no lock call off Linux");
+        drop(g);
+        std::fs::remove_file(&p).ok();
+    }
+
+    /// Panic-safe RAII guard serialising `STRATA_PRELOAD_PLE` mutation and restoring its prior value on drop. It
+    /// shares `ENV_LOCK` with `MlockEnvGuard`, so no env mutation in this module can race another one.
     struct PleEnvGuard {
         _lock: std::sync::MutexGuard<'static, ()>,
         prev: Option<std::ffi::OsString>,
@@ -1715,7 +1768,7 @@ mod tests {
 
     impl PleEnvGuard {
         fn set(val: Option<&str>) -> Self {
-            let lock = PLE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
             let prev = std::env::var_os("STRATA_PRELOAD_PLE");
             match val {
                 Some(v) => unsafe { std::env::set_var("STRATA_PRELOAD_PLE", v) },

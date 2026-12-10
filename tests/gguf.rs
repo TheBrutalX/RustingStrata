@@ -292,13 +292,15 @@ fn ple_mlock_follows_external_ple_source() {
     static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     struct EnvGuard {
         _lock: std::sync::MutexGuard<'static, ()>,
+        prev_umbrella: Option<std::ffi::OsString>,
         prev_ple: Option<std::ffi::OsString>,
         prev_preload: Option<std::ffi::OsString>,
         prev_experts: Option<std::ffi::OsString>,
     }
     impl Drop for EnvGuard {
         fn drop(&mut self) {
-            for (name, prev) in [("STRATA_MLOCK_PLE", self.prev_ple.as_deref()),
+            for (name, prev) in [("STRATA_MLOCK", self.prev_umbrella.as_deref()),
+                ("STRATA_MLOCK_PLE", self.prev_ple.as_deref()),
                 ("STRATA_PRELOAD", self.prev_preload.as_deref()),
                 ("STRATA_MLOCK_EXPERTS", self.prev_experts.as_deref())] {
                 match prev {
@@ -309,15 +311,17 @@ fn ple_mlock_follows_external_ple_source() {
         }
     }
     let lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let prev_umbrella = std::env::var_os("STRATA_MLOCK");
     let prev_ple = std::env::var_os("STRATA_MLOCK_PLE");
     let prev_preload = std::env::var_os("STRATA_PRELOAD");
     let prev_experts = std::env::var_os("STRATA_MLOCK_EXPERTS");
     unsafe {
+        std::env::set_var("STRATA_MLOCK", "0");        // an ambient umbrella must not add an expert lock
         std::env::set_var("STRATA_MLOCK_PLE", "1");
         std::env::set_var("STRATA_PRELOAD", "1");      // force fits_ram(), independent of the developer's env
         std::env::set_var("STRATA_MLOCK_EXPERTS", "0"); // no extra expert lock calls to confuse the span
     }
-    let _guard = EnvGuard { _lock: lock, prev_ple, prev_preload, prev_experts };
+    let _guard = EnvGuard { _lock: lock, prev_umbrella, prev_ple, prev_preload, prev_experts };
 
     let d = std::env::temp_dir().join(format!("strata-{}-ple-mlock-external", std::process::id()));
     std::fs::create_dir_all(d.join("x")).unwrap();
