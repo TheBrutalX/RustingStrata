@@ -281,7 +281,8 @@ An integrated GPU (Strix Halo, gfx1151) has no VRAM of its own: device memory is
   20.9 GB registered. The kernel may still reclaim or migrate them; the GPU would then wait while the driver
   restores the mapping (expected from how HMM works, not measured). On an idle 64 GB machine nothing moves during load or decode (no swap, reclaim scans or
   migrations). `STRATA_MLOCK_EXPERTS=1` locks them (raise `ulimit -l` first); it measured no faster there,
-  36.5-37.2 against 36.3-37.1 tok/s.
+  36.5-37.2 against 36.3-37.1 tok/s. That figure is for the expert-specific flag only: the umbrella
+  `STRATA_MLOCK=1` also asks for the PLE pin and was not the measured configuration.
 - Not measured: decode while the host runs short of memory with the pages registered and not locked.
 
 Use `STRATA_MAP_EXPERTS=1` on a machine with a strong integrated GPU, such as Strix Halo. It is not the default:
@@ -307,7 +308,8 @@ count of a Qwen4 decode token (159 hyper-connection, 80 hc_silu, 30 DeltaNet gat
 decode went from 34.9 to 39 tok/s, still behind Vulkan's 44 tok/s. HIP keeps the better prefill (Vulkan's is 20% lower),
 so on Strix Halo use Vulkan where decode speed matters most and HIP for long prompts. Vulkan locks the experts in RAM;
 HIP does not, so the kernel can reclaim their pages under memory pressure and HIP is the friendlier of the two on a
-desktop. Locking the pages alone does not close the gap: `STRATA_MLOCK_EXPERTS=1` on HIP measured no faster.
+desktop. Locking the pages alone does not close the gap: `STRATA_MLOCK_EXPERTS=1` on HIP measured no faster (the
+measurement used the expert-specific flag, not the `STRATA_MLOCK=1` umbrella, which also requests PLE pinning).
 
 Perplexity of 6 chunks of 256 tokens: 4.3020 mapped (the same on two runs), 4.3314 with the pool, 4.3236 with every
 expert on the CPU. With `--mtp 2 --tg 64`: 993 / 51.4 tok/s mapped, 899 / 48.2 with the pool.
