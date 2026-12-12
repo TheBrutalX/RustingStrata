@@ -200,20 +200,28 @@ impl TestServer {
     pub fn exited(&self) -> Option<ExitStatus> { self.child.lock().unwrap().try_wait().unwrap() }
     pub fn stderr(&self) -> String { stderr_tail(&self.log) }
 
-    /// One application request. No retry: after `/health` is ready, a connection error is a real failure.
-    pub fn try_request(&self, raw: &str) -> Result<String, String> {
+    /// One application request with an explicit I/O timeout. No retry: after `/health` is ready, a connection
+    /// error is a real failure. Long replies (MiniCPM5's 80-token answers) need more than the usual 30 s.
+    pub fn try_request_for(&self, raw: &str, timeout: Duration) -> Result<String, String> {
         let mut stream = TcpStream::connect(&self.addr).map_err(|e| format!("connect: {e}"))?;
-        stream.set_read_timeout(Some(Duration::from_secs(30))).map_err(|e| format!("read timeout: {e}"))?;
-        stream.set_write_timeout(Some(Duration::from_secs(30))).map_err(|e| format!("write timeout: {e}"))?;
+        stream.set_read_timeout(Some(timeout)).map_err(|e| format!("read timeout: {e}"))?;
+        stream.set_write_timeout(Some(timeout)).map_err(|e| format!("write timeout: {e}"))?;
         stream.write_all(raw.as_bytes()).map_err(|e| format!("write: {e}"))?;
         let mut response = String::new();
         stream.read_to_string(&mut response).map_err(|e| format!("read: {e} (partial response {response:?})"))?;
         Ok(response)
     }
 
+    pub fn try_request(&self, raw: &str) -> Result<String, String> {
+        self.try_request_for(raw, Duration::from_secs(30))
+    }
+
     /// Application request with a diagnostic that names the request, address and captured child stderr.
-    pub fn request(&self, raw: &str) -> String {
-        self.try_request(raw).unwrap_or_else(|e| {
+    pub fn request(&self, raw: &str) -> String { self.request_for(raw, Duration::from_secs(30)) }
+
+    /// `request` with an explicit I/O timeout, keeping the same readiness and diagnostic contract.
+    pub fn request_for(&self, raw: &str, timeout: Duration) -> String {
+        self.try_request_for(raw, timeout).unwrap_or_else(|e| {
             let first = raw.lines().next().unwrap_or_default();
             panic!(
                 "{label}: {first} at {addr} failed: {e}\nchild stderr ({log}):\n{stderr}",
