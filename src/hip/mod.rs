@@ -1259,19 +1259,18 @@ fn host_malloc_buf(hip: &Arc<ffi::Hip>, bytes: usize, flags: u32) -> anyhow::Res
     let n = bytes.max(1);
     let mut host: *mut c_void = std::ptr::null_mut();
     hip.check(unsafe { (hip.host_malloc)(&mut host, n, flags) }, "hipHostMalloc")?;
-    // A successful hipHostMalloc must yield a writable host pointer; prove it with an explicit null check before
-    // zeroing so the write below can never target an invalid address (also legible to static analysis).
-    if host.is_null() {
-        return Err(anyhow::anyhow!("hipHostMalloc returned a null host pointer"));
-    }
+    // A successful hipHostMalloc must yield a writable host pointer. Carry that proof in the type: `NonNull`
+    // rules out null before the zeroing write and makes the contract legible to static analysis.
+    let host = std::ptr::NonNull::<c_void>::new(host)
+        .ok_or_else(|| anyhow::anyhow!("hipHostMalloc returned a null host pointer"))?;
     // The device address is what the kernels use; it is not required to equal the host address.
     let mut dev: *mut c_void = std::ptr::null_mut();
-    if let Err(e) = hip.check(unsafe { (hip.host_device_ptr)(&mut dev, host, 0) }, "hipHostGetDevicePointer") {
-        unsafe { (hip.host_free)(host) };
+    if let Err(e) = hip.check(unsafe { (hip.host_device_ptr)(&mut dev, host.as_ptr(), 0) }, "hipHostGetDevicePointer") {
+        unsafe { (hip.host_free)(host.as_ptr()) };
         return Err(e);
     }
-    unsafe { std::ptr::write_bytes(host as *mut u8, 0, n) };
-    Ok(Buf::new(dev as u64, n, PinnedHost { hip: hip.clone(), p: host }))
+    unsafe { std::ptr::write_bytes(host.as_ptr().cast::<u8>(), 0, n) };
+    Ok(Buf::new(dev as u64, n, PinnedHost { hip: hip.clone(), p: host.as_ptr() }))
 }
 
 impl Backend for Gpu {
