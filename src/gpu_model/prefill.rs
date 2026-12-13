@@ -632,6 +632,12 @@ impl GpuModel<'_> {
     /// into that pool instead of dropping it, so a same-owner unscoped context can return without a synchronous
     /// multi-GB archive write (issue #189). `conversation_id` stays an optional namespace, never a requirement.
     fn cache_begin_unified(&mut self, tokens: &[u32], keep: usize) -> anyhow::Result<usize> {
+        // A slot poisoned by a failed resize must be rebuilt before any parked-prefix lookup or KV planning:
+        // `unpark_unified` calls `kv_need_plan`, which refuses an invalid slot before this entry's divergence
+        // branch could reach `reset()` (issue #191). `reset()` rebuilds the slot at base capacity through
+        // `kv_rebuild_baseline` and leaves the global parked pool intact, so a matching candidate below is still
+        // usable (reset-then-unpark). A failure propagates with the slot still invalid and the candidate parked.
+        self.recover_invalid_slot(self.cur)?;
         let shifted = self.rope_offset != 0;
         let live = self.reuse_live(tokens, keep)?;
         self.rope_offset = 0;
@@ -733,6 +739,10 @@ impl GpuModel<'_> {
         for &(sl, owner, conversation, tokens, sys, keep) in jobs {
             anyhow::ensure!(sys <= keep && keep < tokens.len() && tokens.len() <= self.ctx, "prefill_slots: sys {sys}, keep {keep} of {} tokens", tokens.len());
             self.use_slot(sl);
+            // `kv_need` calls `kv_need_plan`, which refuses an invalid slot before `cache_begin_unified` (and its
+            // recovery) runs. Rebuild the poisoned slot at the same prefill boundary as the single-admission path
+            // (issue #191); a healthy slot is a no-op.
+            self.recover_invalid_slot(sl)?;
             self.kv_need(sl, tokens.len())?;
             self.owner = owner;
             self.conversation = conversation.map(str::to_string);
