@@ -6,6 +6,8 @@ compilers do not reproduce their bytes, and regenerating them regresses `vulkan_
 byte-exact regeneration is not a usable merge gate. This tool instead records a reviewed provenance
 contract in `src/vulkan/spv/manifest.json`: for each direct `*.comp` root, the raw SHA-256 of that
 root and of its full recursive literal-include closure, plus the SHA-256 of the committed `.spv`.
+A `*_nofp64.spv` variant of an existing root is recorded with its `NO_FP64` define and its own
+artifact hash (upstream 1.8.3's `gen_spirv.sh` generates those for devices without shaderFloat64).
 
 It never invokes a compiler or a GPU and never writes a `.spv` file. `update` bootstraps the manifest
 from the tree as it stands; `check` fails closed if any source, include, artifact, generator recipe
@@ -28,6 +30,15 @@ SHADER_DIR = "src/vulkan/shaders"
 SPV_DIR = "src/vulkan/spv"
 MANIFEST = "src/vulkan/spv/manifest.json"
 GENERATOR = "tools/gen_spirv.sh"
+# Upstream 1.8.3 generates a second artifact per selected shader with `-DNO_FP64` (see gen_spirv.sh).
+# A `name_nofp64.spv` is a variant of `name.comp`, not an orphan: the manifest records its root and define.
+VARIANT_SUFFIX = "_nofp64"
+VARIANT_DEFINE = "NO_FP64"
+
+
+def variant_root(stem):
+    """The `.comp` stem a `*_nofp64.spv` variant is generated from, or None."""
+    return stem[: -len(VARIANT_SUFFIX)] if stem.endswith(VARIANT_SUFFIX) else None
 
 INCLUDE_RE = re.compile(r"^\s*#\s*include\b(.*)$")
 QUOTED_RE = re.compile(r'^\s*"([^"\r\n]+)"')
@@ -155,6 +166,19 @@ def build_manifest(root):
             "sources": sources,
             "spv_sha256": sha256_file(artifact),
         }
+    # Generated variants share their root's include closure but have their own artifact and define.
+    for artifact_name in direct_files(artifacts, ".spv"):
+        stem = artifact_name[: -len(".spv")]
+        base = variant_root(stem)
+        if base is None or stem in modules or not (shaders / (base + ".comp")).is_file():
+            continue
+        sources = source_closure(shaders / (base + ".comp"), shaders)
+        modules[stem] = {
+            "root": base + ".comp",
+            "define": VARIANT_DEFINE,
+            "sources": sources,
+            "spv_sha256": sha256_file(artifacts / artifact_name),
+        }
     return {
         "version": VERSION,
         "generator": GENERATOR,
@@ -223,30 +247,37 @@ def check(root):
     roots = {n[: -len(".comp")] for n in direct_files(shaders, ".comp")}
     spvs = {n[: -len(".spv")] for n in direct_files(artifacts, ".spv")}
     recorded = set(modules)
+    # A variant is legitimate only when its base `.comp` exists; otherwise it is an orphan.
+    variants = {stem: variant_root(stem) for stem in spvs
+                if variant_root(stem) is not None and variant_root(stem) in roots}
 
     # Inventory equality: a module needs its root, its artifact and its manifest entry, and
-    # nothing may exist without the other two.
+    # nothing may exist without the other two. A `*_nofp64` variant's root is its base `.comp`.
     for stem in sorted(roots - spvs):
         errors.append(f"module {stem!r}: {stem}.comp has no committed {stem}.spv")
-    for stem in sorted(spvs - roots):
+    for stem in sorted(spvs - roots - set(variants)):
         errors.append(f"module {stem!r}: orphan {stem}.spv has no .comp root")
     for stem in sorted(roots - recorded):
         errors.append(f"module {stem!r}: {stem}.comp has no manifest entry")
     for stem in sorted(spvs - recorded):
         errors.append(f"module {stem!r}: {stem}.spv has no manifest entry")
-    for stem in sorted(recorded - roots):
+    for stem in sorted(recorded - roots - set(variants)):
         errors.append(f"module {stem!r}: manifest entry has no .comp root")
     for stem in sorted(recorded - spvs):
         errors.append(f"module {stem!r}: manifest entry has no committed .spv")
 
-    for stem in sorted(roots & spvs & recorded):
+    for stem in sorted((roots | set(variants)) & spvs & recorded):
         entry = modules[stem]
         if not isinstance(entry, dict):
             errors.append(f"module {stem!r}: manifest entry is not a JSON object")
             continue
-        name = stem + ".comp"
+        name = (variants[stem] if stem in variants else stem) + ".comp"
         if entry.get("root") != name:
             errors.append(f"module {stem!r}: manifest root {entry.get('root')!r} != {name!r}")
+        if stem in variants and entry.get("define") != VARIANT_DEFINE:
+            errors.append(
+                f"module {stem!r}: define {entry.get('define')!r} != {VARIANT_DEFINE!r}"
+            )
         try:
             sources = source_closure(shaders / name, shaders)
         except ManifestError as e:

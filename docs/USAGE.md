@@ -329,33 +329,37 @@ markers split across output pieces).
 
 #### Chat templates
 
-**Prompt rendering and reply parsing are separate.** `--jinja` and `--chat-template-file` choose how an outgoing
-*prompt* is rendered. They do **not** choose the parser that turns an incoming *reply* into `tool_calls`: that
-parser is built in and is selected from the model's own GGUF `tokenizer.chat_template` by `Template::detect`
-(`src/chat.rs`), regardless of any external file. A valid external template can therefore render correctly while
-the model emits a tool-call format the built-in parser cannot structure; in that case the reply goes out as plain
-assistant text. See [Tool-call reply formats](#tool-call-reply-formats-main-engine) below.
+**Prompt rendering and reply parsing are separate.** `--jinja`, `--chat-template` and `--chat-template-file` choose
+how an outgoing *prompt* is rendered. They do **not** choose the parser that turns an incoming *reply* into
+`tool_calls`: that parser is built in and is selected from the model's own GGUF `tokenizer.chat_template` by
+`Template::detect` (`src/chat.rs`), regardless of any external file. A valid external template can therefore render
+correctly while the model emits a tool-call format the built-in parser cannot structure; in that case the reply goes
+out as plain assistant text. See [Tool-call reply formats](#tool-call-reply-formats-main-engine) below.
 
-- `--jinja` (`chat` and `serve`, off by default) renders prompts with the model's own `tokenizer.chat_template`
-  from the GGUF, like llama.cpp's `--jinja`. Without it the built-in renderer picks a format from markers in the
-  template text and produces exactly the prompts it did before. With it every `chat_template_kwargs` key is put at
-  the top level of the template context, including keys this server does not otherwise read (`terse`, `decisive`,
-  `arrow_memory`, `status_line`, `think_cadence`, ...), alongside the OpenAI `tools` array and
-  `add_generation_prompt`. `enable_thinking` and `preserve_thinking` come from the request when it sets them,
-  else from `--think`/`--preserve-thinking`; `reasoning_effort` comes from the request (top level or kwarg).
-  Qwen3.8 "sharp"/"froggeric" templates rendered this way are byte-identical to llama-server's `/apply-template`;
-  other model families still use the built-in renderer unless the flag is given. Reply parsing still uses the
-  built-in parser selected from the GGUF on both paths (never the external file). Prefix reuse works with the flag
-  too: the reusable system and history prefixes are the shared prefixes of renders with and without the generation
-  prompt, so `usage.prompt_tokens_details.cached_tokens` keeps working. Assistant `tool_calls` keep the client's
-  `id` byte-for-byte, so every `tool` message's `tool_call_id` matches the call it answers; a call sent without an
-  `id` gets the stable fallback `call_{i}` (zero-based position in that assistant message). The fallback is never
-  used to rename a supplied ID.
-- `--chat-template-file PATH` (`chat` and `serve`) reads the Jinja template from a file instead of the GGUF's
-  `tokenizer.chat_template`, like llama.cpp's `--chat-template-file`. It implies `--jinja`, and `serve` serves that
-  template from `/apply-template` too; use it for a model whose GGUF embeds an outdated or unwanted template.
-  It changes **only the prompt**: the reply parser is still the one `Template::detect` picked from the GGUF, so a
-  file that renders another tool-call style does not make that style parse.
+| Flag | Default | What it does |
+|---|---|---|
+| `--jinja` | off | Builds prompts with the model's own GGUF `tokenizer.chat_template` as written, instead of the built-in renderer (`chat` and `serve`). |
+| `--chat-template FILE` | the model's | Upstream's name for a Jinja prompt template file (`chat` and `serve`). Alias of `--chat-template-file`. |
+| `--chat-template-file PATH` | the model's | The fork's name for the same file; implies `--jinja` and is also served from `POST /apply-template`. |
+
+Without `--jinja` the built-in renderer picks a format from markers in the template text and produces exactly the
+prompts it did before. With it every `chat_template_kwargs` key is put at the top level of the template context,
+including keys this server does not otherwise read (`terse`, `decisive`, `arrow_memory`, `status_line`,
+`think_cadence`, ...), alongside the OpenAI `tools` array and `add_generation_prompt`; the template also sees
+`bos_token`, `eos_token`, `enable_thinking`, `preserve_thinking`, `reasoning_effort`, plus `raise_exception` and
+`strftime_now` (UTC). `enable_thinking` and `preserve_thinking` come from the request when it sets them, else from
+`--think`/`--preserve-thinking`. An error in the template stops the start with the file and line; in `serve`, an
+error a template raises for a request gives `400`. Qwen3.8 "sharp"/"froggeric" templates rendered this way are
+byte-identical to llama-server's `/apply-template`. Reply parsing still uses the built-in parser selected from the
+GGUF on both paths (never the external file). Prefix reuse works with the flag too: the reusable system and history
+prefixes are the shared prefixes of renders with and without the generation prompt, so
+`usage.prompt_tokens_details.cached_tokens` keeps working; a trailing assistant message is continued by rendering
+the whole Jinja chat and cutting at that message's content (`prompt_open`). Assistant `tool_calls` keep the client's
+`id` byte-for-byte, so every `tool` message's `tool_call_id` matches the call it answers; a call sent without an
+`id` gets the stable fallback `call_{i}` (zero-based position in that assistant message). The fallback is never
+used to rename a supplied ID. Both file flag names (`--chat-template` and `--chat-template-file`) are restricted
+to Qwen-family models: a model whose architecture is one of the engine's own formats is refused with an error
+naming the flag, regardless of which name was used.
 
 ### Speed
 
@@ -385,7 +389,8 @@ assistant text. See [Tool-call reply formats](#tool-call-reply-formats-main-engi
   prompt longer than the buffer hands the coldest experts to a host buffer, page-locked where the backend registers it
   for writes, and the pools take that VRAM back after it. The buffer costs up to a quarter of the RAM, and that cap is
   also how far the chunk grows (`STRATA_CHUNK_MIN`/`STRATA_CHUNK_MAX` bound it). A fixed chunk reserves its scratch at
-  the load and keeps no host copy. A dense model, a LoRA, `--parallel` above 1, a multi-stream model,
+  the load and keeps no host copy. With `--vram-margin` set, the arena leaves the margin plus the scratch made after it
+  free (QSA buffers, the int8 activation rows of the largest chunk), on every backend. A dense model, a LoRA, `--parallel` above 1, a multi-stream model,
   `STRATA_MAP_EXPERTS`, `STRATA_KV_GROW_MOE` other than `0`, and a load with no RAM for that host buffer keep a fixed
   4096-token chunk and say so, and an explicit `STRATA_EXPERT_MB` slot budget is not used (the arena sizes the pools).
   `--kv-unified` needs `--parallel` above 1, so it always keeps a fixed chunk and reports that fallback.
@@ -419,6 +424,8 @@ assistant text. See [Tool-call reply formats](#tool-call-reply-formats-main-engi
 | Flag | Default | What it does |
 |---|---|---|
 | `--model PATH` | none | The model to load. Without it the client or the chat page picks one. |
+| `--router FILE` | none | Serves the models of FILE, one loaded at a time. See [Router file](#router-file). |
+| `--default-model NAME` | none | With `--router`: the section loaded at startup. |
 | `--addr ADDR` | `127.0.0.1:8080` | Address to listen on. |
 | `--models-dir DIR` | the models folder | Folder of `.gguf` models the chat page offers. |
 | `--api-key KEY` | none | The admin key: `Authorization: Bearer KEY` on every request. |
@@ -461,6 +468,39 @@ rustingstrata calibrate --preset qwen-32k.toml          # writes the tuned chunk
 - A key that only another command takes is skipped, so one file serves `serve`, `chat` and `calibrate`.
 - A key that is no flag at all is an error. A flag can be set to `true` but not turned off from the file.
 - `calibrate --preset` replaces the lines the file had and keeps the comments.
+
+### Router file
+
+`serve --router FILE` serves several models from one file, one loaded at a time. The file uses the preset syntax: the
+`name = value` lines above the first section are flags for the server and every model, and each `[name]` section is one
+model, named by its section header.
+
+```toml
+# router.toml
+addr = "0.0.0.0:8080"
+kv = "q8"
+
+[small]
+model = "Qwen3.6-35B-A3B-UD-Q2_K_XL.gguf"   # a path, relative to the router file's folder
+ctx = 32768
+
+[big]
+model = "nokeepai/Qwen4-35B-A3B-Unbound-GGUF:Q6_K"   # a Hugging Face model
+ctx = 262144
+temp = 0.85
+```
+
+- A chat request whose `model` is a section name loads that model with its flags; the models folder is offered too. The
+  router's models come first in `/v1/models`, under their aliases.
+- `model` is a path relative to the router file's folder, or a Hugging Face `owner/repo/file.gguf` or `owner/repo:TAG`.
+  A file that is not on disk is downloaded into the models folder at startup, before the server listens. Two sections
+  cannot load the same file.
+- A section's flags replace the shared ones for that model; flags on the command line win over both. A sampling flag
+  (`temp`, `top_k`, ...) set in the file or on the command line also wins over the same field of a chat request, for
+  the file's models.
+- `--default-model NAME` loads a section at startup instead of loading none until a request names one; above the first
+  section it is `default-model = NAME`. It also takes a model file, as `model` in a section.
+- `--router` conflicts with `--model` and `--alias`, and goes without `--preset`: the file holds the flags itself.
 
 ### Calibration
 
@@ -553,7 +593,8 @@ reply comes after the model is freed: `{"status":"ok","success":true,"unloaded":
   new text.
 - A prompt longer than the context gets `400` with `prompt is too long: N tokens, the limit is M (the request exceeds
   the available context size; raise --ctx)`. Agents such as Pi start their compaction on it.
-- The prompt follows the model's own chat template, rendered like llama.cpp's `--jinja`.
+- The prompt follows the model's own chat template, rendered like llama.cpp's `--jinja`. See [Chat template](#chat-template)
+  to use another.
 - Inkling 2 with thinking off makes the reply start with the answer, except in a request that declares tools.
   Per-model thinking levels are in [MODELS.md](MODELS.md).
 - `POST /tokenize` takes `{"content": "text", "add_special": false, "with_pieces": false}` and gives
@@ -566,10 +607,11 @@ reply comes after the model is freed: `{"status":"ok","success":true,"unloaded":
   `total_slots`), for clients with a llama.cpp provider that read the context size there.
 - `POST /apply-template` mirrors llama-server's route: it takes the same body as `/v1/chat/completions`
   (`messages`, `tools`, `chat_template_kwargs`) and answers `{"prompt": "<rendered prompt>"}`. It renders with the
-  template selected for prompt rendering: the file given by `--chat-template-file` when set, otherwise the GGUF's
-  `tokenizer.chat_template` — independently of `--jinja` (a loaded model with a template is required). The route
-  always renders the Jinja template: with `--jinja` or `--chat-template-file`, a chat request renders from the same
-  source, so a customer key sees the exact prompt that request will produce (and can compare with llama.cpp).
+  template selected for prompt rendering: the file given by `--chat-template` (upstream name) or `--chat-template-file`
+  (fork alias) when either is set, otherwise the GGUF's `tokenizer.chat_template` — independently of `--jinja`
+  (a loaded model with a template is required). The route always renders the Jinja template: with `--jinja` or either
+  file name, a chat request renders from the same source, so a customer key sees the exact prompt that request will
+  produce (and can compare with llama.cpp).
   Without those flags the chat request uses the built-in renderer, which this route does not show, so its prompt
   can differ. `add_generation_prompt` is true unless the body sets it to `false`.
   It only renders the prompt: it does **not** validate a template's tool-call format or select/change the reply
@@ -959,6 +1001,7 @@ cards run one after the other: one request gets more memory, not twice the speed
   prints the card of every index (`cuda device 1: ...` or `vulkan device 1: ...`).
 - The MTP head runs on the last device. EAGLE3 heads decode without drafts on a split.
 - `--backend hip` runs one device and refuses `--device 0,1`.
+- `--rpc HOST:PORT` runs the first layers on a GPU in another machine. See [RPC.md](RPC.md).
 - `calibrate` ignores `--split` with a note. Each device order has its own file (`strata-<model>-dev0-1.json`,
   `-dev1-0.json`), so calibrate `--device 1,0` too to compare orders.
 - AMD cards clock down while the other card works. The fix is in [AMD.md](AMD.md). It took a two-card split from 44 to

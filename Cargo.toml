@@ -1,6 +1,6 @@
 [package]
 name = "rusting_strata"
-version = "1.8.2"
+version = "1.8.4"
 edition = "2024"
 # `if let` match guards are stable from 1.95.
 rust-version = "1.95"
@@ -37,9 +37,15 @@ ash = "0.38"
 ureq = { version = "3", default-features = false, features = ["rustls"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
 base64 = "0.22"
-minijinja = { version = "3.1.0", features = ["serde", "json", "preserve_order"] }
+# Union of the fork's `serde`/`json` context bridge and upstream's Jinja engine features. Default features stay on
+# as in the fork (builtins, debug, macros, multi_template, adjacent_loop_items, std_collections); `loop_controls`
+# and `preserve_order` are added for upstream's templates.
+minijinja = { version = "3.1.0", features = ["serde", "json", "preserve_order", "loop_controls"] }
 indicatif = { version = "0.18.6", default-features = false }
 console = { version = "0.16.6", default-features = false, features = ["std"] }
+socket2 = { version = "0.6", features = ["all"] }
+minijinja-contrib = { version = "3.1", default-features = false, features = ["pycompat"] }
+indexmap = "2"
 
 [profile.release]
 opt-level = 3

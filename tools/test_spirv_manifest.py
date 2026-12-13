@@ -88,6 +88,25 @@ class SpirvManifestTest(unittest.TestCase):
         write(self.artifacts / "b.spv", ARTIFACT)
         self.assertFailsContaining("no manifest entry")
 
+    def test_nofp64_variant_of_a_root_is_tracked(self):
+        # Upstream 1.8.3's generator emits a second artifact from the same .comp with -DNO_FP64.
+        variant = self.artifacts / "a_nofp64.spv"
+        write(variant, ARTIFACT + b"fp64-free")
+        self.assertFailsContaining("a_nofp64.spv has no manifest entry")
+        write_manifest(self.root)
+        self.assertEqual(self.errors(), [], "the generated variant must be fresh after an explicit refresh")
+        entry = json.loads(self.manifest.read_text())["modules"]["a_nofp64"]
+        self.assertEqual(entry["root"], "a.comp")
+        self.assertEqual(entry["define"], "NO_FP64")
+        write(variant, ARTIFACT + b"rebuilt")
+        self.assertFailsContaining("a_nofp64.spv changed")
+        write(variant, ARTIFACT + b"fp64-free")
+        write_manifest(self.root)
+        data = json.loads(self.manifest.read_text())
+        data["modules"]["a_nofp64"]["define"] = "OTHER"
+        self.manifest.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n")
+        self.assertFailsContaining("define 'OTHER' != 'NO_FP64'")
+
     def test_removed_module_fails_until_manifest_and_artifact_agree(self):
         (self.shaders / "a.comp").unlink()
         problems = self.assertFailsContaining("orphan a.spv")

@@ -17,7 +17,7 @@ use super::pf_prof::{self, Pp};
 #[derive(Default)]
 pub(super) struct HandOut {
     buf: Option<Box<dyn crate::backend::SharedHost>>,
-    xs: Vec<f32>,
+    pub(super) xs: Vec<f32>,
     pe: Vec<f32>,
     n: usize,
 }
@@ -814,7 +814,7 @@ impl GpuModel<'_> {
 
     /// `prefill_chunk` on this part only. With `out`, the hidden rows and PLE input this part leaves for the next
     /// part are returned there instead of being handed to `next` (the pipelined prefill hands them on itself).
-    fn prefill_chunk_to(&mut self, toks: &[u32], input: Option<(&[f32], &[f32])>, rows: Option<(&[usize], usize)>,
+    pub(super) fn prefill_chunk_to(&mut self, toks: &[u32], input: Option<(&[f32], &[f32])>, rows: Option<(&[usize], usize)>,
                         out: Option<&mut HandOut>) -> anyhow::Result<()> {
         let chunk = match self.pf.as_ref() { Some(p) => p.chunk, None => anyhow::bail!("prefill pass without a prefill buffer") };
         anyhow::ensure!(toks.len() <= chunk, "prefill pass of {} tokens into a buffer of {chunk}", toks.len());
@@ -859,6 +859,8 @@ impl GpuModel<'_> {
                     emb.par_chunks_mut(ne).zip(toks.par_iter()).for_each(|(dst, &tk)| {
                         w.row((tk as usize).min(nv.saturating_sub(1)), dst);
                     });
+                    // Upstream's RPC workers rewrite embedding rows, so the hook runs on this path too.
+                    for r in &mut self.rpc { r.prefill(self.pos, toks, &mut emb)?; }
                     owned = (emb, pe);
                 } else {
                     let mut e = vec![0f32; toks.len() * ne * hcn];
@@ -867,6 +869,7 @@ impl GpuModel<'_> {
                         m.embed_into(tk, first);
                         for h in rest.chunks_mut(ne) { h.copy_from_slice(first); }
                     });
+                    for r in &mut self.rpc { r.prefill(self.pos, toks, &mut e)?; }
                     owned = (e, pe);
                 }
                 (&owned.0, &owned.1)
@@ -892,21 +895,16 @@ impl GpuModel<'_> {
         let at = |o: usize| base + 4 * o as u64;
         let l = &pf.lay;
         let (x, h) = (at(0), at(l.h));
-        let ha = HcAt { xn: at(l.xn), lo: at(l.lo), hg: at(l.hg), inj: at(l.inj), h, hq: 0, emb: at(l.emb), pk: at(l.pk), pq: at(l.pq), pg: at(l.pg),
+        let ha = HcAt { xn: at(l.xn), xnq: 0, lo: at(l.lo), hg: at(l.hg), inj: at(l.inj), h, hq: 0, emb: at(l.emb), pk: at(l.pk), pq: at(l.pq), pg: at(l.pg),
                         pn: at(l.pn), pv: at(l.pv), gemm: true };
         let (dk, nk, nv) = (c.ssm_d_state, c.ssm_n_group, c.ssm_dt_rank);
         let (dv, channels) = (c.ssm_dv(), c.ssm_d_inner + 2 * nk * dk);
         let (hd, nh, nkv) = (c.head_dim, c.n_head, c.n_head_kv);
         let kv = nkv * hd;
-        // The QSA rows of this chunk are cell lists and the gather kernel attends them, from `QSA_GATHER_MIN` prompt
-        // positions on (a shorter prompt is faster on the tile sweep). `STRATA_QSA_GATHER=N` moves the threshold and
-        // `STRATA_QSA_GATHER=0` turns the gather off; that switch is the same-binary A/B instrument. A backend without
-        // a gather launch (Vulkan, CUDA) keeps the sweep at every depth, as with `STRATA_QSA_GATHER=0`.
-        let gather = self.gpu.has_qsa_gather() && match std::env::var("STRATA_QSA_GATHER").ok().and_then(|v| v.trim().parse::<usize>().ok()) {
-            Some(0) => false,
-            Some(n) => self.pos + t >= n,
-            None => self.pos + t >= super::QSA_GATHER_MIN,
-        } && self.kv_window().0 == 0;  // the gather kernel has no window: a windowed slot takes the mask path
+        // QSA gather is selected per eligible prompt position. CUDA exposes an explicit threshold opt-in;
+        // other supported backends retain their existing STRATA_QSA_GATHER/default policy.
+        let gather = self.gpu.qsa_gather_min().is_some_and(|n| self.pos + t >= n)
+            && self.kv_window().0 == 0;  // the gather kernel has no window: a windowed slot takes the mask path
         // The draft head runs as one more layer on the chunk while it is in step with the main model.
         // Skip during M-RoPE image chunks (matching `step_embed`, which does not feed placeholder tokens to MTP).
         let fill = self.mtp_synced() && self.pf_mrope.is_none();
@@ -1226,10 +1224,10 @@ impl GpuModel<'_> {
                                     let rows = super::QSA_ROWS.min(t - r0);
                                     if gather {
                                         g.qsa_select(iqn + (4 * r0 * nq) as u64, a.pool[self.cur].addr(), b.score.addr(), b.sel.addr() + (4 * r0 * b.sst) as u64,
-                                                     0, step, r0, rows, b.nbs, b.top, b.sst, 0, kw)?;
+                                                     0, step, r0, rows, b.nbs, b.top, b.sst, 0, kw, false)?;
                                     } else {
                                         g.qsa_select(iqn + (4 * r0 * nq) as u64, a.pool[self.cur].addr(), b.score.addr(), 0, b.mask.addr() + (4 * r0 * b.mw) as u64,
-                                                     step, r0, rows, b.nbs, b.top, 0, b.mw, kw)?;
+                                                     step, r0, rows, b.nbs, b.top, 0, b.mw, kw, false)?;
                                     }
                                 }
                                 pp.mark(&**g, pf_prof::QSA_SEL)?;
@@ -2504,6 +2502,40 @@ mod tests {
     }
 
     #[test]
+    fn prompt_cache_keeps_the_history_before_a_kept_reply() {
+        // A kept reply's state supersedes the state at the end of its history, but a next turn that renders the
+        // reply differently (its reasoning dropped) continues only that history. In memory the stash serves it;
+        // after a restart the prompt cache file must too.
+        let path = write_tiny_mtp_gguf("pc_stash", 0);
+        let gg = Gguf::open(&path.0).unwrap();
+        let m = Model::load(&gg).unwrap();
+        let dir = std::env::temp_dir().join(format!("strata_pc_stash_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let file = dir.join("stash.stratapc");
+        {
+            let mut gm = GpuModel::load(&m, StubBackend::new(), 64, 4, 0, 0).unwrap();
+            gm.short = 1;
+            gm.cache_ram = 8 << 20;
+            gm.load_prompt_cache(&file).unwrap();
+            // History [1, 2, 3] (kept), generation prompt [4], then a reply token 5 kept as the saved state.
+            let (_, reused) = gm.prefill_cached(&[1, 2, 3, 4], 0, 3).unwrap();
+            assert_eq!(reused, 0);
+            gm.prefill(&[5]).unwrap();
+            gm.save_reply_state(0).unwrap();
+            (gm.saved_ids, gm.saved_owner, gm.reply_kept) = (vec![1, 2, 3, 4, 5], gm.owner, true);
+            gm.sync_saved_to_prompt_cache().unwrap();
+        }
+        let mut gm = GpuModel::load(&m, StubBackend::new(), 64, 4, 0, 0).unwrap();
+        gm.short = 1;
+        gm.cache_ram = 8 << 20;
+        gm.load_prompt_cache(&file).unwrap();
+        // The next turn renders the reply as 6, not 5: only the history before it is a prefix.
+        let (_, reused) = gm.prefill_cached(&[1, 2, 3, 6, 7, 8], 0, 5).unwrap();
+        assert_eq!(reused, 3, "the history before the kept reply must survive a restart");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn prompt_cache_failed_validation_does_not_bind_or_overwrite_existing_file() {
         let path_a = write_tiny_mtp_gguf("pc_nobind_a", 2);
         let path_b = write_tiny_mtp_gguf("pc_nobind_b", 0);
@@ -2578,5 +2610,43 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A slot file or archive segment under `--rpc` would hold only this machine's layers while claiming to be
+    /// complete (docs/RPC.md refuses the combination). Every public seam must fail before writing or installing.
+    #[test]
+    fn rpc_refuses_slot_file_and_segmented_save_and_restore() {
+        let path = write_tiny_qwen3_gguf("rpc-refuse");
+        let gg = Gguf::open(&path.0).unwrap();
+        let m = Model::load(&gg).unwrap();
+        let mut gm = GpuModel::load_slots(&m, StubBackend::new(), 32, 4, 0, 1).unwrap();
+        gm.prefill(&[1, 2, 3, 4]).unwrap();
+
+        // `Remote::connect` only needs a TCP peer here: the guards fire before any frame is sent.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let held = std::thread::spawn(move || {
+            let (_stream, _) = listener.accept().unwrap();
+        });
+        let remote = crate::gpu_model::rpc::Remote::connect(&addr).unwrap();
+        gm.set_rpc(vec![(remote, 0, 0)]);
+
+        let file = path.0.with_extension("strataslot");
+        let e = gm.save_slot_file(0, &file).unwrap_err().to_string();
+        assert!(e.contains("saving a slot does not work with --rpc"), "{e}");
+        assert!(!file.exists(), "a refused save must not create a file");
+        let e = gm.restore_slot_file(0, &file, true).unwrap_err().to_string();
+        assert!(e.contains("restoring a slot does not work with --rpc"), "{e}");
+
+        struct NoopSink;
+        impl crate::gpu_model::SegmentSink for NoopSink {
+            fn begin(&mut self, _tokens: &[u32], _owner: u64, _fingerprint: u64, _rope_offset: i32) -> anyhow::Result<()> { Ok(()) }
+            fn put(&mut self, _parent: Option<&str>, _tokens: &[u32], _payload: &[u8]) -> anyhow::Result<String> { Ok("unused".into()) }
+            fn state(&mut self, _tokens: &[u32], _payload: &[u8]) -> anyhow::Result<()> { Ok(()) }
+            fn finish(&mut self) -> anyhow::Result<()> { Ok(()) }
+        }
+        let e = gm.save_segmented_to(0, 0, &mut NoopSink, &mut |_| Ok(())).unwrap_err().to_string();
+        assert!(e.contains("saving a slot does not work with --rpc"), "{e}");
+        held.join().unwrap();
     }
 }
