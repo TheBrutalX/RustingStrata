@@ -6881,6 +6881,8 @@ where F: FnMut(&mut GpuModel<'_>) -> anyhow::Result<()> {
 fn archive_before_single(archive: &ArchiveHandle, g: &mut GpuModel, owner: u64, ids: &[u32], keep: usize,
                          conversation: Option<&str>) {
     let hit = archive_lookup(archive, owner, conversation, ids, keep, g.slot_fingerprint(), g.ctx());
+    // The bounded RAM pool is global; a parked prefix is RAM for the disk-hit comparison too (issue #189).
+    let parked = g.best_parked_prefix(owner, conversation, ids, keep).map_or(0, |(n, _)| n);
     // The lease lives until the restore finishes (or the block is left without one). It cannot outlive this
     // function, and no queue wait happens while it is held.
     if let Some((hit, lease)) = hit {
@@ -6892,18 +6894,24 @@ fn archive_before_single(archive: &ArchiveHandle, g: &mut GpuModel, owner: u64, 
         let full = g.slot_tokens(0).len();
         let full_cursor = g.slot_live_scope(0).matches(owner, conversation) && !g.slot_shifted(0) && g.slot_pos(0) == full;
         // Score RAM by what prefill can actually reuse, never by the raw resident length: a full but divergent
-        // history is only reusable up to `live` (which already enforces the rewind bounds).
-        let ram = slot_archive::resident_reusable_prefix(saved, live, full, full_cursor);
+        // history is only reusable up to `live` (which already enforces the rewind bounds). A matching parked
+        // prefix is RAM as well, so a shorter disk hit is not worth restoring.
+        let ram = slot_archive::resident_reusable_prefix(saved, live, full, full_cursor).max(parked);
         if slot_archive::disk_hit_beats_resident(ram, hit.n_tokens, keep) {
             // Automatic restore never evicts a non-empty slot (under a unified budget). An infeasible plan is blocked too.
             let plan = g.kv_plan_exact(0, hit.n_tokens).ok();
             let blocked = restore_blocked(plan.as_ref().map(|p| p.victims.as_slice()), 0,
                 |v| !g.slot_tokens(v).is_empty());
             if !blocked {
-                let slot_conv = g.slot_conversation(0).map(str::to_string);
-                if !g.slot_tokens(0).is_empty()
-                    && let Err(e) = checkpoint_slot(archive, g, 0, 0, "evict", false, slot_conv.as_deref()) {
-                    say!("archive: checkpoint slot 0 before restore: {e:#}");
+                if !g.slot_tokens(0).is_empty() {
+                    if g.kv_unified() {
+                        let _ = g.park_slot_ram(0);
+                    } else {
+                        let slot_conv = g.slot_conversation(0).map(str::to_string);
+                        if let Err(e) = checkpoint_slot(archive, g, 0, 0, "evict", false, slot_conv.as_deref()) {
+                            say!("archive: checkpoint slot 0 before restore: {e:#}");
+                        }
+                    }
                 }
                 match archive_restore(archive, g, 0, &hit, lease, &mut no_yield) {
                     Ok(_) => { g.use_slot(0); return; }
@@ -6913,17 +6921,19 @@ fn archive_before_single(archive: &ArchiveHandle, g: &mut GpuModel, owner: u64, 
         }
         // A `lease` that was not moved into a restore is dropped here: nothing protects the entry any more.
     }
-    // The prompt diverges from the slot's history (switch or compact): save it before `prefill_cached` resets it.
+    // A diverging prompt parks the outgoing prefix in the bounded RAM pool (`cache_begin_unified`) under a unified
+    // budget: no synchronous v2 write on the request path. Outside unified the blocking archive save is unchanged.
     let h = g.slot_tokens(0).to_vec();
-    if !h.is_empty() && !(keep >= h.len() && ids[..keep].starts_with(&h)) {
+    if !g.kv_unified() && !h.is_empty() && !(keep >= h.len() && ids[..keep].starts_with(&h)) {
         let slot_conv = g.slot_conversation(0).map(str::to_string);
         if let Err(e) = checkpoint_slot(archive, g, 0, 0, "divergence", false, slot_conv.as_deref()) {
             say!("archive: checkpoint slot 0 (divergence): {e:#}");
         }
     }
-    // The reclaim plan is empty with a single slot outside a unified budget, but keep the trigger in one place. An
-    // infeasible plan drops nothing, so there is no victim to checkpoint.
-    if let Ok(plan) = g.kv_plan(0, ids.len()) {
+    // Under a unified budget the reclaim victims are parked into RAM by the scheduler (and preflighted by
+    // `unpark_unified`), so no disk fallback happens when the pool is full or disabled. Outside unified keep the
+    // existing checkpoint trigger. An infeasible plan drops nothing, so there is no victim to retain.
+    if !g.kv_unified() && let Ok(plan) = g.kv_plan(0, ids.len()) {
         for v in plan.victims {
             if v != 0 && !g.slot_tokens(v).is_empty() {
                 let slot_conv = g.slot_conversation(v).map(str::to_string);
@@ -7697,6 +7707,10 @@ impl Serving {
                     // Copy the scalars so the borrow of `s.chats` ends before the archive copy hooks need `&mut s`.
                     let (owner, keep, conversation) = (*owner, *keep, conversation.clone());
                     let free = |i: usize| !s.held[i] && !adm.iter().any(|(x, _)| *x == i);
+                    // The bounded RAM pool is global, not attached to a slot: score its best exact prefix once for
+                    // this request. When it beats the resident states, prefer an empty slot so the parked copy can be
+                    // installed without discarding another conversation's state (issue #189).
+                    let parked = g.best_parked_prefix(owner, conversation.as_deref(), &ids, keep).map_or(0, |(n, _)| n);
                     // The free slot whose saved state the prompt extends the furthest, else the least recently used.
                     // A saved prefix is only reusable by the conversation that put it there (both `None` is the old
                     // behavior).
@@ -7709,7 +7723,9 @@ impl Serving {
                         // A zero score still selects a free slot to reset for this request, but `cache_begin` will
                         // refuse to reuse any installed state, so it cannot be admitted for a foreign scope.
                         let live = if own(g.slot_live_scope(i)) { g.slot_live_match(i, ids, keep) } else { 0 };
-                        (saved.max(live), std::cmp::Reverse(s.freed[i]))
+                        let resident = saved.max(live);
+                        (resident.max(parked), u8::from(parked > resident && g.slot_tokens(i).is_empty()),
+                         std::cmp::Reverse(s.freed[i]))
                     }) else { break };
                     // An archived prefix longer than anything in RAM: restore it into a free slot (empty first,
                     // else LRU). A failed restore falls back to the normal slot and prefill.
@@ -7723,7 +7739,8 @@ impl Serving {
                         // rewind, so ties still prefer RAM. Score with the same rule as the single-slot path.
                         let full = g.slot_tokens(sl).len();
                         let full_cursor = own(g.slot_live_scope(sl)) && !g.slot_shifted(sl) && g.slot_pos(sl) == full;
-                        let ram = slot_archive::resident_reusable_prefix(saved_n, live, full, full_cursor);
+                        // A matching parked prefix is RAM too: a disk hit shorter than it is not worth a restore.
+                        let ram = slot_archive::resident_reusable_prefix(saved_n, live, full, full_cursor).max(parked);
                         // The lease protects the chosen hit only until this iteration has tried the restore. Every
                         // early exit below (RAM already longer, no free slot, blocked unified growth) leaves the
                         // block with the lease still unused and drops it before admission continues.
@@ -7744,15 +7761,21 @@ impl Serving {
                                 s.pinned[rs] = true;
                                 g.set_active(&s.active());
                                 if !g.slot_tokens(rs).is_empty() {
-                                    let busy = s.held[rs] || s.prefill[rs];
-                                    let victim = g.slot_conversation(rs).map(str::to_string);
-                                    // Only defer the commit when another slot is decoding; otherwise the hook has no
-                                    // work and a poll loop would spin. The blocking sink is equivalent then.
-                                    let service = s.decoding() > 0;
-                                    let mut hook = |g: &mut GpuModel<'_>| s.yield_between(&jobs, g, rs);
-                                    if let Err(e) = checkpoint_slot_yielding(archive, g, rs, rs, "evict", busy, false,
-                                        victim.as_deref(), if service { Some(&mut hook) } else { None }) {
-                                        say!("archive: checkpoint slot {rs} before restore: {e:#}");
+                                    if g.kv_unified() {
+                                        // A unified restore target is retained in the bounded RAM pool, not written
+                                        // to disk synchronously on the admission path (issue #189).
+                                        let _ = g.park_slot_ram(rs);
+                                    } else {
+                                        let busy = s.held[rs] || s.prefill[rs];
+                                        let victim = g.slot_conversation(rs).map(str::to_string);
+                                        // Only defer the commit when another slot is decoding; otherwise the hook has no
+                                        // work and a poll loop would spin. The blocking sink is equivalent then.
+                                        let service = s.decoding() > 0;
+                                        let mut hook = |g: &mut GpuModel<'_>| s.yield_between(&jobs, g, rs);
+                                        if let Err(e) = checkpoint_slot_yielding(archive, g, rs, rs, "evict", busy, false,
+                                            victim.as_deref(), if service { Some(&mut hook) } else { None }) {
+                                            say!("archive: checkpoint slot {rs} before restore: {e:#}");
+                                        }
                                     }
                                     saved.insert(rs);
                                 }
@@ -7777,9 +7800,31 @@ impl Serving {
                     adm.push((sl, s.chats.remove(j).unwrap()));
                 }
                 for (sl, _) in &adm { s.held[*sl] = false; }
-                // Before the model grows or resets a slot: save a diverging target and the unified reclaim victims.
-                // Each victim stays pinned while its copy runs; the other held slots keep decoding between copies.
-                if let Some(archive) = &self.archive {
+                // Before the model grows or resets a slot: retain a diverging target and the unified reclaim victims.
+                // Under `--kv-unified` these go into the bounded host-RAM L1 pool, so no 1-2 GB v2 checkpoint is
+                // written synchronously on the request path (issue #189). A full/disabled pool is a cache miss, not a
+                // disk fallback; explicit checkpoints and graceful-shutdown saves still write to disk. Outside a
+                // unified budget the existing blocking archive path is unchanged.
+                if g.kv_unified() {
+                    g.set_active(&s.active());
+                    for (sl, job) in &adm {
+                        let Job::Chat { ids, .. } = job else { continue };
+                        // The target's diverging prefix is parked by `cache_begin_unified` during the prefill below,
+                        // so the cursor is not moved here. The reclaim victims must be retained now, before
+                        // `kv_grow_unified` shrinks them and `drop_slot_cache` invalidates their saved state.
+                        let victims = g.kv_plan(*sl, ids.len()).map(|p| p.victims).unwrap_or_default();
+                        for v in victims {
+                            if v != *sl && !g.slot_tokens(v).is_empty() && saved.insert(v) {
+                                let pin = s.pinned[v];
+                                s.pinned[v] = true;
+                                g.set_active(&s.active());
+                                let _ = g.park_slot_ram(v);
+                                s.pinned[v] = pin;
+                                g.set_active(&s.active());
+                            }
+                        }
+                    }
+                } else if let Some(archive) = &self.archive {
                     g.set_active(&s.active());
                     for (sl, job) in &adm {
                         let Job::Chat { ids, keep, .. } = job else { continue };
