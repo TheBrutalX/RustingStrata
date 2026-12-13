@@ -49,6 +49,7 @@ pub struct DFlashConfig {
     pub conv_group_size: usize,
     pub selector_rank: usize,
     pub selector_top_k: usize,
+    pub sample_from_anchor: bool,
 }
 
 impl DFlashConfig {
