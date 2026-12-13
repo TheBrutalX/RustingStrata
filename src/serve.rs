@@ -962,8 +962,8 @@ pub fn slots_for(mut v: serde_json::Value, who: Option<&Who>) -> serde_json::Val
     v
 }
 
-/// Additive fork-compatible fields on the llama-server `/slots` record: `n_past` (the live cached prefix,
-/// already reported as `n_cache_tokens`) and `pinned` (no slot-level pin is exposed). Upstream fields win.
+/// Backstop for external `Runner::Slot` implementations that omit the fork's `n_past`/`pinned` fields. The local
+/// producers emit the real values; this only fills fields genuinely absent from a reply, never overwrites them.
 pub fn slots_with_compat_fields(mut v: Value) -> Value {
     if let Some(slots) = v["slots"].as_array_mut() {
         for slot in slots.iter_mut() {
@@ -987,6 +987,9 @@ pub struct SlotSnapshot {
     pub owner: u64,
     pub search_start: u64,
     pub n_evaluated_tokens: u64,
+    /// Fork fields: the live history length and the scheduler's pin, not derived from the saved prefix.
+    pub n_past: usize,
+    pub pinned: bool,
 }
 
 /// What the chat page's side panel shows about the server, kept by the request loop and answered by the reader
@@ -1033,6 +1036,14 @@ pub struct Stats {
     /// loads. Kept out of the `/api/stats` JSON (the panel reads `slots` for the count alone); only `/slots` reads it.
     #[serde(skip)]
     pub slot_list: Vec<SlotSnapshot>,
+    /// Per-slot scheduler state published by the model thread so the connection thread can answer `GET /slots`
+    /// with the real held/prefill/pin values instead of fabricating them. Internal, like `slot_list`.
+    #[serde(skip)]
+    pub slot_held: Vec<bool>,
+    #[serde(skip)]
+    pub slot_prefill: Vec<bool>,
+    #[serde(skip)]
+    pub slot_pinned: Vec<bool>,
     /// "idle", "loading" (a model loads), "reading" (a prompt prefills) or "generating" (a reply decodes).
     pub state: &'static str,
     /// Prompt tokens of the newest in-flight request, how many the model actually processed (prefix-cache hits
@@ -1230,7 +1241,7 @@ impl Default for Stats {
             model: None, file: String::new(), loading: false, unloaded: false, backend: String::new(),
             device: String::new(), ctx: 0, ctx_train: None, slots: 0, own: false, efforts: Vec::new(),
             vram: None, ram_cap: None, experts: None, drafts: None, draft_kind: None, busy: 0, live_tokens: 0,
-            slot_list: Vec::new(),
+            slot_list: Vec::new(), slot_held: Vec::new(), slot_prefill: Vec::new(), slot_pinned: Vec::new(),
             state: "idle", live_prompt: 0, live_prompt_read: 0, live_prefill_tok_s: 0.0,
             prefill_base: 0, prefill_started: None,
             requests: 0, prompt_tokens: 0, cached_tokens: 0, completion_tokens: 0, recent: Default::default(),

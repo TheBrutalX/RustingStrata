@@ -4179,7 +4179,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                             }
                             let mut slots = st.slot_list.clone();
                             // One slot at `--parallel 1`: busy while a reply runs.
-                            if let Some(l) = slots.last_mut() { l.is_processing = st.busy > 0; }
+                            if let Some(l) = slots.last_mut() { l.is_processing = l.is_processing || st.busy > 0; }
                             return reply(serve::slots_with_compat_fields(serve::slots_for(json!({"slots": slots, "n_slots": slots.len()}), who.as_ref())), "200 OK");
                         }
                         _ => {}
@@ -7744,9 +7744,8 @@ impl Serving {
                             let ctx = g.ctx();
                             let slots: Vec<_> = (0..n).map(|i| {
                                 let (saved, owner) = g.slot_saved(i);
-                                json!({"id": i, "n_ctx": ctx, "is_processing": s.held[i], "n_ctx_processed": saved.len(),
-                                    "n_cache_tokens": saved.len(), "owner": owner,
-                                    "search_start": 0, "n_evaluated_tokens": 0})
+                                slot_record(i, g.kv_caps().get(i).copied().unwrap_or(ctx), g.slot_tokens(i).len(),
+                                    saved.len(), owner, s.held[i], s.prefill[i], s.pinned.get(i).copied().unwrap_or(false))
                             }).collect();
                             // `n_slots` with the list, as the other two `/slots` replies send it (`Serving::handle`'s
                             // GPU arm and the inline snapshot arm): a client reads the count from either.
@@ -8006,7 +8005,11 @@ impl Serving {
                             s.freed[sl] = s.tick;
                         }
                     }
-                    gpu_model_stats(g, &mut self.stats.lock().unwrap());
+                    let mut st = self.stats.lock().unwrap();
+                    gpu_model_stats(g, &mut st);
+                    st.slot_held = s.held.clone();
+                    st.slot_prefill = s.prefill.clone();
+                    st.slot_pinned = s.pinned.clone();
                 }
                 if s.ready() || s.spec_pending() { s.run(g); }
             }
@@ -8364,15 +8367,58 @@ fn gpu_model_stats(g: &GpuModel, s: &mut serve::Stats) {
     s.draft_kind = (g.drafts.0 > 0).then(|| gpu_draft_kind(g));
 }
 
+/// One `/slots` record. `cap`/`live`/`pinned` are the slot's real KV capacity, live history and pin; `saved` is
+/// upstream's reusable-prefix length (kept as `n_cache_tokens`/`n_ctx_processed` additively). Every producer of
+/// `GET /slots` goes through here, so the fork values cannot drift back to saved/global fabrications.
+fn slot_snapshot(i: usize, cap: usize, live: usize, saved: usize, owner: u64,
+                 held: bool, prefill: bool, pinned: bool) -> serve::SlotSnapshot {
+    serve::SlotSnapshot {
+        id: i, n_ctx: cap, is_processing: held || prefill, n_ctx_processed: saved, n_cache_tokens: saved,
+        owner, search_start: 0, n_evaluated_tokens: 0, n_past: live, pinned,
+    }
+}
+
+fn slot_record(i: usize, cap: usize, live: usize, saved: usize, owner: u64,
+               held: bool, prefill: bool, pinned: bool) -> Value {
+    serde_json::to_value(slot_snapshot(i, cap, live, saved, owner, held, prefill, pinned)).expect("slot snapshot serializes")
+}
+
+#[cfg(test)]
+mod slots_field_tests {
+    use super::*;
+
+    /// The fork's documented `/slots` values must be real: a pinned, prefill-only slot with a live history shorter
+    /// than its saved reusable prefix and a per-slot capacity below the global context. Upstream's fields stay.
+    #[test]
+    fn slots_record_reports_real_fork_fields() {
+        let rec = slot_record(1, 349_525, 12, 7, 42, false, true, true);
+        assert_eq!(rec["pinned"], true, "the slot is pinned");
+        assert_eq!(rec["is_processing"], true, "prefill-only slots are busy");
+        assert_eq!(rec["n_past"], 12, "the live history, not the saved prefix");
+        assert_eq!(rec["n_ctx"], 349_525, "the slot's capacity, not the global ctx");
+        assert_eq!(rec["n_cache_tokens"], 7, "upstream field stays additive");
+        assert_eq!(rec["n_ctx_processed"], 7, "upstream field stays additive");
+        assert_eq!(rec["owner"], 42);
+        assert_eq!(rec["search_start"], 0);
+        assert_eq!(rec["n_evaluated_tokens"], 0);
+    }
+}
+
 /// Every slot's llama-server record for `GET /slots`, read on the connection thread (`slot_list`). Taken on the model
 /// thread, at load and after each request; `is_processing` is filled in when the route answers.
 fn publish_slots(g: &GpuModel, s: &mut serve::Stats) {
     let ctx = g.ctx();
     s.slot_list = (0..g.slots()).map(|i| {
         let (saved, owner) = g.slot_saved(i);
-        serve::SlotSnapshot { id: i, n_ctx: ctx, is_processing: false, n_ctx_processed: saved.len(),
-            n_cache_tokens: saved.len(), owner, search_start: 0, n_evaluated_tokens: 0 }
+        slot_snapshot(i, g.kv_caps().get(i).copied().unwrap_or(ctx), g.slot_tokens(i).len(), saved.len(), owner,
+            s.slot_held.get(i).copied().unwrap_or(false), s.slot_prefill.get(i).copied().unwrap_or(false),
+            s.slot_pinned.get(i).copied().unwrap_or(false))
     }).collect();
+    // Resize the published scheduler flags when a model with a different slot count was loaded.
+    let n = g.slots();
+    s.slot_held.resize(n, false);
+    s.slot_prefill.resize(n, false);
+    s.slot_pinned.resize(n, false);
 }
 
 /// Default models folder: `$XDG_DATA_HOME`, `%LOCALAPPDATA%` on Windows, else `~/.local/share`.
@@ -8968,10 +9014,15 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, mut l: Option<&mu
             let res = match &l.r {
                 Runner::Gpu(g) => {
                     let ctx = g.ctx();
+                    let (held, prefill, pinned) = {
+                        let st = s.stats.lock().unwrap();
+                        (st.slot_held.clone(), st.slot_prefill.clone(), st.slot_pinned.clone())
+                    };
                     let (n, slots) = (g.slots(), (0..g.slots()).map(|i| {
                         let (saved, owner) = g.slot_saved(i);
-                        json!({"id": i, "n_ctx": ctx, "is_processing": false, "n_ctx_processed": saved.len(),
-                            "n_cache_tokens": saved.len(), "owner": owner, "search_start": 0, "n_evaluated_tokens": 0})
+                        slot_record(i, g.kv_caps().get(i).copied().unwrap_or(ctx), g.slot_tokens(i).len(), saved.len(), owner,
+                            held.get(i).copied().unwrap_or(false), prefill.get(i).copied().unwrap_or(false),
+                            pinned.get(i).copied().unwrap_or(false))
                     }).collect::<Vec<_>>());
                     Ok(json!({"slots": slots, "n_slots": n}))
                 }
@@ -8980,7 +9031,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, mut l: Option<&mu
                     c.tx.send(Job::Slots { back }).map_err(|_| anyhow::anyhow!("model gone"))
                         .and_then(|_| rx.recv().map_err(|_| anyhow::anyhow!("model gone"))?)
                 }
-                _ => return send(&mut w, "501 Not Implemented", json!({"error": {"message": "slot state is not available for this model", "type": "not_supported_error"}})),
+                _ => return send(&mut w, "400 Bad Request", json!({"error": {"message": "slot actions need a GPU model", "type": "invalid_request_error"}})),
             };
             match res { Ok(v) => send(&mut w, "200 OK", serve::slots_with_compat_fields(serve::slots_for(v, Some(&who)))), Err(err) => send(&mut w, "500 Internal Server Error", json!({"error": {"message": format!("{err:#}"), "type": "server_error"}})) }
         }
