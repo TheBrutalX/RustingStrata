@@ -415,18 +415,31 @@ fingerprint matches.
 
 ```
 hit = saved_ids.len()
-if hit > 0 && hit <= keep && saved_owner == owner
+parked = longest Parked state with the same Scope whose ids are an exact token prefix
+if parked > live and parked > (extends ? hit : 0):
+       unpark_unified(parked)  # exact kv_plan_exact preflight, snapshot victims, then copy rows in
+       reused = parked.len()
+elif hit > 0 && hit <= keep && saved_owner == owner
    && tokens[..keep].starts_with(&saved_ids)
    && the slot still has its KV rows:
        restore_state()        # recurrent state, pos = hit
        reused = hit
+elif live continues the prompt:
+       park the outgoing saved state if the prompt does not extend it
+       reused = live
 else
-       reset()                # no parking in host RAM
+       park the outgoing saved state in the bounded RAM pool
+       reset()
        reused = 0
 ```
 
-There is no `park`/`unstash` in unified mode: a diverging prompt discards the old state instead of copying
-a possibly 10 GB KV to host RAM. The existing `saved` buffers are enough for the recurrent state.
+The bounded host-RAM pool is the L1 prefix cache for all slots (`--cache-ram`, LRU). It replaces the old "no parking in
+unified mode" rule: a diverging prompt or a reclaimed victim parks its saved prefix (a GPU→host copy) rather than
+dropping it or blocking on a multi-GB archive write. The scheduler retains planned victims before `kv_grow_unified`
+shrinks them; `drop_slot_cache` then invalidates the old live slot. `unpark_unified` uses the exact growth plan,
+snapshots its own victims before reclaiming them, and removes the parked candidate only after the copy is accepted.
+A busy live slot is never a snapshot source: only an already-owned parked copy is installed. `conversation_id`
+remains an optional namespace; same-owner unscoped requests still share by token prefix.
 
 After prefilling the reusable prefix, `prefill_cached_with` saves the state as in the non-unified path
 (`save_state`, `saved_ids = tokens[..keep]`, `saved_owner = owner`), so subsequent requests can reuse it.

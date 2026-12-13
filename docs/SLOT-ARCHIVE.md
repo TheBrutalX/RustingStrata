@@ -473,8 +473,11 @@ let extends = !h.is_empty() && keep >= h.len() && ids[..keep].starts_with(h);
 if !extends { archive.checkpoint(slot, "divergence"); }
 ```
 
-- `cache_begin` currently calls `park()`/`reset()` in this case; `cache_begin_unified` calls `reset()`. The archive
-  runs before those calls so the state is not lost.
+- `cache_begin` calls `park()`/`reset()` in this case. Under `--kv-unified` the automatic archive write is replaced
+  by that RAM park: `cache_begin_unified` parks the outgoing saved prefix into the bounded `Parked` pool and the
+  scheduler skips the synchronous `reason=divergence` checkpoint. The state is retained in host RAM for the next
+  same-owner request whose tokens continue it; a full or disabled pool is a miss (re-prefill), not a disk fallback.
+  Explicit `action=checkpoint` and graceful-shutdown saves still write to the archive.
 - The trigger archives only if `h.len() >= --slot-archive-min-tokens`, and skips if the same history was already
   checkpointed (same `id`).
 - A compacted prompt is just a diverging prompt: the pre-compact state is saved, then the compacted context is
@@ -486,11 +489,13 @@ if !extends { archive.checkpoint(slot, "divergence"); }
 
 - **Parallel admission**: the scheduler picks a free slot. If that slot holds another conversation and will be
   reset, checkpoint it first (same test as §9.1).
-- **Unified growth**: before `kv_need`/`kv_grow_unified` drops the victims' caches, checkpoint each non-empty
-  victim. `GpuModel::kv_reclaim_plan(slot, new) -> Vec<usize>` follows the same order and `fits` rule; the
-  scheduler calls it on the model thread before growth.
-- **Park/LRU eviction**: when `park()` would drop an old parked state to make room in `--cache-ram`, that state can
-  be checkpointed too. It is host-resident, so it does not touch the GPU; phase 2.
+- **Unified growth**: outside a unified budget, before `kv_need`/`kv_grow_unified` drops the victims' caches,
+  checkpoint each non-empty victim. Under `--kv-unified` the scheduler instead calls `park_slot_ram(v)` for each
+  planned victim (pinned while the copy runs, no file I/O), so no synchronous `reason=evict` checkpoint is written
+  on the request path. `KvPlan` follows the same order and `fits` rule; the scheduler computes it before growth.
+- **Park/LRU eviction**: when `insert_parked` drops an old parked state to make room in `--cache-ram`, that state is
+  simply evicted from the volatile pool (a cache miss, not a disk fallback). It is host-resident, so no GPU copy is
+  involved; durable per-LRU-entry persistence would be a separate async-archive request.
 - **`erase`**: an explicit admin erase means delete, not archive. Do not checkpoint.
 
 The hook must stay **outside** `drop_slot_cache`/`kv_grow_unified`: those run deep inside the GPU code, sometimes
