@@ -3745,6 +3745,10 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             // Before the model is loaded: a slot count outside 1..=255 is an invalid request, not a downgrade.
             anyhow::ensure!((1..=255).contains(&engine.parallel), "--parallel {}: 1 to 255 slots", engine.parallel);
             anyhow::ensure!(kv_unified_slots_ok(engine.kv_unified, engine.parallel), "--kv-unified needs --parallel greater than 1");
+            // Slot files and archive segments describe the whole model; with `--rpc` the first layers live on
+            // workers, so refuse the combination at startup as documented in docs/RPC.md.
+            anyhow::ensure!(engine.rpc.is_empty() || (host.slot_save_path.is_none() && host.slot_archive_dir.is_none()),
+                "--slot-save-path and --slot-archive-dir do not work with --rpc");
             if let Some(p) = &host.slot_save_path {
                 anyhow::ensure!(p.is_dir(), "--slot-save-path {} is not a directory", p.display());
             }
@@ -5856,6 +5860,30 @@ fn render_chat(tpl: Template, jinja: Option<&Jinja>, fork_jinja: Option<&JinjaTe
         tpl.prompt(jinja, &req.messages[..n_hist], &req.tools, think, preserve, false).unwrap_or_default()
     };
     Ok((prompt, system, history, is_open))
+}
+
+/// Render a request's prompt/system/history or answer `400 Bad Request` when a template refuses the conversation.
+/// `bad` is the handler's response writer, so the client gets a JSON error instead of a dropped connection. The
+/// same path covers the built-in renderer and both Jinja renderers (`--jinja` / `--chat-template{,-file}`).
+fn render_chat_or_bad_request<F>(
+    tpl: Template,
+    jinja: Option<&Jinja>,
+    fork_jinja: Option<&JinjaTemplate>,
+    req: &serve::ChatRequest,
+    think: bool,
+    preserve: bool,
+    mut bad: F,
+) -> Option<(String, String, String, bool)>
+where
+    F: FnMut(&str, serde_json::Value) -> anyhow::Result<()>,
+{
+    match render_chat(tpl, jinja, fork_jinja, req, think, preserve) {
+        Ok(rendered) => Some(rendered),
+        Err(err) => {
+            let _ = bad("400 Bad Request", json!({"error": {"message": format!("{err:#}"), "type": "invalid_request_error"}}));
+            None
+        }
+    }
 }
 
 /// The `reasoning_effort` levels the loaded model honours, for `/v1/models`' meta and the page's think dropdown:
@@ -8966,8 +8994,10 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, mut l: Option<&mu
             // `prompt_open` (the whole Jinja chat cut at the last message) and the fork's prefix derivation,
             // so both `--chat-template` and `--chat-template-file` reuse cached rows.
             let think = req.think.unwrap_or(e.think_default);
-            let (prompt, system, render_history, open) =
-                render_chat(tpl, jinja, l.jinja_template.as_deref(), &req, think, preserve)?;
+            // A template can refuse a conversation (`raise_exception`) at request time: answer 400, never drop it.
+            let rendered = render_chat_or_bad_request(tpl, jinja, l.jinja_template.as_deref(), &req, think, preserve,
+                |status, body| send(&mut w, status, body));
+            let Some((prompt, system, render_history, open)) = rendered else { return Ok(()) };
             let n_hist = req.messages.len() - open as usize;
             let images: Vec<String> = req.messages.iter().flat_map(|m| m.images.iter().cloned()).collect();
             // An image the server cannot use (no projector, a URL that is not an image) gets a 400, not a dropped connection.
@@ -9097,7 +9127,9 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, mut l: Option<&mu
                 let (chat_ids, chat_logits, chat_cached) = serve::alive(&w, req.stream, || anyhow::Ok(match &vision_prompt {
                     Some((p, keep)) => {
                         // The history's rows are kept for the next turn, as `chat` keeps its tokens (#143).
-                        // `render_history` is the same renderer that produced `prompt`, so it stays correct with --jinja.
+                        // With --jinja the prompt comes from upstream's `Jinja` and this prefix from the fork's
+                        // `JinjaTemplate`; reuse only happens when `ids.starts_with(h)` still holds, so a differing
+                        // render simply degrades the cache hit instead of feeding wrong rows.
                         let input = image_input.as_ref().unwrap();
                         let (logits, reused) = r.chat_image(p, &input.embeddings, &input.hashes, *keep, &mut _live)?;
                         (p.ids.clone(), logits, reused)
@@ -9894,6 +9926,42 @@ mod flag_tests {
         }
         assert!(resolve_flags(true, 255, 0, 0).is_ok());
         assert_eq!(resolve_flags(true, 1, 0, 0).unwrap(), (vec![], 1, 0));
+    }
+}
+
+#[cfg(test)]
+mod template_error_tests {
+    use super::{render_chat_or_bad_request, serve, Jinja, Template};
+    use serde_json::Value;
+
+    /// The template fixture raises for an unknown message role. `render_chat_or_bad_request` is the exact path
+    /// `handle` uses, so a refused request must send a 400 JSON error instead of escaping as `Err` (which the
+    /// serve loop only logs, leaving the client with a dropped connection).
+    #[test]
+    fn template_error_is_bad_request_not_a_dropped_connection() {
+        let src = include_str!("../tests/fixtures/chat/base.jinja");
+        let j = Jinja::new("base.jinja", src.into(), "<s>", "</s>", true).unwrap();
+        let bad = serve::chat_request(br#"{"messages":[{"role":"user","content":"hi"},{"role":"tool","content":"x"}]}"#).unwrap();
+        let (mut status, mut body) = (String::new(), Value::Null);
+        let rendered = render_chat_or_bad_request(Template::Xml, Some(&j), None, &bad, false, false, |s, v| {
+            status = s.to_string();
+            body = v;
+            Ok(())
+        });
+        assert!(rendered.is_none(), "a refused template must not continue the request");
+        assert_eq!(status, "400 Bad Request");
+        assert_eq!(body["error"]["type"], "invalid_request_error");
+        let msg = body["error"]["message"].as_str().unwrap_or_default();
+        assert!(msg.contains("unknown role tool") && msg.contains("base.jinja"), "{msg}");
+        // A valid conversation takes the same path without sending an error.
+        let good = serve::chat_request(br#"{"messages":[{"role":"user","content":"hi"}]}"#).unwrap();
+        let mut called = false;
+        let rendered = render_chat_or_bad_request(Template::Xml, Some(&j), None, &good, false, false, |_, _| {
+            called = true;
+            Ok(())
+        });
+        assert!(!called);
+        assert!(rendered.unwrap_or_default().0.contains("User: hi"));
     }
 }
 

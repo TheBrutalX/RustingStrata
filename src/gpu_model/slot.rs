@@ -987,6 +987,7 @@ impl GpuModel<'_> {
     /// The complete file is validated before anything changes: the preflight walks the framing, dimensions,
     /// fingerprint, footer and end-of-file, so a rejected file leaves the target and every other slot untouched.
     pub fn restore_slot_file(&mut self, slot: usize, path: &Path, allow_evict: bool) -> Result<u64> {
+        ensure!(self.rpc.is_empty(), "restoring a slot does not work with --rpc");
         ensure!(slot < self.slots(), "slot {slot} of {}", self.slots());
         let mut f = File::open(path).with_context(|| format!("opening {}", path.display()))?;
         // The preflight reads per-slot layout data; make the target current without changing its contents.
@@ -1003,6 +1004,7 @@ impl GpuModel<'_> {
     /// [`Self::restore_slot_file`]; the disk reads are off the model thread but the host→GPU copies are not. The
     /// preflight runs on the model thread before the reader is spawned, so a rejected file changes nothing.
     pub fn restore_slot_file_async(&mut self, slot: usize, path: &Path, allow_evict: bool) -> Result<u64> {
+        ensure!(self.rpc.is_empty(), "restoring a slot does not work with --rpc");
         ensure!(slot < self.slots(), "slot {slot} of {}", self.slots());
         let mut f = File::open(path).with_context(|| format!("opening {}", path.display()))?;
         // The preflight reads per-slot layout data; make the target current without changing its contents.
@@ -1030,6 +1032,9 @@ impl GpuModel<'_> {
     /// Validate the complete framing of a seekable v1 slot stream without touching the model. Cost is O(frames):
     /// payloads are sought over, not read. Rejects a wrong fingerprint/count, a bad footer and trailing bytes.
     fn preflight_slot_stream<R: Read + Seek>(&self, inp: &mut R) -> Result<()> {
+        // The same refusal as upstream's `restore_slot`: workers own the earlier layers, so a restored file would
+        // rewind only this machine and leave the workers on another sequence's KV.
+        ensure!(self.rpc.is_empty(), "restoring a slot does not work with --rpc");
         let mut inp = BufReader::with_capacity(1 << 20, inp);
         let (header, tokens) = self.read_validated_slot_header(&mut inp)?;
         let layout = self.slot_file_layout();
@@ -1254,6 +1259,9 @@ impl GpuModel<'_> {
     /// Validate `slot` and capture the token list and header a save would write. Shared by the sync, streaming and
     /// async paths so they reject the same states with the same messages and before any file is created.
     fn slot_snapshot(&mut self, slot: usize) -> Result<(Vec<u32>, SlotHeader)> {
+        // Upstream refuses this combination: with `--rpc` a slot file would hold only this machine's layers while
+        // claiming to be complete. The guard is at the shared snapshot so sync, streaming and async saves all fail.
+        ensure!(self.rpc.is_empty(), "saving a slot does not work with --rpc");
         ensure!(slot < self.slots(), "slot {slot} of {}", self.slots());
         self.use_slot(slot);
         let tokens = self.history.clone();
@@ -1671,6 +1679,8 @@ impl GpuModel<'_> {
         sink: &mut S,
         between: &mut F,
     ) -> Result<()> {
+        // Archive segments share the slot-file seam: under `--rpc` they would omit the workers' layers/KV.
+        ensure!(self.rpc.is_empty(), "saving a slot does not work with --rpc");
         ensure!(slot < self.slots(), "slot {slot} of {}", self.slots());
         let prev = self.current_slot();
         self.use_slot(slot);

@@ -2611,4 +2611,42 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    /// A slot file or archive segment under `--rpc` would hold only this machine's layers while claiming to be
+    /// complete (docs/RPC.md refuses the combination). Every public seam must fail before writing or installing.
+    #[test]
+    fn rpc_refuses_slot_file_and_segmented_save_and_restore() {
+        let path = write_tiny_qwen3_gguf("rpc-refuse");
+        let gg = Gguf::open(&path.0).unwrap();
+        let m = Model::load(&gg).unwrap();
+        let mut gm = GpuModel::load_slots(&m, StubBackend::new(), 32, 4, 0, 1).unwrap();
+        gm.prefill(&[1, 2, 3, 4]).unwrap();
+
+        // `Remote::connect` only needs a TCP peer here: the guards fire before any frame is sent.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let held = std::thread::spawn(move || {
+            let (_stream, _) = listener.accept().unwrap();
+        });
+        let remote = crate::gpu_model::rpc::Remote::connect(&addr).unwrap();
+        gm.set_rpc(vec![(remote, 0, 0)]);
+
+        let file = path.0.with_extension("strataslot");
+        let e = gm.save_slot_file(0, &file).unwrap_err().to_string();
+        assert!(e.contains("saving a slot does not work with --rpc"), "{e}");
+        assert!(!file.exists(), "a refused save must not create a file");
+        let e = gm.restore_slot_file(0, &file, true).unwrap_err().to_string();
+        assert!(e.contains("restoring a slot does not work with --rpc"), "{e}");
+
+        struct NoopSink;
+        impl crate::gpu_model::SegmentSink for NoopSink {
+            fn begin(&mut self, _tokens: &[u32], _owner: u64, _fingerprint: u64, _rope_offset: i32) -> anyhow::Result<()> { Ok(()) }
+            fn put(&mut self, _parent: Option<&str>, _tokens: &[u32], _payload: &[u8]) -> anyhow::Result<String> { Ok("unused".into()) }
+            fn state(&mut self, _tokens: &[u32], _payload: &[u8]) -> anyhow::Result<()> { Ok(()) }
+            fn finish(&mut self) -> anyhow::Result<()> { Ok(()) }
+        }
+        let e = gm.save_segmented_to(0, 0, &mut NoopSink, &mut |_| Ok(())).unwrap_err().to_string();
+        assert!(e.contains("saving a slot does not work with --rpc"), "{e}");
+        held.join().unwrap();
+    }
 }

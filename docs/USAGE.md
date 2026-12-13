@@ -357,8 +357,9 @@ prefixes are the shared prefixes of renders with and without the generation prom
 the whole Jinja chat and cutting at that message's content (`prompt_open`). Assistant `tool_calls` keep the client's
 `id` byte-for-byte, so every `tool` message's `tool_call_id` matches the call it answers; a call sent without an
 `id` gets the stable fallback `call_{i}` (zero-based position in that assistant message). The fallback is never
-used to rename a supplied ID. The upstream file flag is restricted to Qwen-family models; the fork's
-`--chat-template-file` keeps accepting any GGUF with a template, as before.
+used to rename a supplied ID. Both file flag names (`--chat-template` and `--chat-template-file`) are restricted
+to Qwen-family models: a model whose architecture is one of the engine's own formats is refused with an error
+naming the flag, regardless of which name was used.
 
 ### Speed
 
@@ -606,10 +607,11 @@ reply comes after the model is freed: `{"status":"ok","success":true,"unloaded":
   `total_slots`), for clients with a llama.cpp provider that read the context size there.
 - `POST /apply-template` mirrors llama-server's route: it takes the same body as `/v1/chat/completions`
   (`messages`, `tools`, `chat_template_kwargs`) and answers `{"prompt": "<rendered prompt>"}`. It renders with the
-  template selected for prompt rendering: the file given by `--chat-template-file` when set, otherwise the GGUF's
-  `tokenizer.chat_template` — independently of `--jinja` (a loaded model with a template is required). The route
-  always renders the Jinja template: with `--jinja` or `--chat-template-file`, a chat request renders from the same
-  source, so a customer key sees the exact prompt that request will produce (and can compare with llama.cpp).
+  template selected for prompt rendering: the file given by `--chat-template` (upstream name) or `--chat-template-file`
+  (fork alias) when either is set, otherwise the GGUF's `tokenizer.chat_template` — independently of `--jinja`
+  (a loaded model with a template is required). The route always renders the Jinja template: with `--jinja` or either
+  file name, a chat request renders from the same source, so a customer key sees the exact prompt that request will
+  produce (and can compare with llama.cpp).
   Without those flags the chat request uses the built-in renderer, which this route does not show, so its prompt
   can differ. `add_generation_prompt` is true unless the body sets it to `false`.
   It only renders the prompt: it does **not** validate a template's tool-call format or select/change the reply
