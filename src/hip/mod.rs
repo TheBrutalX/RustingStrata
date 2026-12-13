@@ -1259,6 +1259,9 @@ fn host_malloc_buf(hip: &Arc<ffi::Hip>, bytes: usize, flags: u32) -> anyhow::Res
     let n = bytes.max(1);
     let mut host: *mut c_void = std::ptr::null_mut();
     hip.check(unsafe { (hip.host_malloc)(&mut host, n, flags) }, "hipHostMalloc")?;
+    // A successful hipHostMalloc must yield a writable host pointer; prove it before zeroing so the write
+    // below can never target an invalid address (also makes the contract explicit for static analysis).
+    anyhow::ensure!(!host.is_null(), "hipHostMalloc returned a null host pointer");
     // The device address is what the kernels use; it is not required to equal the host address.
     let mut dev: *mut c_void = std::ptr::null_mut();
     if let Err(e) = hip.check(unsafe { (hip.host_device_ptr)(&mut dev, host, 0) }, "hipHostGetDevicePointer") {
