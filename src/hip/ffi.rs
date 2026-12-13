@@ -5,7 +5,7 @@ use anyhow::{Context, bail};
 use libloading::Library;
 use std::ffi::{CStr, c_char, c_int, c_longlong, c_void};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 pub type Stream = *mut c_void;
 pub type Module = *mut c_void;
@@ -42,6 +42,14 @@ pub const ATTR_MULTIPROCESSOR_COUNT: c_int = 63;
 /// bytes; the size is not exported and changes between versions, so the buffer leaves ample room for a larger one.
 /// The architecture name is found by shape (`find_gfx`), and `STRATA_HIP_ARCH` overrides it.
 const PROP_BUF: usize = 16 << 10;
+
+/// The hiprtc options that shape the generated code; `cache_key` hashes them, so a change compiles again.
+/// `-ffp-contract=on`: clang's default for HIP fuses a multiply with an add from another statement, and which ones
+/// it fuses depends on the code around them. A kernel for one token and its multi-token twin then rounded the same
+/// sums differently (1 ULP after the first layer, a different argmax 40 layers later), so a verify forward did not
+/// reproduce the steps and a drafted decode left the greedy text. `on` fuses within an expression only, the same
+/// way wherever the expression is compiled. Decode speed does not change (gfx1100); `off` is slower.
+pub const CODEGEN_OPTS: [&str; 3] = ["-O3", "--std=c++17", "-ffp-contract=on"];
 
 /// The first `gfxNNNN`-looking string at a 4-byte offset in `bytes` (at least 6 characters, at most 16), read only
 /// within `bytes`.
@@ -101,6 +109,7 @@ pub const BLAS_R_32F: c_int = 151;
 pub const BLAS_COMPUTE_32F: c_int = BLAS_R_32F;
 pub const BLAS_GEMM_DEFAULT: c_int = 160;
 pub const BLAS_V2_R_16F: c_int = 2;
+pub const BLAS_V2_R_32F: c_int = 0;
 pub const BLAS_V2_COMPUTE_32F: c_int = 2;
 
 type GemmBatchedEx = unsafe extern "C" fn(*mut c_void, c_int, c_int, c_int, c_int, c_int, *const c_void, *const c_void,
@@ -116,6 +125,8 @@ pub struct Blas {
     destroy: unsafe extern "C" fn(*mut c_void) -> c_int,
     set_stream: unsafe extern "C" fn(*mut c_void, Stream) -> c_int,
     gemm_ex: GemmEx,
+    /// hipBLAS 3 (ROCm 7+) has no `_v2` names: its plain `hipblasGemmEx` takes the v2 types (`hipDataType`).
+    v2_types: bool,
     gemm_ex_v2: Option<GemmEx>,
     pub gemm_batched: Option<GemmBatchedEx>,
     _lib: &'static Library,
@@ -153,9 +164,14 @@ impl Blas {
                 if create(&mut handle) != 0 || handle.is_null() {
                     tried.push(format!("{}: hipblasCreate failed", path.display())); continue
                 }
-                let gemm_ex_v2 = Self::sym::<GemmEx>(&lib, "hipblasGemmEx_v2");
-                let gemm_batched = Self::sym::<GemmBatchedEx>(&lib, "hipblasGemmStridedBatchedEx_v2");
-                return Ok(Blas { handle, destroy, set_stream, gemm_ex, gemm_ex_v2, gemm_batched, _lib: Box::leak(Box::new(lib)) });
+                // hipBLAS 2 (ROCm 6) exports the v2 API under `_v2` names; hipBLAS 3 only under the plain ones.
+                let v2_types = Self::sym::<GemmEx>(&lib, "hipblasGemmEx_v2").is_none();
+                let (gemm_ex_v2, gemm_batched) = if v2_types {
+                    (Some(gemm_ex), Self::sym::<GemmBatchedEx>(&lib, "hipblasGemmStridedBatchedEx"))
+                } else {
+                    (Self::sym::<GemmEx>(&lib, "hipblasGemmEx_v2"), Self::sym::<GemmBatchedEx>(&lib, "hipblasGemmStridedBatchedEx_v2"))
+                };
+                return Ok(Blas { handle, destroy, set_stream, gemm_ex, v2_types, gemm_ex_v2, gemm_batched, _lib: Box::leak(Box::new(lib)) });
             }
         }
         Err(anyhow::anyhow!("no hipblas: {}", tried.join(", "))).context("hipblas init")
@@ -170,11 +186,12 @@ impl Blas {
     #[allow(clippy::too_many_arguments)]
     pub fn gemm_ex_f16_f32(&self, transa: c_int, transb: c_int, m: usize, n: usize, k: usize, alpha: f32,
                            a: u64, lda: usize, b: u64, ldb: usize, beta: f32, c: u64, ldc: usize) -> anyhow::Result<()> {
+        let (h, f, cp) = if self.v2_types { (BLAS_V2_R_16F, BLAS_V2_R_32F, BLAS_V2_COMPUTE_32F) } else { (BLAS_R_16F, BLAS_R_32F, BLAS_COMPUTE_32F) };
         let r = unsafe { (self.gemm_ex)(self.handle, transa, transb, m as c_int, n as c_int, k as c_int,
-                                        &alpha as *const f32 as *const c_void, a as *const c_void, BLAS_R_16F, lda as c_int,
-                                        b as *const c_void, BLAS_R_16F, ldb as c_int,
-                                        &beta as *const f32 as *const c_void, c as *mut c_void, BLAS_R_32F, ldc as c_int,
-                                        BLAS_COMPUTE_32F, BLAS_GEMM_DEFAULT) };
+                                        &alpha as *const f32 as *const c_void, a as *const c_void, h, lda as c_int,
+                                        b as *const c_void, h, ldb as c_int,
+                                        &beta as *const f32 as *const c_void, c as *mut c_void, f, ldc as c_int,
+                                        cp, BLAS_GEMM_DEFAULT) };
         if r != 0 { anyhow::bail!("hipblasGemmEx({m}x{n}x{k}): status {r}") }
         Ok(())
     }
@@ -182,7 +199,7 @@ impl Blas {
     #[allow(clippy::too_many_arguments)]
     pub fn gemm_ex_f16_f16(&self, transa: c_int, transb: c_int, m: usize, n: usize, k: usize, alpha: f32,
                            a: u64, lda: usize, b: u64, ldb: usize, beta: f32, c: u64, ldc: usize) -> anyhow::Result<()> {
-        let Some(f) = self.gemm_ex_v2 else { anyhow::bail!("hipblasGemmEx_v2 is not exported") };
+        let Some(f) = self.gemm_ex_v2 else { anyhow::bail!("this hipBLAS has no v2 GemmEx") };
         let r = unsafe { f(self.handle, transa, transb, m as c_int, n as c_int, k as c_int,
                                            &alpha as *const f32 as *const c_void, a as *const c_void, BLAS_V2_R_16F, lda as c_int,
                                            b as *const c_void, BLAS_V2_R_16F, ldb as c_int,
@@ -194,7 +211,7 @@ impl Blas {
 
     pub fn gemm_batched_f16_f16(&self, transa: c_int, transb: c_int, m: usize, n: usize, k: usize, a: u64, lda: usize, sa: i64,
                                 b: u64, ldb: usize, sb: i64, c: u64, ldc: usize, sc: i64, batch: usize) -> anyhow::Result<()> {
-        let Some(f) = self.gemm_batched else { anyhow::bail!("hipblasGemmStridedBatchedEx_v2 is not exported") };
+        let Some(f) = self.gemm_batched else { anyhow::bail!("this hipBLAS has no v2 GemmStridedBatchedEx") };
         let (alpha, beta) = (1.0f32, 0.0f32);
         let r = unsafe { f(self.handle, transa, transb, m as c_int, n as c_int, k as c_int,
                            &alpha as *const f32 as *const c_void, a as *const c_void, BLAS_V2_R_16F, lda as c_int, sa as c_longlong,
@@ -225,6 +242,7 @@ pub struct Hip {
     pub memcpy: unsafe extern "C" fn(*mut c_void, *const c_void, usize, c_int) -> c_int,
     pub memcpy_async: unsafe extern "C" fn(*mut c_void, *const c_void, usize, c_int, Stream) -> c_int,
     pub stream_create: unsafe extern "C" fn(*mut Stream, u32) -> c_int,
+    pub stream_destroy: unsafe extern "C" fn(Stream) -> c_int,
     pub stream_sync: unsafe extern "C" fn(Stream) -> c_int,
     pub stream_begin_capture: unsafe extern "C" fn(Stream, c_int) -> c_int,
     pub stream_end_capture: unsafe extern "C" fn(Stream, *mut Graph) -> c_int,
@@ -244,6 +262,7 @@ pub struct Hip {
     pub host_register: unsafe extern "C" fn(*mut c_void, usize, u32) -> c_int,
     pub host_unregister: unsafe extern "C" fn(*mut c_void) -> c_int,
     pub module_load: unsafe extern "C" fn(*mut Module, *const c_void) -> c_int,
+    pub module_unload: unsafe extern "C" fn(Module) -> c_int,
     pub function: unsafe extern "C" fn(*mut Func, Module, *const c_char) -> c_int,
     pub launch: unsafe extern "C" fn(Func, u32, u32, u32, u32, u32, u32, u32, Stream, *mut *mut c_void, *mut *mut c_void) -> c_int,
     pub func_set_attribute: unsafe extern "C" fn(*const c_void, c_int, c_int) -> c_int,
@@ -251,14 +270,20 @@ pub struct Hip {
     _lib: Library,
 }
 
+/// The runtime, once it has loaded. Kept for the process: after the library has been unloaded, `hipInit` in a fresh
+/// copy finds no device. Dropping the last handle left the library mapped, and the next `dlclose` of any other
+/// library took it out, such as a Vulkan device closing.
+static HIP: OnceLock<Arc<Hip>> = OnceLock::new();
+
 impl Hip {
     /// The runtime, or an error naming what was missing. "HIP init" lets `backend::open` fall back to Vulkan.
-    pub fn open() -> anyhow::Result<Hip> {
+    pub fn open() -> anyhow::Result<Arc<Hip>> {
+        if let Some(h) = HIP.get() { return Ok(h.clone()) }
         let want = candidates(std::env::var_os("STRATA_HIP").map(Into::into), HIP_NAMES);
         let mut tried = Vec::new();
         for path in &want {
             if let Ok(lib) = unsafe { load(path) } {
-                if let Some(h) = unsafe { Self::bind(lib) } { return Ok(h); }
+                if let Some(h) = unsafe { Self::bind(lib) } { return Ok(HIP.get_or_init(|| Arc::new(h)).clone()); }
                 tried.push(format!("{}: missing symbols", path.display()));
             } else {
                 tried.push(format!("{}: not loadable", path.display()));
@@ -288,6 +313,7 @@ impl Hip {
             memcpy: g!("hipMemcpy"),
             memcpy_async: g!("hipMemcpyAsync"),
             stream_create: g!("hipStreamCreateWithFlags"),
+            stream_destroy: g!("hipStreamDestroy"),
             stream_sync: g!("hipStreamSynchronize"),
             stream_begin_capture: g!("hipStreamBeginCapture"),
             stream_end_capture: g!("hipStreamEndCapture"),
@@ -307,6 +333,7 @@ impl Hip {
             host_register: g!("hipHostRegister"),
             host_unregister: g!("hipHostUnregister"),
             module_load: g!("hipModuleLoadData"),
+            module_unload: g!("hipModuleUnload"),
             function: g!("hipModuleGetFunction"),
             launch: g!("hipModuleLaunchKernel"),
             func_set_attribute: g!("hipFuncSetAttribute"),
@@ -460,9 +487,8 @@ impl Rtc {
         let guard = ProgGuard { prog, destroy: self.destroy };
         let mut opts: Vec<std::ffi::CString> = vec![
             std::ffi::CString::new(format!("--offload-arch={arch}"))?,
-            std::ffi::CString::new("-O3")?,
-            std::ffi::CString::new("--std=c++17")?,
         ];
+        for o in CODEGEN_OPTS { opts.push(std::ffi::CString::new(o)?); }
         if arch.starts_with("gfx10") {
             opts.push(std::ffi::CString::new("-mno-wavefrontsize64")?);
         }

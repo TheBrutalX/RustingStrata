@@ -149,7 +149,7 @@ enum Mixer {
         snap: Option<Vec<Snap>>,
     },
     /// `kc`, `vc`: the KV cache per slot.
-    Attn { q: GpuTensor, k: GpuTensor, v: GpuTensor, qn: GpuTensor, kn: GpuTensor, o: GpuTensor, kc: Vec<Buf>, vc: Vec<Buf>, qsa: Option<Qsa>, sink: Option<GpuTensor> },
+    Attn { q: GpuTensor, k: GpuTensor, v: GpuTensor, qn: Option<GpuTensor>, kn: Option<GpuTensor>, gate: Option<GpuTensor>, o: GpuTensor, kc: Vec<Buf>, vc: Vec<Buf>, qsa: Option<Qsa>, sink: Option<GpuTensor> },
 }
 
 /// A cache that follows the slot capacity (`kv_cap`) and must be resized with it: an attention layer of `self.layers`,
@@ -192,7 +192,7 @@ struct LoraDown { mult: f32, rank: usize, nexp: usize, a: Buf, b: Buf }
 
 enum Ffn {
     Dense { gate: GpuTensor, up: GpuTensor, down: GpuTensor },
-    Moe { router: GpuTensor, shared: Option<Shared> },
+    Moe { router: GpuTensor, shared: Option<Shared>, bias: Option<GpuTensor> },
 }
 
 /// Most tokens a fused `hc_write_norm` takes (its ticket buffer); more run the two kernels.
@@ -223,8 +223,12 @@ struct Layer { attn_norm: Option<GpuTensor>, post_norm: Option<GpuTensor>, hc: O
 /// slots, which is copied only at a prompt's start and end; the VRAM goes to the slots' live state and the experts.
 fn alloc_saved(g: &dyn Backend, layers: &[Layer], host: bool) -> anyhow::Result<Vec<(Buf, Buf)>> {
     let a = |n: usize| -> anyhow::Result<Buf> { match if host { g.host_buf(n)? } else { None } { Some(b) => Ok(b), None => g.alloc(n) } };
+    saved_lens(layers).map(|(c, s)| Ok((a(c)?, a(s)?))).collect()
+}
+
+/// The lengths of the buffers `alloc_saved` makes: a pair for each recurrent layer.
+fn saved_lens(layers: &[Layer]) -> impl Iterator<Item = (usize, usize)> + '_ {
     layers.iter().filter_map(|l| match &l.mixer { Mixer::Delta { conv, s, .. } => Some((conv[0].len(), s[0].len())), _ => None })
-        .map(|(c, s)| Ok((a(c)?, a(s)?))).collect()
 }
 
 /// The request scope that state belongs to: the API-key owner and the optional conversation id. The live sequence,
@@ -691,7 +695,7 @@ struct MtpHead {
     nrows: usize,
     /// 12-step rolling window of draft acceptance bits (LSB = latest step), used for adaptive speculative depth.
     adapt_window: u16,
-    /// Remaining 1-token bypass steps before probing EAGLE3/MTP again on partially-resident MoE runs.
+    /// Remaining plain/one-token bypass steps before probing MTP/EAGLE3 again after low acceptance.
     adapt_skip: u8,
     /// Sorted ASCII/Latin/Greek/Math/Code/Special vocab subset for fast MTP draft `lm_head` (`0.55 MB` index buffer).
     /// Shared and read-only: the per-sequence `short_oob`/`use_short` live in `MtpSlotState`.
@@ -723,6 +727,29 @@ impl MtpHead {
         // leave the stale placeholder in `slots[s]` (the new current slot's entry).
         self.slots.swap(s, self.cur);
         self.cur = s;
+    }
+}
+
+/// Draft depth after the recent acceptance window. Partial-MoE runs are more sensitive because a verify pass can
+/// spill experts to the CPU; fully resident runs only give up depth when acceptance has really collapsed.
+fn adaptive_draft_len(k: usize, hits12: u32, hits6: u32, partially_resident: bool, is_eagle: bool) -> usize {
+    if k <= 1 { return k; }
+    let low = if partially_resident {
+        hits12 < if is_eagle { 7 } else { 11 }
+    } else {
+        hits12 <= 2 && hits6 == 0
+    };
+    if low { 1 } else { k }
+}
+
+/// Whether a rejected speculative step should be followed by plain/one-token bypass steps. An MTP head pauses only once
+/// its acceptance has collapsed, with experts partly on the CPU too: a head that drafts 3 tokens in 4 right often has 8
+/// or fewer hits in a 12-step window, and pausing on that undrafted steps whose drafts paid. EAGLE3 keeps its threshold.
+fn adaptive_pause_after_miss(hits12: u32, hits6: u32, partially_resident: bool, is_eagle: bool) -> bool {
+    if partially_resident && is_eagle {
+        hits12 <= 3 && hits6 <= 1
+    } else {
+        adaptive_draft_len(2, hits12, hits6, false, is_eagle) == 1
     }
 }
 
@@ -896,7 +923,7 @@ pub struct GpuModel<'a> {
     drafts_off: Option<(Option<MtpHead>, Option<DFlashGpu>, Option<Box<GpuModel<'a>>>)>,
     mhc_ones: Option<Buf>,
     /// Gyro files (`config::Hadamard`): the signs of a hidden row and of an expert's inner row, as floats.
-    hada: Option<[Buf; 2]>,
+    hada: Option<[Buf; 3]>,
     graph_tag: u64,
     /// Speculative N-gram / lookup cache drafter of the current slot (`ngram_cur`), standalone or combined with
     /// `mtp`/`dflash` via `hybrid_spec_step`. `use_slot` swaps it with the target slot's entry, so every existing
@@ -1302,6 +1329,10 @@ impl<'a> GpuModel<'a> {
 
     fn load_part(m: &'a Model<'a>, gpu: Box<dyn Backend>, ctx: usize, chunk: usize, vram_margin: usize, k: usize, range: std::ops::Range<usize>, ns: usize, unified: bool, auto: Option<(usize, usize)>) -> anyhow::Result<GpuModel<'a>> {
         ensure!((1..=255).contains(&ns), "--parallel {ns}: 1 to 255 slots");
+        if m.cfg.arch == "minicpm5_moe" {
+            ensure!(gpu.name() == "cuda", "MiniCPM5 GPU execution currently requires CUDA");
+            ensure!(k == 0, "MiniCPM5 currently requires --mtp 0");
+        }
         let last = range.end == m.cfg.n_layer;
         // Every allocation on this device keeps the margin free, the K/V growth and scratch after the load included.
         // A margin larger than the card asks for no resident experts (the tests pass `usize::MAX / 2` for it); as a floor
@@ -1455,7 +1486,10 @@ impl<'a> GpuModel<'a> {
             } else {
                 Mixer::Attn {
                     q: lt(il, "attn_q.weight")?, k: lt(il, "attn_k.weight")?, v: lt(il, "attn_v.weight")?,
-                    qn: lt(il, "attn_q_norm.weight")?, kn: lt(il, "attn_k_norm.weight")?, o: lt(il, "attn_output.weight")?,
+                    qn: if c.arch == "minicpm5_moe" { None } else { Some(lt(il, "attn_q_norm.weight")?) },
+                    kn: if c.arch == "minicpm5_moe" { None } else { Some(lt(il, "attn_k_norm.weight")?) },
+                    gate: if c.arch == "minicpm5_moe" { Some(lt(il, "attn_gate.weight")?) } else { None },
+                    o: lt(il, "attn_output.weight")?,
                     sink: if c.attn_sinks { Some(lt(il, "attn_sinks.weight")?) } else { None },
                     kc: (0..ns).map(|_| kv_alloc(gpu.as_ref(), il, gpu.kv_words(kv0 * kv, c.head_dim) * 2)).collect::<anyhow::Result<_>>()?,
                     vc: (0..ns).map(|_| kv_alloc(gpu.as_ref(), il, gpu.kv_words_v(kv0 * kv, c.head_dim) * 2)).collect::<anyhow::Result<_>>()?,
@@ -1476,7 +1510,7 @@ impl<'a> GpuModel<'a> {
                         up: lt(il, "ffn_up_shexp.weight")?, down: lt(il, "ffn_down_shexp.weight")?,
                     })
                 } else { None };
-                Ffn::Moe { router: lt(il, "ffn_gate_inp.weight")?, shared }
+                Ffn::Moe { router: lt(il, "ffn_gate_inp.weight")?, shared, bias: if c.arch == "minicpm5_moe" { Some(lt(il, "exp_probs_b.bias")?) } else { None } }
             } else {
                 Ffn::Dense { gate: lt(il, "ffn_gate.weight")?, up: lt(il, "ffn_up.weight")?, down: lt(il, "ffn_down.weight")? }
             };
@@ -1622,8 +1656,9 @@ impl<'a> GpuModel<'a> {
                         q: lt(il, "attn_q.weight")?,
                         k: lt(il, "attn_k.weight")?,
                         v: lt(il, "attn_v.weight")?,
-                        qn: lt(il, "nextn.enorm.weight")?,
-                        kn: lt(il, "nextn.hnorm.weight")?,
+                        qn: Some(lt(il, "nextn.enorm.weight")?),
+                        kn: Some(lt(il, "nextn.hnorm.weight")?),
+                        gate: None,
                         o: lt(il, "attn_output.weight")?,
                         kc: (0..ns).map(|_| kv_alloc(gpu.as_ref(), il, gpu.kv_words(ctx * eg_kv, ec.head_dim) * 2)).collect::<anyhow::Result<_>>()?,
                         vc: (0..ns).map(|_| kv_alloc(gpu.as_ref(), il, gpu.kv_words_v(ctx * eg_kv, ec.head_dim) * 2)).collect::<anyhow::Result<_>>()?,
@@ -1748,16 +1783,20 @@ impl<'a> GpuModel<'a> {
                         anyhow::bail!("{name}: a rotated (prism.hadamard) expert matrix of type {} runs only on the CPU", GgmlType::from_u32(info.ty)?.name());
                     }
                 }
-                sizes.push(("hr", c.n_embd));
                 let up = |n: usize| -> anyhow::Result<Buf> { let b = gpu.zeros::<f32>(n)?; gpu.put(r.signs(n), &b, 0)?; Ok(b) };
                 if r.dense {
-                    // A dense file rotates the inputs of its mixer and FFN matrices; the rotation of the attention and
-                    // ssm_out inputs goes through "hr" with the n_embd signs.
-                    anyhow::ensure!(c.n_head * c.head_dim == c.n_embd && (c.ssm_d_inner == 0 || c.ssm_d_inner == c.n_embd),
-                        "a rotated (prism.hadamard) dense file runs on the GPU only with attention and ssm_out widths of n_embd");
-                    Some([up(c.n_embd)?, up(c.n_ff)?])
+                    // A dense file rotates the inputs of its mixer and FFN matrices; the attention and ssm_out inputs go
+                    // through "hr" at their own width: n_embd (signs 0) or one other width for both (signs 2; Ternary
+                    // Bonsai 2.5 27B: 6144 against an n_embd of 5120).
+                    let wide: Vec<usize> = [c.n_head * c.head_dim, c.ssm_d_inner].into_iter().filter(|&w| w != 0 && w != c.n_embd).collect();
+                    anyhow::ensure!(wide.iter().all(|&w| w == wide[0]),
+                        "a rotated (prism.hadamard) dense file runs on the GPU with at most one attention and ssm_out width besides n_embd");
+                    let w = wide.first().copied().unwrap_or(c.n_embd);
+                    sizes.push(("hr", w.max(c.n_embd)));
+                    Some([up(c.n_embd)?, up(c.n_ff)?, up(w)?])
                 } else {
-                    Some([up(c.n_embd)?, up(c.n_ff_exp)?])
+                    sizes.push(("hr", c.n_embd));
+                    Some([up(c.n_embd)?, up(c.n_ff_exp)?, up(c.n_embd)?]) // signs 2 unused: no attention rotation
                 }
             }
             None => None,
@@ -1913,7 +1952,8 @@ impl<'a> GpuModel<'a> {
             && c.hadamard.is_none() && layers.iter().enumerate().all(|(il, l)| l.attn_norm.is_some() && l.post_norm.is_some() && l.mhc.is_none() && l.ple.is_none()
                 && c.rope_layer.get(range.start + il).copied().unwrap_or(true));
         let bt = match &pf {
-            Some(p) if ns > STEP_ROWS && plain && gpu.kv_rows() => {
+            // MiniCPM5 interleaves independent slots without a shared row forward for prefill or decode.
+            Some(p) if ns > STEP_ROWS && plain && gpu.kv_rows() && c.arch != "minicpm5_moe" => {
                 // ponytail: 128 rows a forward, the size of the CUDA argmax scratch; split the argmax to go past it.
                 let cap = ns.min(pf_rows).min(128);
                 let rows = pf_rows;
@@ -2037,9 +2077,9 @@ impl<'a> GpuModel<'a> {
             mb(free0.saturating_sub(free1)), kv_mb, kv_note, grow_note, mb(pf.as_ref().map_or(0, |p| p.bytes())),
             mb(cache.as_ref().map_or(0, |x| x.slot_bytes_total())),
             cache.as_ref().map_or(String::new(), |x| if x.mapped() {
-                format!(" {}/{} read in place from the model file ({:.0} MB)", x.resident_count(), x.total_experts(), mb(x.mapped_bytes()))
+                format!("; plus {} of {} experts read in place from the model file ({:.0} MB)", x.resident_count(), x.total_experts(), mb(x.mapped_bytes()))
             } else {
-                format!(" {}/{} on the GPU", x.resident_count(), x.total_experts())
+                format!("; plus {} of {} experts on the GPU in {:.0} MB", x.resident_count(), x.total_experts(), mb(x.slot_bytes_total()))
             }),
         );
         // R3: expert bytes per token and the per-layer working set, against the 6 MB L2 of the V100, so the prefetch
@@ -2148,6 +2188,8 @@ impl<'a> GpuModel<'a> {
     }
 
     fn verify_gemm(&self, nt: usize) -> bool {
+        // MiniCPM5 decodes one token per slot with GEMV. Its GEMM path is prefill only.
+        if self.serial_decode_only() { return false; }
         let min = std::env::var("STRATA_VERIFY_GEMM").ok().and_then(|s| s.parse::<usize>().ok()).unwrap_or(0);
         min > 0 && nt >= min && self.rows.is_empty()
     }
@@ -2281,8 +2323,8 @@ impl<'a> GpuModel<'a> {
         let mut q = self.parts();
         parts.iter().all(|c| {
             let Some(m) = q.next() else { return false };
-            let (slot, kv) = (m.slot(), m.kv_bufs());
-            slot.len() == c.slot.len() && slot.iter().zip(&c.slot).all(|(b, d)| b.len() == d.len())
+            let (slot, kv) = (m.slot_lens(), m.kv_bufs());
+            slot.len() == c.slot.len() && slot.iter().zip(&c.slot).all(|(&b, d)| b == d.len())
                 && kv.len() == c.kv.len() && kv.iter().zip(&c.kv).all(|((b, r), d)| d.len() == b.len() / r * n)
         })
     }
@@ -2562,6 +2604,9 @@ impl<'a> GpuModel<'a> {
     pub fn batch_cap(&self) -> usize { if self.parts().all(|p| p.bt.is_some()) { self.bt.as_ref().map_or(0, |b| b.cap) } else { 0 } }
 
     pub fn is_moe(&self) -> bool { self.m.cfg.is_moe() }
+
+    /// MiniCPM5's attention path currently steps each slot separately instead of batching rows.
+    pub fn serial_decode_only(&self) -> bool { self.m.cfg.arch == "minicpm5_moe" }
 
 
 
@@ -3791,6 +3836,14 @@ impl<'a> GpuModel<'a> {
         v
     }
 
+    /// The lengths of `slot`'s buffers. A model that has not saved a state yet has no `saved` buffers (`save_state`
+    /// allocates them), so they count as `alloc_saved` will size them: a model just loaded then knows that a state
+    /// read from a prompt cache file fits it, as it will once `unpark` has made the buffers.
+    fn slot_lens(&self) -> Vec<usize> {
+        saved_lens(&self.layers).flat_map(|(c, s)| [c, s])
+            .chain(self.slot()[2 * self.saved.len()..].iter().map(|b| b.len())).collect()
+    }
+
     /// `save_state`, and keep a host copy of it as the state after `ids` (the system prompt). A slot with a sliding
     /// window stashes nothing, as `snapshot_saved` parks nothing: its K/V rows are not the positions of `ids`.
     pub fn stash(&mut self, ids: &[u32]) -> anyhow::Result<()> {
@@ -4368,7 +4421,7 @@ impl<'a> GpuModel<'a> {
                     }
                 }
             }
-            res = self.layer(il, l, x, step, self.worker.as_ref(), nt, res, gq, from == Some(il))?;
+            res = self.layer(il, l, x, step, self.worker.as_ref(), nt, res, gq, from == Some(il), false)?;
             if let Some(df) = &self.dflash {
                 if let Some(idx) = df.cfg.target_layer_ids.iter().position(|&tl| tl == il) {
                     if res != 0 { g.add(x, res, nt * ne)?; res = 0; }
@@ -5092,8 +5145,8 @@ impl<'a> GpuModel<'a> {
             let next = if smp.temp <= 0.0 { self.step_greedy(t)? } else { smp.pick(&self.step(t)?)? as u32 };
             return Ok((vec![t], next, 0));
         }
-        let partial_moe = self.parts().any(|p| p.cache.as_ref().is_some_and(|c| !c.fully_resident()))
-            && std::env::var_os("STRATA_MTP_ADAPT").is_none_or(|v| v != "0");
+        let partially_resident = self.parts().any(|p| p.cache.as_ref().is_some_and(|c| !c.fully_resident()));
+        let adaptive = std::env::var_os("STRATA_MTP_ADAPT").is_none_or(|v| v != "0");
         let h = self.tail_mut().mtp.as_mut().unwrap();
         let mut first = std::mem::take(&mut h.pend);
         if first.len() != row { first.clear(); }
@@ -5106,7 +5159,7 @@ impl<'a> GpuModel<'a> {
         let hits12 = (h.adapt_window & 0x0FFF).count_ones();
         let hits6 = (h.adapt_window & 0x3F).count_ones();
         // `k` 0 (`decode` near its token limit): the head takes the tokens, nothing is drafted.
-        if k == 0 || partial_moe && h.adapt_skip > 0 {
+        if k == 0 || adaptive && h.adapt_skip > 0 {
             if k > 0 { h.adapt_skip -= 1; }
             let hid = if stored { saved } else { self.row_ptr(row + 1 - nf) };
             self.mtp_run(&first, hid, false)?;
@@ -5119,7 +5172,11 @@ impl<'a> GpuModel<'a> {
             return Ok((vec![t], next, 0));
         }
         let is_eagle = h.eagle.is_some();
-        let k_eff = if partial_moe && k > 1 && hits12 < if is_eagle { 7 } else { 11 } { 1 } else { k };
+        let k_eff = if adaptive {
+            adaptive_draft_len(k, hits12, hits6, partially_resident, is_eagle)
+        } else {
+            k
+        };
         let mut toks = vec![t];
         let mut hid = if stored { saved } else { self.row_ptr(row + 1 - nf) };
         for i in 0..k_eff {
@@ -5146,7 +5203,9 @@ impl<'a> GpuModel<'a> {
         h.pos = hp + 1;
         h.pend = toks[1..=n].to_vec();
         h.adapt_window = ((h.adapt_window << 1) | u16::from(n > 0)) & 0x0FFF;
-        if partial_moe && n == 0 && (if is_eagle { hits12 <= 3 && hits6 <= 1 } else { hits12 <= 8 || hits6 <= 3 }) {
+        if adaptive && n == 0
+            && adaptive_pause_after_miss(hits12, hits6, partially_resident, is_eagle)
+        {
             h.adapt_skip = if is_eagle { 2 } else { 3 };
         }
         toks.truncate(n + 1);
@@ -5416,7 +5475,7 @@ impl<'a> GpuModel<'a> {
         // Fast path: every expert of the draft layer is resident, so nothing can miss and there is nothing to record
         // (R2). The routing counters keep the head's share of the hit rate.
         if fast {
-            self.hits += c.n_expert_used * nt;
+            self.hits += c.n_expert_used;  // the last row's: the rows before it stop at their K and V (`mtp_forward`)
         } else if let (Some(cache), Some(w)) = (self.cache.as_mut(), h.worker.as_ref()) {
             // One mailbox read per layer, as in `after_experts` (each is a bulk copy of the routing words).
             let r = w.routing(c.n_layer);
@@ -5520,8 +5579,14 @@ impl<'a> GpuModel<'a> {
                 self.mv(h.eh_proj.as_ref().unwrap(), eo, e2, x + so, d, nt)?;
             }
         }
-        let res = self.layer(c.n_layer, &h.layer, x, h.step_buf.addr(), h.worker.as_ref(), nt, 0, gq, resume)?;
-        if res != 0 { g.add(x, res, nt * ne)?; }
+        // Only the last row is read: by the head below, and by `spec_step` as the next draft's hidden state. The rows
+        // before it are accepted tokens the head had not seen, and all its cache needs of them is their K and V
+        // (one layer, so no later row reads their attention or FFN output). At 229K the dense attention they skip is
+        // about half of a three-row call's time.
+        let (xl, sl) = (x + 4 * ((nt - 1) * d) as u64, h.step_buf.addr() + 8 * (nt - 1) as u64);
+        if nt > 1 && !resume { self.layer(c.n_layer, &h.layer, x, h.step_buf.addr(), None, nt - 1, 0, gq, false, true)?; }
+        let res = self.layer(c.n_layer, &h.layer, xl, sl, h.worker.as_ref(), 1, 0, gq, resume, false)?;
+        if res != 0 { g.add(xl, res, ne)?; }
         if head {
             let last = x + 4 * ((nt - 1) * d) as u64;
             if short_on {
@@ -5534,6 +5599,7 @@ impl<'a> GpuModel<'a> {
                     }
                     None => {
                         g.rms_norm(last, 0, h.head_norm.as_ref().unwrap().ptr, hp, 0, ne, 1, eps)?;
+                        self.dense_head(hp, 1)?; // the shared head of a dense rotated file reads H(s·h)
                         g.gemv_rows(self.output.as_ref().unwrap(), hp, sl.buf.addr(), sl.ids.len(), self.logits.addr())?;
                     }
                 }
@@ -5546,6 +5612,7 @@ impl<'a> GpuModel<'a> {
                     }
                     None => {
                         g.rms_norm(last, 0, h.head_norm.as_ref().unwrap().ptr, hp, 0, ne, 1, eps)?;
+                        self.dense_head(hp, 1)?; // the shared head of a dense rotated file reads H(s·h)
                         g.gemv(self.output.as_ref().unwrap(), hp, self.logits.addr())?;
                     }
                 }
@@ -5558,15 +5625,17 @@ impl<'a> GpuModel<'a> {
     /// One decoder block on `nt` tokens at `x` (rows of n_embd); `step` points at [position, worker seq] per token.
     /// One layer on x, after adding `res` (the previous layer's pending FFN output, or 0) to it. Returns this
     /// layer's pending FFN output (a dense FFN's, added by the next norm) or 0. `resume`: only the MoE down GEMV and
-    /// combine onward, after a combine that gave up waiting for the CPU worker (see `finish`).
-    fn layer(&self, il: usize, l: &Layer, x: u64, step: u64, worker: Option<&CpuWorker>, nt: usize, res: u64, gq: i32, resume: bool) -> anyhow::Result<u64> {
+    /// combine onward, after a combine that gave up waiting for the CPU worker (see `finish`). `kv_only` (an attention
+    /// layer, one sequence): stop once the rows' K and V are in the cache.
+    fn layer(&self, il: usize, l: &Layer, x: u64, step: u64, worker: Option<&CpuWorker>, nt: usize, res: u64, gq: i32, resume: bool, kv_only: bool) -> anyhow::Result<u64> {
         let c = &self.m.cfg;
         let (g, eps, ne) = (&self.gpu, c.eps, c.n_embd);
         let p = |n: &str| self.bufs[n].addr();
         let rope = self.rope_buf.addr();
         // A dense rotated file (`config::Hadamard::dense`): the matrices that read "h" read its rotation "hr" (and "hq"
         // quantizes "hr"); ssm_beta and ssm_alpha read the plain "h". `rot` rotates n wide rows of `src` into "hr".
-        let dense = self.hada.as_ref().zip(c.hadamard.as_ref()).filter(|(_, r)| r.dense);
+        // The MTP draft block (il = n_layer) is stored plain (`config::Hadamard::from_gguf`).
+        let dense = self.hada.as_ref().zip(c.hadamard.as_ref()).filter(|(_, r)| r.dense && il < c.n_layer);
         let hx = if dense.is_some() { "hr" } else { "h" };
         let rot_h = || -> anyhow::Result<()> {
             let Some((s, r)) = dense else { return Ok(()) };
@@ -5575,7 +5644,7 @@ impl<'a> GpuModel<'a> {
         };
         let rot = |src: &'static str, n: usize, perm: u64| -> anyhow::Result<&'static str> {
             let Some((s, r)) = dense else { return Ok(src) };
-            g.hadamard(p(src), 0, s[0].addr(), perm, p("hr"), n, r.block, nt)?;
+            g.hadamard(p(src), 0, s[if n == ne { 0 } else { 2 }].addr(), perm, p("hr"), n, r.block, nt)?;
             Ok("hr")
         };
         // Inputs from "h" are quantized once ("hq", after each norm) instead of once per GEMV block.
@@ -5706,7 +5775,28 @@ impl<'a> GpuModel<'a> {
                         if oq != 0 { g.gemvq(out, p("o"), c.ssm_d_inner, oq, p("mix"), ne, nt)?; } else { mv(out, "o", c.ssm_d_inner, "mix", ne)?; }
                     }
                 }
+                Mixer::Attn { q, k, v, gate: Some(gate), o, kc, vc, .. } if c.arch == "minicpm5_moe" => {
+                    ensure!(self.rows.is_empty() && nt == 1 && self.rope_offset == 0 && !self.mrope && kw == 0,
+                        "MiniCPM5 currently supports single-slot, non-speculative decode only");
+                    g.batch(&mut || {
+                        mv2(q, k, "qg", "kraw")?;
+                        mv(v, "h", ne, "v", kv)?;
+                        mv(gate, "h", ne, "q", nh * hd)
+                    })?;
+                    if use_rope {
+                        // Upstream used the scalar `rope_neox(.., c.rope_base)`; the fork's config carries a full
+                        // `RopeParams` plan (plain/linear/YaRN), so take the parameterized form with the same base.
+                        g.rope_neox_with_params(p("qg"), hd, nh, nh, c.n_rot, rope, &c.rope)?;
+                        g.rope_neox_with_params(p("kraw"), hd, nkv, nkv, c.n_rot, rope, &c.rope)?;
+                    }
+                    g.kv_store(p("kraw"), p("v"), kc[self.cur].addr(), vc[self.cur].addr(), kv, 1, step, hd)?;
+                    g.attn_decode_q(p("qg"), kc[self.cur].addr(), vc[self.cur].addr(), 0, p("att"), p("attp"), step,
+                        nh, nkv, hd, 1.0 / (hd as f32).sqrt(), gq, 1, 0, 0, 0, 0, 0)?;
+                    g.sigmoid_mul(p("att"), p("q"), nh * hd)?;
+                    mv(o, "att", nh * hd, "mix", ne)?;
+                }
                 Mixer::Attn { q, k, v, qn, kn, o, kc, vc, qsa, .. } => {
+                    let (qn, kn) = (qn.as_ref().context("missing Q normalization")?, kn.as_ref().context("missing K normalization")?);
                     let qs = if c.q_gate { 2 * hd } else { hd };
                     if mixer_gemm {
                         g.gemm_dense(q, nt, p("h"), ne, p("qg"), nh * qs, 0)?;
@@ -5799,6 +5889,7 @@ impl<'a> GpuModel<'a> {
                         }
                         g.kv_store(p("k"), p("v"), kc[self.cur].addr(), vc[self.cur].addr(), kv, nt, step, hd)?;
                     }
+                    if kv_only { return Ok(0) }
                     let (sel, sst) = match (qsa, &self.qsa) {
                         (Some(a), Some(b)) => {
                             mv2(&a.qp, &a.kp, "iq", "ik")?;
@@ -5883,7 +5974,7 @@ impl<'a> GpuModel<'a> {
                     }
                     return Ok(p("ye"));
                 }
-                Ffn::Moe { router, shared } => {
+                Ffn::Moe { router, shared, bias } => {
                     let k = c.n_expert_used;
                     let kt = nt * k;
                     let ids = self.ids.addr();
@@ -5940,7 +6031,10 @@ impl<'a> GpuModel<'a> {
                             Ok(())
                         })?;
                     }
-                    let route = || g.moe_route(p("rl"), c.n_expert, k, c.expert_weights_scale, lx.table_dev.addr(), ids, p("wts"), slots, p("wh"), p("h"), mb, ne, w.layout.h, step, nt, pid, c.router_sigmoid, hid, hmin);
+                    let route = || match bias {
+                        Some(bias) => g.minicpm5_moe_route(p("rl"), bias.ptr, c.n_expert, k, c.expert_weights_scale, lx.table_dev.addr(), ids, p("wts"), slots, p("wh"), p("h"), mb, ne, w.layout.h, step, nt, pid, hid, hmin),
+                        None => g.moe_route(p("rl"), c.n_expert, k, c.expert_weights_scale, lx.table_dev.addr(), ids, p("wts"), slots, p("wh"), p("h"), mb, ne, w.layout.h, step, nt, pid, c.router_sigmoid, hid, hmin),
+                    };
                     // With a CPU part the route (which raises the worker's request) goes right after the router, so the
                     // shared expert's gate/up and the rotation run while the CPU computes its experts: Qwen3.8-Flash-Next
                     // Gyro decode 33.6 -> 33.9 tok/s (6 alternated runs, all 6 won).
@@ -6188,7 +6282,11 @@ impl<'a> GpuModel<'a> {
 
 #[cfg(test)]
 mod tests {
-    use super::{GpuModel, Growth, KvPlan, KV_START, check_unified_ctx, kv_growth_step, ngram_at, ngram_present, ngram_set, ngram_swap, reclaim_plan, split_ends, split_shares, tally, unified_plan};
+    use super::{
+        adaptive_draft_len, adaptive_pause_after_miss, GpuModel, Growth, KvPlan, KV_START, check_unified_ctx,
+        kv_growth_step, ngram_at, ngram_present, ngram_set, ngram_swap, reclaim_plan, split_ends, split_shares,
+        tally, unified_plan,
+    };
     use crate::ngram::{NgramConfig, NgramDrafter, SpecType};
     use crate::gguf::Gguf;
     use crate::model::Model;
@@ -6589,6 +6687,30 @@ mod tests {
     fn routing_tally_of_a_resident_layer_has_no_miss() {
         let r: Vec<(i32, f32, i32)> = (0..8).map(|e| (e, 0.125, e)).collect();
         assert_eq!(tally(&r), (8, 0));
+    }
+
+    #[test]
+    fn adaptive_spec_keeps_depth_until_acceptance_collapses() {
+        // Cold start has a full 12-step window (adapt_window initializes to 0x0FFF).
+        assert_eq!(adaptive_draft_len(4, 12, 6, false, false), 4);
+        // Fully resident: one bad step does not throw away MTP depth.
+        assert_eq!(adaptive_draft_len(4, 11, 5, false, false), 4);
+        assert_eq!(adaptive_draft_len(4, 6, 2, false, false), 4);
+        // Fully resident, sustained collapse: one draft, then pause.
+        assert_eq!(adaptive_draft_len(4, 2, 0, false, false), 1);
+        assert!(adaptive_pause_after_miss(2, 0, false, false));
+        // Partial MoE keeps the stricter threshold; no draft slot stays no draft.
+        assert_eq!(adaptive_draft_len(4, 10, 6, true, false), 1);
+        assert_eq!(adaptive_draft_len(4, 11, 5, true, false), 4);
+        assert_eq!(adaptive_draft_len(4, 7, 4, true, true), 4);
+        assert_eq!(adaptive_draft_len(4, 6, 3, true, true), 1);
+        assert_eq!(adaptive_draft_len(1, 0, 0, false, false), 1);
+        // Partial MoE, MTP: a miss pauses drafting only once acceptance has collapsed, as on a fully resident run.
+        assert!(!adaptive_pause_after_miss(8, 3, true, false));
+        assert!(adaptive_pause_after_miss(2, 0, true, false));
+        // Partial MoE, EAGLE3 keeps its own threshold.
+        assert!(adaptive_pause_after_miss(3, 1, true, true));
+        assert!(!adaptive_pause_after_miss(4, 1, true, true));
     }
 
     /// The fast-path method is off without a cache (CPU experts or a dense model): the compile-time check that the
