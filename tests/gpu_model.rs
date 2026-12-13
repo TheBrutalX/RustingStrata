@@ -2133,6 +2133,66 @@ fn unified_cache_reuses_the_saved_prefix() {
     }
 }
 
+/// `--kv-unified` A→B→A: two same-owner, unscoped agentic prefixes alternate through a slot that must diverge. The
+/// outgoing A prefix is parked in the bounded host-RAM pool, and returning to A reuses it instead of re-prefilling,
+/// with the same logits and greedy continuation as the fresh state (issue #189). A different owner is isolated.
+#[test]
+fn unified_park_reuses_a_diverged_prefix() {
+    let _gpu = common::gpu_lock();
+    let Some(p) = common::model_path() else { return };
+    let g = Gguf::open(&p).unwrap();
+    let m = Model::load(&g).unwrap();
+    let tok = Tokenizer::from_gguf(&g).unwrap();
+    let a_ids = tok.encode(&"The quick brown fox jumps over the lazy dog. ".repeat(60)).unwrap();
+    let b_ids = tok.encode(&"Rivers and mountains shape the weather of a valley. ".repeat(60)).unwrap();
+    if a_ids.len() < 400 || b_ids.len() < 400 { eprintln!("SKIP: {} / {} tokens", a_ids.len(), b_ids.len()); return }
+    let (a, b) = (&a_ids[..400], &b_ids[..400]);
+    let (ka, kb) = (300usize, 300usize);
+    for (bk, gpu) in common::backends() {
+        eprintln!("backend {bk}");
+        let mut gm = GpuModel::load_slots_kv(&m, gpu, 1024, 64, 512 << 20, 4, true).unwrap();
+        gm.cache_ram = 4 << 30;
+        gm.owner = 7;
+        gm.conversation = None;
+        gm.use_slot(0);
+        // Fresh A: save its prefix and record the first greedy tokens from that state.
+        let (l0, r0) = gm.prefill_cached(a, 0, ka).unwrap();
+        assert_eq!(r0, 0, "{bk}: A starts from scratch");
+        let mut want = Vec::new();
+        let mut logits = l0.clone();
+        for _ in 0..8 {
+            let t = ops::argmax(&logits) as u32;
+            want.push(t);
+            logits = gm.step(t).unwrap();
+        }
+        // Divergence to B parks A's saved prefix into RAM.
+        let (_, rb) = gm.prefill_cached(b, 0, kb).unwrap();
+        assert!(rb < ka, "{bk}: B must diverge from A");
+        assert_eq!(gm.best_parked_prefix(7, None, a, ka), Some((ka, 0)), "{bk}: A must be parked in RAM");
+        // Returning to A restores the parked prefix, not a re-prefill.
+        let (l1, r1) = gm.prefill_cached(a, 0, ka).unwrap();
+        assert_eq!(r1, ka, "{bk}: the parked A prefix must be reused");
+        let mut got = Vec::new();
+        let mut logits = l1.clone();
+        for _ in 0..8 {
+            let t = ops::argmax(&logits) as u32;
+            got.push(t);
+            logits = gm.step(t).unwrap();
+        }
+        assert_eq!(got, want, "{bk}: the restored state must produce the same greedy tokens");
+        let diff = max_diff(&l0, &l1);
+        let range = l0.iter().copied().fold(f32::MIN, f32::max) - l0.iter().copied().fold(f32::MAX, f32::min);
+        eprintln!("{bk} A/B/A: max |dlogit| {diff} (range {range})");
+        assert!(diff <= 0.02 * range, "{bk}: restored logits differ from the fresh state by {diff}");
+        // A different owner cannot use the unscoped parked state.
+        gm.owner = 8;
+        gm.conversation = None;
+        let (_, rx) = gm.prefill_cached(a, 0, ka).unwrap();
+        assert!(rx < ka, "{bk}: a foreign owner must not reuse the parked prefix");
+        gm.reset().unwrap();
+    }
+}
+
 /// A prompt that continues only a prefix of the slot's live sequence (the client lost the reply's last token, e.g.
 /// a reply cut mid-token by `max_tokens`) reuses the common prefix: the write cursor moves back when the model can
 /// rewind.

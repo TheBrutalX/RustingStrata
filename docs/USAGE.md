@@ -210,10 +210,11 @@ settings: ctx 32768, kv q8, chunk 2048 (calibration), mtp 1 (preset), short 32 (
   current capacity it grows to at least `cap + 2% of --ctx` (minimum 2K, rounded to 1 KiB) and enough for 10%
   headroom, so a long prompt pays the whole-KV staging copy once per step instead of every 1K tokens. A restore is
   exact and grows only to the restored token count. `--ctx` must be at least `256 * N`; a smaller budget
-  is rejected with an error naming `--ctx` and `--parallel`. The reclaimed slot loses its VRAM prefix cache and
-  its saved state. One GPU only; a 1M budget needs `--kv q8` on a 32 GB card. A slot's saved prefix is reused when
-  the next prompt continues it (also after a restore); a diverging prompt clears the slot instead of parking its KV
-  in RAM.
+  is rejected with an error naming `--ctx` and `--parallel`. The reclaimed slot loses its VRAM prefix cache; its
+  saved prefix is first copied into the bounded host-RAM pool (`--cache-ram`) so it can be restored later (see
+  [Prompt caching](#prompt-caching)). One GPU only; a 1M budget needs `--kv q8` on a 32 GB card. A slot's saved
+  prefix is reused when the next prompt continues it (also after a restore); a diverging prompt parks it in RAM
+  instead of clearing it or writing a multi-GB checkpoint synchronously.
 - `--rope-scaling none|linear|yarn` changes the RoPE plan, not only the KV size. `yarn` and `linear` need
   `--rope-scale FACTOR` (2 doubles the context); `yarn` also needs `--yarn-orig-ctx N` and takes
   `--yarn-beta-fast`/`--yarn-beta-slow` (32/1, llama.cpp's defaults). A file carrying `{arch}.rope.scaling.*`
@@ -944,11 +945,23 @@ reports it as `usage.prompt_tokens_details.cached_tokens`.
   RustingStrata keeps those blocks by default. `--preserve-thinking false` follows the template.
 - A request with another history, such as an agent's side request for a title, parks the conversation in host memory
   (`--cache-ram`). The next request that continues it takes it back.
+- Under `--kv-unified` this bounded host-RAM pool is the first-level prefix cache for all slots. A diverging prompt
+  parks its saved prefix (and a slot about to be reclaimed parks its state) instead of writing a 1–2 GB v2 archive
+  checkpoint on the request path; a later same-owner request whose tokens continue that exact saved prefix restores
+  it from RAM after an exact KV preflight. A parked entry keeps the owner and optional `conversation_id` that created
+  it. A full or disabled pool is a cache miss, not a synchronous disk fallback: the prefix is simply re-prefilled.
+  `--cache-ram` bounds the copied payload bytes, with least-recently-parked eviction; token ids and scope metadata
+  are not counted. Parked states are volatile and process-local unless `--prompt-cache` is set.
 - `--prompt-cache PATH` keeps the last conversation and the newest 4 parked ones over a restart or model switch.
   Pass a file for a single model, or a directory (existing, or ending with `/`) to store one
   `<model>-<hash>.stratapc` file per model path so switching models keeps each model's cache. Each file is only read
   by the same model layout, `--kv` and device split; an incompatible or unreadable existing file is left untouched.
-  With `--cache-ram 0` it parks up to 2048 MB per model.
+  With `--cache-ram 0` it parks up to 2048 MB per model. The v2 `Scope` (owner + optional conversation id) and the
+  history before a kept reply are preserved. Under `--kv-unified` the prefill/admission path only parks into RAM;
+  the file is written only when the runner finishes (model unload or server stop, via `Runner::finish()`), never by
+  serialising the pool during a prefill, and not by an explicit `action=checkpoint`. Without `--prompt-cache`, parked
+  LRU entries are not durable across a restart — explicit checkpoints and `--slot-archive-on-shutdown` saves remain
+  the durable options.
 - With customer keys, each key reuses only its own cached conversations. See [HOSTING.md](HOSTING.md).
 - A `conversation_id` on the request narrows slot reuse and archive hits further to that conversation; without it,
   reuse is by token prefix within the same API-key owner.
