@@ -2344,6 +2344,27 @@ impl<'a> GpuModel<'a> {
         Ok(())
     }
 
+    /// Repair a unified-KV slot poisoned by a failed resize before anything uses its caches. `kv_need_plan` refuses an
+    /// invalid slot (recursing into `next` before checking the current part), and its parked/restore paths reach it
+    /// before the divergence branch that calls `reset()`. `reset()` already rebuilds every invalid linked part at its
+    /// base capacity through `kv_rebuild_baseline`, clears the flag only on success, and recurses into `next`, so one
+    /// call at a common prefill boundary repairs the whole chain. The parked RAM pool is global and untouched, so a
+    /// matching candidate can still be restored after the rebuild. A healthy slot is a no-op.
+    fn recover_invalid_slot(&mut self, s: usize) -> anyhow::Result<()> {
+        fn invalid(m: &GpuModel<'_>, s: usize) -> bool {
+            m.kv_invalid.get(s).copied().unwrap_or(false)
+                || m.next.as_ref().is_some_and(|n| invalid(n.as_ref(), s))
+        }
+        if !invalid(self, s) { return Ok(()); }
+        let cur = self.cur;
+        if s != cur { self.use_slot(s); }
+        let rebuilt = self.reset();
+        if s != cur { self.use_slot(cur); }
+        rebuilt?;
+        crate::detail!("unified KV: rebuilt invalid slot {s} at base capacity");
+        Ok(())
+    }
+
     pub fn has_dflash(&self) -> bool { self.tail().dflash.is_some() }
     pub fn has_ext_draft(&self) -> bool { self.tail().ext_draft.is_some() }
     /// Whether any pipeline part has an expert cache that is not fully resident in VRAM.

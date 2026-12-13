@@ -632,6 +632,12 @@ impl GpuModel<'_> {
     /// into that pool instead of dropping it, so a same-owner unscoped context can return without a synchronous
     /// multi-GB archive write (issue #189). `conversation_id` stays an optional namespace, never a requirement.
     fn cache_begin_unified(&mut self, tokens: &[u32], keep: usize) -> anyhow::Result<usize> {
+        // A slot poisoned by a failed resize must be rebuilt before any parked-prefix lookup or KV planning:
+        // `unpark_unified` calls `kv_need_plan`, which refuses an invalid slot before this entry's divergence
+        // branch could reach `reset()` (issue #191). `reset()` rebuilds the slot at base capacity through
+        // `kv_rebuild_baseline` and leaves the global parked pool intact, so a matching candidate below is still
+        // usable (reset-then-unpark). A failure propagates with the slot still invalid and the candidate parked.
+        self.recover_invalid_slot(self.cur)?;
         let shifted = self.rope_offset != 0;
         let live = self.reuse_live(tokens, keep)?;
         self.rope_offset = 0;
@@ -733,6 +739,10 @@ impl GpuModel<'_> {
         for &(sl, owner, conversation, tokens, sys, keep) in jobs {
             anyhow::ensure!(sys <= keep && keep < tokens.len() && tokens.len() <= self.ctx, "prefill_slots: sys {sys}, keep {keep} of {} tokens", tokens.len());
             self.use_slot(sl);
+            // `kv_need` calls `kv_need_plan`, which refuses an invalid slot before `cache_begin_unified` (and its
+            // recovery) runs. Rebuild the poisoned slot at the same prefill boundary as the single-admission path
+            // (issue #191); a healthy slot is a no-op.
+            self.recover_invalid_slot(sl)?;
             self.kv_need(sl, tokens.len())?;
             self.owner = owner;
             self.conversation = conversation.map(str::to_string);
@@ -2300,8 +2310,60 @@ mod tests {
         control.disarm();
         assert!(gm.parked.iter().any(|p| p.ids == a[..ak]), "the candidate must survive a failed restore");
         assert_ne!(gm.saved_ids.as_slice(), &a[..ak], "the failed restore must not install the parked prefix");
-        // A growth that cannot be rebuilt poisons the slot (state dropped) rather than hand out stale rows.
-        assert!(gm.kv_invalid[0] || gm.saved_ids.is_empty(), "a failed growth must leave no stale live state");
+        // The install, the staged rollback and the base rebuild all hit the injected failure, so the slot is
+        // poisoned: `kv_need_plan` now refuses it until `reset()` rebuilds it (issue #191).
+        assert!(gm.kv_invalid[0], "a failed growth with no feasible rebuild must poison the slot");
+        assert!(gm.saved_ids.is_empty() && gm.history.is_empty(), "a poisoned slot keeps no stale live state");
+
+        // Retry the same prompt on the same slot now that VRAM is available again. Before the fix the parked-prefix
+        // branch entered `unpark_unified` -> `kv_need_plan`, which rejected the invalid slot before the divergence
+        // branch's `reset()` could rebuild it, so this call failed. The fix rebuilds the slot at base first and then
+        // restores the still-valid parked candidate (or, if that no longer fits, re-prefills A from zero).
+        let (logits, reused) = gm.prefill_cached(&a, 0, ak)
+            .unwrap_or_else(|e| panic!("retry on a poisoned slot failed: {e:#}"));
+        assert_eq!(reused, ak, "the retry must rebuild the slot and then restore the still-valid parked prefix");
+        assert!(!gm.kv_invalid[0], "a successful retry must leave the slot coherent");
+        assert!(gm.kv_cap[0] > base, "the slot must be grown again for A");
+        assert_eq!(gm.saved_ids.as_slice(), &a[..ak], "no stale rows from B may survive the retry");
+        assert!(!gm.parked.iter().any(|p| p.ids == a[..ak]), "an accepted retry consumes the candidate");
+
+        // State and output parity with a fresh prefill of A on a clean model (StubBackend logits are deterministic).
+        let oracle_path = write_tiny_qwen3_gguf("unified_park_fail_oracle");
+        let oracle_gg = Gguf::open(&oracle_path.0).unwrap();
+        let oracle_m = Model::load(&oracle_gg).unwrap();
+        let mut oracle = GpuModel::load_slots_kv(&oracle_m, StubBackend::new(), 1024, 4, 0, 2, true).unwrap();
+        oracle.cache_ram = 8 << 20;
+        let (fresh_logits, _) = oracle.prefill_cached(&a, 0, ak).unwrap();
+        assert_eq!(logits, fresh_logits, "retry logits must match a fresh prefill of A");
+        assert_eq!(gm.saved_ids, oracle.saved_ids, "retry state must match a fresh prefill of A");
+        assert_eq!(gm.saved_pos, oracle.saved_pos);
+        assert_eq!(gm.history, oracle.history);
+    }
+
+    /// `prefill_slots` calls `kv_need` in its preflight before `cache_begin_unified`, so a slot poisoned by a failed
+    /// resize is rejected before the unified entry's `reset()` can rebuild it (issue #191). A poisoned slot must be
+    /// recovered at the common prefill boundary before the capacity preflight; a healthy slot behaves unchanged.
+    #[test]
+    fn prefill_slots_recovers_a_poisoned_slot_before_capacity_preflight() {
+        let path = write_tiny_qwen3_gguf("prefill_slots_poisoned");
+        let gg = Gguf::open(&path.0).unwrap();
+        let m = Model::load(&gg).unwrap();
+        // ns > STEP_ROWS (4) enables `Batch` (`batch_cap() > 0`) for `prefill_slots`.
+        let mut gm = GpuModel::load_slots_kv(&m, StubBackend::new(), 2048, 4, 0, 5, true).unwrap();
+        assert!(gm.kv_unified() && gm.batch_cap() > 0);
+
+        // The state left by a failed resize: `kv_need_plan` refuses the slot until `reset` rebuilds it.
+        gm.use_slot(1);
+        gm.kv_cap[1] = 1;
+        gm.kv_invalid[1] = true;
+        gm.drop_slot_cache(1);
+        let p = [1u32, 2, 3, 4, 5];
+        let jobs = [(1usize, 0u64, None, &p[..], 0usize, 4usize)];
+        let out = gm.prefill_slots(&jobs, &mut |_| Ok(()))
+            .unwrap_or_else(|e| panic!("batched preflight rejected a recoverable slot: {e:#}"));
+        assert_eq!(out.len(), 1);
+        assert!(!gm.kv_invalid[1], "the batched preflight must recover the poisoned slot");
+        assert!(gm.kv_cap[1] > 1, "the slot must be rebuilt at base capacity");
     }
 
     /// A grown unified slot shrinks back to its base capacity when only the smaller replacement buffers fit.
