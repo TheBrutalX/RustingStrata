@@ -5140,12 +5140,14 @@ fn decode(r: &mut Runner, tok: &Tokenizer, mtp: bool, smp: &mut Sampler, mut log
     // is visible to the very next pick; `decode` only catches up tokens a greedy speculative step did not note.
     smp.boundary = Some(ThinkBoundary::new(start_open).with_texts(tok.token_texts()));
     let mut fed = Vec::new();  // the tokens the GPU model took, for `keep_reply`
-    // A dynamic temperature follows the think/answer phase even without a budget. The fork's boundary tracker
-    // (set up above) owns the phase; upstream's manual tail tracking is gone with the `out_text!` hook.
+    // A dynamic temperature follows the think/answer phase even without a budget. The phase the applied
+    // temperature belongs to is tracked locally: `Sampler::note` syncs `smp.in_think` from the boundary tracker
+    // on every picked/accepted token, so the sampler field cannot detect the transition it just caused (#186 F1).
     let base_temp = smp.temp;
     // Restore the request/base temperature even if any error path returns from the body.
     let result = (|| -> anyhow::Result<(Vec<u32>, bool)> {
-    smp.temp = smp.phase_temp(start_open, base_temp);
+    let mut phase = start_open;
+    smp.temp = smp.phase_temp(phase, base_temp);
     // With a logit_bias or grammar every token is picked from the logits here: no speculation, no argmax on the GPU.
     let free = smp.limit.is_none();
     // A token's text out (once it ends on a whole character); true: stop. The think block is tracked by the
@@ -5163,8 +5165,10 @@ fn decode(r: &mut Runner, tok: &Tokenizer, mtp: bool, smp: &mut Sampler, mut log
         if let Some(b) = &smp.boundary {
             // A phase change moves the temperature from the think value to the answer value (or back). The tracker
             // sees boundaries crossed by an accepted token inside a speculative batch, where the old tail-based
-            // hook in `out_text!` could not; this is the single transition point for every decode path.
-            if smp.in_think != b.in_think { smp.temp = smp.phase_temp(b.in_think, base_temp); }
+            // hook in `out_text!` could not; this is the single transition point for every decode path. Compare the
+            // locally tracked applied phase, not `smp.in_think`: `note()` already copied the tracker's phase into
+            // it on the pick that crossed the boundary, so comparing the two would never fire for temp > 0.
+            if phase != b.in_think { phase = b.in_think; smp.temp = smp.phase_temp(phase, base_temp); }
             smp.in_think = b.in_think;
         }
         let next = match ahead.take() { Some(t) => t, None => smp.pick(&logits)? as u32 };
@@ -5300,7 +5304,9 @@ fn decode(r: &mut Runner, tok: &Tokenizer, mtp: bool, smp: &mut Sampler, mut log
             }
             // The forced close ends the thinking phase even on paths with no tracker fed (the next loop iteration
             // also sees the transition, but the close text itself must already be sampled at answer temperature).
-            smp.temp = smp.phase_temp(false, base_temp);
+            // Keep the local phase in step so the loop below does not re-apply the switch.
+            phase = false;
+            smp.temp = smp.phase_temp(phase, base_temp);
         }
     }
     if let Runner::Gpu(g) = r && let Some(ng) = g.ngram.as_mut() {
@@ -11266,6 +11272,29 @@ mod reasoning_boundary_tests {
         // The tokens that write `<think>` are recorded as before (the scan used to run after `note`); the body and
         // the closing marker must not be, and the answer uses the outside-thinking penalties.
         assert_eq!(smp.hist, [13314, 741, 29, 32], "reasoning body entered the penalty history: {:?}", smp.hist);
+    }
+
+    /// A picked `</think>` must move the applied temperature to `answer_temp` for the very next pick.
+    /// Regression for #186 F1: `Sampler::note` syncs `smp.in_think` from the tracker on that very pick, so the
+    /// merged hook (`smp.in_think != b.in_think`) never fires for temp > 0 and the answer stays sampled at the
+    /// think temperature. The answer logits are near-flat at a huge `answer_temp`, so the pick is RNG-driven;
+    /// at the think temperature it is the argmax (script token 32). A fixed seed makes the outcome deterministic.
+    #[test]
+    fn picked_close_switches_the_applied_phase_temperature() {
+        let Some(tok) = tokenizer() else { return };
+        // "</th" (510, 337) + "ink>" (741, 29) = "</think>"; 32 = "A".
+        let script = vec![510u32, 337, 741, 29, 32];
+        let mut r = Runner::Scripted { tokens: script.clone(), at: 0 };
+        let mut smp = Sampler { temp: 0.01, rng: 7, think_temp: Some(0.01), answer_temp: Some(1000.0),
+            ..Sampler::greedy() };
+        let (out, _) = decode(&mut r, &tok, false, &mut smp, forced_logits(&script, script[0]), script.len(),
+            Some((true, 0)), &mut |_| Ok(false)).unwrap();
+        assert_eq!(&out[..4], &script[..4], "think phase did not follow the scripted close tokens: {out:?}");
+        assert!(!smp.in_think, "the close was not picked");
+        // At the think temperature the fifth pick is the argmax (script token 32). At `answer_temp = 1000` the
+        // candidate weights are nearly equal, so the fixed RNG seed picks a different token. Against the pre-fix
+        // hook `smp.temp` stays 0.01 and this assertion fails with `out.last() == Some(&32)`.
+        assert_ne!(out.last(), Some(&32), "answer was sampled at the think temperature: {out:?}");
     }
 
     /// A positive budget still forces the close exactly once at the threshold and the next reply token uses
