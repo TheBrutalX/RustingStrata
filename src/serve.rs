@@ -953,6 +953,45 @@ impl ChatRequest {
     }
 }
 
+/// `GET /slots` as `who` may see it: an admin key (or no keys at all) gets every slot, a customer key only the
+/// slots it owns, so it cannot read another key's owner id or cached prompt length.
+pub fn slots_for(mut v: serde_json::Value, who: Option<&Who>) -> serde_json::Value {
+    if who.is_some_and(|w| w.admin) { return v; }
+    let id = who.map_or(u64::MAX, |w| w.id);
+    if let Some(a) = v["slots"].as_array_mut() { a.retain(|x| x["owner"].as_u64() == Some(id)); }
+    v
+}
+
+/// Backstop for external `Runner::Slot` implementations that omit the fork's `n_past`/`pinned` fields. The local
+/// producers emit the real values; this only fills fields genuinely absent from a reply, never overwrites them.
+pub fn slots_with_compat_fields(mut v: Value) -> Value {
+    if let Some(slots) = v["slots"].as_array_mut() {
+        for slot in slots.iter_mut() {
+            if slot.get("n_past").is_none() { slot["n_past"] = slot["n_cache_tokens"].clone(); }
+            if slot.get("pinned").is_none() { slot["pinned"] = Value::Bool(false); }
+        }
+    }
+    v
+}
+
+/// One slot's llama-server `/slots` record, published by the model thread into `Stats` so a connection thread can
+/// answer `GET /slots` without queueing behind an in-flight generation (gputaskman polls it; at `--parallel 1` the
+/// model thread is busy generating, so a `/slots` that enqueued would block until the reply finishes).
+#[derive(Clone, serde::Serialize)]
+pub struct SlotSnapshot {
+    pub id: usize,
+    pub n_ctx: usize,
+    pub is_processing: bool,
+    pub n_ctx_processed: usize,
+    pub n_cache_tokens: usize,
+    pub owner: u64,
+    pub search_start: u64,
+    pub n_evaluated_tokens: u64,
+    /// Fork fields: the live history length and the scheduler's pin, not derived from the saved prefix.
+    pub n_past: usize,
+    pub pinned: bool,
+}
+
 /// What the chat page's side panel shows about the server, kept by the request loop and answered by the reader
 /// threads (`GET /api/stats`), so it is current while a reply is generated or a model loads.
 #[derive(Clone, serde::Serialize)]
@@ -992,6 +1031,19 @@ pub struct Stats {
     /// Replies being generated, and their tokens so far.
     pub busy: usize,
     pub live_tokens: usize,
+    /// Every slot's llama-server record, published by the model thread (`publish_slots`) so a connection thread can
+    /// answer `GET /slots` from shared state without queueing behind an in-flight generation. `None` before a model
+    /// loads. Kept out of the `/api/stats` JSON (the panel reads `slots` for the count alone); only `/slots` reads it.
+    #[serde(skip)]
+    pub slot_list: Vec<SlotSnapshot>,
+    /// Per-slot scheduler state published by the model thread so the connection thread can answer `GET /slots`
+    /// with the real held/prefill/pin values instead of fabricating them. Internal, like `slot_list`.
+    #[serde(skip)]
+    pub slot_held: Vec<bool>,
+    #[serde(skip)]
+    pub slot_prefill: Vec<bool>,
+    #[serde(skip)]
+    pub slot_pinned: Vec<bool>,
     /// "idle", "loading" (a model loads), "reading" (a prompt prefills) or "generating" (a reply decodes).
     pub state: &'static str,
     /// Prompt tokens of the newest in-flight request, how many the model actually processed (prefix-cache hits
@@ -1189,6 +1241,7 @@ impl Default for Stats {
             model: None, file: String::new(), loading: false, unloaded: false, backend: String::new(),
             device: String::new(), ctx: 0, ctx_train: None, slots: 0, own: false, efforts: Vec::new(),
             vram: None, ram_cap: None, experts: None, drafts: None, draft_kind: None, busy: 0, live_tokens: 0,
+            slot_list: Vec::new(), slot_held: Vec::new(), slot_prefill: Vec::new(), slot_pinned: Vec::new(),
             state: "idle", live_prompt: 0, live_prompt_read: 0, live_prefill_tok_s: 0.0,
             prefill_base: 0, prefill_started: None,
             requests: 0, prompt_tokens: 0, cached_tokens: 0, completion_tokens: 0, recent: Default::default(),
