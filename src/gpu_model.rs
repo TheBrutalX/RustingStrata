@@ -4118,6 +4118,86 @@ impl<'a> GpuModel<'a> {
         crate::detail!("park: {} states, {total} of {} B, {dropped} evicted", self.parked.len(), self.cache_ram);
     }
 
+    /// Snapshot the current slot's saved state into the bounded RAM pool without any file I/O. `true` when a state
+    /// was parked. This is the hot L1 path: a divergence/reclaim under `--kv-unified` copies the outgoing prefix to
+    /// host RAM (fast, bounded by `cache_ram`) and never serialises the pool on the request path.
+    fn park_ram(&mut self) -> anyhow::Result<bool> {
+        if let Some(pk) = self.snapshot_saved(self.cache_ram)? {
+            self.insert_parked(pk);
+            return Ok(true)
+        }
+        Ok(false)
+    }
+
+    /// Park slot `s`'s saved state into the global RAM pool. The slot is made current only for the copy, then the
+    /// caller's cursor is restored, so the scheduler can retain a victim before `kv_grow_unified` reclaims it. A
+    /// busy/slot without a stable saved boundary is skipped by `snapshot_saved` (no file I/O, no stale reuse).
+    pub fn park_slot_ram(&mut self, s: usize) -> anyhow::Result<bool> {
+        let cur = self.cur;
+        if s != cur { self.use_slot(s); }
+        let r = self.park_ram();
+        if s != cur { self.use_slot(cur); }
+        r
+    }
+
+    /// The longest parked state that `tokens[..keep]` continues exactly, for the given scope. Pure (no mutation):
+    /// the scheduler uses it to score the global RAM pool against resident states and disk hits, and `cache_begin`
+    /// uses it to pick a state to unpark. `conversation_id` is an optional namespace, never a requirement.
+    pub fn best_parked_prefix(&self, owner: u64, conversation: Option<&str>, tokens: &[u32], keep: usize)
+        -> Option<(usize, usize)> {
+        let scope = Scope::new(owner, conversation);
+        self.parked.iter().enumerate()
+            .filter(|(_, p)| p.scope == scope && tokens[..keep].starts_with(&p.ids) && self.parked_fits(p))
+            .max_by_key(|(_, p)| p.ids.len())
+            .map(|(i, p)| (p.ids.len(), i))
+    }
+
+    /// Make parked state `i` the saved state of the current slot under `--kv-unified`. Unlike the non-unified
+    /// `unpark`, the candidate is cloned first and no pool entry or victim is touched until the exact growth plan
+    /// and the copy have been accepted: the exact plan (never the proactive step) sizes the target, planned victims
+    /// are snapshotted before they shrink, and the candidate is removed only after the rows are installed.
+    fn unpark_unified(&mut self, i: usize) -> anyhow::Result<usize> {
+        let target = self.cur;
+        let p = self.parked[i].clone();
+        let n = p.ids.len();
+        anyhow::ensure!(self.parked_fits(&p), "unified unpark: parked state does not fit this slot's buffers");
+        // The exact plan both sizes the target and names the victims. `kv_plan_exact` already errors when the
+        // end state cannot fit the budget, so preflight here never mutates anything.
+        let plan = self.kv_plan_exact(target, n)?;
+        // Snapshot the outgoing state and every planned victim while their KV rows are still intact. The candidate
+        // is a clone, so an LRU eviction caused by these snapshots cannot lose it.
+        self.use_slot(target);
+        if self.reply_on_stash() { self.unstash()?; }
+        let _ = self.park_ram()?;
+        for &v in &plan.victims {
+            if v != target { let _ = self.park_slot_ram(v)?; }
+        }
+        self.use_slot(target);
+        // Apply exactly the preflighted plan, then copy the owned rows in.
+        self.kv_need_plan(target, n, Some(&plan))?;
+        if self.saved.is_empty() { self.save_state()?; }
+        anyhow::ensure!(self.parts_fit(&p.parts, n), "unified unpark: parked state does not fit after growth");
+        let mut q = Some(&mut *self);
+        for c in p.parts {
+            let Some(m) = q else { break };
+            for (b, d) in m.slot().iter().zip(&c.slot) { m.gpu.put(d, b, 0)?; }
+            for ((b, _), d) in m.kv_bufs().iter().zip(&c.kv) { m.gpu.put(d, b, 0)?; }
+            (m.saved_pos, m.saved_ple_prev, m.saved_ids) = (n, c.ple_prev, p.ids.clone());
+            m.saved_scope = p.scope.clone();
+            m.saved_owner = p.scope.owner;
+            m.live_scope = p.scope.clone();
+            m.history = p.ids.clone();
+            q = m.next.as_deref_mut();
+        }
+        // Only now, with the rows accepted, drop the candidate from the pool.
+        if let Some(at) = self.parked.iter().position(|q| q.scope == p.scope && q.ids == p.ids && q.sys == p.sys) {
+            self.parked.remove(at);
+        }
+        self.reply_kept = false;
+        self.restore_state()?;
+        Ok(n)
+    }
+
     /// The saved state is a kept reply and the stash holds the history before it (as `save_slot` tests).
     pub(super) fn reply_on_stash(&self) -> bool {
         self.reply_kept && self.sys.as_ref().is_some_and(|s| self.sys_owner == self.saved_owner
@@ -4127,26 +4207,46 @@ impl<'a> GpuModel<'a> {
     /// Copy the saved state to host memory, so a later request that continues it can take it back (`unpark`); the
     /// least recently parked states go when they exceed `cache_ram`.
     fn park(&mut self) -> anyhow::Result<()> {
-        if let Some(pk) = self.snapshot_saved(self.cache_ram)? {
-            self.insert_parked(pk);
-            if self.prompt_cache_path.is_some() {
-                if let Err(e) = self.save_prompt_cache() {
-                    crate::say!("warning: could not save prompt cache: {e:#}");
-                }
+        if self.park_ram()? && self.prompt_cache_path.is_some() {
+            if let Err(e) = self.save_prompt_cache() {
+                crate::say!("warning: could not save prompt cache: {e:#}");
             }
         }
         Ok(())
     }
 
-    /// Snapshot the current saved state into `parked` and persist to `prompt_cache_path` (Warm Start).
-    pub fn sync_saved_to_prompt_cache(&mut self) -> anyhow::Result<()> {
-        // Unified KV lives in one budget and can be reclaimed; parking it would copy the whole slot to host RAM and
-        // the parked prefix ownership is not tracked per slot.
-        if self.kv_budget > 0 { return Ok(()) }
-        let Some(path) = &self.prompt_cache_path else { return Ok(()) };
+    /// RAM-only variant of [`Self::sync_saved_to_prompt_cache`]: snapshot the saved state (and the kept-reply stash)
+    /// into the bounded RAM pool with the same `Scope` and v2 semantics, but never write the file. Called from the
+    /// prefill/admission path, including under `--kv-unified`, so a request never serialises a multi-GB state to disk.
+    fn sync_saved_to_prompt_cache_ram(&mut self) -> anyhow::Result<bool> {
+        if self.prompt_cache_path.is_none() { return Ok(false) }
         // A state parked with the draft head set aside does not fit the current buffers.
-        if self.tail().drafts_off.is_some() { return Ok(()) }
+        if self.tail().drafts_off.is_some() { return Ok(false) }
         if !self.saved_ids.is_empty()
+            && self.parked.iter().take(2).any(|pk| pk.scope == self.saved_scope && pk.ids == self.saved_ids)
+        {
+            return Ok(false);
+        }
+        if let Some(pk) = self.snapshot_saved(self.cache_ram)? {
+            let stash = self.stash_parked(&pk)?;
+            self.insert_parked(pk);
+            if let Some(st) = stash { self.insert_parked(st); }
+            return Ok(true)
+        }
+        Ok(false)
+    }
+
+    /// Snapshot the current saved state into `parked` and persist to `prompt_cache_path` (Warm Start). This is the
+    /// generation-completion flush, not the admission path: under `--kv-unified` the prefill uses the RAM-only
+    /// variant above, so the multi-GB file serialisation never happens in the request path (issue #189). The v2
+    /// `Scope` and the kept-reply stash semantics are unchanged.
+    pub fn sync_saved_to_prompt_cache(&mut self) -> anyhow::Result<()> {
+        let Some(path) = &self.prompt_cache_path else { return Ok(()) };
+        if self.tail().drafts_off.is_some() { return Ok(()) }
+        // Outside unified KV keep the old redundant-write check; unified parking already put the state in RAM, and
+        // the flush at generation completion must still write it to the file.
+        if self.kv_budget == 0
+            && !self.saved_ids.is_empty()
             && path.exists()
             && self.parked.iter().take(2).any(|pk| pk.scope == self.saved_scope && pk.ids == self.saved_ids)
         {

@@ -539,7 +539,14 @@ impl GpuModel<'_> {
             (self.saved_ids, self.saved_scope) = (tokens[..keep].to_vec(), scope.clone());
             self.set_saved_scope_all(&scope);
             self.set_live_scope_all(&scope);
-            if let Err(e) = self.sync_saved_to_prompt_cache() {
+            // Under unified KV this is the admission path: park into RAM only, never serialise a multi-GB state to
+            // the prompt-cache file here (issue #189). The file flush happens at generation completion.
+            let r: anyhow::Result<()> = if self.kv_budget > 0 {
+                self.sync_saved_to_prompt_cache_ram().map(|_| ())
+            } else {
+                self.sync_saved_to_prompt_cache()
+            };
+            if let Err(e) = r {
                 crate::say!("warning: could not save prompt cache: {e:#}");
             }
         }
@@ -620,9 +627,10 @@ impl GpuModel<'_> {
         Ok(reused)
     }
 
-    /// `cache_begin` for `--kv-unified`: reuse only an intact saved prefix (or the live sequence), never park or stash
-    /// a multi-GB KV in host RAM. The archive checkpoint does not touch `saved`, so a prompt that rewrites only the
-    /// tail of the last reply still extends the saved prefix; a divergence before it resets the slot.
+    /// `cache_begin` for `--kv-unified`: reuse the longest of the live sequence, the intact saved prefix and a
+    /// matching bounded host-RAM `Parked` state (the L1 prefix cache). A divergence parks the outgoing saved prefix
+    /// into that pool instead of dropping it, so a same-owner unscoped context can return without a synchronous
+    /// multi-GB archive write (issue #189). `conversation_id` stays an optional namespace, never a requirement.
     fn cache_begin_unified(&mut self, tokens: &[u32], keep: usize) -> anyhow::Result<usize> {
         let shifted = self.rope_offset != 0;
         let live = self.reuse_live(tokens, keep)?;
@@ -634,13 +642,33 @@ impl GpuModel<'_> {
         let scope = self.request_scope();
         let extends = !shifted && hit > 0 && hit <= keep && hit <= self.kv_rows() && self.saved_pos == hit
             && self.saved_scope == scope && tokens[..keep].starts_with(&self.saved_ids);
+        // The pool is global, not attached to a slot: score a parked hit here rather than adding the same score to
+        // every slot. A parked state is a hit only for the same scope, an exact saved-token prefix, buffers that fit,
+        // and a feasible exact growth plan (checked in `unpark_unified` before anything is removed or reclaimed).
+        let best = self.best_parked_prefix(scope.owner, scope.conversation.as_deref(), tokens, keep);
+        if let Some((n, idx)) = best
+            && n > live
+            && (!extends || n > hit)
+        {
+            crate::detail!("cache_begin_unified: unparking {n} tokens from the RAM prefix pool");
+            return self.unpark_unified(idx);
+        }
         // The live sequence may be longer than the saved prefix (the reply decoded after the prompt boundary): keep
-        // it when it continues the prompt, even if the saved prefix alone would be shorter.
-        if live > 0 && (live > hit || !extends) { return Ok(live); }
+        // it when it continues the prompt, even if the saved prefix alone would be shorter. A prompt that does not
+        // extend the saved prefix will overwrite it at the end of this prefill, so park it in RAM first.
+        if live > 0 && (live > hit || !extends) {
+            if !extends && hit > 0 { let _ = self.park_ram()?; }
+            return Ok(live);
+        }
         if extends {
             self.restore_state()?;
             Ok(hit)
         } else {
+            // Divergence: keep the outgoing prefix in the bounded RAM pool so the conversation can be restored
+            // later. The synchronous archive write on the admission path is skipped under a unified budget; explicit
+            // checkpoints and graceful-shutdown saves still write to disk.
+            if self.reply_on_stash() { self.unstash()?; }
+            let _ = self.park_ram()?;
             self.reset()?;
             Ok(0)
         }
@@ -2183,6 +2211,99 @@ mod tests {
         assert_eq!(gm.reply_base, tokens.to_vec(), "the reply base is rebuilt from the prompt");
     }
 
+    /// Under `--kv-unified`, a prompt that diverges from the slot's saved prefix must park that prefix in the
+    /// bounded host-RAM pool instead of dropping it, and a later request that returns to it must reuse it from RAM.
+    /// The parked entry keeps the `Scope` that created it; a different owner or an explicit conversation id cannot
+    /// use it, and a small `cache_ram` evicts the least recently parked state. This is the CPU form of the A→B→A
+    /// agentic workload (issue #189): before the fix `cache_begin_unified` never parks or unparks, so returning to A
+    /// re-prefills it from the two-token live common prefix (or from zero).
+    #[test]
+    fn unified_park_reuses_a_diverged_prefix() {
+        use crate::gpu_model::Scope;
+        let path = write_tiny_qwen3_gguf("unified_park");
+        let gg = Gguf::open(&path.0).unwrap();
+        let m = Model::load(&gg).unwrap();
+        let mut gm = GpuModel::load_slots_kv(&m, StubBackend::new(), 1024, 4, 0, 2, true).unwrap();
+        assert!(gm.kv_unified());
+        gm.cache_ram = 8 << 20;
+
+        let a = [1u32, 2, 3, 4, 5];
+        let b = [1u32, 2, 9, 9, 9];
+        gm.owner = 0;
+        gm.conversation = None;
+        // Save A, diverge to B, then return to A.
+        assert_eq!(gm.prefill_cached(&a, 0, 4).unwrap().1, 0);
+        assert_eq!(gm.saved_ids, a[..4]);
+        let (_, rb) = gm.prefill_cached(&b, 0, 4).unwrap();
+        assert_eq!(rb, 2, "only A's first two tokens are a common prefix with B");
+        assert_eq!(gm.saved_ids, b[..4]);
+        assert_eq!(gm.parked.len(), 1, "the diverging prefix must be parked in host RAM");
+        assert_eq!(gm.parked[0].ids, a[..4]);
+        assert_eq!(gm.parked[0].scope, Scope::new(0, None));
+        let (_, ra) = gm.prefill_cached(&a, 0, 4).unwrap();
+        assert_eq!(ra, 4, "the parked A prefix must be reused, not re-prefilled");
+        assert_eq!(gm.saved_ids, a[..4]);
+
+        // A different owner cannot use the unscoped parked state.
+        gm.owner = 1;
+        let (_, rx) = gm.prefill_cached(&[7u32, 8, 9, 10, 11], 0, 4).unwrap();
+        assert_eq!(rx, 0, "a foreign owner must not reuse the parked prefix");
+        assert!(gm.parked.iter().any(|p| p.ids == a[..4] && p.scope.owner == 0),
+            "a scope mismatch must leave the parked state in place");
+
+        // An explicit conversation is a separate namespace.
+        gm.owner = 0;
+        gm.conversation = Some("chat-1".into());
+        let (_, ry) = gm.prefill_cached(&a, 0, 4).unwrap();
+        assert!(ry < 4, "an explicit conversation must not reuse the unscoped parked state");
+        gm.conversation = None;
+
+        // A small cache_ram evicts the least recently parked state, metadata included.
+        gm.prefill_cached(&a, 0, 4).unwrap();
+        let _ = gm.park();
+        gm.cache_ram = gm.parked[0].bytes();
+        gm.prefill_cached(&b, 0, 4).unwrap();
+        let _ = gm.park();
+        assert_eq!(gm.parked.len(), 1, "the pool must stay within cache_ram");
+        assert_eq!(gm.parked[0].ids, b[..4], "the least recently parked state must be evicted");
+    }
+
+    /// An infeasible unified restore must fail cleanly: the parked candidate stays in the pool and the target slot
+    /// keeps its own (short) saved state, so no stale KV from the parked prefix is installed. The stub's injected
+    /// allocation failure models a full card when `unpark_unified` tries to regrow the slot for the parked tokens.
+    #[test]
+    fn unified_park_infeasible_restore_keeps_the_candidate_and_no_stale_slot() {
+        let path = write_tiny_qwen3_gguf("unified_park_fail");
+        let gg = Gguf::open(&path.0).unwrap();
+        let m = Model::load(&gg).unwrap();
+        let (backend, control) = StubBackend::new_with_control();
+        let mut gm = GpuModel::load_slots_kv(&m, backend, 1024, 4, 0, 2, true).unwrap();
+        gm.cache_ram = 8 << 20;
+        let base = gm.kv0;
+
+        let a: Vec<u32> = (0..700).collect();
+        let ak = a.len() - 1;
+        let b = [1u32, 2, 9, 9, 9];
+        gm.owner = 0;
+        gm.conversation = None;
+        gm.prefill_cached(&a, 0, ak).unwrap();
+        assert!(gm.kv_cap[0] > base, "A must have grown the slot");
+        // A short divergence parks the grown A state and shrinks the slot back to base.
+        gm.prefill_cached(&b, 0, 4).unwrap();
+        assert_eq!(gm.kv_cap[0], base);
+        assert!(gm.parked.iter().any(|p| p.ids == a[..ak]), "A was not parked");
+
+        // Now fail any real growth allocation: the restore cannot fit and must not install stale rows.
+        control.arm_fail_min(1024);
+        let err = gm.prefill_cached(&a, 0, ak).unwrap_err();
+        assert!(!err.to_string().is_empty(), "a full card must fail the restore");
+        control.disarm();
+        assert!(gm.parked.iter().any(|p| p.ids == a[..ak]), "the candidate must survive a failed restore");
+        assert_ne!(gm.saved_ids.as_slice(), &a[..ak], "the failed restore must not install the parked prefix");
+        // A growth that cannot be rebuilt poisons the slot (state dropped) rather than hand out stale rows.
+        assert!(gm.kv_invalid[0] || gm.saved_ids.is_empty(), "a failed growth must leave no stale live state");
+    }
+
     /// A grown unified slot shrinks back to its base capacity when only the smaller replacement buffers fit.
     /// The bug (issue #174) allocated the new set while the old, larger set was still live, so a shrink needed
     /// old+new VRAM and reported the misleading "no VRAM to grow" error. The stub's live-byte ceiling models a
@@ -2532,6 +2653,46 @@ mod tests {
         // The next turn renders the reply as 6, not 5: only the history before it is a prefix.
         let (_, reused) = gm.prefill_cached(&[1, 2, 3, 6, 7, 8], 0, 5).unwrap();
         assert_eq!(reused, 3, "the history before the kept reply must survive a restart");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The unified-KV form of [`prompt_cache_keeps_the_history_before_a_kept_reply`]: the prefill path parks into
+    /// RAM only (no multi-GB file write in admission), the explicit generation-completion flush persists the v2
+    /// `Scope` and the kept-reply stash, and after a reload the shorter history prefix is reused from the file.
+    #[test]
+    fn unified_prompt_cache_keeps_the_history_before_a_kept_reply() {
+        use crate::gpu_model::Scope;
+        let path = write_tiny_mtp_gguf("pc_unified_stash", 0);
+        let gg = Gguf::open(&path.0).unwrap();
+        let m = Model::load(&gg).unwrap();
+        let dir = std::env::temp_dir().join(format!("strata_pc_unified_stash_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let file = dir.join("stash.stratapc");
+        {
+            let mut gm = GpuModel::load_slots_kv(&m, StubBackend::new(), 1024, 4, 0, 2, true).unwrap();
+            assert!(gm.kv_unified());
+            gm.short = 1;
+            gm.cache_ram = 8 << 20;
+            gm.load_prompt_cache(&file).unwrap();
+            let (_, reused) = gm.prefill_cached(&[1, 2, 3, 4], 0, 3).unwrap();
+            assert_eq!(reused, 0);
+            gm.prefill(&[5]).unwrap();
+            gm.save_reply_state(0).unwrap();
+            (gm.saved_ids, gm.saved_owner, gm.reply_kept) = (vec![1, 2, 3, 4, 5], gm.owner, true);
+            // The admission path parked into RAM but must not have serialised the pool to disk.
+            assert!(!file.exists(), "prefill must not synchronously write the prompt-cache file");
+            gm.sync_saved_to_prompt_cache().unwrap();
+            assert!(file.exists(), "the explicit flush must persist the v2 prompt cache");
+        }
+        let mut gm = GpuModel::load_slots_kv(&m, StubBackend::new(), 1024, 4, 0, 2, true).unwrap();
+        gm.short = 1;
+        gm.cache_ram = 8 << 20;
+        gm.load_prompt_cache(&file).unwrap();
+        assert!(gm.parked.iter().any(|p| p.ids == [1u32, 2, 3] && p.scope == Scope::new(0, None)),
+            "the v2 scope and the kept-reply stash must survive the round trip");
+        // The next turn renders the reply as 6, not 5: only the history before it is a prefix.
+        let (_, reused) = gm.prefill_cached(&[1, 2, 3, 6, 7, 8], 0, 5).unwrap();
+        assert_eq!(reused, 3, "the history before the kept reply must survive a unified reload");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
