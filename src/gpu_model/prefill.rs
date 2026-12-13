@@ -2258,7 +2258,7 @@ mod tests {
         assert!(ry < 4, "an explicit conversation must not reuse the unscoped parked state");
         gm.conversation = None;
 
-        // A small cache_ram evicts the least recently parked state, metadata included.
+        // A small cache_ram evicts the least recently parked state (the cap counts copied payload bytes).
         gm.prefill_cached(&a, 0, 4).unwrap();
         let _ = gm.park();
         gm.cache_ram = gm.parked[0].bytes();

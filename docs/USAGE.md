@@ -950,17 +950,18 @@ reports it as `usage.prompt_tokens_details.cached_tokens`.
   checkpoint on the request path; a later same-owner request whose tokens continue that exact saved prefix restores
   it from RAM after an exact KV preflight. A parked entry keeps the owner and optional `conversation_id` that created
   it. A full or disabled pool is a cache miss, not a synchronous disk fallback: the prefix is simply re-prefilled.
-  `--cache-ram` bounds payload **and** metadata, with least-recently-parked eviction; parked states are volatile and
-  process-local unless `--prompt-cache` is set.
+  `--cache-ram` bounds the copied payload bytes, with least-recently-parked eviction; token ids and scope metadata
+  are not counted. Parked states are volatile and process-local unless `--prompt-cache` is set.
 - `--prompt-cache PATH` keeps the last conversation and the newest 4 parked ones over a restart or model switch.
   Pass a file for a single model, or a directory (existing, or ending with `/`) to store one
   `<model>-<hash>.stratapc` file per model path so switching models keeps each model's cache. Each file is only read
   by the same model layout, `--kv` and device split; an incompatible or unreadable existing file is left untouched.
   With `--cache-ram 0` it parks up to 2048 MB per model. The v2 `Scope` (owner + optional conversation id) and the
   history before a kept reply are preserved. Under `--kv-unified` the prefill/admission path only parks into RAM;
-  the file is flushed at generation completion (and by an explicit checkpoint), never by serialising the pool during
-  a prefill. Without `--prompt-cache`, parked LRU entries are not durable across a restart — explicit checkpoints
-  and `--slot-archive-on-shutdown` saves remain the durable options.
+  the file is written only when the runner finishes (model unload or server stop, via `Runner::finish()`), never by
+  serialising the pool during a prefill, and not by an explicit `action=checkpoint`. Without `--prompt-cache`, parked
+  LRU entries are not durable across a restart — explicit checkpoints and `--slot-archive-on-shutdown` saves remain
+  the durable options.
 - With customer keys, each key reuses only its own cached conversations. See [HOSTING.md](HOSTING.md).
 - A `conversation_id` on the request narrows slot reuse and archive hits further to that conversation; without it,
   reuse is by token prefix within the same API-key owner.

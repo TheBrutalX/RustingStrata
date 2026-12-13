@@ -533,7 +533,10 @@ triggers interact with it differently:
   history) and **automatic eviction/reclaim** (`reason=evict`, an idle victim under a unified KV
   budget) take the non-forced path, so a continuation that grew less than `--slot-archive-min-delta`
   past the longest archived prefix is skipped. The slot keeps its live history and the next
-  opportunity is re-evaluated against the same prefix.
+  opportunity is re-evaluated against the same prefix. **Under `--kv-unified` these two automatic
+  triggers do not run at all:** a diverging or reclaimed prefix is parked in the bounded host-RAM
+  pool instead, so no archive entry is written and the min-delta filter never sees them (§9.1, §9.2).
+  Explicit checkpoints and graceful-shutdown saves still apply the filter as described below.
 - **Explicit** `POST /slots/{id}?action=checkpoint` is synchronous and applies the same filter
   (and `--slot-archive-min-tokens`); a skipped request returns no new entry. The separate
   `action=save` / `--slot-save-path` file API is not an archive checkpoint.
