@@ -1441,6 +1441,91 @@ fn serve_cache_scope_by_owner_and_conversation() {
     }
 }
 
+/// Issue #189 E2E: under `--kv-unified --parallel 3`, several long same-key, unscoped agentic contexts cycle through
+/// more histories than there are slots, forcing slot reuse. With a bounded RAM pool a returning context reports
+/// cached tokens (its prefix was parked, not re-prefilled), and no automatic `divergence`/`evict` archive entry is
+/// written on the request path. An explicit `action=checkpoint` still writes to the archive. Model- and GPU-gated.
+#[test]
+fn serve_unified_park_reuses_unscoped_contexts() {
+    let Some(model) = std::env::var_os("STRATA_MODEL").filter(|p| std::path::Path::new(p).exists()) else {
+        eprintln!("SKIP: no STRATA_MODEL"); return
+    };
+    if !std::env::var("STRATA_TEST_BACKENDS").is_ok_and(|v| v.split(',').any(|b| b.trim().eq_ignore_ascii_case("cuda"))) {
+        eprintln!("SKIP: STRATA_TEST_BACKENDS does not select cuda");
+        return
+    }
+    let _gpu = GPU.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = TempDir::new("unified-park");
+    std::fs::write(dir.path().join("keys.txt"), "acme acme-0123456789abcdef\n").unwrap();
+    let (root, acme) = ("root-0123456789abcdef", "acme-0123456789abcdef");
+    let archive = dir.path().join("archive");
+    let _ = std::fs::remove_dir_all(&archive);
+    std::fs::create_dir_all(&archive).unwrap();
+    let server = TestServer::start("unified-park", ready_healthy, Duration::from_secs(600), &dir, |addr| {
+        let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_rustingstrata"));
+        cmd.args(["serve", "--model"]).arg(&model)
+            .args(["--gpu", "--backend", "cuda", "--kv", "q4", "--ctx", "8192", "--parallel", "3",
+                   "--kv-unified", "--cache-ram", "268435456", "--fixed-experts", "--addr", addr,
+                   "--api-key", root, "--api-keys"]).arg(dir.path().join("keys.txt"))
+            .arg("--slot-archive-dir").arg(&archive)
+            .args(["--slot-archive-gb", "8", "--slot-archive-min-tokens", "1", "--slot-archive-min-delta", "1"]);
+        cmd
+    });
+    let addr = server.addr();
+    let post = |path: &str, body: &str, key: &str| -> String {
+        server.request(&format!("POST {path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {key}\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len()))
+    };
+    let json = |r: &str| -> serde_json::Value { serde_json::from_str(r.split_once("\r\n\r\n").map_or("", |x| x.1)).unwrap_or_default() };
+    let get_json = |path: &str| -> serde_json::Value {
+        let r = server.request(&format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {root}\r\nConnection: close\r\n\r\n"));
+        json(&r)
+    };
+    let cached = |v: &serde_json::Value| v["usage"]["prompt_tokens_details"]["cached_tokens"].as_u64().unwrap_or(0);
+    // Four distinct prefixes that each exceed a slot's base share (8192 / 3) so one slot must be reclaimed.
+    let prompt = |tag: u32| -> String {
+        format!("Agentic context {tag}: {}. Reply with one short word.",
+                (0..900).map(|i| (i + tag * 1000).to_string()).collect::<Vec<_>>().join(", "))
+    };
+    let send = |text: &str| -> serde_json::Value {
+        let body = serde_json::json!({"messages": [{"role": "user", "content": text}], "max_tokens": 4,
+            "temperature": 0, "chat_template_kwargs": {"enable_thinking": false}}).to_string();
+        json(&post("/v1/chat/completions", &body, acme))
+    };
+    let result = (|| -> Result<(), String> {
+        // Warm-up: one turn per context, then a second pass where each context returns after being displaced.
+        for _ in 0..2 {
+            for tag in 0..4u32 {
+                let v = send(&prompt(tag));
+                if v["choices"][0]["message"]["content"].as_str().unwrap_or_default().is_empty() {
+                    return Err(format!("context {tag} got no reply: {v}"));
+                }
+            }
+        }
+        // At least one returning context must have reused a parked prefix from RAM.
+        let mut any_cached = 0;
+        for tag in 0..4u32 {
+            let v = send(&prompt(tag));
+            any_cached = any_cached.max(cached(&v));
+        }
+        if any_cached == 0 { return Err("no returning context reused a parked prefix".into()) }
+        // The automatic divergence/evict path must not have written archive entries on the request path.
+        let entries = get_json("/slots/archive")["entries"].as_array().cloned().unwrap_or_default();
+        if let Some(e) = entries.iter().find(|e| e["reason"] == "divergence" || e["reason"] == "evict") {
+            return Err(format!("automatic archive write under unified KV: {e}"));
+        }
+        // Explicit checkpoint is still allowed to write to the archive.
+        let r = post("/slots/0?action=checkpoint", "{}", root);
+        if !r.contains("200 OK") { return Err(format!("explicit checkpoint failed: {r}")); }
+        let after = get_json("/slots/archive")["entries"].as_array().cloned().unwrap_or_default();
+        if !after.iter().any(|e| e["reason"] == "checkpoint") {
+            return Err(format!("explicit checkpoint wrote no archive entry: {after:?}"));
+        }
+        Ok(())
+    })();
+    server.stop();
+    if let Err(e) = result { panic!("{e}") }
+}
+
 /// `POST /slots/{id}` with an out-of-range ID is a 400 `Invalid slot ID`, writes no file and leaves the server
 /// running, for one slot (`Runner::Gpu` on the serving thread) and two (`Runner::Slot` -> `controls`). Before the
 /// direct handler validated the ID, its `slot_tokens` read indexed `self.seqs` out of bounds and panicked the
