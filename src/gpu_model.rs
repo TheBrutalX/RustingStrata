@@ -2881,6 +2881,16 @@ impl<'a> GpuModel<'a> {
         out
     }
 
+    /// Whether slot `s`'s published capacity is backed by every installed K/V buffer of that capacity. The row
+    /// counts come from [`Self::kv_slot_rows`], which derives them from the buffer bytes through the backend's own
+    /// KV sizing, so a stale capacity cannot hide behind the number it publishes. A slot with no slot-capacity KV
+    /// (or no capacity yet) has nothing to check and reports coherent.
+    fn kv_cap_matches_buffers(&self, s: usize) -> bool {
+        let Some(&cap) = self.kv_cap.get(s).filter(|&&n| n > 0) else { return true; };
+        let rows = self.kv_slot_rows(s);
+        rows.iter().all(|&(_, k, v)| k == cap && v == cap)
+    }
+
     /// Test/diagnostic accessor: the DeltaNet snapshot depth of this model part (`0` when snapshots are off).
     /// Read-only; the depth is `min(k, SNAP_MAX, verify_rows - 1)` (or `SNAP_MAX` with `STRATA_SPEC_SNAP`).
     pub fn snapshot_depth(&self) -> usize { self.nsnap }
@@ -2923,6 +2933,21 @@ impl<'a> GpuModel<'a> {
         let Some(&cap) = self.kv_cap.get(s) else { return Ok(()) };
         if upto > self.ctx { return Ok(()) }
         if self.kv_budget > 0 {
+            // A published capacity is used as the row-count divisor for every staged K/V allocation (the growth
+            // sizes `khost.len() / cap * new`). A slot whose buffers disagree with `kv_cap` would turn a routine
+            // growth into a terabyte-scale request, and a successful rollback could republish the same mismatch
+            // with `kv_invalid` cleared, failing every retry identically (issue #194). Fail closed before any plan
+            // or allocation: poison the slot so `recover_invalid_slot` rebuilds it at the base capacity at the next
+            // prefill boundary. A coherent slot (including one legitimately reclaimed to one token) is unaffected.
+            if !self.kv_cap_matches_buffers(s) {
+                self.kv_cap[s] = 1;
+                if let Some(v) = self.kv_invalid.get_mut(s) { *v = true; }
+                self.drop_slot_cache(s);
+                let _ = self.gpu.graph_clear();
+                anyhow::bail!(
+                    "unified KV: slot {s} advertises {cap} tokens but its K/V buffers hold a different row count; \
+                     the slot is invalid until reset");
+            }
             // The proactive policy needs the plan even while `upto` is still inside the capacity; only the 90% fast
             // path (and the planner's final `target <= cap`) skip the copy.
             if upto <= cap.saturating_mul(9) / 10 { return Ok(()); }
