@@ -435,8 +435,9 @@ it. The admin can still restore explicitly with `force=1` where that behavior is
 
 ### 8.3 Unified KV
 
-- A restored slot may need to grow. `GpuModel::kv_reclaim_plan(slot, n)` (§9.3) reports which slots would be
-  reclaimed.
+- A restored slot may need to grow. `GpuModel::kv_plan_exact(slot, n)` (§9.3) reports which slots would be
+  reclaimed, now requiring both the shared token budget and the physical VRAM headroom to fit; an infeasible plan
+  is an error before anything is mutated.
 - Automatic restore proceeds only if every victim is **empty** (or there are no victims). If a non-empty victim
   would be needed, skip the archive hit and prefill normally. Automatic restore never uses `force`.
 - The restored slot is pinned until the request holds it or `action=erase` clears it, so a later growth cannot take
@@ -492,7 +493,10 @@ if !extends { archive.checkpoint(slot, "divergence"); }
 - **Unified growth**: outside a unified budget, before `kv_need`/`kv_grow_unified` drops the victims' caches,
   checkpoint each non-empty victim. Under `--kv-unified` the scheduler instead calls `park_slot_ram(v)` for each
   planned victim (pinned while the copy runs, no file I/O), so no synchronous `reason=evict` checkpoint is written
-  on the request path. `KvPlan` follows the same order and `fits` rule; the scheduler computes it before growth.
+  on the request path. `KvPlan` follows the same order and `fits` rule; the scheduler computes it with
+  `kv_plan_preflight` before growth and the apply reuses that exact plan, so a changed memory snapshot cannot
+  reclaim a slot whose prefix was never parked. If headroom has fallen too far, growth fails before any victim is
+  shrunk and the parked prefix stays in RAM.
 - **Park/LRU eviction**: when `insert_parked` drops an old parked state to make room in `--cache-ram`, that state is
   simply evicted from the volatile pool (a cache miss, not a disk fallback). It is host-resident, so no GPU copy is
   involved; durable per-LRU-entry persistence would be a separate async-archive request.
@@ -507,14 +511,18 @@ then lets the model grow.
 `GpuModel` has:
 
 ```rust
-/// The slots `kv_grow_unified(s, new)` would reclaim, in the order it would drop them.
-/// Pure: reads capacities and `active`, changes nothing.
-pub fn kv_reclaim_plan(&self, s: usize, new: usize) -> Vec<usize>;
+/// The rounded target and ordered victims for slot `s` to hold `n` tokens. Pure: reads capacities, active
+/// flags, installed K/V buffer lengths and a `mem_info` snapshot; changes nothing.
+pub fn kv_plan(&self, s: usize, n: usize) -> anyhow::Result<KvPlan>;
+pub fn kv_plan_exact(&self, s: usize, n: usize) -> anyhow::Result<KvPlan>; // restore: no proactive step
+pub fn kv_plan_preflight(&mut self, s: usize, n: usize) -> anyhow::Result<KvPlan>; // memoized for apply
 ```
 
-It shares the `reclaim_plan` helper with `kv_grow_unified`. The scheduler uses it for both prompt growth and
-restore growth. The plan is deterministic on the single model thread; no other job can change capacities between
-planning and growing.
+It shares the `reclaim_plan`/`reclaim_plan_physical` helpers with `kv_grow_unified`: victims satisfy both the
+shared token budget and the physical VRAM headroom for the replacement K/V set, largest idle slot first. The
+scheduler uses `kv_plan_preflight` for prompt growth and `kv_plan_exact` for restore growth. The plan is
+deterministic on the single model thread; no other job can change capacities between planning and growing, and a
+changed headroom snapshot reuses the preflighted victims or fails before any mutation.
 
 ### 9.4 Minimum work
 

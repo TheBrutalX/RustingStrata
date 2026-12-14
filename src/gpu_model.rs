@@ -1072,6 +1072,9 @@ pub struct GpuModel<'a> {
     kv_budget: usize,
     /// Slots a request holds (`serve`), so growth reclaims only from idle ones.
     active: Vec<bool>,
+    /// Unified growth plans preflighted by the scheduler and reused at apply, so a changed `mem_info` snapshot
+    /// cannot reclaim a slot whose prefix was never parked in the RAM pool (see `KvPlanMemo`).
+    kv_plan_memo: Vec<Option<KvPlanMemo>>,
     /// Per slot (empty when the K/V does not grow): the sliding window its attention sees, 0 for none (`kv_reserve`
     /// opens one when the slot's K/V cannot grow), and the positions the window dropped from the front of its rows.
     /// Position p of a windowed slot is K/V row p - drop; positions stay absolute everywhere else.
@@ -1251,6 +1254,81 @@ fn reclaim_plan(caps: &[usize], active: &[bool], budget: usize, s: usize, new: u
     victims
 }
 
+/// Physical VRAM view for a unified growth decision. Pure data built from the installed K/V buffers and a
+/// `Backend::mem_info` snapshot, so planning uses the allocator's exact sizing for every KV type/layout instead of
+/// a hard-coded bytes-per-token table. `kv_resize` grows a slot by staging its rows in host RAM, freeing the old
+/// buffers and then allocating the whole replacement set: the bytes that matter are the *total* replacement size,
+/// the old target rows released first, and what each reclaimed idle slot frees down to its one-row floor.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct KvHeadroom {
+    /// Free device bytes at the snapshot (`mem_info().0`, including the backend's unused pool).
+    free: usize,
+    /// Effective `--vram-margin` floor the backend allocator keeps free.
+    margin: usize,
+    /// Installed K/V bytes at one KV row per slot: `sum(Buf::len() / kv_cap[s])`.
+    per_row: Vec<usize>,
+    /// Installed K/V bytes per slot: `sum(Buf::len())`.
+    current: Vec<usize>,
+    /// Slots whose published capacity disagrees with their buffers: never a byte victim (issue #194).
+    blocked: Vec<bool>,
+}
+
+impl KvHeadroom {
+    /// Bytes the replacement K/V set occupies for a slot at `cap` rows, sized exactly as `kv_resize` sizes it
+    /// (`buffer.len() / published_cap * cap` per buffer).
+    fn bytes_at(&self, s: usize, cap: usize) -> usize {
+        self.per_row.get(s).copied().unwrap_or(0).saturating_mul(cap)
+    }
+    /// Bytes the slot's currently installed K/V buffers occupy.
+    fn installed(&self, s: usize) -> usize { self.current.get(s).copied().unwrap_or(0) }
+    /// Bytes a slot releases when reclaimed to its one-row floor.
+    fn reclaimable(&self, s: usize) -> usize {
+        self.installed(s).saturating_sub(self.bytes_at(s, 1))
+    }
+    fn usable(&self, s: usize) -> bool { !self.blocked.get(s).copied().unwrap_or(true) }
+}
+
+/// Slots a unified growth of `s` to `new` must reclaim so the replacement K/V set fits the device, in the same
+/// deterministic largest-capacity-first order as [`reclaim_plan`]. The token budget is enforced first (its victims
+/// are mandatory); then, unlike [`reclaim_plan`], a token-fitting growth is *not* accepted without checking that
+/// the full replacement set can actually be allocated: each eligible idle slot's released bytes are added to the
+/// allocatable headroom until `check_margin` accepts it. Fails before any mutation when even every eligible idle
+/// slot cannot make it fit -- the recorded 20:31 shape, where the other slots were active agentic contexts.
+fn reclaim_plan_physical(caps: &[usize], active: &[bool], budget: usize, s: usize, new: usize,
+                         h: &KvHeadroom) -> anyhow::Result<Vec<usize>> {
+    if budget == 0 || s >= caps.len() { return Ok(Vec::new()); }
+    let need = h.bytes_at(s, new);
+    if need == 0 {
+        // No slot-capacity attention K/V (e.g. a recurrent-only part): there is nothing to stage or allocate.
+        return Ok(reclaim_plan(caps, active, budget, s, new));
+    }
+    let mut after = caps.to_vec();
+    let mut victims = Vec::new();
+    let mut order: Vec<usize> = (0..caps.len())
+        .filter(|&i| i != s && !active.get(i).copied().unwrap_or(false) && caps[i] > 1 && h.usable(i))
+        .collect();
+    order.sort_by_key(|&i| std::cmp::Reverse(caps[i]));
+    // Growth frees the target's old rows before allocating the replacement; a victim shrink frees its rows too.
+    let mut avail = h.free.saturating_add(h.installed(s));
+    let fits_tokens = |caps: &[usize]| caps.iter().sum::<usize>() - caps[s] + new <= budget;
+    for i in order {
+        if fits_tokens(&after) && crate::backend::check_margin(need, avail, h.margin).is_ok() { break; }
+        victims.push(i);
+        avail = avail.saturating_add(h.reclaimable(i));
+        after[i] = 1;
+    }
+    anyhow::ensure!(fits_tokens(&after),
+        "unified KV budget exhausted: slot {s} needs {new} tokens, {} of {budget} are in use and the idle \
+         slots cannot be reclaimed further", after.iter().sum::<usize>());
+    crate::backend::check_margin(need, avail, h.margin).map_err(|e| anyhow::anyhow!(
+        "unified KV headroom exhausted: slot {s} needs {} MiB for its {new}-token replacement but only {} MiB \
+         is allocatable ({} MiB device free + {} MiB from the target's old KV + {} MiB reclaimed from idle slots) \
+         with the {} MiB --vram-margin; lower --ctx or --parallel or free device VRAM: {e:#}",
+        need >> 20, avail >> 20, h.free >> 20, h.installed(s) >> 20,
+        victims.iter().map(|&v| h.reclaimable(v)).sum::<usize>() >> 20, h.margin >> 20))?;
+    Ok(victims)
+}
+
 /// The single unified-growth decision: the capacity slot `s` will actually hold for `upto` tokens and the exact,
 /// ordered victim list `kv_grow_unified` (or a restore) may reclaim. `kv_need`, the archive preview/checkpoint and the
 /// restore preflight all use this, so the rounded target they report is the one that is applied.
@@ -1265,6 +1343,16 @@ pub struct KvPlan {
 impl KvPlan {
     /// A plan that leaves the capacities as they are.
     fn unchanged(cap: usize) -> Self { Self { target: cap, victims: Vec::new() } }
+}
+
+/// A plan preflighted by the scheduler for a slot: the apply reuses these exact victims while the capacity, the
+/// requested token count and the idle set still match, so a changed `mem_info` snapshot cannot nominate a victim
+/// whose prefix was never parked in the host-RAM pool (issue #189).
+#[derive(Debug, Clone)]
+struct KvPlanMemo {
+    upto: usize,
+    cap: usize,
+    plan: KvPlan,
 }
 
 /// Validate that a unified `ctx` can hold `ns` slots at the minimum capacity. A smaller budget used to be silently
@@ -1296,8 +1384,18 @@ fn kv_growth_step(ctx: usize) -> usize {
 /// `upto` is past the reserved maximum or if the target still does not fit after every eligible idle slot is at its
 /// one-token floor (`budget == 0`: not unified, nothing to plan). `growth` chooses the per-slot policy: proactive for
 /// prompts, exact for restores.
+#[cfg(test)]
 fn unified_plan(caps: &[usize], active: &[bool], budget: usize, ctx: usize, s: usize, upto: usize,
                 growth: Growth) -> anyhow::Result<KvPlan>
+{
+    unified_plan_with(caps, active, budget, ctx, s, upto, growth, None)
+}
+
+/// `unified_plan` with an optional physical-memory view. `None` keeps the original token-only planner (used by
+/// the pure planner tests); the live `kv_plan`/`kv_plan_exact` paths pass the view built from installed buffers
+/// and a fresh `mem_info` snapshot.
+fn unified_plan_with(caps: &[usize], active: &[bool], budget: usize, ctx: usize, s: usize, upto: usize,
+                     growth: Growth, headroom: Option<&KvHeadroom>) -> anyhow::Result<KvPlan>
 {
     let Some(&cap) = caps.get(s) else { return Ok(KvPlan::unchanged(0)); };
     if budget == 0 || upto > ctx {
@@ -1323,7 +1421,10 @@ fn unified_plan(caps: &[usize], active: &[bool], budget: usize, ctx: usize, s: u
         "unified KV budget full: a slot can hold {max} tokens with the other slots reserved");
     let target = target_hint.next_multiple_of(1024).min(ctx).min(max);
     if target <= cap { return Ok(KvPlan::unchanged(cap)); }
-    let victims = reclaim_plan(caps, active, budget, s, target);
+    let victims = match headroom {
+        Some(h) => reclaim_plan_physical(caps, active, budget, s, target, h)?,
+        None => reclaim_plan(caps, active, budget, s, target),
+    };
     let mut after = caps.to_vec();
     for &v in &victims { after[v] = 1; }
     let used = after.iter().sum::<usize>();
@@ -2325,6 +2426,7 @@ impl<'a> GpuModel<'a> {
                       kv_win: if grow { vec![0; ns] } else { vec![] }, kv_drop: if grow { vec![0; ns] } else { vec![] },
                       kv_window_on: std::env::var_os("STRATA_KV_WINDOW").is_some_and(|v| v != "0"),
                       kv_budget: if unified { ctx } else { 0 }, active: vec![false; ns],
+                      kv_plan_memo: vec![None; ns],
                       rows: vec![], row_keys: HashMap::new(), row_tokens: 0, cpu_frac: 0.5, cpu_unsampled: 0, kv_stage, hand: Vec::new() })
     }
 
@@ -2976,7 +3078,22 @@ impl<'a> GpuModel<'a> {
             // The proactive policy needs the plan even while `upto` is still inside the capacity; only the 90% fast
             // path (and the planner's final `target <= cap`) skip the copy.
             if upto <= cap.saturating_mul(9) / 10 { return Ok(()); }
-            let plan = match plan { Some(p) => p.clone(), None => self.kv_plan(s, upto)? };
+            let plan = match plan {
+                Some(p) => {
+                    // An explicit plan (restore/unpark) already preflighted its victims; do not let a stale memo
+                    // from an earlier prefill apply different ones.
+                    if let Some(m) = self.kv_plan_memo.get_mut(s) { *m = None; }
+                    p.clone()
+                }
+                None => {
+                    let memo = self.kv_plan_memo.get(s).and_then(|m| m.as_ref());
+                    let reuse = memo.is_some_and(|m| m.upto == upto && m.cap == cap && m.plan.target > cap
+                        && m.plan.victims.iter().all(|&v| v != s
+                            && !self.active.get(v).copied().unwrap_or(false)
+                            && self.kv_cap.get(v).copied().unwrap_or(0) > 1));
+                    if reuse { memo.unwrap().plan.clone() } else { self.kv_plan(s, upto)? }
+                }
+            };
             if plan.target <= cap { return Ok(()); }
             crate::say!("unified KV: slot {s} at {upto} of {cap} (growing to {})", plan.target);
             self.kv_grow_unified(s, &plan)
@@ -3038,16 +3155,65 @@ impl<'a> GpuModel<'a> {
         }
     }
 
-    /// The single unified capacity plan for slot `s` holding `upto` tokens: rounded target and ordered victims. Pure:
-    /// reads capacities and `active`, changes nothing. `kv_need`, the archive preview/checkpoint and the restore
-    /// preflight all use it, so planned and actual victims cannot diverge.
+    /// Build the physical input for a unified plan from a fresh `mem_info` snapshot and the exact installed K/V
+    /// buffer lengths. The target must be coherent (the same test the #194 guard uses); a stale idle slot is
+    /// skipped as a byte victim instead of blocking an unrelated growth. `mem_info` errors propagate: planning
+    /// never silently falls back to token-only reasoning when the device state is unknown.
+    fn kv_headroom(&self, target: usize) -> anyhow::Result<KvHeadroom> {
+        let (free, total) = self.gpu.mem_info()?;
+        // Match what `Backend::set_vram_margin` actually installed at load: the requested margin only becomes a
+        // floor when the user gave one and it fits the device. The allocator's `check_margin` prefers the full
+        // margin and accepts dipping to half; the same helper is used by the planner.
+        let margin = if crate::backend::margin_floor() && self.vram_margin < total { self.vram_margin } else { 0 };
+        let n = self.kv_cap.len();
+        let mut h = KvHeadroom {
+            free, margin,
+            per_row: vec![0; n], current: vec![0; n], blocked: vec![true; n],
+        };
+        let targets = self.slot_kv_targets();
+        for i in 0..n {
+            let cap = self.kv_cap[i];
+            if cap == 0 || !self.kv_cap_matches_buffers(i) { continue; }
+            let (mut per, mut cur): (usize, usize) = (0, 0);
+            for t in &targets {
+                let (kc, vc) = self.kv_pair(*t, i);
+                cur = cur.saturating_add(kc.len()).saturating_add(vc.len());
+                per = per.saturating_add(kc.len() / cap).saturating_add(vc.len() / cap);
+            }
+            h.per_row[i] = per;
+            h.current[i] = cur;
+            h.blocked[i] = false;
+        }
+        if self.kv_cap.get(target).copied().unwrap_or(0) > 0 && !h.usable(target) {
+            anyhow::bail!("unified KV: slot {target} advertises {} tokens but its K/V buffers hold a different \
+                          row count", self.kv_cap[target]);
+        }
+        Ok(h)
+    }
+
+    /// The single unified capacity plan for slot `s` holding `upto` tokens: rounded target, ordered victims and
+    /// physical headroom. `kv_need`, the archive preview/checkpoint and the restore preflight all use it, so the
+    /// planned and actual victims cannot diverge.
     pub fn kv_plan(&self, s: usize, upto: usize) -> anyhow::Result<KvPlan> {
-        unified_plan(&self.kv_cap, &self.active, self.kv_budget, self.ctx, s, upto, Growth::Proactive)
+        let h = self.kv_headroom(s)?;
+        unified_plan_with(&self.kv_cap, &self.active, self.kv_budget, self.ctx, s, upto, Growth::Proactive, Some(&h))
     }
 
     /// The exact plan for a restore: grow only to `upto` (rounded to the 1K chunk), never by the proactive step.
     pub fn kv_plan_exact(&self, s: usize, upto: usize) -> anyhow::Result<KvPlan> {
-        unified_plan(&self.kv_cap, &self.active, self.kv_budget, self.ctx, s, upto, Growth::Exact)
+        let h = self.kv_headroom(s)?;
+        unified_plan_with(&self.kv_cap, &self.active, self.kv_budget, self.ctx, s, upto, Growth::Exact, Some(&h))
+    }
+
+    /// `kv_plan` plus a memo of the exact victims. The scheduler calls this before parking the victims in the
+    /// host-RAM pool; the apply then reuses these victims even if `mem_info` moved, so a newly nominated slot
+    /// cannot be reclaimed with an unparked prefix.
+    pub fn kv_plan_preflight(&mut self, s: usize, upto: usize) -> anyhow::Result<KvPlan> {
+        let plan = self.kv_plan(s, upto)?;
+        if let Some(m) = self.kv_plan_memo.get_mut(s) {
+            *m = Some(KvPlanMemo { upto, cap: self.kv_cap[s], plan: plan.clone() });
+        }
+        Ok(plan)
     }
 
     /// Grow slot `s` within the total budget, reclaiming exactly the planned inactive slots (largest first) down to
@@ -3057,6 +3223,18 @@ impl<'a> GpuModel<'a> {
         let budget = self.kv_budget;
         let new = plan.target;
         anyhow::ensure!(new > self.kv_cap[s], "unified KV: slot {s} does not need growth");
+        // Revalidate physical headroom for exactly this plan before touching a victim or any buffer. The snapshot
+        // used to plan may have moved; never add a victim here, because a slot nominated after parking would lose
+        // its prefix. A snapshot that no longer fits fails cleanly instead of OOM-ing mid-resize.
+        let h = self.kv_headroom(s)?;
+        let need = h.bytes_at(s, new);
+        if need > 0 {
+            let avail = h.free.saturating_add(h.installed(s))
+                .saturating_add(plan.victims.iter().map(|&v| h.reclaimable(v)).sum::<usize>());
+            crate::backend::check_margin(need, avail, h.margin).map_err(|e| anyhow::anyhow!(
+                "unified KV headroom changed: slot {s} cannot allocate its {new}-token replacement \
+                 ({} MiB needed, {} MiB allocatable): {e:#}", need >> 20, avail >> 20))?;
+        }
         let fits = |caps: &[usize]| caps.iter().sum::<usize>() - caps[s] + new <= budget;
         // Recheck the planned end state on the live capacities: the caller may only apply the plan it received.
         let mut after = self.kv_cap.clone();
@@ -3306,9 +3484,9 @@ impl<'a> GpuModel<'a> {
                 let mut fresh = Vec::with_capacity(staged.len());
                 for (t, khost, vhost) in &staged {
                     let kn = self.gpu.alloc(khost.len() / cap * new).map_err(|e| anyhow::anyhow!(
-                        "no VRAM for the {new}-token unified KV (lower --ctx or use --kv q8): {e:#}"))?;
+                        "no VRAM for the {new}-token unified KV (lower --ctx or --parallel, or free device VRAM): {e:#}"))?;
                     let vn = self.gpu.alloc(vhost.len() / cap * new).map_err(|e| anyhow::anyhow!(
-                        "no VRAM for the {new}-token unified KV (lower --ctx or use --kv q8): {e:#}"))?;
+                        "no VRAM for the {new}-token unified KV (lower --ctx or --parallel, or free device VRAM): {e:#}"))?;
                     fresh.push((*t, kn, vn));
                     if fresh.len() == 1 { kv_resize_failpoint("alloc")?; }
                 }
@@ -6890,9 +7068,10 @@ impl<'a> GpuModel<'a> {
 #[cfg(test)]
 mod tests {
     use super::{
-        adaptive_draft_len, adaptive_pause_after_miss, dflash_gate_max, DraftGate, GpuModel, Growth, KvPlan,
-        KV_START, check_unified_ctx, kv_growth_step, ngram_at, ngram_present, ngram_set, ngram_swap,
-        reclaim_plan, split_ends, split_shares, tally, unified_plan, graded_draft_len, parse_mtp_adapt_thresh,
+        adaptive_draft_len, adaptive_pause_after_miss, dflash_gate_max, DraftGate, GpuModel, Growth, KvHeadroom,
+        KvPlan, KV_START, check_unified_ctx, kv_growth_step, ngram_at, ngram_present, ngram_set, ngram_swap,
+        reclaim_plan, split_ends, split_shares, tally, unified_plan, unified_plan_with,
+        graded_draft_len, parse_mtp_adapt_thresh,
     };
     use crate::ngram::{NgramConfig, NgramDrafter, SpecType};
     use crate::gguf::Gguf;
@@ -7550,6 +7729,60 @@ mod tests {
         // step 2048; upto 5000 > 3048, so the target is 5000 rounded to 5120.
         assert_eq!(unified_plan(&caps, &active, 10000, 10000, 0, 5000, Growth::Proactive).unwrap(),
             KvPlan { target: 5120, victims: vec![] });
+    }
+
+    /// Issue #197: the token budget already fits a 4,096-row target, but only 3,000 rows' worth of device bytes are
+    /// free. The target releases its 512 old rows, leaving 3,512 -- short of 4,096 -- so an idle victim must be
+    /// reclaimed. The token-only planner names no victim (the recorded OOM); the byte-aware planner does.
+    #[test]
+    fn unified_plan_uses_physical_headroom_even_when_the_token_budget_fits() {
+        let caps = [512, 1024, 1];
+        let active = [true, false, false];
+        let h = KvHeadroom { free: 3000, margin: 0, per_row: vec![1; 3], current: caps.to_vec(), blocked: vec![false; 3] };
+        assert_eq!(unified_plan(&caps, &active, 65536, 65536, 0, 4096, Growth::Exact).unwrap(),
+            KvPlan { target: 4096, victims: vec![] });
+        assert_eq!(unified_plan_with(&caps, &active, 65536, 65536, 0, 4096, Growth::Exact, Some(&h)).unwrap(),
+            KvPlan { target: 4096, victims: vec![1] });
+    }
+
+    /// Issue #197: with enough physical headroom the byte-aware planner adds no victim beyond the token plan.
+    #[test]
+    fn unified_plan_with_ample_headroom_selects_no_victim() {
+        let caps = [512, 1024, 21845];
+        let active = [true, false, false];
+        let h = KvHeadroom { free: 8 << 30, margin: 0, per_row: vec![1; 3], current: caps.to_vec(), blocked: vec![false; 3] };
+        assert_eq!(unified_plan_with(&caps, &active, 65536, 65536, 0, 4096, Growth::Exact, Some(&h)).unwrap(),
+            KvPlan { target: 4096, victims: vec![] });
+    }
+
+    /// Issue #197: the recorded 20:31 shape -- the other slots are active agentic contexts, so no idle victim can
+    /// free bytes -- returns a headroom error before any mutation, leaving capacities and the active set intact.
+    #[test]
+    fn unified_plan_short_headroom_without_an_idle_victim_is_an_error() {
+        let caps = [512, 1024, 21845];
+        let active = [true, true, true];
+        let h = KvHeadroom { free: 100, margin: 0, per_row: vec![1; 3], current: caps.to_vec(), blocked: vec![false; 3] };
+        let err = unified_plan_with(&caps, &active, 65536, 65536, 0, 4096, Growth::Exact, Some(&h)).unwrap_err();
+        assert!(format!("{err:#}").contains("headroom"), "{err:#}");
+        assert_eq!(caps, [512, 1024, 21845]);
+        assert_eq!(active, [true, true, true]);
+    }
+
+    /// Issue #197: the physical check uses the allocator's effective `--vram-margin` (full margin preferred, half
+    /// margin is the hard boundary), not a different policy, and reports the limit in the error.
+    #[test]
+    fn unified_plan_headroom_obeys_the_vram_margin() {
+        let caps = [512, 1024];
+        let active = [true, false];
+        let headroom = |free, margin| KvHeadroom {
+            free, margin, per_row: vec![1, 1], current: caps.to_vec(), blocked: vec![false, false],
+        };
+        // need = 4,096, target old = 512; with 3,584 free the full replacement fits at margin 0.
+        assert!(unified_plan_with(&caps, &active, 65536, 65536, 0, 4096, Growth::Exact,
+            Some(&headroom(3584, 0))).is_ok());
+        let err = unified_plan_with(&caps, &active, 65536, 65536, 0, 4096, Growth::Exact,
+            Some(&headroom(3584, 1 << 20))).unwrap_err();
+        assert!(format!("{err:#}").contains("--vram-margin"), "{err:#}");
     }
 
     #[test]
