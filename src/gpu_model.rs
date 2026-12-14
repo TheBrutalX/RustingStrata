@@ -1345,9 +1345,10 @@ impl KvPlan {
     fn unchanged(cap: usize) -> Self { Self { target: cap, victims: Vec::new() } }
 }
 
-/// A plan preflighted by the scheduler for a slot: the apply reuses these exact victims while the capacity, the
-/// requested token count and the idle set still match, so a changed `mem_info` snapshot cannot nominate a victim
-/// whose prefix was never parked in the host-RAM pool (issue #189).
+/// A plan preflighted by the scheduler for a slot: prompt prefill applies it in its first phase that needs growth,
+/// whatever the phase's `upto` up to the preflighted prompt length, while the capacity and idle set still hold. Any
+/// later or capacity-changed growth recomputes the plan and parks its victims first, so a changed `mem_info`
+/// snapshot cannot shrink a prefix the scheduler never retained in the host-RAM pool (issue #189).
 #[derive(Debug, Clone)]
 struct KvPlanMemo {
     upto: usize,
@@ -3086,12 +3087,27 @@ impl<'a> GpuModel<'a> {
                     p.clone()
                 }
                 None => {
-                    let memo = self.kv_plan_memo.get(s).and_then(|m| m.as_ref());
-                    let reuse = memo.is_some_and(|m| m.upto == upto && m.cap == cap && m.plan.target > cap
-                        && m.plan.victims.iter().all(|&v| v != s
-                            && !self.active.get(v).copied().unwrap_or(false)
-                            && self.kv_cap.get(v).copied().unwrap_or(0) > 1));
-                    if reuse { memo.unwrap().plan.clone() } else { self.kv_plan(s, upto)? }
+                    // Take the memo: a chat prompt prefills in `sys`/`keep`/tail phases with different `upto`
+                    // values, and `cache_begin_unified` may reset or unpark the slot before them. A plan that
+                    // cannot be applied under the live capacity, token count and idle set is dropped, never reused
+                    // with different victims than the ones the scheduler parked.
+                    let memo = self.kv_plan_memo.get_mut(s).and_then(Option::take);
+                    match memo {
+                        Some(m) if m.cap == cap && upto <= m.upto && m.plan.target > cap
+                            && m.plan.victims.iter().all(|&v| v != s
+                                && !self.active.get(v).copied().unwrap_or(false)
+                                && self.kv_cap.get(v).copied().unwrap_or(0) > 1) => m.plan.clone(),
+                        _ => {
+                            // A fresh snapshot can name a victim the scheduler never preflighted or parked. Retain
+                            // every victim of the fresh plan in the bounded RAM pool before a shrink can drop it
+                            // (#189); a full pool is a cache miss, not a reason to discard an uncached prefix.
+                            let plan = self.kv_plan(s, upto)?;
+                            for &v in &plan.victims {
+                                if v != s { let _ = self.park_slot_ram(v); }
+                            }
+                            plan
+                        }
+                    }
                 }
             };
             if plan.target <= cap { return Ok(()); }
@@ -3206,14 +3222,23 @@ impl<'a> GpuModel<'a> {
     }
 
     /// `kv_plan` plus a memo of the exact victims. The scheduler calls this before parking the victims in the
-    /// host-RAM pool; the apply then reuses these victims even if `mem_info` moved, so a newly nominated slot
-    /// cannot be reclaimed with an unparked prefix.
+    /// host-RAM pool; the first prefill phase that needs growth applies them even when its `upto` is smaller than
+    /// the full prompt length. A failed preflight clears any previous memo.
     pub fn kv_plan_preflight(&mut self, s: usize, upto: usize) -> anyhow::Result<KvPlan> {
-        let plan = self.kv_plan(s, upto)?;
-        if let Some(m) = self.kv_plan_memo.get_mut(s) {
-            *m = Some(KvPlanMemo { upto, cap: self.kv_cap[s], plan: plan.clone() });
+        match self.kv_plan(s, upto) {
+            Ok(plan) => {
+                if let Some(m) = self.kv_plan_memo.get_mut(s) {
+                    *m = Some(KvPlanMemo { upto, cap: self.kv_cap[s], plan: plan.clone() });
+                }
+                Ok(plan)
+            }
+            Err(e) => {
+                // A failed preflight must not leave a previous plan behind: the scheduler now has no victims to
+                // park, so the apply may not claim an old memo still covers this prompt.
+                if let Some(m) = self.kv_plan_memo.get_mut(s) { *m = None; }
+                Err(e)
+            }
         }
-        Ok(plan)
     }
 
     /// Grow slot `s` within the total budget, reclaiming exactly the planned inactive slots (largest first) down to

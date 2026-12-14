@@ -31,7 +31,7 @@ Phase-1 code:
   budget and GC, lazy lineage pruning, owner/fingerprint gates.
 - `src/gpu_model/slot.rs`: `save_slot_file_as` with an explicit conversation owner, `slot_owner`,
   `slot_fingerprint`, and the existing validated restore.
-- `src/gpu_model.rs`: slot accessors used by the triggers, `kv_reclaim_plan`, and its pure tests.
+- `src/gpu_model.rs`: slot accessors used by the triggers, `kv_plan`/`kv_plan_exact`, and their pure tests.
 - `src/main.rs`: `--slot-archive-*` flags, the checkpoint triggers in single-slot and `--parallel` serving,
   `GET /slots/archive`, `DELETE /slots/archive/{id}`, `POST /slots/archive/gc`,
   `POST /slots/{id}?action=checkpoint`, and the archive metrics.
@@ -494,9 +494,12 @@ if !extends { archive.checkpoint(slot, "divergence"); }
   checkpoint each non-empty victim. Under `--kv-unified` the scheduler instead calls `park_slot_ram(v)` for each
   planned victim (pinned while the copy runs, no file I/O), so no synchronous `reason=evict` checkpoint is written
   on the request path. `KvPlan` follows the same order and `fits` rule; the scheduler computes it with
-  `kv_plan_preflight` before growth and the apply reuses that exact plan, so a changed memory snapshot cannot
-  reclaim a slot whose prefix was never parked. If headroom has fallen too far, growth fails before any victim is
-  shrunk and the parked prefix stays in RAM.
+  `kv_plan_preflight` for the whole prompt before growth. Chat prefill runs in `sys`/`keep`/tail phases with
+  shorter `upto` values: the first phase that needs growth applies that preflighted target and victim list, so a
+  changed memory snapshot cannot shrink a slot the scheduler never parked. If `cache_begin_unified` changed the
+  slot's capacity (reset/unpark) or the growth needs more than the preflighted length, the plan is recomputed and
+  **every** victim of the new plan is retained in the RAM pool before any shrink; if the preflighted plan no longer
+  fits, growth fails before any victim is touched and the parked prefix stays in RAM.
 - **Park/LRU eviction**: when `insert_parked` drops an old parked state to make room in `--cache-ram`, that state is
   simply evicted from the volatile pool (a cache miss, not a disk fallback). It is host-resident, so no GPU copy is
   involved; durable per-LRU-entry persistence would be a separate async-archive request.
@@ -521,8 +524,10 @@ pub fn kv_plan_preflight(&mut self, s: usize, n: usize) -> anyhow::Result<KvPlan
 It shares the `reclaim_plan`/`reclaim_plan_physical` helpers with `kv_grow_unified`: victims satisfy both the
 shared token budget and the physical VRAM headroom for the replacement K/V set, largest idle slot first. The
 scheduler uses `kv_plan_preflight` for prompt growth and `kv_plan_exact` for restore growth. The plan is
-deterministic on the single model thread; no other job can change capacities between planning and growing, and a
-changed headroom snapshot reuses the preflighted victims or fails before any mutation.
+deterministic on the single model thread; no other job can change capacities between planning and growing. A
+preflighted plan is applied by the first prefill phase that needs growth even when that phase's `upto` is smaller
+than the full prompt length. A changed capacity or a longer request recomputes the plan and parks its victims in
+the RAM pool before any shrink; a preflighted plan whose headroom no longer fits fails before mutation.
 
 ### 9.4 Minimum work
 
@@ -974,7 +979,7 @@ Done: matching rule, triggers, budget and owner semantics agreed.
 - `--slot-archive-dir`, `--slot-archive-gb` (GiB), `--slot-archive-min-tokens`, `--slot-archive-min-delta`,
   `--slot-archive-versions`;
 - manifest, startup load/rebuild, orphan adoption, LRU/budget GC;
-- checkpoint on divergence, on automatic-restore eviction and on unified reclaim (via `kv_reclaim_plan`);
+- checkpoint on divergence, on automatic-restore eviction and on unified reclaim (via the planned victims of `kv_plan`);
 - automatic longest-prefix restore into a free slot, owner/fingerprint gates, fallback;
 - `GET /slots/archive` (with `?limit=`, `?owner=`, `?fingerprint=`), `DELETE`, `POST action=checkpoint`, metrics;
 - synchronous save/restore, full snapshot, no compression;

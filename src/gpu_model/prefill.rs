@@ -2564,6 +2564,74 @@ mod tests {
         assert_eq!(gm.kv_caps()[1], 1024, "an idle slot must not be reclaimed when headroom is enough");
     }
 
+    /// Issue #197 / review F1: the scheduler preflights/parks for the whole prompt (4,096), but chat prefill grows in
+    /// `sys`/`keep`/tail phases whose `upto` is smaller. The first phase must apply the preflighted target and victim
+    /// list, not a fresh plan for that phase: with the strict `upto` match the 3,000-row phase grew only to 3,072.
+    #[test]
+    fn unified_kv_keep_phase_applies_the_preflighted_target() {
+        let path = write_tiny_qwen3_gguf("unified_preflight_phase");
+        let gg = Gguf::open(&path.0).unwrap();
+        let m = Model::load(&gg).unwrap();
+        let (backend, control) = StubBackend::new_with_control();
+        let mut gm = GpuModel::load_slots_kv(&m, backend, 65536, 4, 0, 3, true).unwrap();
+        let base = gm.kv_caps()[0];
+        let per_row = match &gm.layers[0].mixer {
+            Mixer::Attn { kc, vc, .. } => (kc[0].len() + vc[0].len()) / base,
+            _ => unreachable!(),
+        };
+        gm.kv_resize(0, 512, false).unwrap();
+        gm.kv_resize(1, 2048, false).unwrap();
+        gm.kv_resize(2, 1024, false).unwrap();
+        control.set_mem_free(2000 * per_row);
+        gm.set_active(&[true, false, false]);
+        let plan = gm.kv_plan_preflight(0, 4096).unwrap();
+        assert_eq!(plan.target, 4096);
+        assert_eq!(plan.victims, vec![1], "the largest idle slot alone has enough bytes at 2,000 rows' free");
+        // A `keep`-phase request for fewer tokens at the same snapshot must still take the preflighted 4,096-row
+        // plan (the fresh 3,000-row plan would round to 3,072).
+        gm.kv_need(0, 3000).unwrap_or_else(|e| panic!("keep-phase growth failed: {e:#}"));
+        assert_eq!(gm.kv_caps()[0], 4096, "the phase must apply the preflighted target, not replan for 3,000");
+        assert_eq!(gm.kv_caps()[1], 1);
+        assert_eq!(gm.kv_caps()[2], 1024);
+    }
+
+    /// Issue #197 / review F1: if the VRAM snapshot fell after preflight, the old strict `upto` check replanned for
+    /// the keep phase and reclaimed slot 2, which the scheduler never preflighted or parked. The preflighted plan is
+    /// now applied for any phase up to the prompt length; when it no longer fits, growth fails cleanly **before** any
+    /// victim is shrunk, leaving capacities, buffer lengths and the valid flags untouched.
+    #[test]
+    fn unified_kv_tighter_snapshot_in_a_keep_phase_never_shrinks_an_unparked_victim() {
+        let path = write_tiny_qwen3_gguf("unified_preflight_tighter");
+        let gg = Gguf::open(&path.0).unwrap();
+        let m = Model::load(&gg).unwrap();
+        let (backend, control) = StubBackend::new_with_control();
+        let mut gm = GpuModel::load_slots_kv(&m, backend, 65536, 4, 0, 3, true).unwrap();
+        let base = gm.kv_caps()[0];
+        let per_row = match &gm.layers[0].mixer {
+            Mixer::Attn { kc, vc, .. } => (kc[0].len() + vc[0].len()) / base,
+            _ => unreachable!(),
+        };
+        gm.kv_resize(0, 512, false).unwrap();
+        gm.kv_resize(1, 2048, false).unwrap();
+        gm.kv_resize(2, 1024, false).unwrap();
+        gm.set_active(&[true, false, false]);
+        control.set_mem_free(2000 * per_row);
+        let plan = gm.kv_plan_preflight(0, 4096).unwrap();
+        assert_eq!(plan.victims, vec![1]);
+        // 20:31-shaped headroom change between preflight and the keep phase. A fresh plan would need both idle
+        // slots; the preflighted one still names only slot 1, so it must fail before touching either.
+        control.set_mem_free(1000 * per_row);
+        let caps_before = gm.kv_caps().to_vec();
+        let len_before = match &gm.layers[0].mixer { Mixer::Attn { kc, .. } => kc[0].len(), _ => unreachable!() };
+        let live_before = control.live_bytes();
+        let err = gm.kv_need(0, 4090).unwrap_err();
+        assert!(format!("{err:#}").contains("headroom"), "{err:#}");
+        assert_eq!(gm.kv_caps(), &caps_before, "no victim may be shrunk when the preflighted plan no longer fits");
+        assert!(gm.kv_invalid.iter().all(|&v| !v));
+        assert_eq!(match &gm.layers[0].mixer { Mixer::Attn { kc, .. } => kc[0].len(), _ => unreachable!() }, len_before);
+        assert_eq!(control.live_bytes(), live_before, "no allocation may have happened");
+    }
+
     fn write_tiny_mtp_gguf(tag: &str, hc_n: usize) -> TempFile {
         let mut kvs = Vec::new();
         let w_s = |b: &mut Vec<u8>, s: &str| { b.extend((s.len() as u64).to_le_bytes()); b.extend(s.as_bytes()); };
