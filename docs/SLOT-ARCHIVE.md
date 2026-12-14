@@ -31,7 +31,7 @@ Phase-1 code:
   budget and GC, lazy lineage pruning, owner/fingerprint gates.
 - `src/gpu_model/slot.rs`: `save_slot_file_as` with an explicit conversation owner, `slot_owner`,
   `slot_fingerprint`, and the existing validated restore.
-- `src/gpu_model.rs`: slot accessors used by the triggers, `kv_reclaim_plan`, and its pure tests.
+- `src/gpu_model.rs`: slot accessors used by the triggers, `kv_plan`/`kv_plan_exact`, and their pure tests.
 - `src/main.rs`: `--slot-archive-*` flags, the checkpoint triggers in single-slot and `--parallel` serving,
   `GET /slots/archive`, `DELETE /slots/archive/{id}`, `POST /slots/archive/gc`,
   `POST /slots/{id}?action=checkpoint`, and the archive metrics.
@@ -435,8 +435,9 @@ it. The admin can still restore explicitly with `force=1` where that behavior is
 
 ### 8.3 Unified KV
 
-- A restored slot may need to grow. `GpuModel::kv_reclaim_plan(slot, n)` (§9.3) reports which slots would be
-  reclaimed.
+- A restored slot may need to grow. `GpuModel::kv_plan_exact(slot, n)` (§9.3) reports which slots would be
+  reclaimed, now requiring both the shared token budget and the physical VRAM headroom to fit; an infeasible plan
+  is an error before anything is mutated.
 - Automatic restore proceeds only if every victim is **empty** (or there are no victims). If a non-empty victim
   would be needed, skip the archive hit and prefill normally. Automatic restore never uses `force`.
 - The restored slot is pinned until the request holds it or `action=erase` clears it, so a later growth cannot take
@@ -492,7 +493,13 @@ if !extends { archive.checkpoint(slot, "divergence"); }
 - **Unified growth**: outside a unified budget, before `kv_need`/`kv_grow_unified` drops the victims' caches,
   checkpoint each non-empty victim. Under `--kv-unified` the scheduler instead calls `park_slot_ram(v)` for each
   planned victim (pinned while the copy runs, no file I/O), so no synchronous `reason=evict` checkpoint is written
-  on the request path. `KvPlan` follows the same order and `fits` rule; the scheduler computes it before growth.
+  on the request path. `KvPlan` follows the same order and `fits` rule; the scheduler computes it with
+  `kv_plan_preflight` for the whole prompt before growth. Chat prefill runs in `sys`/`keep`/tail phases with
+  shorter `upto` values: the first phase that needs growth applies that preflighted target and victim list, so a
+  changed memory snapshot cannot shrink a slot the scheduler never parked. If `cache_begin_unified` changed the
+  slot's capacity (reset/unpark) or the growth needs more than the preflighted length, the plan is recomputed and
+  **every** victim of the new plan is retained in the RAM pool before any shrink; if the preflighted plan no longer
+  fits, growth fails before any victim is touched and the parked prefix stays in RAM.
 - **Park/LRU eviction**: when `insert_parked` drops an old parked state to make room in `--cache-ram`, that state is
   simply evicted from the volatile pool (a cache miss, not a disk fallback). It is host-resident, so no GPU copy is
   involved; durable per-LRU-entry persistence would be a separate async-archive request.
@@ -507,14 +514,20 @@ then lets the model grow.
 `GpuModel` has:
 
 ```rust
-/// The slots `kv_grow_unified(s, new)` would reclaim, in the order it would drop them.
-/// Pure: reads capacities and `active`, changes nothing.
-pub fn kv_reclaim_plan(&self, s: usize, new: usize) -> Vec<usize>;
+/// The rounded target and ordered victims for slot `s` to hold `n` tokens. Pure: reads capacities, active
+/// flags, installed K/V buffer lengths and a `mem_info` snapshot; changes nothing.
+pub fn kv_plan(&self, s: usize, n: usize) -> anyhow::Result<KvPlan>;
+pub fn kv_plan_exact(&self, s: usize, n: usize) -> anyhow::Result<KvPlan>; // restore: no proactive step
+pub fn kv_plan_preflight(&mut self, s: usize, n: usize) -> anyhow::Result<KvPlan>; // memoized for apply
 ```
 
-It shares the `reclaim_plan` helper with `kv_grow_unified`. The scheduler uses it for both prompt growth and
-restore growth. The plan is deterministic on the single model thread; no other job can change capacities between
-planning and growing.
+It shares the `reclaim_plan`/`reclaim_plan_physical` helpers with `kv_grow_unified`: victims satisfy both the
+shared token budget and the physical VRAM headroom for the replacement K/V set, largest idle slot first. The
+scheduler uses `kv_plan_preflight` for prompt growth and `kv_plan_exact` for restore growth. The plan is
+deterministic on the single model thread; no other job can change capacities between planning and growing. A
+preflighted plan is applied by the first prefill phase that needs growth even when that phase's `upto` is smaller
+than the full prompt length. A changed capacity or a longer request recomputes the plan and parks its victims in
+the RAM pool before any shrink; a preflighted plan whose headroom no longer fits fails before mutation.
 
 ### 9.4 Minimum work
 
@@ -966,7 +979,7 @@ Done: matching rule, triggers, budget and owner semantics agreed.
 - `--slot-archive-dir`, `--slot-archive-gb` (GiB), `--slot-archive-min-tokens`, `--slot-archive-min-delta`,
   `--slot-archive-versions`;
 - manifest, startup load/rebuild, orphan adoption, LRU/budget GC;
-- checkpoint on divergence, on automatic-restore eviction and on unified reclaim (via `kv_reclaim_plan`);
+- checkpoint on divergence, on automatic-restore eviction and on unified reclaim (via the planned victims of `kv_plan`);
 - automatic longest-prefix restore into a free slot, owner/fingerprint gates, fallback;
 - `GET /slots/archive` (with `?limit=`, `?owner=`, `?fingerprint=`), `DELETE`, `POST action=checkpoint`, metrics;
 - synchronous save/restore, full snapshot, no compression;

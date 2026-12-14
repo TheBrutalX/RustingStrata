@@ -210,9 +210,17 @@ settings: ctx 32768, kv q8, chunk 2048 (calibration), mtp 1 (preset), short 32 (
   current capacity it grows to at least `cap + 2% of --ctx` (minimum 2K, rounded to 1 KiB) and enough for 10%
   headroom, so a long prompt pays the whole-KV staging copy once per step instead of every 1K tokens. A restore is
   exact and grows only to the restored token count. `--ctx` must be at least `256 * N`; a smaller budget
-  is rejected with an error naming `--ctx` and `--parallel`. The reclaimed slot loses its VRAM prefix cache; its
+  is rejected with an error naming `--ctx` and `--parallel`. Growth also checks **physical VRAM headroom**, not
+  just the shared token budget: the replacement K/V set is sized from the installed buffers (so it follows
+  `--kv`/`--k`/`--v` and the layout) and must fit the device's free memory after counting the target's old rows
+  released before the copy, the `--vram-margin` floor and the bytes each idle slot frees down to one row. Idle
+  slots are reclaimed largest-first until both constraints hold. A growth whose token budget fits is no longer
+  started when the bytes do not fit; with no eligible idle victim (for example, all other slots hold active
+  conversations) it fails before any allocation or victim shrink with an error reporting the needed and
+  allocatable MiB, leaving the slot valid. The reclaimed slot loses its VRAM prefix cache; its
   saved prefix is first copied into the bounded host-RAM pool (`--cache-ram`) so it can be restored later (see
-  [Prompt caching](#prompt-caching)). One GPU only; a 1M budget needs `--kv q8` on a 32 GB card. A slot's saved
+  [Prompt caching](#prompt-caching)). One GPU only; on a 32 GB card a 1M budget needs a compact KV type
+  (`--kv q8`/`q4`) and enough free VRAM for the whole replacement set. A slot's saved
   prefix is reused when the next prompt continues it (also after a restore); a diverging prompt parks it in RAM
   instead of clearing it or writing a multi-GB checkpoint synchronously.
 - `--rope-scaling none|linear|yarn` changes the RoPE plan, not only the KV size. `yarn` and `linear` need

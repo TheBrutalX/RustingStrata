@@ -7907,7 +7907,7 @@ impl Serving {
                         // The target's diverging prefix is parked by `cache_begin_unified` during the prefill below,
                         // so the cursor is not moved here. The reclaim victims must be retained now, before
                         // `kv_grow_unified` shrinks them and `drop_slot_cache` invalidates their saved state.
-                        let victims = g.kv_plan(*sl, ids.len()).map(|p| p.victims).unwrap_or_default();
+                        let victims = g.kv_plan_preflight(*sl, ids.len()).map(|p| p.victims).unwrap_or_default();
                         for v in victims {
                             if v != *sl && !g.slot_tokens(v).is_empty() && saved.insert(v) {
                                 let pin = s.pinned[v];
