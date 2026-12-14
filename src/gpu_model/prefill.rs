@@ -2430,6 +2430,67 @@ mod tests {
         assert!(!gm.kv_invalid[0], "the rebuilt slot is usable again");
     }
 
+    /// Issue #194: a unified slot can advertise `kv_cap = 1` while its K/V buffers still hold thousands of rows.
+    /// Growth sizes the staged copy as `buffer_len / cap * target`, so the stale `cap` turns a routine growth into a
+    /// multi-terabyte allocation; a successful rollback then republishes `cap = 1` with the large buffers still
+    /// installed and `kv_invalid = false`, so every retry fails identically. The regression injects that observed
+    /// precondition, allows only a correctly sized allocation, and requires the slot to be poisoned and rebuilt
+    /// through the #192 recovery path before a retry can grow it coherently.
+    #[test]
+    fn unified_kv_growth_recovers_stale_cap_without_oversized_alloc() {
+        let path = write_tiny_qwen3_gguf("unified_stale_cap");
+        let gg = Gguf::open(&path.0).unwrap();
+        let m = Model::load(&gg).unwrap();
+        let (backend, control) = StubBackend::new_with_control();
+        let mut gm = GpuModel::load_slots_kv(&m, backend, 1024, 4, 0, 2, true).unwrap();
+        assert!(gm.kv_unified());
+        gm.use_slot(0);
+        let base = gm.kv0;
+        let upto = 700usize;
+
+        // A coherent plan from the real base capacity and the actual installed buffer byte length. The correct
+        // growth allocation is `buffer_len / base * plan.target`; the stale-cap one is `buffer_len / 1 * target`.
+        let target = gm.kv_plan(0, upto).unwrap().target;
+        let buffer_len = match &gm.layers[0].mixer {
+            Mixer::Attn { kc, .. } => kc[0].len(),
+            _ => unreachable!(),
+        };
+        assert!(buffer_len > 0 && target > base && target >= upto);
+
+        // Inject the observed inconsistent state: publish one token, keep the healthy flag, leave the base buffers.
+        gm.kv_cap[0] = 1;
+        assert!(!gm.kv_invalid[0]);
+        assert!(gm.kv_slot_rows(0).iter().any(|&(_, k, v)| k > 1 && v > 1),
+            "the injected slot must still hold many rows in its buffers");
+
+        // Reject any allocation at or above the stale-cap request but accept the correct growth, the victim shrink
+        // and the staged rollback/restores (all far smaller than this limit).
+        let correct = buffer_len / base * target;
+        control.arm_fail_min(correct + 4096);
+
+        // The first growth must not succeed with a stale cap. Pre-fix this is the injected oversized allocation and
+        // leaves `kv_cap = 1` with `kv_invalid = false`; post-fix the coherence guard poisons the slot before any
+        // allocation. Both are errors; the distinction is asserted on the resulting slot state below.
+        let err = gm.kv_need(0, upto).unwrap_err();
+        eprintln!("first growth with a stale cap failed as expected: {err:#}");
+        assert!(gm.kv_invalid[0],
+            "the stale-cap slot must be invalid, not left healthy with cap=1 after a rollback: {err:#}");
+
+        // Recovery rebuilds the slot at base capacity while the allocation limit is still armed, so a repeated
+        // stale-cap request could not pass. The retry then grows through the normal, correctly sized staged path.
+        gm.recover_invalid_slot(0).unwrap();
+        assert_eq!(gm.kv_cap[0], base);
+        assert!(!gm.kv_invalid[0]);
+        gm.kv_need(0, upto).unwrap_or_else(|e| panic!("retry after recovery failed: {e:#}"));
+        assert!(!gm.kv_invalid[0], "a successful retry must leave the slot healthy");
+        let cap = gm.kv_cap[0];
+        assert!(cap >= upto, "the slot must grow to hold the prompt, got cap {cap}");
+        for (_, k, v) in gm.kv_slot_rows(0) {
+            assert_eq!((k, v), (cap, cap), "the published cap must match every installed K/V buffer");
+        }
+        control.disarm();
+    }
+
     fn write_tiny_mtp_gguf(tag: &str, hc_n: usize) -> TempFile {
         let mut kvs = Vec::new();
         let w_s = |b: &mut Vec<u8>, s: &str| { b.extend((s.len() as u64).to_le_bytes()); b.extend(s.as_bytes()); };
