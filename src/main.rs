@@ -269,7 +269,7 @@ struct Engine {
     /// `tokenizer.chat_template`; implies `--jinja` and is also served from `/apply-template`.
     #[arg(long, value_name = "PATH")]
     chat_template_file: Option<PathBuf>,
-    /// Cap tokens inside `<think>` in `chat` and `serve`, then inject `</think>\n\n` so the model answers immediately (0 = unlimited). A request's `thinking_budget` overrides it.
+    /// Cap tokens inside `<think>` in `chat` and `serve`, then insert the template’s closing `</think>` tag (0 = unlimited). A request's `thinking_budget` overrides it.
     #[arg(long, default_value_t = 0)]
     thinking_budget: usize,
     /// `serve`: the reasoning effort of a request that names none, as its `reasoning_effort`: none, off, minimal,
@@ -622,12 +622,12 @@ impl Runner<'_> {
     /// Feed a prompt that contains image embeddings as a fresh sequence; on the GPU it reuses the earlier request's
     /// state as `chat` does, by `p`'s rows and each image's hash (`hashes`), and keeps the state after `keep` rows.
     /// Returns the logits and the rows reused.
-    fn chat_image(&mut self, p: &vision::Prompt, embs: &[Vec<Vec<f32>>], hashes: &[u64], keep: usize, live: &mut term::Live) -> anyhow::Result<(Vec<f32>, usize)> {
+    fn chat_image(&mut self, p: &vision::Prompt, embs: &[Vec<Vec<f32>>], hashes: &[u64], sys: usize, keep: usize, live: &mut term::Live) -> anyhow::Result<(Vec<f32>, usize)> {
         live.prefill_total(p.ids.len());
         let (logits, reused) = match self {
             Runner::Cpu(m, st) => { *st = State::new(&m.cfg); Ok((vision::feed_prompt(m, st, p, embs)?, 0)) }
-            Runner::Gpu(g) => g.prefill_image_with(p, embs, hashes, keep, &mut |_| Ok(())),
-            Runner::Slot(c) => c.chat_image(p, embs, hashes, keep),
+            Runner::Gpu(g) => g.prefill_image_cached_with(p, embs, hashes, sys, keep, &mut |_| Ok(())),
+            Runner::Slot(c) => c.chat_image(p, embs, hashes, sys, keep),
             Runner::Own(_) => anyhow::bail!("image input on a model outside the main engine"),
             #[cfg(test)]
             Runner::Scripted { .. } => anyhow::bail!("image input on a scripted test runner"),
@@ -3274,12 +3274,13 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             let t0 = Instant::now();
             let (logits, n_prompt) = match vision_prompt {
                 None => (r.prefill(&ids)?, ids.len()),
-                Some((p, input)) => (r.chat_image(&p, &input.embeddings, &[], 0, &mut _live)?.0, p.ids.len()),
+                Some((p, input)) => (r.chat_image(&p, &input.embeddings, &[], 0, 0, &mut _live)?.0, p.ids.len()),
             };
             let t1 = Instant::now();
             let (cpu0, split0) = (r.cpu_secs(), r.split_secs());
             let cap = room(&engine, n_prompt, n);
-            let think_cap = Some((prompt.trim_end().ends_with("<think>"), engine.thinking_budget));
+            let tpl = Template::detect(g.meta.get("tokenizer.chat_template").and_then(|v| v.as_str()));
+            let think_cap = Some((prompt.trim_end().ends_with("<think>"), engine.thinking_budget, tpl.think_close_newlines()));
             let (out, _) = decode(&mut r, &tok, engine.mtp() > 0, &mut engine.sampler(), logits, cap, think_cap, &mut |t| { print!("{t}"); std::io::stdout().flush()?; Ok(false) })?;
             let (pp, tg) = ((t1 - t0).as_secs_f64(), t1.elapsed().as_secs_f64());
             if out.len() == cap && cap < n { eprint!("\n(stopped: the context is full at {} tokens; raise --ctx)", engine.ctx); }
@@ -3743,14 +3744,14 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                     Some(input) => {
                         let p = build_image_prompt(&tok, input, &image, &prompt)?;
                         let ids = p.ids.clone();
-                        let logits = r.chat_image(&p, &input.embeddings, &[], 0, &mut _live)?.0;
+                        let logits = r.chat_image(&p, &input.embeddings, &[], 0, 0, &mut _live)?.0;
                         (ids, logits)
                     }
                     None => match &video_input {
                         Some(input) => {
                             let p = build_video_prompt(&tok, input, &video_stamps, &prompt)?;
                             let ids = p.ids.clone();
-                            let logits = r.chat_image(&p, &input.embeddings, &[], 0, &mut _live)?.0;
+                            let logits = r.chat_image(&p, &input.embeddings, &[], 0, 0, &mut _live)?.0;
                             (ids, logits)
                         }
                         None => {
@@ -3759,7 +3760,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                         }
                     },
                 };
-                let think_cap = Some((prompt.trim_end().ends_with("<think>"), engine.thinking_budget));
+                let think_cap = Some((prompt.trim_end().ends_with("<think>"), engine.thinking_budget, tpl.think_close_newlines()));
                 smp.hist.clear();  // the penalties count this reply only, not the earlier turns
                 // The reasoning is dim on a terminal; it starts in the prompt when the template opens the block itself.
                 let dim = term::out();
@@ -5564,13 +5565,30 @@ fn dry_breakers(tok: &Tokenizer, model: &str) -> std::sync::Arc<Vec<bool>> {
     b
 }
 
+/// Keep the EOS only when decode stopped on it. A later draft may also contain
+/// EOS after a length limit or a stop string, past text the caller saw.
+fn reply_keep_len(fed: &[u32], out_len: usize, fed_eos: bool, ends_ws: impl Fn(&[u32]) -> anyhow::Result<bool>) -> anyhow::Result<usize> {
+    if fed_eos { return Ok(out_len + 1); }
+    let mut k = out_len.min(fed.len());
+    while k > 0 && ends_ws(&fed[..k])? { k -= 1; }
+    Ok(k)
+}
+
+/// Forced close-think string for `--thinking-budget`: bare `</think>` for templates without surrounding newlines
+/// (Qwen4), or `</think>\n\n` / `\n</think>\n\n` for newline-delimited templates (Qwen3.6 / Xml).
+fn think_close_str(close_nl: bool, tail: &str) -> &'static str {
+    if !close_nl { "</think>" } else if tail.ends_with('\n') { "</think>\n\n" } else { "\n</think>\n\n" }
+}
+
 /// Decoding of up to `n` tokens after `logits`; `emit` gets each new complete piece of text and returns true to stop.
-/// Natural `<think>` / `</think>` boundaries are tracked on every path regardless of the budget; a positive
-/// `think_cap` budget additionally forces `</think>\n\n` once `out.len() >= budget` while still inside a block.
-/// The tracker lives in the sampler so the next `accept`/`pick` sees a boundary crossed by an accepted token, even
-/// inside a speculative batch (issue #58). Returns the tokens and whether EOS or `emit` stopped it.
+/// Natural `<think>` / `</think>` boundaries are tracked on every path regardless of the budget; the tracker lives
+/// in the sampler so the next `accept`/`pick` sees a boundary crossed by an accepted token, even inside a speculative
+/// batch (issue #58). When `think_cap` is `Some((start_open, budget, close_nl))` with `budget > 0`, a positive budget
+/// additionally forces the template's close — `</think>\n\n` when `close_nl`, bare `</think>` for Qwen4 — once
+/// `out.len() >= budget` while still inside a `<think>` block. The close must match the next turn's rendered history.
+/// Returns the tokens and whether EOS or `emit` stopped it.
 fn decode(r: &mut Runner, tok: &Tokenizer, mtp: bool, smp: &mut Sampler, mut logits: Vec<f32>, n: usize,
-          think_cap: Option<(bool, usize)>,
+          think_cap: Option<(bool, usize, bool)>,
           emit: &mut dyn FnMut(&str) -> anyhow::Result<bool>) -> anyhow::Result<(Vec<u32>, bool)> {
     let eos = tok.eos_ids();
     // `ahead`: the next token when `spec_step` or `step_greedy` already picked it.
@@ -5578,12 +5596,13 @@ fn decode(r: &mut Runner, tok: &Tokenizer, mtp: bool, smp: &mut Sampler, mut log
     let (mut out, mut start, mut row, mut ahead, mut stopped) = (Vec::new(), 0, 0, None, false);
     // Set if this client's slot turned out to have no drafter: the rest of the reply then uses one-token steps.
     let mut plain = false;
-    let (start_open, budget) = think_cap.unwrap_or((false, 0));
+    let mut fed_eos = false;
+    let mut fed = Vec::new();  // the tokens the GPU model took, for `keep_reply`
+    let (start_open, budget, close_nl) = think_cap.unwrap_or((false, 0, true));
     // Natural boundaries must be tracked with budget 0 (unlimited) too: only the forced close is budget-gated.
     // The sampler feeds the tracker from every token it accepts, so a boundary crossed inside a speculative batch
     // is visible to the very next pick; `decode` only catches up tokens a greedy speculative step did not note.
     smp.boundary = Some(ThinkBoundary::new(start_open).with_texts(tok.token_texts()));
-    let mut fed = Vec::new();  // the tokens the GPU model took, for `keep_reply`
     // A dynamic temperature follows the think/answer phase even without a budget. The phase the applied
     // temperature belongs to is tracked locally: `Sampler::note` syncs `smp.in_think` from the boundary tracker
     // on every picked/accepted token, so the sampler field cannot detect the transition it just caused (#186 F1).
@@ -5635,14 +5654,14 @@ fn decode(r: &mut Runner, tok: &Tokenizer, mtp: bool, smp: &mut Sampler, mut log
             g.mark_reply(fed.len(), row)?;
         }
         let toks = match r {
-            Runner::Gpu(g) if free && mtp && g.ngram.is_some() => {
+            Runner::Gpu(g) if free && mtp && g.ngram.is_some() && n - out.len() > g.k + 1 => {
                 let (toks, nx, rw) = g.hybrid_spec_step(next, row, smp)?;
                 (ahead, row) = (Some(nx), rw);
                 toks
             }
             Runner::Gpu(g) if free && mtp => {
-                // No drafts past the token limit: the state kept for the next turn ends where the reply does.
-                let cap = if g.has_dflash() || g.has_ext_draft() { g.k } else { g.k.min(n - out.len() - 1) };
+                // The first token is already in out. Every later step still needs room for next.
+                let cap = if g.has_dflash() || g.has_ext_draft() { g.k } else { g.k.min(n - out.len() - usize::from(!first)) };
                 // The last token, whitespace: the next history trims it, so the state kept for it stays before it.
                 if cap == 0 && !g.has_dflash() && !g.has_ext_draft() && tok.decode(&[next]).is_ok_and(|s| !s.is_empty() && s.trim().is_empty()) {
                     if !first {
@@ -5696,8 +5715,8 @@ fn decode(r: &mut Runner, tok: &Tokenizer, mtp: bool, smp: &mut Sampler, mut log
             _ => logits = r.step(next)?,
         } } } }
         for t in toks.into_iter().skip(first as usize) {
-            if eos.contains(&t) { stopped = true; break 'outer; }
             if out.len() == n { break; }
+            if eos.contains(&t) { fed_eos = true; stopped = true; break 'outer; }
             out.push(t);
             term::decoded(1);
             // Greedy speculative steps accept drafts without calling the sampler: catch their text up here so
@@ -5716,7 +5735,9 @@ fn decode(r: &mut Runner, tok: &Tokenizer, mtp: bool, smp: &mut Sampler, mut log
             None => (smp.in_think, false, false),
         };
         if budget > 0 && in_think && !saw_close && out.len() >= budget && out.len() < n {
-            let close_str = if tail_nl { "</think>\n\n" } else { "\n</think>\n\n" };
+            // Template-aware close (upstream c706b9f8): bare `</think>` for Qwen4, newline-delimited otherwise.
+            // Feed the boundary tracker's tail (which covers speculative tokens), not a locally accumulated one.
+            let close_str = think_close_str(close_nl, if tail_nl { "\n" } else { "" });
             let mut close_ids = tok.encode(close_str)?;
             close_ids.truncate(n - out.len());
             if !close_ids.is_empty() {
@@ -5757,11 +5778,7 @@ fn decode(r: &mut Runner, tok: &Tokenizer, mtp: bool, smp: &mut Sampler, mut log
         let _ = ng.save_dynamic();
     }
     if let Runner::Gpu(g) = r {
-        // Templates trim the reply: its trailing whitespace is not in the next history.
-        let mut keep = fed.len();
-        if !fed.last().is_some_and(|t| eos.contains(t)) {
-            while keep > 0 && tok.decode(&fed[..keep])?.ends_with(char::is_whitespace) { keep -= 1; }
-        }
+        let keep = reply_keep_len(&fed, out.len(), fed_eos, |s| Ok(tok.decode(s)?.ends_with(char::is_whitespace)))?;
         g.keep_reply(&fed, row, fed.len() - keep)?;
     }
     Ok((out, stopped))
@@ -7083,7 +7100,7 @@ enum Job {
     /// `gone` is set when the client leaves while the chat waits for a slot; the chat is then dropped.
     Chat { ids: Vec<u32>, sys: usize, keep: usize, owner: u64, conversation: Option<String>, gone: std::sync::Arc<std::sync::atomic::AtomicBool>, back: std::sync::mpsc::Sender<anyhow::Result<(Vec<f32>, usize, usize, Instant)>> },
     /// `prefill_image_with` in a free slot, answered as `Chat`.
-    Image { p: vision::Prompt, embs: Vec<Vec<Vec<f32>>>, hashes: Vec<u64>, keep: usize, owner: u64, gone: std::sync::Arc<std::sync::atomic::AtomicBool>, back: std::sync::mpsc::Sender<anyhow::Result<(Vec<f32>, usize, usize, Instant)>> },
+    Image { p: vision::Prompt, embs: Vec<Vec<Vec<f32>>>, hashes: Vec<u64>, sys: usize, keep: usize, owner: u64, gone: std::sync::Arc<std::sync::atomic::AtomicBool>, back: std::sync::mpsc::Sender<anyhow::Result<(Vec<f32>, usize, usize, Instant)>> },
     /// One decode step in a slot the request holds; answers the greedy next token and the logits if `logits`.
     Step { slot: usize, token: u32, logits: bool, back: std::sync::mpsc::Sender<anyhow::Result<(u32, Vec<f32>)>> },
     /// One speculative decode step in a slot the request holds: with an MTP head `GpuModel::spec_step` drafts from
@@ -7150,9 +7167,9 @@ impl Client {
         let conversation = self.conversation.clone();
         self.submit(|owner, gone, back| Job::Chat { ids, sys, keep, owner, conversation, gone, back })
     }
-    fn chat_image(&mut self, p: &vision::Prompt, embs: &[Vec<Vec<f32>>], hashes: &[u64], keep: usize) -> anyhow::Result<(Vec<f32>, usize)> {
+    fn chat_image(&mut self, p: &vision::Prompt, embs: &[Vec<Vec<f32>>], hashes: &[u64], sys: usize, keep: usize) -> anyhow::Result<(Vec<f32>, usize)> {
         let (p, embs, hashes) = (p.clone(), embs.to_vec(), hashes.to_vec());
-        self.submit(|owner, gone, back| Job::Image { p, embs, hashes, keep, owner, gone, back })
+        self.submit(|owner, gone, back| Job::Image { p, embs, hashes, sys, keep, owner, gone, back })
     }
 
     /// Send one explicit slot operation to the model thread and wait for its JSON answer.
@@ -7977,11 +7994,11 @@ impl Serving {
                                     g.conversation = conversation.clone();
                                     vec![g.prefill_cached_with(ids, *sys, *keep, &mut between)]
                                 }
-                                (sl, Job::Image { p, embs, hashes, keep, owner, .. }) => {
+                                (sl, Job::Image { p, embs, hashes, sys, keep, owner, .. }) => {
                                     g.use_slot(*sl);
                                     g.owner = *owner;
                                     g.conversation = None;
-                                    vec![g.prefill_image_with(p, embs, hashes, *keep, &mut between)]
+                                    vec![g.prefill_image_cached_with(p, embs, hashes, *sys, *keep, &mut between)]
                                 }
                                 _ => unreachable!(),
                             }
@@ -9332,7 +9349,9 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, mut l: Option<&mu
                         // `JinjaTemplate`; reuse only happens when `ids.starts_with(h)` still holds, so a differing
                         // render simply degrades the cache hit instead of feeding wrong rows.
                         let input = image_input.as_ref().unwrap();
-                        let (logits, reused) = r.chat_image(p, &input.embeddings, &input.hashes, *keep, &mut _live)?;
+                        // The system prompt's length, when the prompt starts with it, for `prefill_image_body` to stash.
+                        let n_sys = if !system.is_empty() && p.ids.starts_with(&sys_ids) { sys_ids.len() } else { 0 };
+                        let (logits, reused) = r.chat_image(p, &input.embeddings, &input.hashes, n_sys, *keep, &mut _live)?;
                         (p.ids.clone(), logits, reused)
                     }
                     None => r.chat(ids.clone(), &hist_ids,
@@ -9355,7 +9374,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, mut l: Option<&mu
                     }
                 }
                 let mut last_stream_activity = Instant::now();
-                let think_cap = Some((think_open, req.thinking_budget.unwrap_or(e.thinking_budget)));
+                let think_cap = Some((think_open, req.thinking_budget.unwrap_or(e.thinking_budget), tpl.think_close_newlines()));
                 decode(r, tok, e.mtp() > 0, &mut smp, logits, n, think_cap, &mut |t| {
                     s.stats.lock().unwrap().live_tokens += 1;
                     // A client that left stops the reply (a stream notices on the next write; held text writes nothing).
@@ -12162,7 +12181,7 @@ mod reasoning_boundary_tests {
         let mut smp = sampler(true);
         let mut pieces = Vec::new();
         let (out, _) = decode(&mut r, &tok, false, &mut smp, forced_logits(&script, script[0]), script.len(),
-            Some((true, 0)), &mut |s| { pieces.push(s.to_string()); Ok(false) }).unwrap();
+            Some((true, 0, true)), &mut |s| { pieces.push(s.to_string()); Ok(false) }).unwrap();
         assert_eq!(out, script, "scripted decode changed the token stream");
         assert!(!smp.in_think, "budget 0 left the sampler inside the naturally closed thinking block");
         assert!(smp.hist.ends_with(&[32]), "answer token was not recorded with outside-thinking history: {:?}", smp.hist);
@@ -12190,7 +12209,7 @@ mod reasoning_boundary_tests {
         let mut r = Runner::Scripted { tokens: script.clone(), at: 0 };
         let mut smp = sampler(false);
         decode(&mut r, &tok, false, &mut smp, forced_logits(&script, script[0]), script.len(),
-            Some((false, 0)), &mut |_| Ok(false)).unwrap();
+            Some((false, 0, true)), &mut |_| Ok(false)).unwrap();
         assert!(!smp.in_think, "sampler stayed inside the closed block: {:?}", smp.hist);
         // The tokens that write `<think>` are recorded as before (the scan used to run after `note`); the body and
         // the closing marker must not be, and the answer uses the outside-thinking penalties.
@@ -12211,7 +12230,7 @@ mod reasoning_boundary_tests {
         let mut smp = Sampler { temp: 0.01, rng: 7, think_temp: Some(0.01), answer_temp: Some(1000.0),
             ..Sampler::greedy() };
         let (out, _) = decode(&mut r, &tok, false, &mut smp, forced_logits(&script, script[0]), script.len(),
-            Some((true, 0)), &mut |_| Ok(false)).unwrap();
+            Some((true, 0, true)), &mut |_| Ok(false)).unwrap();
         assert_eq!(&out[..4], &script[..4], "think phase did not follow the scripted close tokens: {out:?}");
         assert!(!smp.in_think, "the close was not picked");
         // At the think temperature the fifth pick is the argmax (script token 32). At `answer_temp = 1000` the
@@ -12230,7 +12249,7 @@ mod reasoning_boundary_tests {
         let mut smp = sampler(true);
         let mut pieces = Vec::new();
         decode(&mut r, &tok, false, &mut smp, forced_logits(&script, script[0]), script.len() + 8,
-            Some((true, 4)), &mut |s| {
+            Some((true, 4, true)), &mut |s| {
                 pieces.push(s.to_string());
                 let text = pieces.concat();
                 Ok(text.contains("</think>") && text.contains('A'))
@@ -13107,5 +13126,34 @@ mod dockerignore_tests {
         assert!(is_dockerignored(&rules, ".git/HEAD"));
         assert!(is_dockerignored(&rules, ".github/workflows/ci.yml"));
         assert!(is_dockerignored(&rules, "examples/ds_run.rs"));
+    }
+}
+
+#[cfg(test)]
+mod reply_cache_tests {
+    use super::{reply_keep_len, think_close_str};
+    use rusting_strata::chat::Template;
+
+    #[test]
+    fn only_keep_eos_when_it_ended_the_reply() {
+        let keep = |ids: &[u32], n, ended| reply_keep_len(ids, n, ended, |s| Ok(s.last() == Some(&88))).unwrap();
+        assert_eq!(keep(&[1, 2, 99], 2, true), 3);
+        assert_eq!(keep(&[1, 2, 3, 99, 4, 5], 3, true), 4);
+        assert_eq!(keep(&[1, 2, 3, 4, 5], 3, false), 3);
+        assert_eq!(keep(&[1, 2, 88, 88, 4], 4, false), 2);
+        // EOS after a length limit, or just after a stop string, was never consumed.
+        assert_eq!(keep(&[1, 2, 3, 4, 99], 3, false), 3);
+        assert_eq!(keep(&[1, 2, 3, 99], 3, false), 3);
+    }
+
+    #[test]
+    fn forced_close_matches_template() {
+        // Template-aware thinking_budget close string.
+        assert_eq!(think_close_str(false, "hello"), "</think>");
+        assert_eq!(think_close_str(false, "hello\n"), "</think>");
+        assert_eq!(think_close_str(true, "hello"), "\n</think>\n\n");
+        assert_eq!(think_close_str(true, "hello\n"), "</think>\n\n");
+        assert!(!Template::Qwen4 { effort: None }.think_close_newlines());
+        assert!(Template::Xml.think_close_newlines());
     }
 }
