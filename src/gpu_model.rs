@@ -36,6 +36,16 @@ const KV_LADDER: usize = 4;
 /// prefill attention reads per 32-key group (with 16-key tiles, HIP at head_dim 256, a tile at an odd 16 reads the
 /// bits of the next 4 blocks; a drop of 32 moved where that lands and changed the output).
 const KV_DROP_STEP: usize = 128;
+
+/// The old buffers stay live until every replacement has been allocated.
+fn kv_replacement_bytes(bytes: usize, cap: usize, new: usize) -> usize {
+    bytes / cap * new
+}
+
+/// Aim to leave the full placement margin and 64 MiB slack after allocating the replacements.
+fn kv_growth_shrink(need: usize, free: usize, vram_margin: usize) -> usize {
+    need.saturating_add(vram_margin).saturating_sub(free).saturating_add(64 << 20)
+}
 use crate::backend::{att_gqa_min, ATT_SPLITS, Backend, Buf, GpuTensor};
 use crate::expert_cache::ExpertCache;
 use crate::model::Model;
@@ -605,7 +615,7 @@ struct Shortlist {
 
 /// The draft file's metadata sizes the DFlash buffers and the kernels write its tensors' outputs through raw
 /// addresses, so the two must agree (and fit the target's shared buffers) before anything is allocated.
-pub(crate) fn dflash_check(m: &Model, dc: &crate::config::DFlashConfig) -> anyhow::Result<()> {
+pub(crate) fn dflash_check(m: &Model, dc: &crate::config::DFlashConfig, backend: &str) -> anyhow::Result<()> {
     let c = &m.cfg;
     let (ne, q, kv, hd, ff) = (dc.n_embd, dc.n_head * dc.head_dim, dc.n_head_kv * dc.head_dim, dc.head_dim, dc.n_ff);
     ensure!(dc.n_layer > 0 && ne == c.n_embd && hd > 0 && dc.n_head_kv > 0 && dc.n_head.is_multiple_of(dc.n_head_kv) && dc.n_head > 0
@@ -614,6 +624,9 @@ pub(crate) fn dflash_check(m: &Model, dc: &crate::config::DFlashConfig) -> anyho
         dc.n_layer, c.n_embd, dc.n_head, dc.n_head_kv, dc.n_rot, dc.mask_token_id);
     let dim = |name: String, rows: usize, cols: usize| -> anyhow::Result<()> {
         let t = m.w.get(&name)?;
+        // Auxiliary drafts bypass the target GGUF type check. F16 is expanded on upload.
+        ensure!(t.ty == GgmlType::F16 || t.ty.gpu(backend),
+            "draft model: {name} has type {}, which the {backend} backend does not support yet", t.ty.name());
         ensure!(t.rows == rows && t.cols == cols, "draft model: {name} is {}x{}, its metadata needs {rows}x{cols}", t.rows, t.cols);
         Ok(())
     };
@@ -1780,7 +1793,7 @@ impl<'a> GpuModel<'a> {
         let output = if last { Some(up("output.weight").or_else(|_| up("token_embd.weight"))?) } else { None };
         let dflash = if k > 0 && last && ns == 1 {
             if let Some(dc) = c.dflash.clone() {
-                dflash_check(m, &dc)?;
+                dflash_check(m, &dc, gpu.name())?;
                 let df_kv = dc.n_head_kv * dc.head_dim;
                 let df_q = dc.n_head * dc.head_dim;
                 let df_attp = dc.n_head * ATT_SPLITS * (dc.head_dim + 2);
@@ -3603,24 +3616,26 @@ impl<'a> GpuModel<'a> {
             for l in this.layers.iter().chain(this.mtp.as_ref().map(|h| &h.layer)) {
                 if let Mixer::Attn { kc, vc, .. } = &l.mixer {
                     for b in [&kc[s], &vc[s]] {
-                        fresh.push(g.alloc(b.len() / cap * new).map_err(|e| KvNoRoom(format!(
+                        fresh.push(g.alloc(kv_replacement_bytes(b.len(), cap, new)).map_err(|e| KvNoRoom(format!(
                             "no VRAM to grow a slot's KV cache to {new} positions (lower --parallel or --ctx): {e:#}")))?);
                     }
                 }
             }
             Ok(fresh)
         };
-        // Bytes the new caches of every layer need over the old ones.
+        // Peak additional memory while both sets of buffers are live.
         let need: usize = self.layers.iter().chain(self.mtp.as_ref().map(|h| &h.layer)).filter_map(|l| match &l.mixer {
-            Mixer::Attn { kc, vc, .. } => Some([&kc[s], &vc[s]].into_iter().map(|b| (b.len() / cap * new).saturating_sub(b.len())).sum::<usize>()),
+            Mixer::Attn { kc, vc, .. } => Some([&kc[s], &vc[s]].into_iter().map(|b| kv_replacement_bytes(b.len(), cap, new)).sum::<usize>()),
             _ => None,
         }).sum();
         let mut fresh = match grow(self) {
             Ok(f) => f,
             Err(e) if self.cache.is_some() && e.is::<KvNoRoom>() => {
-                // The expert slots take the VRAM the growth needs: give the cache up to this free size (main's own
-                // `ExpertCache::resize`, which refills by the routing counts) and try once more.
-                let short = g.mem_info().map_or(need, |(free, _)| need.saturating_sub(free) + (64 << 20));
+                // Reclaim enough expert slots for the full retry, including the configured margin.
+                let short = g.mem_info().map_or(need, |(free, total)| {
+                    let margin = if crate::backend::margin_floor() && self.vram_margin < total { self.vram_margin } else { 0 };
+                    kv_growth_shrink(need, free, margin)
+                });
                 let cache = self.cache.as_mut().unwrap();
                 let budget = cache.slot_bytes_total().saturating_sub(short);
                 if cache.resize(self.m, g, budget)? { g.graph_clear()?; }
@@ -4636,8 +4651,9 @@ impl<'a> GpuModel<'a> {
             // A kept reply supersedes the state at the end of its history (`insert_parked` drops a state the new one
             // continues), but a next turn that renders the reply differently (reasoning dropped) continues only that
             // history: in memory the stash serves it, so the file keeps it too, as `save_slot` does. Parked after
-            // the reply, so the reply does not drop it.
-            let stash = self.stash_parked(&pk)?;
+            // the reply, so the reply does not drop it. Only when `cache_ram` holds both: the stash is parked last,
+            // so it would push the reply out, and the reply is the state a turn that keeps it continues.
+            let stash = self.stash_parked(&pk)?.filter(|st| st.bytes() + pk.bytes() <= self.cache_ram);
             self.insert_parked(pk);
             if let Some(st) = stash { self.insert_parked(st); }
             self.save_prompt_cache()?;
@@ -6699,7 +6715,7 @@ impl<'a> GpuModel<'a> {
                         _ => (0, 0),
                     };
                     let out_gemm = vg && (nh * hd) % 64 == 0;
-                    let host = sel == 0 && sink_addr == 0 && win == 0 && crate::host_attn::on_host(il)
+                    let host = sel == 0 && sink_addr == 0 && win == 0 && il < c.n_layer && crate::host_attn::on_host(il)
                         && g.attn_host(p("q"), kc[self.cur].addr(), vc[self.cur].addr(), if c.q_gate { p("qg") } else { 0 }, p("att"), step, nh, nkv, hd, 1.0 / (hd as f32).sqrt(), nt)?;
                     let aq = if host { 0 } else { g.attn_decode_q(p("q"), kc[self.cur].addr(), vc[self.cur].addr(), if c.q_gate { p("qg") } else { 0 }, p("att"), p("attp"), step, nh, nkv, hd,
                                              1.0 / (hd as f32).sqrt(), gq, nt, if out_gemm || dense.is_some() { 0 } else { p("attq") }, sel, sst, sink_addr, win)? };
@@ -7572,6 +7588,28 @@ mod tests {
         assert_eq!(g.take(6), 1); // then it tries one again
         g.feedback(1, 1, 6); // accepted: ramps back
         assert_eq!(g.take(6), 2);
+    }
+
+    #[test]
+    fn kv_retry_needs_the_entire_replacement() {
+        let mib = 1 << 20;
+        let need = super::kv_replacement_bytes(768 * mib, 3072, 4096);
+        assert_eq!(need, 1024 * mib);
+        let short = super::kv_growth_shrink(need, 512 * mib, 512 * mib);
+        assert_eq!(short, 1088 * mib);
+    }
+
+    #[test]
+    fn kv_growth_shrink_covers_vram_margin() {
+        let (need, free, margin) = (70usize << 20, 515usize << 20, 1024usize << 20);
+        let short = super::kv_growth_shrink(need, free, margin);
+        assert_eq!(short, (70 + 1024 - 515 + 64) << 20);
+        assert!(free + short >= need + margin, "after the shrink and growth the margin is still free");
+        // When free is below the margin, the old `need - free + 64 MiB` left only 64 MiB after the growth.
+        let old = need.saturating_sub(free).saturating_add(64 << 20);
+        assert!(free + old - need < margin);
+        // A shrink never underflows when free already covers margin + need.
+        assert_eq!(super::kv_growth_shrink(10 << 20, 2000 << 20, margin), 64 << 20);
     }
 
     /// The fast-path method is off without a cache (CPU experts or a dense model): the compile-time check that the
