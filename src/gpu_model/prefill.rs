@@ -2429,10 +2429,12 @@ mod tests {
         let gg = Gguf::open(&path.0).unwrap();
         let m = Model::load(&gg).unwrap();
         let (backend, control) = StubBackend::new_with_control();
-        let mut gm = GpuModel::load_slots_kv(&m, backend, 1024, 4, 0, 2, true).unwrap();
+        let mut gm = GpuModel::load_slots_kv(&m, backend, 1025, 4, 0, 2, true).unwrap();
         assert!(gm.kv_unified());
         let base = gm.kv0;
         assert_eq!(gm.kv_cap[0], base);
+        // Leave the token budget room for slot 0 to double: one spare token plus slot 1 at its floor.
+        gm.kv_resize(1, 1, false).unwrap();
 
         // Grow slot 0 through the normal staged path while VRAM is still unlimited.
         gm.kv_resize(0, base * 2, true).unwrap();
@@ -2463,8 +2465,9 @@ mod tests {
         let gg = Gguf::open(&path.0).unwrap();
         let m = Model::load(&gg).unwrap();
         let (backend, control) = StubBackend::new_with_control();
-        let mut gm = GpuModel::load_slots_kv(&m, backend, 1024, 4, 0, 2, true).unwrap();
+        let mut gm = GpuModel::load_slots_kv(&m, backend, 1025, 4, 0, 2, true).unwrap();
         let base = gm.kv0;
+        gm.kv_resize(1, 1, false).unwrap();
         gm.kv_resize(0, base * 2, true).unwrap();
 
         // The fixed path allocates tiny placeholders, releases the old set, then allocates the real buffers.
@@ -2723,6 +2726,107 @@ mod tests {
     /// placeholders of a target growth, which are smaller than one KV row).
     fn growth_allocs(allocs: &[usize], per_row: usize) -> Vec<usize> {
         allocs.iter().copied().filter(|&b| b >= per_row).collect()
+    }
+
+    /// Issue #202: shrinking an idle unified slot returns rows to the unallocated KV quota, but that quota must stay
+    /// reserved against non-KV allocations. A 2,000-row non-KV allocation fits the 3,000 rows of free VRAM yet would
+    /// eat 2,000 of the 2,047 protected rows; it must fail before the allocator. The admitted 3,000-token growth of
+    /// slot 0 then spends its lease and succeeds inside the same physical ceiling, and the remaining reserve still
+    /// blocks the next over-reserve allocation while unreserved headroom stays allocatable.
+    #[test]
+    fn unified_kv_shrink_reserves_released_bytes_from_non_kv_allocation() {
+        let path = write_tiny_qwen3_gguf("unified_kv_quota_reserve");
+        let gg = Gguf::open(&path.0).unwrap();
+        let m = Model::load(&gg).unwrap();
+        let (backend, control) = StubBackend::new_with_control();
+        let mut gm = GpuModel::load_slots_kv(&m, backend, 4096, 4, 0, 2, true).unwrap();
+        let per_row = per_row_bytes(&gm);
+        assert_eq!(gm.kv_caps(), &[2048, 2048]);
+        gm.kv_resize(1, 1, false).unwrap();
+        assert_eq!(gm.kv_caps(), &[2048, 1], "slot 1 is back to its one-row floor");
+
+        // Model 3,000 rows of free VRAM after the shrink (freed slot-1 rows included), with the stub ceiling
+        // enforcing the same physical limit on live buffers.
+        let free_rows = 3000usize;
+        control.set_ceiling(control.live_bytes() + free_rows * per_row);
+        control.set_mem_free_tracking(free_rows * per_row);
+        let before = control.alloc_count();
+        let non_kv = gm.gpu.alloc(2000 * per_row);
+        assert!(non_kv.is_err(), "a non-KV allocation must not consume the unified KV reserve: {:?}", non_kv.as_ref().err());
+        assert_eq!(control.alloc_count(), before, "the refusal must happen before reaching the allocator");
+
+        // The authorized whole-prompt growth of slot 0 may consume its own lease: 3,000 rows round to 3,072.
+        gm.set_active(&[true, false]);
+        gm.use_slot(0);
+        let plan = gm.kv_admit_request(0, 3000).unwrap();
+        assert_eq!(plan.target, 3072);
+        gm.kv_apply_request(0, false).unwrap();
+        assert_eq!(gm.kv_caps()[0], 3072);
+        gm.kv_clear_request(0);
+        // Live K/V is now 3,073 of 4,096 budget rows, leaving 1,023 protected rows. The card has 1,976 rows of
+        // physical free memory, so 953 rows remain available to non-KV allocations.
+        let refused = gm.gpu.alloc(1000 * per_row);
+        assert!(refused.is_err(), "the remaining KV reserve must still block non-KV allocations: {:?}", refused.as_ref().err());
+        let allowed = gm.gpu.alloc(500 * per_row);
+        assert!(allowed.is_ok(), "non-KV memory outside the reserve must stay allocatable: {:?}", allowed.err());
+    }
+
+    /// Issue #202: two whole-prompt reservations cannot both draw the same protected quota. After shrinking both
+    /// slots to 512 rows, slot 0's 1,500-token plan (1,536 rows) claims 1,024 of the 1,024 free quota rows; slot 1's
+    /// identical plan must fail before mutating anything. Clearing slot 0's reservation releases the claim, and a
+    /// replan of slot 0 to a fitting prompt releases it too.
+    #[test]
+    fn unified_kv_overlapping_prompt_reservations_cannot_double_commit() {
+        let path = write_tiny_qwen3_gguf("unified_kv_quota_claims");
+        let gg = Gguf::open(&path.0).unwrap();
+        let m = Model::load(&gg).unwrap();
+        let (backend, control) = StubBackend::new_with_control();
+        let mut gm = GpuModel::load_slots_kv(&m, backend, 4096, 4, 0, 2, true).unwrap();
+        let per_row = per_row_bytes(&gm);
+        gm.kv_resize(0, 512, false).unwrap();
+        gm.kv_resize(1, 512, false).unwrap();
+        control.set_mem_free(8192 * per_row);
+
+        // 2,048 rows of quota are unallocated; each 2,500-token plan rounds to 3,072 rows and needs 2,560 more.
+        let plan0 = gm.kv_admit_request(0, 2500).unwrap();
+        assert_eq!(plan0.target, 3072);
+        assert!(plan0.victims.is_empty());
+        assert_eq!(gm.kv_caps(), &[512, 512], "admission does not mutate capacities");
+        let err = gm.kv_admit_request(1, 2500).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("quota") || msg.contains("reserve"), "error must name the quota reservation: {msg}");
+        assert!(gm.kv_request[0].is_some(), "the first reservation must stay intact");
+        assert!(gm.kv_request[1].is_none(), "the rejected reservation must not be retained");
+        assert_eq!(gm.kv_caps(), &[512, 512]);
+        gm.kv_clear_request(0);
+        let plan1 = gm.kv_admit_request(1, 2500).unwrap();
+        assert_eq!(plan1.target, 3072, "clearing slot 0's claim must release the reserved bytes");
+
+        // Replanning the same slot replaces its claim: a fitting prompt drops the 2,560-row claim, so the other
+        // slot's plan is admitted again.
+        gm.kv_clear_request(1);
+        gm.kv_admit_request(0, 2500).unwrap();
+        let replan = gm.kv_admit_request(0, 512).unwrap();
+        assert_eq!(replan.target, 512);
+        let plan1 = gm.kv_admit_request(1, 2500).unwrap();
+        assert_eq!(plan1.target, 3072);
+        gm.kv_clear_request(1);
+    }
+
+    /// Issue #202: outside unified KV (`kv_budget == 0`) there is no KV quota reserve, so the ordinary allocation
+    /// path behaves as before (the configured margin stays the only policy, and #463's non-unified path is untouched).
+    #[test]
+    fn non_unified_kv_has_no_quota_reserve() {
+        let path = write_tiny_qwen3_gguf("non_unified_no_quota");
+        let gg = Gguf::open(&path.0).unwrap();
+        let m = Model::load(&gg).unwrap();
+        let (backend, control) = StubBackend::new_with_control();
+        let gm = GpuModel::load_slots(&m, backend, 2048, 4, 0, 2).unwrap();
+        assert!(!gm.kv_unified());
+        let per_row = per_row_bytes(&gm);
+        control.set_mem_free(100 * per_row);
+        let b = gm.gpu.alloc(200 * per_row);
+        assert!(b.is_ok(), "a non-unified model must not reserve unified KV bytes: {:?}", b.as_ref().err());
     }
 
     /// Issue #200: a token-budget-fitting prompt whose exact whole-prompt target does not fit the device headroom
