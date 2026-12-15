@@ -228,6 +228,17 @@ impl GpuModel<'_> {
     /// Run `tokens` from the current position; returns the logits after the last one. Short prompts (and models
     /// loaded without a prefill chunk) go through the decode step.
     pub fn prefill(&mut self, tokens: &[u32]) -> anyhow::Result<Vec<f32>> {
+        let slot = self.cur;
+        let r = if self.kv_budget > 0 {
+            self.kv_apply_request(slot, false).and_then(|()| self.prefill_inner(tokens))
+        } else {
+            self.prefill_inner(tokens)
+        };
+        self.kv_clear_request(slot);
+        r
+    }
+
+    fn prefill_inner(&mut self, tokens: &[u32]) -> anyhow::Result<Vec<f32>> {
         let t0 = std::time::Instant::now();
         let fresh = self.pos == 0;
         if fresh { self.reset_shortlist(); }
@@ -259,6 +270,7 @@ impl GpuModel<'_> {
     /// `prefill`, calling `between` between two chunks (`serve --parallel` decodes the other slots there; it may
     /// make another slot current, and the prompt's slot is made current again after it).
     pub fn prefill_with(&mut self, tokens: &[u32], between: &mut dyn FnMut(&mut Self) -> anyhow::Result<()>) -> anyhow::Result<Vec<f32>> {
+        if self.kv_budget > 0 { self.kv_apply_request(self.cur, false)?; }
         let short = |s: &mut Self| { let r = s.step_all(tokens); crate::term::prefilled(tokens.len()); r };
         if self.pf_missing() {
             if let Some((min, _)) = self.pf_chunk_bounds() {
@@ -509,7 +521,9 @@ impl GpuModel<'_> {
     /// `prefill_cached` with `prefill_with`'s `between`.
     pub fn prefill_cached_with(&mut self, tokens: &[u32], sys: usize, keep: usize, between: &mut dyn FnMut(&mut Self) -> anyhow::Result<()>)
         -> anyhow::Result<(Vec<f32>, usize)> {
+        let slot = self.cur;
         let r = self.prefill_cached_body(tokens, sys, keep, between);
+        self.kv_clear_request(slot);
         if r.is_err() { let _ = self.pf_end(); }
         r
     }
@@ -517,6 +531,17 @@ impl GpuModel<'_> {
     fn prefill_cached_body(&mut self, tokens: &[u32], sys: usize, keep: usize, between: &mut dyn FnMut(&mut Self) -> anyhow::Result<()>)
         -> anyhow::Result<(Vec<f32>, usize)> {
         anyhow::ensure!(sys <= keep && keep < tokens.len(), "prefill_cached: sys {sys}, keep {keep} of {} tokens", tokens.len());
+        // A direct unified prefill call (outside the scheduler admission) still preflights the complete prompt
+        // before cache selection; an admission already made by the serving path is reused as-is.
+        let slot = self.cur;
+        if self.kv_budget > 0 {
+            let stale = self.kv_request.get(slot).and_then(Option::as_ref).is_some_and(|r| r.prompt != tokens.len());
+            if stale { self.kv_clear_request(slot); }
+            if stale || self.kv_request.get(slot).and_then(Option::as_ref).is_none() {
+                self.kv_admit_request(slot, tokens.len())?;
+            }
+            self.kv_apply_request(slot, false)?;
+        }
         self.drafts_back()?;
         self.reset_shortlist();
         self.note_short_tokens(tokens);
@@ -716,6 +741,7 @@ impl GpuModel<'_> {
     pub fn prefill_slots(&mut self, jobs: &[(usize, u64, Option<&str>, &[u32], usize, usize)], between: &mut dyn FnMut(&mut Self) -> anyhow::Result<()>)
         -> anyhow::Result<Vec<(Vec<f32>, usize)>> {
         let r = self.prefill_slots_run(jobs, between);
+        for j in jobs { self.kv_clear_request(j.0); }
         if r.is_err() { for j in jobs { self.use_slot(j.0); self.reset()?; } }
         r
     }
@@ -737,7 +763,14 @@ impl GpuModel<'_> {
             // recovery) runs. Rebuild the poisoned slot at the same prefill boundary as the single-admission path
             // (issue #191); a healthy slot is a no-op.
             self.recover_invalid_slot(sl)?;
-            self.kv_need(sl, tokens.len())?;
+            if self.kv_budget > 0 {
+                if self.kv_request.get(sl).and_then(Option::as_ref).is_none() {
+                    self.kv_admit_request(sl, tokens.len())?;
+                }
+                self.kv_apply_request(sl, false)?;
+            } else {
+                self.kv_need(sl, tokens.len())?;
+            }
             self.owner = owner;
             self.conversation = conversation.map(str::to_string);
             let n = if self.kv_budget > 0 { self.cache_begin_unified(tokens, keep)? } else { self.cache_begin(tokens, keep)? };
@@ -2927,6 +2960,93 @@ mod tests {
         }
         assert!(gm.kv_caps()[0] > 512, "decode must still grow past the prompt capacity (cap {})", gm.kv_caps()[0]);
         assert_eq!(gm.slot_pos(0), 480);
+    }
+
+    /// Issue #200: a shorter prefix restore (RAM/archive) reuses the whole-prompt reservation rather than growing
+    /// only for the prefix, and a failed automatic restore that erases the target keeps the reservation and its
+    /// capacity for the normal-prefill fallback. The guard is cleared before decode.
+    #[test]
+    fn unified_restore_and_failed_erase_reuse_whole_prompt_reservation() {
+        let path = write_tiny_qwen3_gguf("unified_reservation_restore");
+        let gg = Gguf::open(&path.0).unwrap();
+        let m = Model::load(&gg).unwrap();
+        let (backend, control) = StubBackend::new_with_control();
+        let mut gm = GpuModel::load_slots_kv(&m, backend, 32768, 64, 0, 3, true).unwrap();
+        gm.kv_resize(0, 512, false).unwrap();
+        let per_row = per_row_bytes(&gm);
+        gm.set_active(&[true, true, true]);
+        gm.use_slot(0);
+        let allocs_before = control.alloc_count();
+        let plan = gm.kv_admit_request(0, 5000).unwrap();
+        assert_eq!(plan.target, 5120);
+        assert!(plan.victims.is_empty());
+        gm.kv_apply_request(0, false).unwrap();
+        assert_eq!(gm.kv_caps()[0], 5120);
+        let allocs = growth_allocs(&control.allocations_since(allocs_before), per_row);
+        assert_eq!(allocs.len(), 2, "one target growth pair for admission: {allocs:?}");
+        assert_eq!(allocs.iter().copied().collect::<std::collections::BTreeSet<_>>(),
+            std::collections::BTreeSet::from([per_row / 2 * 5120]));
+        // A restore for a shorter prefix must reuse the full-prompt target with no growth or allocation.
+        let before = control.alloc_count();
+        gm.prepare_segmented_restore(0, 1000, false).unwrap();
+        assert_eq!(gm.kv_caps()[0], 5120);
+        assert!(control.allocations_since(before).is_empty(),
+            "a restore prefix under the reservation must not allocate: {:?}", control.allocations_since(before));
+        // A failed automatic restore erases the target; the reservation and its capacity must survive the reset.
+        gm.use_slot(0);
+        gm.erase_slot(0).unwrap();
+        assert_eq!(gm.kv_caps()[0], 5120, "erase/reset must preserve the reserved capacity");
+        assert!(gm.kv_request[0].is_some(), "the reservation must survive an erased restore target");
+        let tokens: Vec<u32> = (0..5000).map(|i| (i % 100 + 1) as u32).collect();
+        let before = control.alloc_count();
+        let (_, reused) = gm.prefill_cached_with(&tokens, 0, 4000, &mut |_| Ok(())).unwrap();
+        assert_eq!(reused, 0);
+        assert_eq!(gm.kv_caps()[0], 5120);
+        let allocs = growth_allocs(&control.allocations_since(before), per_row);
+        assert!(allocs.is_empty(), "fallback prefill must reuse the reservation, not grow: {allocs:?}");
+        assert_eq!(gm.slot_tokens(0), &tokens[..]);
+        assert!(gm.kv_request[0].is_none(), "the guard must be cleared on completion before decode");
+    }
+
+    /// Issue #200: a standalone (explicit) restore with no request reservation keeps its current exact-prefix
+    /// planning: a 1,000-token prefix grows to 1,024 rows, not to a whole-prompt target.
+    #[test]
+    fn unified_standalone_restore_keeps_exact_prefix_plan() {
+        let path = write_tiny_qwen3_gguf("unified_restore_exact_prefix");
+        let gg = Gguf::open(&path.0).unwrap();
+        let m = Model::load(&gg).unwrap();
+        let (backend, control) = StubBackend::new_with_control();
+        let mut gm = GpuModel::load_slots_kv(&m, backend, 32768, 64, 0, 3, true).unwrap();
+        gm.kv_resize(0, 512, false).unwrap();
+        let per_row = per_row_bytes(&gm);
+        gm.set_active(&[true, true, true]);
+        gm.use_slot(0);
+        let before = control.alloc_count();
+        gm.prepare_segmented_restore(0, 1000, false).unwrap();
+        assert_eq!(gm.kv_caps()[0], 1024, "an explicit restore grows only to the exact rounded prefix");
+        let allocs = growth_allocs(&control.allocations_since(before), per_row);
+        assert_eq!(allocs.len(), 2, "one exact-prefix growth pair: {allocs:?}");
+        assert!(allocs.iter().all(|&b| b == per_row / 2 * 1024), "{allocs:?}");
+    }
+
+    /// Issue #200: the whole-prompt guard exists while the prompt prefills and is gone before decode.
+    #[test]
+    fn unified_request_guard_is_cleared_before_decode() {
+        let path = write_tiny_qwen3_gguf("unified_guard_cleared");
+        let gg = Gguf::open(&path.0).unwrap();
+        let m = Model::load(&gg).unwrap();
+        let mut gm = GpuModel::load_slots_kv(&m, StubBackend::new(), 3072, 64, 0, 3, true).unwrap();
+        gm.use_slot(0);
+        let tokens: Vec<u32> = (0..950).map(|i| (i % 100 + 1) as u32).collect();
+        let mut saw_guard = false;
+        let r = gm.prefill_cached_with(&tokens, 0, 900, &mut |g| {
+            saw_guard |= g.kv_request[0].is_some();
+            Ok(())
+        });
+        r.unwrap();
+        assert!(saw_guard, "the request reservation must stay active through the prefill phases");
+        assert!(gm.kv_request[0].is_none(), "the reservation must be cleared before decode");
+        assert_eq!(gm.kv_caps()[0], 1024);
     }
 
     fn write_tiny_mtp_gguf(tag: &str, hc_n: usize) -> TempFile {

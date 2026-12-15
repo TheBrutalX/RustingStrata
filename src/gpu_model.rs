@@ -1085,9 +1085,9 @@ pub struct GpuModel<'a> {
     kv_budget: usize,
     /// Slots a request holds (`serve`), so growth reclaims only from idle ones.
     active: Vec<bool>,
-    /// Unified growth plans preflighted by the scheduler and reused at apply, so a changed `mem_info` snapshot
-    /// cannot reclaim a slot whose prefix was never parked in the RAM pool (see `KvPlanMemo`).
-    kv_plan_memo: Vec<Option<KvPlanMemo>>,
+    /// Whole-prompt unified request reservations admitted before cache selection/prefill (see `KvRequestPlan`):
+    /// the exact target for the full prompt, the victim list, and the minimum capacity a mid-prefill reset keeps.
+    kv_request: Vec<Option<KvRequestPlan>>,
     /// Per slot (empty when the K/V does not grow): the sliding window its attention sees, 0 for none (`kv_reserve`
     /// opens one when the slot's K/V cannot grow), and the positions the window dropped from the front of its rows.
     /// Position p of a windowed slot is K/V row p - drop; positions stay absolute everywhere else.
@@ -1358,15 +1358,21 @@ impl KvPlan {
     fn unchanged(cap: usize) -> Self { Self { target: cap, victims: Vec::new() } }
 }
 
-/// A plan preflighted by the scheduler for a slot: prompt prefill applies it in its first phase that needs growth,
-/// whatever the phase's `upto` up to the preflighted prompt length, while the capacity and idle set still hold. Any
-/// later or capacity-changed growth recomputes the plan and parks its victims first, so a changed `mem_info`
-/// snapshot cannot shrink a prefix the scheduler never retained in the host-RAM pool (issue #189).
+/// A whole-prompt unified request reservation admitted before cache selection and prefill (issue #200). It keeps
+/// the exact growth plan (`kv_plan_exact`) for the complete logical prompt (`prompt` rows), and the minimum
+/// capacity (`needed`) the slot must keep for the duration of the prompt. While it exists, `kv_need_plan` never
+/// applies the 90%-capacity proactive policy for any `upto <= prompt`, and `reset()` does not shrink below `needed`
+/// (so a divergence/draft reset during cache setup does not discard the reserved capacity). The prefill entry
+/// points clear it on completion/error before decode, where `kv_step` returns to the ordinary `kv_need` path.
 #[derive(Debug, Clone)]
-struct KvPlanMemo {
-    upto: usize,
-    cap: usize,
+struct KvRequestPlan {
+    /// Full logical prompt length (expanded rows for an image prompt).
+    prompt: usize,
+    /// Exact plan for `prompt` (target capacity and ordered inactive victims).
     plan: KvPlan,
+    /// Minimum capacity preserved across a reset during cache setup (the plan target when it grows, otherwise the
+    /// rounded prompt floor or `kv0` when the prompt already fits).
+    needed: usize,
 }
 
 /// Validate that a unified `ctx` can hold `ns` slots at the minimum capacity. A smaller budget used to be silently
@@ -2440,7 +2446,7 @@ impl<'a> GpuModel<'a> {
                       kv_win: if grow { vec![0; ns] } else { vec![] }, kv_drop: if grow { vec![0; ns] } else { vec![] },
                       kv_window_on: std::env::var_os("STRATA_KV_WINDOW").is_some_and(|v| v != "0"),
                       kv_budget: if unified { ctx } else { 0 }, active: vec![false; ns],
-                      kv_plan_memo: vec![None; ns],
+                      kv_request: vec![None; ns],
                       rows: vec![], row_keys: HashMap::new(), row_tokens: 0, cpu_frac: 0.5, cpu_unsampled: 0, kv_stage, hand: Vec::new() })
     }
 
@@ -2491,9 +2497,12 @@ impl<'a> GpuModel<'a> {
             (self.kv_win[self.cur], self.kv_drop[self.cur]) = (0, 0);
             self.gpu.graph_clear()?;
         }
-        // A slot whose KV grew gives the VRAM back (its new caches are zeroed).
-        let shrink = self.kv_cap.get(self.cur).is_some_and(|&n| n > self.kv0);
-        if shrink { self.kv_resize(self.cur, self.kv0, false)?; }
+        // A slot whose KV grew gives the VRAM back (its new caches are zeroed), except the capacity reserved by an
+        // active whole-prompt request: a divergence/draft reset during cache setup must keep it (issue #200).
+        let floor = self.kv_request.get(self.cur).and_then(Option::as_ref)
+            .map_or(self.kv0, |r| r.needed.max(self.kv0));
+        let shrink = self.kv_cap.get(self.cur).is_some_and(|&n| n > floor);
+        if shrink { self.kv_resize(self.cur, floor, false)?; }
         for l in self.layers.iter().chain(self.mtp.as_ref().map(|h| &h.layer)) {
             match &l.mixer {
                 Mixer::Delta { conv, s, .. } => { self.gpu.memset(&conv[self.cur])?; self.gpu.memset(&s[self.cur])?; }
@@ -2610,13 +2619,26 @@ impl<'a> GpuModel<'a> {
     pub fn prefill_image_cached_with(&mut self, p: &crate::vision::Prompt, embs: &[Vec<Vec<f32>>], hashes: &[u64], sys: usize, keep: usize,
         between: &mut dyn FnMut(&mut Self) -> anyhow::Result<()>) -> anyhow::Result<(Vec<f32>, usize)> {
         ensure!(self.rpc.is_empty(), "images do not work with --rpc");
+        let slot = self.cur;
         let r = self.prefill_image_body(p, embs, hashes, sys, keep, between);
+        self.kv_clear_request(slot);
         if r.is_err() { let _ = self.pf_end(); }
         r
     }
 
     fn prefill_image_body(&mut self, p: &crate::vision::Prompt, embs: &[Vec<Vec<f32>>], hashes: &[u64], sys: usize, keep: usize,
         between: &mut dyn FnMut(&mut Self) -> anyhow::Result<()>) -> anyhow::Result<(Vec<f32>, usize)> {
+        // The whole expanded image prompt is admitted once before any draft/cache reset or forward (issue #200);
+        // the serving path may already have retained this reservation.
+        let slot = self.cur;
+        if self.kv_budget > 0 {
+            let stale = self.kv_request.get(slot).and_then(Option::as_ref).is_some_and(|r| r.prompt != p.ids.len());
+            if stale { self.kv_clear_request(slot); }
+            if stale || self.kv_request.get(slot).and_then(Option::as_ref).is_none() {
+                self.kv_admit_request(slot, p.ids.len())?;
+            }
+            self.kv_apply_request(slot, false)?;
+        }
         self.rows.clear();
         // The draft head has not seen the image rows; image prompts decode without MTP/DFlash. The drafters are set
         // aside until the next text prompt (`drafts_back`).
@@ -3089,38 +3111,36 @@ impl<'a> GpuModel<'a> {
                     "unified KV: slot {s} advertises {cap} tokens but its K/V buffers hold a different row count; \
                      the slot is invalid until reset");
             }
+            // A whole-prompt request reservation covers every phase/chunk up to the full prompt: apply its exact
+            // capacity once when needed and never run the 90%-capacity proactive policy for a position inside the
+            // prompt (issue #200).
+            if let Some(res) = self.kv_request.get(s).and_then(Clone::clone) {
+                if upto <= res.prompt {
+                    let live = self.kv_cap[s];
+                    if live < res.needed || live < upto {
+                        self.kv_apply_request_inner(s, false)?;
+                    }
+                    let live = self.kv_cap[s];
+                    if live >= upto { return Ok(()); }
+                    anyhow::bail!(
+                        "unified KV: slot {s} reservation for {} tokens left capacity {live}, short of {upto}",
+                        res.prompt);
+                }
+            }
             // The proactive policy needs the plan even while `upto` is still inside the capacity; only the 90% fast
-            // path (and the planner's final `target <= cap`) skip the copy.
+            // path (and the planner's final `target <= cap`) skip the copy. Decode and unadmitted callers keep it.
             if upto <= cap.saturating_mul(9) / 10 { return Ok(()); }
             let plan = match plan {
-                Some(p) => {
-                    // An explicit plan (restore/unpark) already preflighted its victims; do not let a stale memo
-                    // from an earlier prefill apply different ones.
-                    if let Some(m) = self.kv_plan_memo.get_mut(s) { *m = None; }
-                    p.clone()
-                }
+                Some(p) => p.clone(),
                 None => {
-                    // Take the memo: a chat prompt prefills in `sys`/`keep`/tail phases with different `upto`
-                    // values, and `cache_begin_unified` may reset or unpark the slot before them. A plan that
-                    // cannot be applied under the live capacity, token count and idle set is dropped, never reused
-                    // with different victims than the ones the scheduler parked.
-                    let memo = self.kv_plan_memo.get_mut(s).and_then(Option::take);
-                    match memo {
-                        Some(m) if m.cap == cap && upto <= m.upto && m.plan.target > cap
-                            && m.plan.victims.iter().all(|&v| v != s
-                                && !self.active.get(v).copied().unwrap_or(false)
-                                && self.kv_cap.get(v).copied().unwrap_or(0) > 1) => m.plan.clone(),
-                        _ => {
-                            // A fresh snapshot can name a victim the scheduler never preflighted or parked. Retain
-                            // every victim of the fresh plan in the bounded RAM pool before a shrink can drop it
-                            // (#189); a full pool is a cache miss, not a reason to discard an uncached prefix.
-                            let plan = self.kv_plan(s, upto)?;
-                            for &v in &plan.victims {
-                                if v != s { let _ = self.park_slot_ram(v); }
-                            }
-                            plan
-                        }
+                    // A fresh plan can name a victim the scheduler never preflighted or parked. Retain every
+                    // victim in the bounded RAM pool before a shrink can drop it (#189); a full pool is a cache
+                    // miss, not a reason to discard an uncached prefix.
+                    let plan = self.kv_plan(s, upto)?;
+                    for &v in &plan.victims {
+                        if v != s { let _ = self.park_slot_ram(v); }
                     }
+                    plan
                 }
             };
             if plan.target <= cap { return Ok(()); }
@@ -3234,24 +3254,102 @@ impl<'a> GpuModel<'a> {
         unified_plan_with(&self.kv_cap, &self.active, self.kv_budget, self.ctx, s, upto, Growth::Exact, Some(&h))
     }
 
-    /// `kv_plan` plus a memo of the exact victims. The scheduler calls this before parking the victims in the
-    /// host-RAM pool; the first prefill phase that needs growth applies them even when its `upto` is smaller than
-    /// the full prompt length. A failed preflight clears any previous memo.
-    pub fn kv_plan_preflight(&mut self, s: usize, upto: usize) -> anyhow::Result<KvPlan> {
-        match self.kv_plan(s, upto) {
-            Ok(plan) => {
-                if let Some(m) = self.kv_plan_memo.get_mut(s) {
-                    *m = Some(KvPlanMemo { upto, cap: self.kv_cap[s], plan: plan.clone() });
-                }
-                Ok(plan)
-            }
-            Err(e) => {
-                // A failed preflight must not leave a previous plan behind: the scheduler now has no victims to
-                // park, so the apply may not claim an old memo still covers this prompt.
-                if let Some(m) = self.kv_plan_memo.get_mut(s) { *m = None; }
-                Err(e)
-            }
+    /// Minimum capacity the exact planner needs for `prompt` rows: `kv0` when the prompt fits the base share,
+    /// otherwise the 1K-rounded target clamped to `ctx` and the unified budget's per-slot maximum.
+    fn prompt_capacity_floor(&self, prompt: usize) -> usize {
+        if prompt <= self.kv0 { return self.kv0; }
+        let max = self.kv_budget.saturating_sub(self.kv_cap.len().saturating_sub(1));
+        prompt.next_multiple_of(1024).min(self.ctx).min(max).max(self.kv0)
+    }
+
+    /// Admit a unified request for slot `s` with `prompt_len` rows: validate the context bound, repair a poisoned
+    /// slot, plan the exact target for the complete prompt (the #197 physical-headroom planner with the live active
+    /// set), and retain the plan as the slot's reservation. No capacity, victim or cache state is mutated: the
+    /// caller parks the returned victims and calls [`Self::kv_apply_request`] (or the prefill entry points apply
+    /// it) before the first forward. A failed preflight clears any previous reservation. Outside unified KV this
+    /// is a no-op returning the unchanged plan.
+    pub fn kv_admit_request(&mut self, s: usize, prompt_len: usize) -> anyhow::Result<KvPlan> {
+        if self.kv_budget == 0 || s >= self.kv_cap.len() {
+            return Ok(KvPlan::unchanged(self.kv_cap.get(s).copied().unwrap_or(0)));
         }
+        anyhow::ensure!(prompt_len <= self.ctx, "context full ({} tokens; raise --ctx)", self.ctx);
+        self.kv_clear_request(s);
+        if let Err(e) = self.recover_invalid_slot(s) {
+            self.kv_clear_request(s);
+            return Err(e);
+        }
+        let cap_before = self.kv_cap[s];
+        let plan = match self.kv_plan_exact(s, prompt_len) {
+            Ok(p) => p,
+            Err(e) => { self.kv_clear_request(s); return Err(e); }
+        };
+        let needed = if plan.target > cap_before {
+            plan.target
+        } else {
+            cap_before.min(self.prompt_capacity_floor(prompt_len).max(self.kv0))
+        };
+        if let Some(slot) = self.kv_request.get_mut(s) {
+            *slot = Some(KvRequestPlan { prompt: prompt_len, plan: plan.clone(), needed });
+        }
+        Ok(plan)
+    }
+
+    /// Apply the whole-prompt reservation retained for slot `s` exactly once (no-op when none). `victims_parked`
+    /// says the caller already copied the planned victims into the host-RAM pool; otherwise they are parked here
+    /// before any shrink. If the live state changed since admission, the plan is revalidated/recomputed for the
+    /// same full prompt length and any new victims are parked before growing; never a shorter phase length.
+    pub fn kv_apply_request(&mut self, s: usize, victims_parked: bool) -> anyhow::Result<()> {
+        self.kv_apply_request_inner(s, victims_parked)
+    }
+
+    fn kv_apply_request_inner(&mut self, s: usize, victims_parked: bool) -> anyhow::Result<()> {
+        let Some(mut res) = self.kv_request.get(s).and_then(Clone::clone) else { return Ok(()) };
+        let cap = self.kv_cap.get(s).copied().unwrap_or(0);
+        if cap >= res.needed { return Ok(()); }
+        let victim_ok = |v: usize| v != s && self.kv_cap.get(v).copied().unwrap_or(0) > 1
+            && !self.active.get(v).copied().unwrap_or(false) && self.kv_cap_matches_buffers(v);
+        let plan = if res.plan.target > cap && res.plan.target == res.needed
+            && res.plan.victims.iter().all(|&v| victim_ok(v))
+        {
+            if !victims_parked {
+                for &v in &res.plan.victims { if v != s { let _ = self.park_slot_ram(v); } }
+            }
+            res.plan.clone()
+        } else {
+            // State changed during cache setup: replan for the same full prompt (never the phase length) and park
+            // every fresh victim before a shrink can drop its prefix.
+            let fresh = self.kv_plan_exact(s, res.prompt)?;
+            if fresh.target <= cap {
+                res.plan = fresh;
+                res.needed = cap.min(res.needed.max(res.prompt));
+                self.kv_request[s] = Some(res);
+                return Ok(());
+            }
+            for &v in &fresh.victims { if v != s { let _ = self.park_slot_ram(v); } }
+            fresh
+        };
+        if plan.target <= cap {
+            res.plan = plan;
+            res.needed = cap.min(res.needed.max(res.prompt));
+            self.kv_request[s] = Some(res);
+            return Ok(());
+        }
+        res.plan = plan.clone();
+        res.needed = plan.target;
+        self.kv_request[s] = Some(res);
+        self.kv_grow_unified(s, &plan)
+    }
+
+    /// Drop any whole-prompt reservation for slot `s` on every part (completion/error path before decode).
+    pub fn kv_clear_request(&mut self, s: usize) {
+        if let Some(r) = self.kv_request.get_mut(s) { *r = None; }
+        if let Some(n) = self.next.as_mut() { n.kv_clear_request(s); }
+    }
+
+    /// Legacy preflight wrapper: retain the exact whole-prompt plan as the slot reservation and return it (same
+    /// contract as [`Self::kv_admit_request`]).
+    pub fn kv_plan_preflight(&mut self, s: usize, upto: usize) -> anyhow::Result<KvPlan> {
+        self.kv_admit_request(s, upto)
     }
 
     /// Grow slot `s` within the total budget, reclaiming exactly the planned inactive slots (largest first) down to

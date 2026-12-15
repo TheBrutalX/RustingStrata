@@ -7,7 +7,7 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::AtomicUsize;
 use rusting_strata::{detail, say, term};
 use rusting_strata::model::{Model, State};
-use rusting_strata::{backend, gpu_model::{GpuModel, SegmentSink, rpc::Remote}};
+use rusting_strata::{backend, gpu_model::{GpuModel, KvPlan, SegmentSink, rpc::Remote}};
 use rusting_strata::{config::ModelConfig, gguf::Gguf, hf, ops, ops::{Sampler, ThinkBoundary}, quant::GgmlType, serve, tokenizer::Tokenizer};
 use rusting_strata::chat::{Hold, Jinja, Msg, Template, Think};
 use rusting_strata::jinja::JinjaTemplate;
@@ -7697,6 +7697,42 @@ impl Sched {
     }
 }
 
+/// Route one scheduler whole-prompt admission result for `job`: an accepted plan is returned, or the original
+/// error is sent back through the job's reply channel and the job is rejected. The caller leaves the slot/job state
+/// untouched on rejection. Pure enough to test on the CPU without a model.
+fn scheduler_admission_result(job: &Job, result: anyhow::Result<KvPlan>) -> Result<KvPlan, ()> {
+    match result {
+        Ok(plan) => Ok(plan),
+        Err(err) => {
+            if let Job::Chat { back, .. } | Job::Image { back, .. } = job { let _ = back.send(Err(err)); }
+            Err(())
+        }
+    }
+}
+
+/// Park the admitted plan's victims in the bounded RAM pool (pinning each while copied) before any planned shrink,
+/// then apply the whole-prompt reservation once. A failed apply clears the reservation so no guard leaks.
+fn park_and_apply_admission(s: &mut Sched, g: &mut GpuModel, slot: usize, plan: &KvPlan,
+                            saved: &mut std::collections::HashSet<usize>) -> anyhow::Result<()> {
+    g.set_active(&s.active());
+    for &v in &plan.victims {
+        if v != slot && !g.slot_tokens(v).is_empty() && saved.insert(v) {
+            let pin = s.pinned.get(v).copied().unwrap_or(false);
+            if v < s.pinned.len() { s.pinned[v] = true; }
+            g.set_active(&s.active());
+            let _ = g.park_slot_ram(v);
+            if v < s.pinned.len() { s.pinned[v] = pin; }
+            g.set_active(&s.active());
+        }
+    }
+    g.set_active(&s.active());
+    if let Err(e) = g.kv_apply_request(slot, true) {
+        g.kv_clear_request(slot);
+        return Err(e);
+    }
+    Ok(())
+}
+
 impl Serving {
     /// `serve` with several slots (`--parallel`): each request runs `handle` on its own thread and sends its model
     /// work here, where prefills run one at a time (the decoding slots run between its chunks) and the decode steps of
@@ -7800,23 +7836,34 @@ impl Serving {
                     let Job::Image { p, hashes, keep, owner, .. } = &s.chats[j] else { unreachable!() };
                     let keep = if hashes.len() == p.images.len() { (*keep).min(p.ids.len() - 1) } else { 0 };
                     let keys = p.cache_keys(hashes);
+                    let prompt_len = p.ids.len();
                     let pick = (0..n).filter(|&i| !s.held[i]).max_by_key(|&i| {
                         let (sv, o) = g.slot_saved(i);
                         (if o == *owner && keys[..keep].starts_with(sv) { sv.len() } else { 0 }, std::cmp::Reverse(s.freed[i]))
                     });
-                    if let Some(sl) = pick { s.pinned[sl] = false; adm.push((sl, s.chats.remove(j).unwrap())); }
+                    if let Some(sl) = pick {
+                        let job = s.chats.remove(j).unwrap();
+                        g.set_active(&s.active());
+                        match scheduler_admission_result(&job, g.kv_admit_request(sl, prompt_len)) {
+                            Ok(plan) => match park_and_apply_admission(&mut s, g, sl, &plan, &mut saved) {
+                                Ok(()) => { s.pinned[sl] = false; adm.push((sl, job)); }
+                                Err(err) => { let _ = scheduler_admission_result(&job, Err(err)); }
+                            },
+                            Err(()) => {}
+                        }
+                    }
                 }
                 while adm.len() < lim && !matches!(adm.first(), Some((_, Job::Image { .. }))) {
                     let Some(j) = s.next_chat() else { break };
                     if !adm.is_empty() && !(fits(&s.chats[j]) && fits(&adm[0].1)) { break; }
                     let Job::Chat { ids, keep, owner, conversation, .. } = &s.chats[j] else { break };
-                    // Copy the scalars so the borrow of `s.chats` ends before the archive copy hooks need `&mut s`.
+                    // Copy the scalars so the borrow of `s.chats` ends before the admission/archive hooks need `&mut s`.
                     let (owner, keep, conversation) = (*owner, *keep, conversation.clone());
                     let free = |i: usize| !s.held[i] && !adm.iter().any(|(x, _)| *x == i);
                     // The bounded RAM pool is global, not attached to a slot: score its best exact prefix once for
                     // this request. When it beats the resident states, prefer an empty slot so the parked copy can be
                     // installed without discarding another conversation's state (issue #189).
-                    let parked = g.best_parked_prefix(owner, conversation.as_deref(), &ids, keep).map_or(0, |(n, _)| n);
+                    let parked = g.best_parked_prefix(owner, conversation.as_deref(), ids, keep).map_or(0, |(n, _)| n);
                     // The free slot whose saved state the prompt extends the furthest, else the least recently used.
                     // A saved prefix is only reusable by the conversation that put it there (both `None` is the old
                     // behavior).
@@ -7833,6 +7880,22 @@ impl Serving {
                         (resident.max(parked), u8::from(parked > resident && g.slot_tokens(i).is_empty()),
                          std::cmp::Reverse(s.freed[i]))
                     }) else { break };
+                    // Take the job out of the queue so admission/archive/parking can mutate the scheduler and the
+                    // model while the job stays available for its reply; a rejected job is answered on `back`.
+                    let job = s.chats.remove(j).unwrap();
+                    let Job::Chat { ids, keep, owner, conversation, .. } = &job else { unreachable!() };
+                    let (owner, keep) = (*owner, *keep);
+                    // Unified KV: preflight the whole prompt on the selected slot before archive lookup/restore,
+                    // victim parking, or adding the job to the admitted prefill set. The plan stays pending until
+                    // the restore target is settled (or no restore is attempted).
+                    let mut admission_plan: Option<KvPlan> = None;
+                    if g.kv_unified() {
+                        g.set_active(&s.active());
+                        match scheduler_admission_result(&job, g.kv_admit_request(sl, ids.len())) {
+                            Ok(plan) => admission_plan = Some(plan),
+                            Err(()) => continue,
+                        }
+                    }
                     // An archived prefix longer than anything in RAM: restore it into a free slot (empty first,
                     // else LRU). A failed restore falls back to the normal slot and prefill.
                     if let Some(archive) = &self.archive {
@@ -7861,76 +7924,142 @@ impl Serving {
                             let blocked = restore_blocked(plan.as_ref().map(|p| p.victims.as_slice()), rs,
                                 |v| !g.slot_tokens(v).is_empty());
                             if !blocked {
-                                // The target's old conversation is lost by the restore: checkpoint it first. The slot
-                                // is pinned while the copy runs, so decodes of the other slots may proceed but the
-                                // saving slot is never reclaimed or stepped.
-                                s.pinned[rs] = true;
-                                g.set_active(&s.active());
-                                if !g.slot_tokens(rs).is_empty() {
-                                    if g.kv_unified() {
-                                        // A unified restore target is retained in the bounded RAM pool, not written
-                                        // to disk synchronously on the admission path (issue #189).
-                                        let _ = g.park_slot_ram(rs);
+                                let mut restore_plan: Option<KvPlan> = None;
+                                let mut restore_ok = true;
+                                if g.kv_unified() {
+                                    if rs == sl {
+                                        restore_plan = admission_plan.clone();
                                     } else {
-                                        let busy = s.held[rs] || s.prefill[rs];
-                                        let victim = g.slot_conversation(rs).map(str::to_string);
-                                        // Only defer the commit when another slot is decoding; otherwise the hook has no
-                                        // work and a poll loop would spin. The blocking sink is equivalent then.
-                                        let service = s.decoding() > 0;
-                                        let mut hook = |g: &mut GpuModel<'_>| s.yield_between(&jobs, g, rs);
-                                        if let Err(e) = checkpoint_slot_yielding(archive, g, rs, rs, "evict", busy, false,
-                                            victim.as_deref(), if service { Some(&mut hook) } else { None }) {
-                                            say!("archive: checkpoint slot {rs} before restore: {e:#}");
+                                        // The restore target is another free slot: preflight the same whole prompt
+                                        // for it before any restore mutation, keeping the admitted slot active (it
+                                        // stays the fallback if the restore is skipped or fails).
+                                        let mut active = s.active();
+                                        active.resize(n, false);
+                                        if sl < active.len() { active[sl] = true; }
+                                        g.set_active(&active);
+                                        match g.kv_admit_request(rs, ids.len()) {
+                                            Ok(p) => restore_plan = Some(p),
+                                            Err(e) => {
+                                                say!("archive: restore into slot {rs} skipped: {e:#}");
+                                                g.kv_clear_request(rs);
+                                                restore_ok = false;
+                                            }
+                                        }
+                                        g.set_active(&s.active());
+                                        if let Some(plan) = &restore_plan
+                                            && restore_blocked(Some(plan.victims.as_slice()), rs,
+                                                |v| !g.slot_tokens(v).is_empty()) {
+                                            // Keep the automatic-restore policy even for the full prompt's plan:
+                                            // restoring into another slot never evicts an unrelated non-empty one.
+                                            say!("archive: restore into slot {rs} skipped: the whole-prompt plan would evict a non-empty slot");
+                                            g.kv_clear_request(rs);
+                                            restore_ok = false;
                                         }
                                     }
-                                    saved.insert(rs);
-                                }
-                                g.set_active(&s.active());
-                                match archive_restore(archive, g, rs, &hit, lease,
-                                    &mut |g| s.yield_between(&jobs, g, rs)) {
-                                    Ok(_) => { sl = rs; }
-                                    Err(e) => {
-                                        say!("archive: restore into slot {rs} (falling back to prefill): {e:#}");
-                                        s.pinned[rs] = false;
+                                    if restore_ok {
+                                        // Park the plan's victims and apply the full-prompt capacity once now, so
+                                        // the automatic restore reuses it instead of growing only for its prefix.
+                                        s.pinned[rs] = true;
                                         g.set_active(&s.active());
+                                        if let Some(plan) = &restore_plan {
+                                            if let Err(e) = park_and_apply_admission(&mut s, g, rs, plan, &mut saved) {
+                                                g.kv_clear_request(rs);
+                                                s.pinned[rs] = false;
+                                                g.set_active(&s.active());
+                                                if rs == sl {
+                                                    let _ = scheduler_admission_result(&job, Err(e));
+                                                    continue;
+                                                }
+                                                restore_ok = false;
+                                            }
+                                        }
+                                    }
+                                }
+                                if restore_ok {
+                                    // The target's old conversation is lost by the restore: checkpoint it first. The
+                                    // slot is pinned while the copy runs, so decodes of the other slots may proceed
+                                    // but the saving slot is never reclaimed or stepped.
+                                    if !g.kv_unified() {
+                                        s.pinned[rs] = true;
+                                        g.set_active(&s.active());
+                                    }
+                                    if !g.slot_tokens(rs).is_empty() {
+                                        if g.kv_unified() {
+                                            // A unified restore target is retained in the bounded RAM pool, not
+                                            // written to disk synchronously on the admission path (issue #189).
+                                            let _ = g.park_slot_ram(rs);
+                                        } else {
+                                            let busy = s.held[rs] || s.prefill[rs];
+                                            let victim = g.slot_conversation(rs).map(str::to_string);
+                                            // Only defer the commit when another slot is decoding; otherwise the hook
+                                            // has no work and a poll loop would spin. The blocking sink is equivalent.
+                                            let service = s.decoding() > 0;
+                                            let mut hook = |g: &mut GpuModel<'_>| s.yield_between(&jobs, g, rs);
+                                            if let Err(e) = checkpoint_slot_yielding(archive, g, rs, rs, "evict", busy, false,
+                                                victim.as_deref(), if service { Some(&mut hook) } else { None }) {
+                                                say!("archive: checkpoint slot {rs} before restore: {e:#}");
+                                            }
+                                        }
+                                        saved.insert(rs);
+                                    }
+                                    g.set_active(&s.active());
+                                    match archive_restore(archive, g, rs, &hit, lease,
+                                        &mut |g| s.yield_between(&jobs, g, rs)) {
+                                        Ok(_) => {
+                                            if g.kv_unified() {
+                                                if rs != sl { g.kv_clear_request(sl); }
+                                                admission_plan = restore_plan;
+                                            }
+                                            sl = rs;
+                                        }
+                                        Err(e) => {
+                                            say!("archive: restore into slot {rs} (falling back to prefill): {e:#}");
+                                            s.pinned[rs] = false;
+                                            if g.kv_unified() && rs != sl {
+                                                // This was not the admitted/fallback slot: release the short-lived
+                                                // reservation and its capacity; the original slot stays admitted.
+                                                g.kv_clear_request(rs);
+                                                let cur = g.current_slot();
+                                                g.use_slot(rs);
+                                                if let Err(re) = g.reset() {
+                                                    say!("archive: releasing restore target {rs}: {re:#}");
+                                                }
+                                                g.use_slot(cur);
+                                            }
+                                            g.set_active(&s.active());
+                                        }
                                     }
                                 }
                             }
                         }
+                    }
+                    // Unified KV: park the admitted plan's victims and apply the whole-prompt capacity once before
+                    // the prefill begins (a restore target already applied it; this is then a no-op).
+                    if g.kv_unified() {
+                        if let Some(plan) = &admission_plan {
+                            if let Err(err) = park_and_apply_admission(&mut s, g, sl, plan, &mut saved) {
+                                g.kv_clear_request(sl);
+                                let _ = scheduler_admission_result(&job, Err(err));
+                                continue;
+                            }
+                        }
+                        g.set_active(&s.active());
                     }
                     // Held while the rest are chosen, so that `next_chat` counts it against its key. A restored
                     // slot was pinned during the restore; once the request holds it, `held` protects it and the pin
                     // must be cleared or the slot could never be reclaimed again.
                     (s.held[sl], s.who[sl]) = (true, owner);
                     s.pinned[sl] = false;
-                    adm.push((sl, s.chats.remove(j).unwrap()));
+                    adm.push((sl, job));
                 }
                 for (sl, _) in &adm { s.held[*sl] = false; }
-                // Before the model grows or resets a slot: retain a diverging target and the unified reclaim victims.
-                // Under `--kv-unified` these go into the bounded host-RAM L1 pool, so no 1-2 GB v2 checkpoint is
-                // written synchronously on the request path (issue #189). A full/disabled pool is a cache miss, not a
-                // disk fallback; explicit checkpoints and graceful-shutdown saves still write to disk. Outside a
-                // unified budget the existing blocking archive path is unchanged.
-                if g.kv_unified() {
-                    g.set_active(&s.active());
-                    for (sl, job) in &adm {
-                        let Job::Chat { ids, .. } = job else { continue };
-                        // The target's diverging prefix is parked by `cache_begin_unified` during the prefill below,
-                        // so the cursor is not moved here. The reclaim victims must be retained now, before
-                        // `kv_grow_unified` shrinks them and `drop_slot_cache` invalidates their saved state.
-                        let victims = g.kv_plan_preflight(*sl, ids.len()).map(|p| p.victims).unwrap_or_default();
-                        for v in victims {
-                            if v != *sl && !g.slot_tokens(v).is_empty() && saved.insert(v) {
-                                let pin = s.pinned[v];
-                                s.pinned[v] = true;
-                                g.set_active(&s.active());
-                                let _ = g.park_slot_ram(v);
-                                s.pinned[v] = pin;
-                                g.set_active(&s.active());
-                            }
-                        }
-                    }
-                } else if let Some(archive) = &self.archive {
+                // Before the model grows or resets a slot: retain a diverging target and the reclaim victims.
+                // Under `--kv-unified` the whole-prompt admission above already parked the exact plan's victims in
+                // the bounded host-RAM L1 pool and applied its capacity once, so no 1-2 GB v2 checkpoint is written
+                // synchronously on the request path (issue #189). A full/disabled pool is a cache miss, not a disk
+                // fallback; explicit checkpoints and graceful-shutdown saves still write to disk. Outside a unified
+                // budget the existing blocking archive path is unchanged.
+                if !g.kv_unified() && let Some(archive) = &self.archive {
                     g.set_active(&s.active());
                     for (sl, job) in &adm {
                         let Job::Chat { ids, keep, .. } = job else { continue };
@@ -9305,6 +9434,24 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, mut l: Option<&mu
                 let h = tok.encode(&chat_history)?;
                 if ids.starts_with(&h) { h.len() } else { 0 }
             } else { 0 };
+            let sys_ids = tok.encode(&system)?;
+            let n_system = sys_ids.len();
+            // Single-slot path: whole-prompt unified admission before archive_before_single and before
+            // `Runner::chat`/`chat_image`, so an infeasible prompt fails before cache/prefill mutation.
+            let prompt_len = vision_prompt.as_ref().map_or(ids.len(), |(p, _)| p.ids.len());
+            let mut admitted_slot = None;
+            if let Runner::Gpu(g) = &mut *r && g.kv_unified() {
+                let slot = g.current_slot();
+                match g.kv_admit_request(slot, prompt_len).and_then(|_| g.kv_apply_request(slot, false)) {
+                    Ok(()) => admitted_slot = Some(slot),
+                    Err(err) => {
+                        g.kv_clear_request(slot);
+                        say!("request {i}: {err:#}");
+                        return send(&mut w, "500 Internal Server Error",
+                            json!({"error": {"message": format!("{err:#}"), "type": "server_error"}}));
+                    }
+                }
+            }
             if let Some(archive) = &s.archive && vision_prompt.is_none()
                 && let Runner::Gpu(g) = &mut *r && g.slots() == 1 {
                 archive_before_single(archive, g, who.id, &ids, chat_keep, req.conversation_id.as_deref());
@@ -9331,8 +9478,6 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, mut l: Option<&mu
             if think_open && let (Some(c), Some(close)) = (smp.limit.as_mut(), tok.token_id("</think>")) { c.after_think(close); }
             let mut think = Think::new(think_open);
             let mut blocks = AnthStream::new(think_open);  // a Messages API stream's content blocks
-            let sys_ids = tok.encode(&system)?;
-            let n_system = sys_ids.len();
             let (mut t0, mut t1) = (Instant::now(), Instant::now());
             // Under `--parallel` a request is busy (and its prefill timed) from when the model takes it, not while it
             // waits for a slot.
@@ -9411,6 +9556,9 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, mut l: Option<&mu
                     Ok(hold.stopped)
                 })
             })();
+            // Clear any whole-prompt reservation left by an early request/stream error before decode (the
+            // prefill entry points clear it themselves on completion/error).
+            if let (Some(slot), Runner::Gpu(g)) = (admitted_slot, &mut *r) { g.kv_clear_request(slot); }
             let draft_counts = match r { Runner::Gpu(g) => Some(g.drafts), _ => None };
             term::server_quality(hits(r), draft_counts);
             {
@@ -11842,6 +11990,55 @@ mod archive_admission_tests {
         let ram = resident_reusable_prefix(0, 0, 12, true);
         assert!(disk_hit_beats_resident(ram, 8, 16));
         assert!(restore_blocked(Some(&[1]), 0, nonempty_one));
+    }
+}
+
+#[cfg(test)]
+mod scheduler_admission_tests {
+    use super::{scheduler_admission_result, Job, KvPlan};
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+
+    /// A rejected whole-prompt admission (Chat or Image) must answer the job's own reply channel with the original
+    /// error rather than being swallowed by `.unwrap_or_default()`, leaving no accepted slot/plan behind.
+    #[test]
+    fn rejected_chat_and_image_jobs_receive_the_original_admission_error() {
+        let (back, rx) = std::sync::mpsc::channel();
+        let chat = Job::Chat {
+            ids: vec![1, 2, 3], sys: 0, keep: 2, owner: 7, conversation: None,
+            gone: Arc::new(AtomicBool::new(false)), back,
+        };
+        let res = scheduler_admission_result(&chat, Err(anyhow::anyhow!(
+            "unified KV headroom exhausted: slot 0 needs 1 MiB for its 5120-token replacement")));
+        assert!(res.is_err(), "an infeasible admission must reject the job");
+        let err = rx.try_recv().expect("the job's reply channel must receive the admission error")
+            .expect_err("the reply must be an error");
+        assert!(format!("{err:#}").contains("headroom"), "the original error must pass through: {err:#}");
+
+        let (back, rx) = std::sync::mpsc::channel();
+        let image = Job::Image {
+            p: rusting_strata::vision::Prompt::default(), embs: vec![], hashes: vec![], sys: 0, keep: 0,
+            owner: 7, gone: Arc::new(AtomicBool::new(false)), back,
+        };
+        let res = scheduler_admission_result(&image, Err(anyhow::anyhow!("unified KV budget exhausted: slot 1")));
+        assert!(res.is_err());
+        let err = rx.try_recv().expect("an image job must also receive the admission error")
+            .expect_err("the reply must be an error");
+        assert!(format!("{err:#}").contains("budget"), "{err:#}");
+    }
+
+    /// An accepted admission returns the exact plan to the scheduler without replying to the job.
+    #[test]
+    fn accepted_job_returns_the_plan_without_reply() {
+        let (back, rx) = std::sync::mpsc::channel();
+        let chat = Job::Chat {
+            ids: vec![1, 2, 3], sys: 0, keep: 2, owner: 7, conversation: None,
+            gone: Arc::new(AtomicBool::new(false)), back,
+        };
+        let plan = KvPlan { target: 5120, victims: vec![1] };
+        let got = scheduler_admission_result(&chat, Ok(plan.clone())).expect("accepted plan");
+        assert_eq!(got, plan);
+        assert!(rx.try_recv().is_err(), "an accepted job must not receive an error reply");
     }
 }
 
