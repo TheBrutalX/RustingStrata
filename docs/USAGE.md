@@ -206,10 +206,16 @@ settings: ctx 32768, kv q8, chunk 2048 (calibration), mtp 1 (preset), short 32 (
 
 - `--kv-unified` (`serve`): with `--parallel N`, `--ctx` is the total KV budget shared by the slots, not per slot.
   Each slot starts at `ctx / N`; a slot that needs more reclaims the KV of idle slots down to one token each, so a
-  1M budget gives four 256k slots or lets one slot grow to ~1M. Growth is proactive: once a slot passes 90% of its
-  current capacity it grows to at least `cap + 2% of --ctx` (minimum 2K, rounded to 1 KiB) and enough for 10%
-  headroom, so a long prompt pays the whole-KV staging copy once per step instead of every 1K tokens. A restore is
-  exact and grows only to the restored token count. `--ctx` must be at least `256 * N`; a smaller budget
+  1M budget gives four 256k slots or lets one slot grow to ~1M. Prompt admission preflights the complete prompt
+  (text tokens or expanded image rows) before any cache/prefill mutation and grows the slot once to the exact
+  1 KiB-rounded target for the full prompt; planned victims are parked in RAM before shrinking, and the reservation
+  stays effective across `sys`/`keep`/tail phases, short prompts, images, RAM unpark and automatic archive restore,
+  so a fitting prompt does not grow at 90% of its capacity and a long prompt pays the whole-KV staging copy once.
+  An infeasible whole prompt fails before any forward with the headroom error and no slot mutation. Decode growth
+  remains proactive: once a slot passes 90% of its current capacity it grows to at least `cap + 2% of --ctx`
+  (minimum 2K, rounded to 1 KiB) and enough for 10% headroom, so a long reply pays the whole-KV staging copy once
+  per step instead of every 1K tokens. A standalone explicit restore is exact and grows only to the restored token
+  count. `--ctx` must be at least `256 * N`; a smaller budget
   is rejected with an error naming `--ctx` and `--parallel`. Growth also checks **physical VRAM headroom**, not
   just the shared token budget: the replacement K/V set is sized from the installed buffers (so it follows
   `--kv`/`--k`/`--v` and the layout) and must fit the device's free memory after counting the target's old rows

@@ -228,6 +228,17 @@ impl GpuModel<'_> {
     /// Run `tokens` from the current position; returns the logits after the last one. Short prompts (and models
     /// loaded without a prefill chunk) go through the decode step.
     pub fn prefill(&mut self, tokens: &[u32]) -> anyhow::Result<Vec<f32>> {
+        let slot = self.cur;
+        let r = if self.kv_budget > 0 {
+            self.kv_apply_request(slot, false).and_then(|()| self.prefill_inner(tokens))
+        } else {
+            self.prefill_inner(tokens)
+        };
+        self.kv_clear_request(slot);
+        r
+    }
+
+    fn prefill_inner(&mut self, tokens: &[u32]) -> anyhow::Result<Vec<f32>> {
         let t0 = std::time::Instant::now();
         let fresh = self.pos == 0;
         if fresh { self.reset_shortlist(); }
@@ -259,6 +270,7 @@ impl GpuModel<'_> {
     /// `prefill`, calling `between` between two chunks (`serve --parallel` decodes the other slots there; it may
     /// make another slot current, and the prompt's slot is made current again after it).
     pub fn prefill_with(&mut self, tokens: &[u32], between: &mut dyn FnMut(&mut Self) -> anyhow::Result<()>) -> anyhow::Result<Vec<f32>> {
+        if self.kv_budget > 0 { self.kv_apply_request(self.cur, false)?; }
         let short = |s: &mut Self| { let r = s.step_all(tokens); crate::term::prefilled(tokens.len()); r };
         if self.pf_missing() {
             if let Some((min, _)) = self.pf_chunk_bounds() {
@@ -509,7 +521,9 @@ impl GpuModel<'_> {
     /// `prefill_cached` with `prefill_with`'s `between`.
     pub fn prefill_cached_with(&mut self, tokens: &[u32], sys: usize, keep: usize, between: &mut dyn FnMut(&mut Self) -> anyhow::Result<()>)
         -> anyhow::Result<(Vec<f32>, usize)> {
+        let slot = self.cur;
         let r = self.prefill_cached_body(tokens, sys, keep, between);
+        self.kv_clear_request(slot);
         if r.is_err() { let _ = self.pf_end(); }
         r
     }
@@ -517,6 +531,17 @@ impl GpuModel<'_> {
     fn prefill_cached_body(&mut self, tokens: &[u32], sys: usize, keep: usize, between: &mut dyn FnMut(&mut Self) -> anyhow::Result<()>)
         -> anyhow::Result<(Vec<f32>, usize)> {
         anyhow::ensure!(sys <= keep && keep < tokens.len(), "prefill_cached: sys {sys}, keep {keep} of {} tokens", tokens.len());
+        // A direct unified prefill call (outside the scheduler admission) still preflights the complete prompt
+        // before cache selection; an admission already made by the serving path is reused as-is.
+        let slot = self.cur;
+        if self.kv_budget > 0 {
+            let stale = self.kv_request.get(slot).and_then(Option::as_ref).is_some_and(|r| r.prompt != tokens.len());
+            if stale { self.kv_clear_request(slot); }
+            if stale || self.kv_request.get(slot).and_then(Option::as_ref).is_none() {
+                self.kv_admit_request(slot, tokens.len())?;
+            }
+            self.kv_apply_request(slot, false)?;
+        }
         self.drafts_back()?;
         self.reset_shortlist();
         self.note_short_tokens(tokens);
@@ -716,6 +741,7 @@ impl GpuModel<'_> {
     pub fn prefill_slots(&mut self, jobs: &[(usize, u64, Option<&str>, &[u32], usize, usize)], between: &mut dyn FnMut(&mut Self) -> anyhow::Result<()>)
         -> anyhow::Result<Vec<(Vec<f32>, usize)>> {
         let r = self.prefill_slots_run(jobs, between);
+        for j in jobs { self.kv_clear_request(j.0); }
         if r.is_err() { for j in jobs { self.use_slot(j.0); self.reset()?; } }
         r
     }
@@ -737,7 +763,14 @@ impl GpuModel<'_> {
             // recovery) runs. Rebuild the poisoned slot at the same prefill boundary as the single-admission path
             // (issue #191); a healthy slot is a no-op.
             self.recover_invalid_slot(sl)?;
-            self.kv_need(sl, tokens.len())?;
+            if self.kv_budget > 0 {
+                if self.kv_request.get(sl).and_then(Option::as_ref).is_none() {
+                    self.kv_admit_request(sl, tokens.len())?;
+                }
+                self.kv_apply_request(sl, false)?;
+            } else {
+                self.kv_need(sl, tokens.len())?;
+            }
             self.owner = owner;
             self.conversation = conversation.map(str::to_string);
             let n = if self.kv_budget > 0 { self.cache_begin_unified(tokens, keep)? } else { self.cache_begin(tokens, keep)? };
@@ -1906,6 +1939,10 @@ mod tests {
         ceiling: std::sync::Arc<AtomicUsize>,
         fail_min: std::sync::Arc<AtomicUsize>,
         mem_free: std::sync::Arc<AtomicUsize>,
+        track_live: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        base_live: std::sync::Arc<AtomicUsize>,
+        alloc_log: std::sync::Arc<std::sync::Mutex<Vec<usize>>>,
+        ops: std::sync::Arc<AtomicUsize>,
     }
     impl StubControl {
         fn live_bytes(&self) -> usize { self.live.load(Ordering::Relaxed) }
@@ -1915,7 +1952,24 @@ mod tests {
         fn arm_fail_min(&self, bytes: usize) { self.fail_min.store(bytes, Ordering::Relaxed); }
         fn disarm(&self) { self.fail_min.store(0, Ordering::Relaxed); }
         /// Device free bytes `mem_info` reports. Set **after** load (load sizes the expert pool from `mem_info`).
-        fn set_mem_free(&self, bytes: usize) { self.mem_free.store(bytes, Ordering::Relaxed); }
+        fn set_mem_free(&self, bytes: usize) {
+            self.track_live.store(false, Ordering::Relaxed);
+            self.mem_free.store(bytes, Ordering::Relaxed);
+        }
+        /// Track allocations against the reported free VRAM starting **now**: `mem_info` returns `bytes` minus
+        /// every net byte allocated since this call, modelling a card whose free memory really falls as it grows.
+        fn set_mem_free_tracking(&self, bytes: usize) {
+            self.base_live.store(self.live.load(Ordering::Relaxed), Ordering::Relaxed);
+            self.mem_free.store(bytes, Ordering::Relaxed);
+            self.track_live.store(true, Ordering::Relaxed);
+        }
+        fn alloc_count(&self) -> usize { self.alloc_log.lock().unwrap().len() }
+        fn allocations_since(&self, n: usize) -> Vec<usize> {
+            let g = self.alloc_log.lock().unwrap();
+            g[n.min(g.len())..].to_vec()
+        }
+        /// Number of kernel-gate ops recorded (forward activity).
+        fn ops(&self) -> usize { self.ops.load(Ordering::Relaxed) }
     }
 
     struct StubBackend {
@@ -1924,6 +1978,10 @@ mod tests {
         ceiling: std::sync::Arc<AtomicUsize>,
         fail_min: std::sync::Arc<AtomicUsize>,
         mem_free: std::sync::Arc<AtomicUsize>,
+        track_live: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        base_live: std::sync::Arc<AtomicUsize>,
+        alloc_log: std::sync::Arc<std::sync::Mutex<Vec<usize>>>,
+        ops: std::sync::Arc<AtomicUsize>,
     }
 
     impl StubBackend {
@@ -1933,14 +1991,22 @@ mod tests {
             let ceiling = std::sync::Arc::new(AtomicUsize::new(0));
             let fail_min = std::sync::Arc::new(AtomicUsize::new(0));
             let mem_free = std::sync::Arc::new(AtomicUsize::new(4 << 30));
+            let track_live = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let base_live = std::sync::Arc::new(AtomicUsize::new(0));
+            let alloc_log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let ops = std::sync::Arc::new(AtomicUsize::new(0));
             let backend = Box::new(StubBackend {
                 next_addr: AtomicU64::new(0x1000),
                 live: std::sync::Arc::clone(&live),
                 ceiling: std::sync::Arc::clone(&ceiling),
                 fail_min: std::sync::Arc::clone(&fail_min),
                 mem_free: std::sync::Arc::clone(&mem_free),
+                track_live: std::sync::Arc::clone(&track_live),
+                base_live: std::sync::Arc::clone(&base_live),
+                alloc_log: std::sync::Arc::clone(&alloc_log),
+                ops: std::sync::Arc::clone(&ops),
             });
-            (backend, StubControl { live, ceiling, fail_min, mem_free })
+            (backend, StubControl { live, ceiling, fail_min, mem_free, track_live, base_live, alloc_log, ops })
         }
     }
 
@@ -1949,6 +2015,7 @@ mod tests {
         fn device(&self) -> String { "stub".into() }
         fn alloc(&self, bytes: usize) -> anyhow::Result<Buf> {
             let len = bytes.max(1);
+            self.alloc_log.lock().unwrap().push(len);
             let fail_min = self.fail_min.load(Ordering::Relaxed);
             if fail_min != 0 && len >= fail_min {
                 anyhow::bail!("stub backend injected allocation failure for {len} bytes");
@@ -1978,7 +2045,14 @@ mod tests {
             Ok(())
         }
         fn memset(&self, _dst: &Buf) -> anyhow::Result<()> { Ok(()) }
-        fn mem_info(&self) -> anyhow::Result<(usize, usize)> { Ok((self.mem_free.load(Ordering::Relaxed), 8 << 30)) }
+        fn mem_info(&self) -> anyhow::Result<(usize, usize)> {
+            let reported = self.mem_free.load(Ordering::Relaxed);
+            let free = if self.track_live.load(Ordering::Relaxed) {
+                let used = self.live.load(Ordering::Relaxed).saturating_sub(self.base_live.load(Ordering::Relaxed));
+                reported.saturating_sub(used)
+            } else { reported };
+            Ok((free, 8 << 30))
+        }
         fn sync(&self) -> anyhow::Result<()> { Ok(()) }
         fn graph(&self, _key: u64, f: &mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()> { f() }
         fn host_mailbox(&self, words: usize) -> anyhow::Result<(Buf, *mut u32)> {
@@ -1989,25 +2063,28 @@ mod tests {
         }
         fn kv_words(&self, n: usize, _hd: usize) -> usize { n }
         fn kv_rows(&self) -> bool { true }
-        fn rms_norm_rope_qk_rows_with_params(&self, _q: u64, _qs: usize, _qw: u64, _qo: u64, _nh: usize, _k: u64, _kw: u64, _ko: u64, _nkv: usize, _hd: usize, _eps: f32, _nr: usize, _step: u64, _rope: &RopeParams, _v: u64, _kvt: u64, _nt: usize) -> anyhow::Result<()> { Ok(()) }
-        fn attn_rows(&self, _q: u64, _qg: u64, _out: u64, _part: u64, _step: u64, _nh: usize, _nkv: usize, _hd: usize, _scale: f32, _nt: usize, _sink: u64, _win: usize, _kvt: u64, _splits: usize) -> anyhow::Result<()> { Ok(()) }
+        fn rms_norm_rope_qk_rows_with_params(&self, _q: u64, _qs: usize, _qw: u64, _qo: u64, _nh: usize, _k: u64, _kw: u64, _ko: u64, _nkv: usize, _hd: usize, _eps: f32, _nr: usize, _step: u64, _rope: &RopeParams, _v: u64, _kvt: u64, _nt: usize) -> anyhow::Result<()> { self.ops.fetch_add(1, Ordering::Relaxed); Ok(()) }
+        fn attn_rows(&self, _q: u64, _qg: u64, _out: u64, _part: u64, _step: u64, _nh: usize, _nkv: usize, _hd: usize, _scale: f32, _nt: usize, _sink: u64, _win: usize, _kvt: u64, _splits: usize) -> anyhow::Result<()> { self.ops.fetch_add(1, Ordering::Relaxed); Ok(()) }
         fn gemm(&self, _ty: GgmlType, _r: usize, _c: usize, _t: u64, _nt: usize, _x: u64, _xs: usize, _nx: usize, _xr: u64, _y: u64, _ys: usize, _act: i32) -> anyhow::Result<()> { Ok(()) }
         fn int8_gemm(&self, _ty: GgmlType) -> bool { false }
         fn gemm_dense(&self, _w: &GpuTensor, n: usize, _x: u64, _xs: usize, _y: u64, _ys: usize, _act: i32) -> anyhow::Result<()> {
+            self.ops.fetch_add(1, Ordering::Relaxed);
             anyhow::ensure!(n > 0, "launch gemm_dense: zero rows");
             Ok(())
         }
-        fn gemv(&self, _w: &GpuTensor, _x: u64, _y: u64) -> anyhow::Result<()> { Ok(()) }
+        fn gemv(&self, _w: &GpuTensor, _x: u64, _y: u64) -> anyhow::Result<()> { self.ops.fetch_add(1, Ordering::Relaxed); Ok(()) }
         fn gemvn(&self, _w: &GpuTensor, _x: u64, _xs: usize, _y: u64, _ys: usize, _nt: usize) -> anyhow::Result<()> { Ok(()) }
         fn gemvq(&self, _w: &GpuTensor, _x: u64, _xs: usize, _xq: u64, _y: u64, _ys: usize, _nt: usize) -> anyhow::Result<()> { Ok(()) }
         fn moe_gemv(&self, _ty: GgmlType, _r: usize, _c: usize, _w: u64, _s: usize, _ids: u64, _k: usize, _x: u64, _xs: usize, _xg: usize, _y: u64, _pair: Option<(i64, i64)>, _xq: u64) -> anyhow::Result<()> { Ok(()) }
         fn dequant(&self, _w: &GpuTensor, _r: usize, _out: u64) -> anyhow::Result<()> { Ok(()) }
         fn quant_xq(&self, _x: u64, _xs: usize, _n: usize, _nt: usize, _out: u64) -> anyhow::Result<()> { Ok(()) }
         fn rms_norm(&self, _x: u64, _xs: usize, _w: u64, _out: u64, _os: usize, _n: usize, r: usize, _eps: f32) -> anyhow::Result<()> {
+            self.ops.fetch_add(1, Ordering::Relaxed);
             anyhow::ensure!(r > 0, "launch rms_norm: zero rows");
             Ok(())
         }
         fn rms_norm_q(&self, _x: u64, _xs: usize, _w: u64, _out: u64, _os: usize, _n: usize, r: usize, _eps: f32, _xq: u64, _res: u64) -> anyhow::Result<()> {
+            self.ops.fetch_add(1, Ordering::Relaxed);
             anyhow::ensure!(r > 0, "launch rms_norm: zero rows");
             Ok(())
         }
@@ -2034,10 +2111,10 @@ mod tests {
         fn deltanet(&self, _y: u64, _s: u64, _b: u64, _g: u64, _d: u64, _a: u64, _o: u64, _nk: usize, _nv: usize, _i: bool, _dk: usize, _dv: usize, _sc: f32, _t: usize, _ych: usize, _snap: u64, _nsnap: usize) -> anyhow::Result<()> { Ok(()) }
         fn conv_seq(&self, _qkv: u64, _st: u64, _w: u64, _y: u64, _ch: usize, _kw: usize, _t: usize, _snap: u64, _nsnap: usize) -> anyhow::Result<()> { Ok(()) }
         fn dflash2_conv(&self, _x: u64, _dw: u64, _base: u64, _out: u64, _h: usize, _gs: usize, _k: usize, _t: usize, _part: usize) -> anyhow::Result<()> { Ok(()) }
-        fn attn_prefill_m(&self, _q: u64, _kc: u64, _vc: u64, _qg: u64, _out: u64, _step: u64, _t: usize, _nh: usize, _nkv: usize, _hd: usize, _sc: f32, _qm: u64, _mw: usize, _sink: u64, _win: usize) -> anyhow::Result<()> { Ok(()) }
+        fn attn_prefill_m(&self, _q: u64, _kc: u64, _vc: u64, _qg: u64, _out: u64, _step: u64, _t: usize, _nh: usize, _nkv: usize, _hd: usize, _sc: f32, _qm: u64, _mw: usize, _sink: u64, _win: usize) -> anyhow::Result<()> { self.ops.fetch_add(1, Ordering::Relaxed); Ok(()) }
         fn moe_combine_seq(&self, _x: u64, _ye: u64, _wts: u64, _inv: u64, _k: usize, _sh: u64, _sg: u64, _n: usize, _t: usize) -> anyhow::Result<()> { Ok(()) }
         fn norm_gate(&self, _o: u64, _w: u64, _z: u64, _n: usize, _h: usize, _eps: f32) -> anyhow::Result<()> { Ok(()) }
-        fn kv_store(&self, _k: u64, _v: u64, _kc: u64, _vc: u64, _n: usize, _t: usize, _step: u64, _hd: usize) -> anyhow::Result<()> { Ok(()) }
+        fn kv_store(&self, _k: u64, _v: u64, _kc: u64, _vc: u64, _n: usize, _t: usize, _step: u64, _hd: usize) -> anyhow::Result<()> { self.ops.fetch_add(1, Ordering::Relaxed); Ok(()) }
         fn attn_decode_gq(&self, _q: u64, _kc: u64, _vc: u64, _qg: u64, _out: u64, _part: u64, _step: u64, _nh: usize, _nkv: usize, _hd: usize, _sc: f32, _gq: i32, _nt: usize, _sink: u64, _win: usize) -> anyhow::Result<()> { Ok(()) }
         fn router_topk(&self, _p: u64, _n: usize, _k: usize, _es: f32, _ids: u64, _wts: u64, _t: usize, _sig: bool) -> anyhow::Result<()> { Ok(()) }
         fn moe_route(&self, _p: u64, _n: usize, _k: usize, _es: f32, _tbl: u64, _ids: u64, _wts: u64, _sl: u64, _wh: u64, _h: u64, _mb: u64, _nh: usize, _ho: usize, _step: u64, _t: usize, _pid: u64, _sig: bool, _hid: u64, _hmin: i32) -> anyhow::Result<()> { Ok(()) }
@@ -2630,6 +2707,346 @@ mod tests {
         assert!(gm.kv_invalid.iter().all(|&v| !v));
         assert_eq!(match &gm.layers[0].mixer { Mixer::Attn { kc, .. } => kc[0].len(), _ => unreachable!() }, len_before);
         assert_eq!(control.live_bytes(), live_before, "no allocation may have happened");
+    }
+
+    /// K+V bytes per KV row of the one-layer stub model, from the installed buffers.
+    fn per_row_bytes(gm: &GpuModel<'_>) -> usize {
+        let cap = gm.kv_caps()[0];
+        assert!(cap > 0, "fixture slot has no KV capacity");
+        match &gm.layers[0].mixer {
+            Mixer::Attn { kc, vc, .. } => (kc[0].len() + vc[0].len()) / cap,
+            _ => unreachable!(),
+        }
+    }
+
+    /// Allocations that can only be real K/V replacement buffers (not the 1-byte shrink placeholders or the
+    /// placeholders of a target growth, which are smaller than one KV row).
+    fn growth_allocs(allocs: &[usize], per_row: usize) -> Vec<usize> {
+        allocs.iter().copied().filter(|&b| b >= per_row).collect()
+    }
+
+    /// Issue #200: a token-budget-fitting prompt whose exact whole-prompt target does not fit the device headroom
+    /// (with every other slot active, so no eligible victim) must fail at admission, before any cache/prefill
+    /// mutation or forward. On the base revision the first `sys` phase grows the slot and runs forwards, then a
+    /// later phase fails after partial prefill/state changes (or a later growth is silently planned from a shorter
+    /// phase).
+    #[test]
+    fn unified_infeasible_whole_prompt_fails_before_mutation() {
+        let path = write_tiny_qwen3_gguf("unified_whole_prompt_infeasible");
+        let gg = Gguf::open(&path.0).unwrap();
+        let m = Model::load(&gg).unwrap();
+        let (backend, control) = StubBackend::new_with_control();
+        let mut gm = GpuModel::load_slots_kv(&m, backend, 32768, 64, 0, 3, true).unwrap();
+        gm.kv_resize(0, 512, false).unwrap();
+        let per_row = per_row_bytes(&gm);
+        // The card starts with 3,000 rows of free VRAM and falls as the slot grows; the 5,120-row target would
+        // need 4,608 additional rows, more than the 2,560 rows free above the target's old 512 rows.
+        control.set_mem_free_tracking(3000 * per_row);
+        gm.set_active(&[true, true, true]);
+        gm.use_slot(0);
+        let tokens: Vec<u32> = (0..5000).map(|i| (i % 100 + 1) as u32).collect();
+        let caps_before = gm.kv_caps().to_vec();
+        let buf_before = match &gm.layers[0].mixer { Mixer::Attn { kc, .. } => kc[0].len(), _ => unreachable!() };
+        let live_before = control.live_bytes();
+        let allocs_before = control.alloc_count();
+        let ops_before = control.ops();
+        let err = gm.prefill_cached_with(&tokens, 3000, 4000, &mut |_| Ok(())).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("headroom"), "error must explain the physical limit: {msg}");
+        assert_eq!(gm.kv_caps(), &caps_before[..], "a rejected whole prompt must not change capacities");
+        assert!(gm.kv_invalid.iter().all(|&v| !v), "a rejected whole prompt must not poison any slot");
+        assert_eq!(match &gm.layers[0].mixer { Mixer::Attn { kc, .. } => kc[0].len(), _ => unreachable!() },
+            buf_before, "a rejected whole prompt must not replace K/V buffers");
+        assert_eq!(control.live_bytes(), live_before, "no allocation may happen before admission rejects the prompt");
+        assert!(control.allocations_since(allocs_before).is_empty(), "no buffer allocation before rejection");
+        assert_eq!(control.ops(), ops_before, "no forward may run before admission rejects the prompt");
+        assert_eq!(gm.slot_pos(0), 0, "no token may be prefilled before admission rejects the prompt");
+        assert!(gm.slot_tokens(0).is_empty(), "the slot must keep no partial prompt history");
+        assert!(gm.saved_ids.is_empty() && gm.history.is_empty(), "no cache state may change before rejection");
+    }
+
+    /// Issue #200: a feasible long prompt (5,000 rows, `sys=3,000`, `keep=4,000`, target 5,120 from 512) must grow
+    /// its K/V target exactly once, even though the final prompt is above 90% of the planned capacity and goes
+    /// through three prefill phases and many chunks. On the base revision each phase/chunk boundary re-plans and
+    /// grows proactively (3,072 -> 5,120 -> 7,168): three target growths.
+    #[test]
+    fn unified_feasible_long_prompt_grows_target_once_across_phases() {
+        let path = write_tiny_qwen3_gguf("unified_whole_prompt_once");
+        let gg = Gguf::open(&path.0).unwrap();
+        let m = Model::load(&gg).unwrap();
+        let (backend, control) = StubBackend::new_with_control();
+        let mut gm = GpuModel::load_slots_kv(&m, backend, 32768, 64, 0, 3, true).unwrap();
+        gm.kv_resize(0, 512, false).unwrap();
+        let per_row = per_row_bytes(&gm);
+        gm.set_active(&[true, true, true]);
+        gm.use_slot(0);
+        let tokens: Vec<u32> = (0..5000).map(|i| ((i * 7) % 100 + 1) as u32).collect();
+        let allocs_before = control.alloc_count();
+        let (logits, reused) = gm.prefill_cached_with(&tokens, 3000, 4000, &mut |_| Ok(())).unwrap();
+        assert_eq!(reused, 0);
+        assert_eq!(gm.kv_caps()[0], 5120, "the whole prompt must use the exact 5,120-row target once");
+        let allocs = growth_allocs(&control.allocations_since(allocs_before), per_row);
+        assert_eq!(allocs.len(), 2, "exactly one K/V growth pair (one layer): {allocs:?}");
+        let want_buf = per_row / 2 * 5120;
+        assert!(allocs.iter().all(|&b| b == want_buf), "growth buffers {allocs:?} != {want_buf}");
+        assert_eq!(gm.slot_tokens(0), &tokens[..]);
+        assert_eq!(gm.slot_pos(0), 5000);
+        // A fresh model with enough capacity upfront prefills the same prompt through the raw prefill path.
+        let oracle_path = write_tiny_qwen3_gguf("unified_whole_prompt_once_oracle");
+        let oracle_gg = Gguf::open(&oracle_path.0).unwrap();
+        let oracle_m = Model::load(&oracle_gg).unwrap();
+        let mut oracle = GpuModel::load_slots_kv(&oracle_m, StubBackend::new(), 32768, 64, 0, 3, true).unwrap();
+        oracle.kv_resize(0, 8192, false).unwrap();
+        oracle.use_slot(0);
+        let ref_logits = oracle.prefill_with(&tokens, &mut |_| Ok(())).unwrap();
+        assert_eq!(gm.slot_tokens(0), oracle.slot_tokens(0), "prompt history must match a fresh reference");
+        assert_eq!(logits, ref_logits, "prompt logits must match a fresh reference");
+    }
+
+    /// Issue #200: a prompt that already fits the slot above 90% of its capacity must not trigger the proactive
+    /// growth policy. On the base revision the tail phase sees 950 > 90% of 1,024 and grows proactively (to 3,070);
+    /// with the whole-prompt reservation the 1,024-row capacity is kept and nothing is allocated.
+    #[test]
+    fn unified_fitting_prompt_above_ninety_percent_does_not_grow() {
+        let path = write_tiny_qwen3_gguf("unified_whole_prompt_fits");
+        let gg = Gguf::open(&path.0).unwrap();
+        let m = Model::load(&gg).unwrap();
+        let (backend, control) = StubBackend::new_with_control();
+        let mut gm = GpuModel::load_slots_kv(&m, backend, 3072, 64, 0, 3, true).unwrap();
+        assert_eq!(gm.kv_caps(), &[1024, 1024, 1024]);
+        gm.use_slot(0);
+        let tokens: Vec<u32> = (0..950).map(|i| (i % 100 + 1) as u32).collect();
+        let allocs_before = control.alloc_count();
+        let (_, reused) = gm.prefill_cached_with(&tokens, 0, 900, &mut |_| Ok(())).unwrap();
+        assert_eq!(reused, 0);
+        assert_eq!(gm.kv_caps(), &[1024, 1024, 1024], "a fitting prompt above 90% must not grow proactively");
+        assert!(control.allocations_since(allocs_before).is_empty(), "no allocation is needed for a fitting prompt");
+        assert_eq!(gm.slot_tokens(0), &tokens[..]);
+        assert_eq!(gm.slot_pos(0), 950);
+    }
+
+    /// Issue #200: the admitted whole-prompt plan stays effective across the phases even when a later `mem_info`
+    /// snapshot is much tighter. The admission plan names only slot 1 as victim; a lower snapshot after the first
+    /// forward must not replan for a shorter phase, nominate slot 2 (which the scheduler never parked), or resize
+    /// the target again. On the base revision the lowered snapshot fails the next proactive growth.
+    #[test]
+    fn unified_request_plan_stays_effective_after_tighter_snapshot() {
+        let path = write_tiny_qwen3_gguf("unified_whole_prompt_tighter");
+        let gg = Gguf::open(&path.0).unwrap();
+        let m = Model::load(&gg).unwrap();
+        let (backend, control) = StubBackend::new_with_control();
+        let mut gm = GpuModel::load_slots_kv(&m, backend, 32768, 64, 0, 3, true).unwrap();
+        gm.kv_resize(0, 512, false).unwrap();
+        gm.kv_resize(1, 2048, false).unwrap();
+        gm.kv_resize(2, 1024, false).unwrap();
+        let per_row = per_row_bytes(&gm);
+        control.set_mem_free(2000 * per_row);
+        gm.set_active(&[true, false, false]);
+        gm.use_slot(0);
+        let tokens: Vec<u32> = (0..4096).map(|i| (i % 100 + 1) as u32).collect();
+        let allocs_before = control.alloc_count();
+        let mut lowered = false;
+        let ctl = control.clone();
+        let (_, reused) = gm.prefill_cached_with(&tokens, 3000, 3500, &mut |_| {
+            if !lowered {
+                lowered = true;
+                ctl.set_mem_free(100 * per_row);
+            }
+            Ok(())
+        }).unwrap_or_else(|e| panic!("plan must stay effective across phases: {e:#}"));
+        assert_eq!(reused, 0);
+        assert!(lowered, "the between hook must have run");
+        assert_eq!(gm.kv_caps(), &[4096, 1, 1024], "only the admitted plan's victim may be reclaimed");
+        let allocs = growth_allocs(&control.allocations_since(allocs_before), per_row);
+        assert_eq!(allocs.len(), 2, "one target growth total: {allocs:?}");
+        let want = per_row / 2 * 4096;
+        assert!(allocs.iter().all(|&b| b == want), "growth buffers {allocs:?} != {want}");
+        assert_eq!(gm.slot_tokens(0), &tokens[..]);
+        assert_eq!(gm.slot_pos(0), 4096);
+    }
+
+    /// Issue #200: an image prompt must use the same exact whole-prompt target over its text/image/text rows and
+    /// grow once. On the base revision the text/image/text paths trigger proactive growths (3,072 -> 5,120 ->
+    /// 7,168); with admission the 5,120-row target is applied once and the image steps reuse it.
+    #[test]
+    fn unified_image_prompt_grows_full_target_once() {
+        let path = write_tiny_qwen3_gguf("unified_image_prompt_once");
+        let gg = Gguf::open(&path.0).unwrap();
+        let m = Model::load(&gg).unwrap();
+        let (backend, control) = StubBackend::new_with_control();
+        let mut gm = GpuModel::load_slots_kv(&m, backend, 32768, 64, 0, 3, true).unwrap();
+        gm.kv_resize(0, 512, false).unwrap();
+        let per_row = per_row_bytes(&gm);
+        gm.set_active(&[true, true, true]);
+        gm.use_slot(0);
+        let mut base_ids = vec![4u32; 1000];
+        base_ids.extend([1, 2, 3]); // vision_start, image_pad, vision_end
+        base_ids.extend(vec![5u32; 998]);
+        let p = crate::vision::expand_images(&base_ids, 1, 3, 2, &[(100, 30)]).unwrap();
+        assert_eq!(p.ids.len(), 5000, "expanded prompt rows");
+        assert_eq!(p.images[0].n_tokens(), 3000);
+        let embs = vec![vec![vec![0.1f32; 64]; p.images[0].n_tokens()]];
+        let allocs_before = control.alloc_count();
+        let (logits, reused) = gm.prefill_image_cached_with(&p, &embs, &[], 0, 0, &mut |_| Ok(()))
+            .unwrap_or_else(|e| panic!("image prompt failed: {e:#}"));
+        assert_eq!(reused, 0);
+        assert_eq!(gm.kv_caps()[0], 5120, "the image prompt must use the exact 5,120-row target once");
+        let allocs = growth_allocs(&control.allocations_since(allocs_before), per_row);
+        assert_eq!(allocs.len(), 2, "one K/V growth pair over the whole image prompt: {allocs:?}");
+        let want = per_row / 2 * 5120;
+        assert!(allocs.iter().all(|&b| b == want), "growth buffers {allocs:?} != {want}");
+        assert!(!logits.is_empty());
+        assert_eq!(gm.slot_tokens(0).len(), 5000, "all expanded image rows must be in the slot history");
+        assert_eq!(gm.slot_pos(0), 5000);
+    }
+
+    /// Issue #200: a RAM prefix shorter than the prompt must reuse the whole-prompt reservation instead of growing
+    /// once for the parked prefix and again for the prompt. On the base revision unparking 999 tokens grows the
+    /// slot to 1,024, then the keep/tail phases grow proactively to 4,096 and 6,144 (three target growths).
+    #[test]
+    fn unified_parked_prefix_under_whole_prompt_reservation_grows_once() {
+        let path = write_tiny_qwen3_gguf("unified_parked_prefix_whole");
+        let gg = Gguf::open(&path.0).unwrap();
+        let m = Model::load(&gg).unwrap();
+        let (backend, control) = StubBackend::new_with_control();
+        let mut gm = GpuModel::load_slots_kv(&m, backend, 16384, 64, 0, 2, true).unwrap();
+        let per_row = per_row_bytes(&gm);
+        gm.cache_ram = 8 << 20;
+        gm.owner = 0;
+        gm.conversation = None;
+        gm.use_slot(0);
+        let a: Vec<u32> = (0..1000).map(|i| (i % 100 + 1) as u32).collect();
+        gm.prefill_cached(&a, 0, a.len() - 1).unwrap();
+        let b = [a[0], a[1], 9, 9, 9];
+        gm.prefill_cached(&b, 0, 4).unwrap();
+        assert!(gm.parked.iter().any(|p| p.ids == a[..a.len() - 1]), "A's prefix must be parked in RAM");
+        gm.kv_resize(0, 512, false).unwrap();
+        let mut ext = a.clone();
+        ext.extend((0..4000).map(|i| ((i + 37) % 100 + 1) as u32));
+        assert_eq!(ext.len(), 5000);
+        let allocs_before = control.alloc_count();
+        let (logits, reused) = gm.prefill_cached_with(&ext, 0, 4000, &mut |_| Ok(()))
+            .unwrap_or_else(|e| panic!("prompt with parked prefix failed: {e:#}"));
+        assert!(reused >= 999, "the parked prefix should be reused, got {reused}");
+        assert_eq!(gm.kv_caps()[0], 5120, "whole prompt target applied once despite the parked prefix");
+        let allocs = growth_allocs(&control.allocations_since(allocs_before), per_row);
+        assert_eq!(allocs.len(), 2, "one K/V growth pair for prefix + prompt: {allocs:?}");
+        let want = per_row / 2 * 5120;
+        assert!(allocs.iter().all(|&b| b == want), "growth buffers {allocs:?} != {want}");
+        assert!(!logits.is_empty());
+        assert_eq!(gm.slot_tokens(0), &ext[..]);
+        assert_eq!(gm.slot_pos(0), 5000);
+    }
+
+    /// Issue #200: once the prompt reservation is cleared after completion, decode keeps its existing `kv_need`
+    /// growth path and grows past the prompt capacity on 90% as before.
+    #[test]
+    fn unified_decode_after_prompt_clears_still_grows() {
+        let path = write_tiny_qwen3_gguf("unified_decode_after_clear");
+        let gg = Gguf::open(&path.0).unwrap();
+        let m = Model::load(&gg).unwrap();
+        let mut gm = GpuModel::load_slots_kv(&m, StubBackend::new(), 32768, 64, 0, 3, true).unwrap();
+        gm.kv_resize(0, 512, false).unwrap();
+        gm.set_active(&[true, false, false]);
+        gm.use_slot(0);
+        let tokens: Vec<u32> = (0..400).map(|i| (i % 100 + 1) as u32).collect();
+        let (_, reused) = gm.prefill_cached_with(&tokens, 0, 399, &mut |_| Ok(())).unwrap();
+        assert_eq!(reused, 0);
+        assert_eq!(gm.kv_caps()[0], 512, "a fitting short prompt must not grow");
+        for _ in 0..80 {
+            gm.use_slot(0);
+            let logits = gm.step(1).unwrap_or_else(|e| panic!("decode after the prompt failed: {e:#}"));
+            assert!(!logits.is_empty());
+        }
+        assert!(gm.kv_caps()[0] > 512, "decode must still grow past the prompt capacity (cap {})", gm.kv_caps()[0]);
+        assert_eq!(gm.slot_pos(0), 480);
+    }
+
+    /// Issue #200: a shorter prefix restore (RAM/archive) reuses the whole-prompt reservation rather than growing
+    /// only for the prefix, and a failed automatic restore that erases the target keeps the reservation and its
+    /// capacity for the normal-prefill fallback. The guard is cleared before decode.
+    #[test]
+    fn unified_restore_and_failed_erase_reuse_whole_prompt_reservation() {
+        let path = write_tiny_qwen3_gguf("unified_reservation_restore");
+        let gg = Gguf::open(&path.0).unwrap();
+        let m = Model::load(&gg).unwrap();
+        let (backend, control) = StubBackend::new_with_control();
+        let mut gm = GpuModel::load_slots_kv(&m, backend, 32768, 64, 0, 3, true).unwrap();
+        gm.kv_resize(0, 512, false).unwrap();
+        let per_row = per_row_bytes(&gm);
+        gm.set_active(&[true, true, true]);
+        gm.use_slot(0);
+        let allocs_before = control.alloc_count();
+        let plan = gm.kv_admit_request(0, 5000).unwrap();
+        assert_eq!(plan.target, 5120);
+        assert!(plan.victims.is_empty());
+        gm.kv_apply_request(0, false).unwrap();
+        assert_eq!(gm.kv_caps()[0], 5120);
+        let allocs = growth_allocs(&control.allocations_since(allocs_before), per_row);
+        assert_eq!(allocs.len(), 2, "one target growth pair for admission: {allocs:?}");
+        assert_eq!(allocs.iter().copied().collect::<std::collections::BTreeSet<_>>(),
+            std::collections::BTreeSet::from([per_row / 2 * 5120]));
+        // A restore for a shorter prefix must reuse the full-prompt target with no growth or allocation.
+        let before = control.alloc_count();
+        gm.prepare_segmented_restore(0, 1000, false).unwrap();
+        assert_eq!(gm.kv_caps()[0], 5120);
+        assert!(control.allocations_since(before).is_empty(),
+            "a restore prefix under the reservation must not allocate: {:?}", control.allocations_since(before));
+        // A failed automatic restore erases the target; the reservation and its capacity must survive the reset.
+        gm.use_slot(0);
+        gm.erase_slot(0).unwrap();
+        assert_eq!(gm.kv_caps()[0], 5120, "erase/reset must preserve the reserved capacity");
+        assert!(gm.kv_request[0].is_some(), "the reservation must survive an erased restore target");
+        let tokens: Vec<u32> = (0..5000).map(|i| (i % 100 + 1) as u32).collect();
+        let before = control.alloc_count();
+        let (_, reused) = gm.prefill_cached_with(&tokens, 0, 4000, &mut |_| Ok(())).unwrap();
+        assert_eq!(reused, 0);
+        assert_eq!(gm.kv_caps()[0], 5120);
+        let allocs = growth_allocs(&control.allocations_since(before), per_row);
+        assert!(allocs.is_empty(), "fallback prefill must reuse the reservation, not grow: {allocs:?}");
+        assert_eq!(gm.slot_tokens(0), &tokens[..]);
+        assert!(gm.kv_request[0].is_none(), "the guard must be cleared on completion before decode");
+    }
+
+    /// Issue #200: a standalone (explicit) restore with no request reservation keeps its current exact-prefix
+    /// planning: a 1,000-token prefix grows to 1,024 rows, not to a whole-prompt target.
+    #[test]
+    fn unified_standalone_restore_keeps_exact_prefix_plan() {
+        let path = write_tiny_qwen3_gguf("unified_restore_exact_prefix");
+        let gg = Gguf::open(&path.0).unwrap();
+        let m = Model::load(&gg).unwrap();
+        let (backend, control) = StubBackend::new_with_control();
+        let mut gm = GpuModel::load_slots_kv(&m, backend, 32768, 64, 0, 3, true).unwrap();
+        gm.kv_resize(0, 512, false).unwrap();
+        let per_row = per_row_bytes(&gm);
+        gm.set_active(&[true, true, true]);
+        gm.use_slot(0);
+        let before = control.alloc_count();
+        gm.prepare_segmented_restore(0, 1000, false).unwrap();
+        assert_eq!(gm.kv_caps()[0], 1024, "an explicit restore grows only to the exact rounded prefix");
+        let allocs = growth_allocs(&control.allocations_since(before), per_row);
+        assert_eq!(allocs.len(), 2, "one exact-prefix growth pair: {allocs:?}");
+        assert!(allocs.iter().all(|&b| b == per_row / 2 * 1024), "{allocs:?}");
+    }
+
+    /// Issue #200: the whole-prompt guard exists while the prompt prefills and is gone before decode.
+    #[test]
+    fn unified_request_guard_is_cleared_before_decode() {
+        let path = write_tiny_qwen3_gguf("unified_guard_cleared");
+        let gg = Gguf::open(&path.0).unwrap();
+        let m = Model::load(&gg).unwrap();
+        let mut gm = GpuModel::load_slots_kv(&m, StubBackend::new(), 3072, 64, 0, 3, true).unwrap();
+        gm.use_slot(0);
+        let tokens: Vec<u32> = (0..950).map(|i| (i % 100 + 1) as u32).collect();
+        let mut saw_guard = false;
+        let r = gm.prefill_cached_with(&tokens, 0, 900, &mut |g| {
+            saw_guard |= g.kv_request[0].is_some();
+            Ok(())
+        });
+        r.unwrap();
+        assert!(saw_guard, "the request reservation must stay active through the prefill phases");
+        assert!(gm.kv_request[0].is_none(), "the reservation must be cleared before decode");
+        assert_eq!(gm.kv_caps()[0], 1024);
     }
 
     fn write_tiny_mtp_gguf(tag: &str, hc_n: usize) -> TempFile {
