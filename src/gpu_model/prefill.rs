@@ -1916,7 +1916,7 @@ impl GpuModel<'_> {
 #[cfg(test)]
 mod tests {
     use super::{GpuModel, Mixer, pack_expert_rows, split_cpu_experts};
-    use crate::backend::{Backend, Buf, GpuTensor};
+    use crate::backend::{Backend, Buf, GpuTensor, KvQuota, KvQuotaStats};
     use crate::gguf::Gguf;
     use crate::model::Model;
     use crate::quant::GgmlType;
@@ -1943,6 +1943,7 @@ mod tests {
         base_live: std::sync::Arc<AtomicUsize>,
         alloc_log: std::sync::Arc<std::sync::Mutex<Vec<usize>>>,
         ops: std::sync::Arc<AtomicUsize>,
+        quota: std::sync::Arc<KvQuota>,
     }
     impl StubControl {
         fn live_bytes(&self) -> usize { self.live.load(Ordering::Relaxed) }
@@ -1970,6 +1971,8 @@ mod tests {
         }
         /// Number of kernel-gate ops recorded (forward activity).
         fn ops(&self) -> usize { self.ops.load(Ordering::Relaxed) }
+        /// Unified-KV quota ledger snapshot of the stub backend.
+        fn kv_stats(&self) -> KvQuotaStats { self.quota.stats() }
     }
 
     struct StubBackend {
@@ -1982,6 +1985,7 @@ mod tests {
         base_live: std::sync::Arc<AtomicUsize>,
         alloc_log: std::sync::Arc<std::sync::Mutex<Vec<usize>>>,
         ops: std::sync::Arc<AtomicUsize>,
+        quota: std::sync::Arc<KvQuota>,
     }
 
     impl StubBackend {
@@ -1995,6 +1999,7 @@ mod tests {
             let base_live = std::sync::Arc::new(AtomicUsize::new(0));
             let alloc_log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
             let ops = std::sync::Arc::new(AtomicUsize::new(0));
+            let quota = std::sync::Arc::new(KvQuota::default());
             let backend = Box::new(StubBackend {
                 next_addr: AtomicU64::new(0x1000),
                 live: std::sync::Arc::clone(&live),
@@ -2005,15 +2010,13 @@ mod tests {
                 base_live: std::sync::Arc::clone(&base_live),
                 alloc_log: std::sync::Arc::clone(&alloc_log),
                 ops: std::sync::Arc::clone(&ops),
+                quota: std::sync::Arc::clone(&quota),
             });
-            (backend, StubControl { live, ceiling, fail_min, mem_free, track_live, base_live, alloc_log, ops })
+            (backend, StubControl { live, ceiling, fail_min, mem_free, track_live, base_live, alloc_log, ops, quota })
         }
-    }
 
-    impl Backend for StubBackend {
-        fn name(&self) -> &'static str { "stub" }
-        fn device(&self) -> String { "stub".into() }
-        fn alloc(&self, bytes: usize) -> anyhow::Result<Buf> {
+        /// The raw allocation path (allocator log, injected failures and the physical ceiling).
+        fn raw_alloc(&self, bytes: usize) -> anyhow::Result<Buf> {
             let len = bytes.max(1);
             self.alloc_log.lock().unwrap().push(len);
             let fail_min = self.fail_min.load(Ordering::Relaxed);
@@ -2037,6 +2040,27 @@ mod tests {
             let addr = self.next_addr.fetch_add((len as u64).next_multiple_of(256), Ordering::Relaxed);
             Ok(Buf::new(addr, len, LiveBytes { live: std::sync::Arc::clone(&self.live), bytes: len }))
         }
+    }
+
+    impl Backend for StubBackend {
+        fn name(&self) -> &'static str { "stub" }
+        fn device(&self) -> String { "stub".into() }
+        fn alloc(&self, bytes: usize) -> anyhow::Result<Buf> {
+            let len = bytes.max(1);
+            if self.quota.protected() > 0 {
+                let (free, _) = self.mem_info()?;
+                self.quota.check_non_kv(len, free, 0, false)?;
+            }
+            self.raw_alloc(bytes)
+        }
+        fn alloc_kv(&self, bytes: usize) -> anyhow::Result<Buf> {
+            let len = bytes.max(1);
+            let permit = self.quota.reserve_tx(len)?;
+            let r = self.raw_alloc(bytes);
+            if r.is_err() { self.quota.release_tx(permit); }
+            r
+        }
+        fn kv_quota(&self) -> Option<&KvQuota> { Some(&self.quota) }
         fn htod(&self, _src: &[u8], _dst: &Buf, _off: usize) -> anyhow::Result<()> { Ok(()) }
         fn dtoh(&self, _src: &Buf, _off: usize, dst: &mut [u8]) -> anyhow::Result<()> { dst.fill(0); Ok(()) }
         fn dtod(&self, src: &Buf, src_off: usize, dst: &Buf, dst_off: usize, bytes: usize) -> anyhow::Result<()> {
@@ -2429,10 +2453,12 @@ mod tests {
         let gg = Gguf::open(&path.0).unwrap();
         let m = Model::load(&gg).unwrap();
         let (backend, control) = StubBackend::new_with_control();
-        let mut gm = GpuModel::load_slots_kv(&m, backend, 1024, 4, 0, 2, true).unwrap();
+        let mut gm = GpuModel::load_slots_kv(&m, backend, 1025, 4, 0, 2, true).unwrap();
         assert!(gm.kv_unified());
         let base = gm.kv0;
         assert_eq!(gm.kv_cap[0], base);
+        // Leave the token budget room for slot 0 to double: one spare token plus slot 1 at its floor.
+        gm.kv_resize(1, 1, false).unwrap();
 
         // Grow slot 0 through the normal staged path while VRAM is still unlimited.
         gm.kv_resize(0, base * 2, true).unwrap();
@@ -2463,8 +2489,9 @@ mod tests {
         let gg = Gguf::open(&path.0).unwrap();
         let m = Model::load(&gg).unwrap();
         let (backend, control) = StubBackend::new_with_control();
-        let mut gm = GpuModel::load_slots_kv(&m, backend, 1024, 4, 0, 2, true).unwrap();
+        let mut gm = GpuModel::load_slots_kv(&m, backend, 1025, 4, 0, 2, true).unwrap();
         let base = gm.kv0;
+        gm.kv_resize(1, 1, false).unwrap();
         gm.kv_resize(0, base * 2, true).unwrap();
 
         // The fixed path allocates tiny placeholders, releases the old set, then allocates the real buffers.
@@ -2723,6 +2750,223 @@ mod tests {
     /// placeholders of a target growth, which are smaller than one KV row).
     fn growth_allocs(allocs: &[usize], per_row: usize) -> Vec<usize> {
         allocs.iter().copied().filter(|&b| b >= per_row).collect()
+    }
+
+    /// Issue #202: shrinking an idle unified slot returns rows to the unallocated KV quota, but that quota must stay
+    /// reserved against non-KV allocations. A 2,000-row non-KV allocation fits the 3,000 rows of free VRAM yet would
+    /// eat 2,000 of the 2,047 protected rows; it must fail before the allocator. The admitted 3,000-token growth of
+    /// slot 0 then spends its lease and succeeds inside the same physical ceiling, and the remaining reserve still
+    /// blocks the next over-reserve allocation while unreserved headroom stays allocatable.
+    #[test]
+    fn unified_kv_shrink_reserves_released_bytes_from_non_kv_allocation() {
+        let path = write_tiny_qwen3_gguf("unified_kv_quota_reserve");
+        let gg = Gguf::open(&path.0).unwrap();
+        let m = Model::load(&gg).unwrap();
+        let (backend, control) = StubBackend::new_with_control();
+        let mut gm = GpuModel::load_slots_kv(&m, backend, 4096, 4, 0, 2, true).unwrap();
+        let per_row = per_row_bytes(&gm);
+        assert_eq!(gm.kv_caps(), &[2048, 2048]);
+        gm.kv_resize(1, 1, false).unwrap();
+        assert_eq!(gm.kv_caps(), &[2048, 1], "slot 1 is back to its one-row floor");
+
+        // Model 3,000 rows of free VRAM after the shrink (freed slot-1 rows included), with the stub ceiling
+        // enforcing the same physical limit on live buffers.
+        let free_rows = 3000usize;
+        control.set_ceiling(control.live_bytes() + free_rows * per_row);
+        control.set_mem_free_tracking(free_rows * per_row);
+        let before = control.alloc_count();
+        // Expert pools and lazy scratch both allocate through Backend::alloc.
+        let non_kv = gm.gpu.alloc(2000 * per_row);
+        assert!(non_kv.is_err(), "a non-KV allocation must not consume the unified KV reserve: {:?}", non_kv.as_ref().err());
+        assert_eq!(control.alloc_count(), before, "the refusal must happen before reaching the allocator");
+
+        // The authorized whole-prompt growth of slot 0 may consume its own lease: 3,000 rows round to 3,072.
+        gm.set_active(&[true, false]);
+        gm.use_slot(0);
+        let plan = gm.kv_admit_request(0, 3000).unwrap();
+        assert_eq!(plan.target, 3072);
+        gm.kv_apply_request(0, false).unwrap();
+        assert_eq!(gm.kv_caps()[0], 3072);
+        assert!(gm.kv_invalid.iter().all(|&v| !v), "a successful growth must leave both slots valid");
+        assert_eq!(gm.slot_pos(0), 0);
+        assert!(gm.slot_tokens(0).is_empty(), "growth must not alter the slot's sequence state");
+        gm.kv_clear_request(0);
+        // Live K/V is now 3,073 of 4,096 budget rows, leaving 1,023 protected rows. The card has 1,976 rows of
+        // physical free memory, so 953 rows remain available to non-KV allocations.
+        let refused = gm.gpu.alloc(1000 * per_row);
+        assert!(refused.is_err(), "the remaining KV reserve must still block non-KV allocations: {:?}", refused.as_ref().err());
+        let allowed = gm.gpu.alloc(500 * per_row);
+        assert!(allowed.is_ok(), "non-KV memory outside the reserve must stay allocatable: {:?}", allowed.err());
+    }
+
+    /// Issue #202: two whole-prompt reservations cannot both draw the same protected quota. After shrinking both
+    /// slots to 512 rows, slot 0's 1,500-token plan (1,536 rows) claims 1,024 of the 1,024 free quota rows; slot 1's
+    /// identical plan must fail before mutating anything. Clearing slot 0's reservation releases the claim, and a
+    /// replan of slot 0 to a fitting prompt releases it too.
+    #[test]
+    fn unified_kv_overlapping_prompt_reservations_cannot_double_commit() {
+        let path = write_tiny_qwen3_gguf("unified_kv_quota_claims");
+        let gg = Gguf::open(&path.0).unwrap();
+        let m = Model::load(&gg).unwrap();
+        let (backend, control) = StubBackend::new_with_control();
+        let mut gm = GpuModel::load_slots_kv(&m, backend, 4096, 4, 0, 2, true).unwrap();
+        let per_row = per_row_bytes(&gm);
+        gm.kv_resize(0, 512, false).unwrap();
+        gm.kv_resize(1, 512, false).unwrap();
+        control.set_mem_free(8192 * per_row);
+
+        // 2,048 rows of quota are unallocated; each 2,500-token plan rounds to 3,072 rows and needs 2,560 more.
+        let plan0 = gm.kv_admit_request(0, 2500).unwrap();
+        assert_eq!(plan0.target, 3072);
+        assert!(plan0.victims.is_empty());
+        assert_eq!(gm.kv_caps(), &[512, 512], "admission does not mutate capacities");
+        let err = gm.kv_admit_request(1, 2500).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("quota") || msg.contains("reserve"), "error must name the quota reservation: {msg}");
+        assert!(gm.kv_request[0].is_some(), "the first reservation must stay intact");
+        assert!(gm.kv_request[1].is_none(), "the rejected reservation must not be retained");
+        assert_eq!(gm.kv_caps(), &[512, 512]);
+        gm.kv_clear_request(0);
+        let plan1 = gm.kv_admit_request(1, 2500).unwrap();
+        assert_eq!(plan1.target, 3072, "clearing slot 0's claim must release the reserved bytes");
+
+        // Replanning the same slot replaces its claim: a fitting prompt drops the 2,560-row claim, so the other
+        // slot's plan is admitted again.
+        gm.kv_clear_request(1);
+        gm.kv_admit_request(0, 2500).unwrap();
+        let replan = gm.kv_admit_request(0, 512).unwrap();
+        assert_eq!(replan.target, 512);
+        let plan1 = gm.kv_admit_request(1, 2500).unwrap();
+        assert_eq!(plan1.target, 3072);
+        gm.kv_clear_request(1);
+    }
+
+    /// Issue #202: outside unified KV (`kv_budget == 0`) there is no KV quota reserve, so the ordinary allocation
+    /// path behaves as before (the configured margin stays the only policy, and #463's non-unified path is untouched).
+    #[test]
+    fn non_unified_kv_has_no_quota_reserve() {
+        let path = write_tiny_qwen3_gguf("non_unified_no_quota");
+        let gg = Gguf::open(&path.0).unwrap();
+        let m = Model::load(&gg).unwrap();
+        let (backend, control) = StubBackend::new_with_control();
+        let gm = GpuModel::load_slots(&m, backend, 2048, 4, 0, 2).unwrap();
+        assert!(!gm.kv_unified());
+        let per_row = per_row_bytes(&gm);
+        control.set_mem_free(100 * per_row);
+        let b = gm.gpu.alloc(200 * per_row);
+        assert!(b.is_ok(), "a non-unified model must not reserve unified KV bytes: {:?}", b.as_ref().err());
+    }
+
+    /// Issue #202: the ledger follows exact installed bytes across load, shrink, admission/replan/clear, apply,
+    /// reset and model drop, and the structured VRAM diagnostics report the same quota state.
+    #[test]
+    fn unified_kv_quota_ledger_tracks_admit_apply_reset_and_drop() {
+        let path = write_tiny_qwen3_gguf("unified_kv_quota_ledger");
+        let gg = Gguf::open(&path.0).unwrap();
+        let m = Model::load(&gg).unwrap();
+        let (backend, control) = StubBackend::new_with_control();
+        let mut gm = GpuModel::load_slots_kv(&m, backend, 4096, 4, 0, 2, true).unwrap();
+        let per_row = per_row_bytes(&gm);
+        let st = control.kv_stats();
+        assert_eq!(st.quota, 4096 * per_row);
+        assert_eq!(st.live, 4096 * per_row, "base K/V occupies the budget");
+        assert_eq!(st.protected, 0);
+        assert_eq!(st.reserved, 0);
+        let diag = gm.kv_quota_diagnostics().expect("unified diagnostics");
+        assert_eq!(diag["quota_bytes"], st.quota);
+        assert_eq!(diag["live_bytes"], st.live);
+        assert_eq!(diag["protected_bytes"], st.protected);
+        assert_eq!(diag["reserved_bytes"], 0);
+        for key in ["inflight_bytes", "free_bytes", "margin_bytes", "expert_bytes", "prefill_scratch_bytes"] {
+            assert!(diag.get(key).is_some(), "diagnostics must report {key}: {diag}");
+        }
+
+        gm.kv_resize(1, 1, false).unwrap();
+        let st = control.kv_stats();
+        assert_eq!(st.live, 2049 * per_row);
+        assert_eq!(st.protected, (4096 - 2049) * per_row);
+
+        let plan = gm.kv_admit_request(0, 3000).unwrap();
+        assert_eq!(plan.target, 3072);
+        let st = control.kv_stats();
+        assert_eq!(st.reserved, (3072 - 2048) * per_row, "admission claims only its net growth");
+        assert_eq!(st.live, 2049 * per_row, "admission does not install bytes");
+        assert_eq!(gm.kv_quota_diagnostics().unwrap()["reserved_bytes"], st.reserved);
+
+        // Replanning to a fitting prompt releases the pending claim.
+        let replan = gm.kv_admit_request(0, 1500).unwrap();
+        assert_eq!(replan.target, 2048);
+        let st = control.kv_stats();
+        assert_eq!(st.reserved, 0);
+        assert_eq!(st.live, 2049 * per_row);
+
+        gm.kv_admit_request(0, 3000).unwrap();
+        gm.kv_apply_request(0, false).unwrap();
+        let st = control.kv_stats();
+        assert_eq!((gm.kv_caps()[0], gm.kv_caps()[1]), (3072, 1));
+        assert_eq!(st.live, 3073 * per_row);
+        assert_eq!(st.reserved, 0);
+        assert_eq!(st.protected, (4096 - 3073) * per_row);
+        gm.kv_clear_request(0);
+
+        gm.use_slot(0);
+        gm.reset().unwrap();
+        let st = control.kv_stats();
+        assert_eq!((gm.kv_caps()[0], gm.kv_caps()[1]), (2048, 1));
+        assert_eq!(st.live, 2049 * per_row, "reset shrink releases the live bytes back to the quota");
+        assert_eq!(st.reserved, 0);
+        assert_eq!(st.protected, (4096 - 2049) * per_row);
+
+        drop(gm);
+        assert_eq!(control.kv_stats(), KvQuotaStats::default(), "model drop clears the device quota ledger");
+    }
+
+    /// Issue #202: a failed growth with working rollback restores the exact previous live/reserved/protected bytes;
+    /// a failed shrink that poisons the slot accounts its placeholders, and reset's baseline rebuild restores the
+    /// exact base bytes without leaking a lease or claim.
+    #[test]
+    fn unified_kv_quota_failed_growth_and_poison_restore_exact_bytes() {
+        let path = write_tiny_qwen3_gguf("unified_kv_quota_failure");
+        let gg = Gguf::open(&path.0).unwrap();
+        let m = Model::load(&gg).unwrap();
+        let (backend, control) = StubBackend::new_with_control();
+        let mut gm = GpuModel::load_slots_kv(&m, backend, 4096, 4, 0, 2, true).unwrap();
+        let per_row = per_row_bytes(&gm);
+        gm.kv_resize(1, 1, false).unwrap();
+        let before = control.kv_stats();
+        assert_eq!(before.live, 2049 * per_row);
+
+        // Fail only the new 3,072-row buffers; the 2,048-row rollback buffers are smaller than the threshold.
+        control.arm_fail_min(3072 * per_row / 2);
+        let err = gm.kv_resize(0, 3072, true).unwrap_err();
+        assert!(format!("{err:#}").contains("kept the previous 2048-token caches"), "{err:#}");
+        assert_eq!(gm.kv_caps(), &[2048, 1]);
+        assert_eq!(control.kv_stats(), before, "rollback must restore the exact installed bytes");
+        control.disarm();
+
+        gm.kv_resize(0, 3072, true).unwrap();
+        let grown = control.kv_stats();
+        assert_eq!(grown.live, 3073 * per_row);
+        assert_eq!(grown.protected, (4096 - 3073) * per_row);
+
+        // Shrink failure after release: the slot holds two 1-byte placeholders until reset rebuilds it.
+        control.arm_fail_min(1024);
+        let err = gm.erase_slot(0).unwrap_err();
+        assert!(format!("{err:#}").contains("invalid until reset"), "{err:#}");
+        assert!(gm.kv_invalid[0]);
+        let poisoned = control.kv_stats();
+        assert_eq!(poisoned.live, per_row + 2, "the ledger accounts only slot 1's row plus the two 1-byte placeholders");
+        assert_eq!(poisoned.reserved, 0);
+        assert_eq!(poisoned.protected, 4096 * per_row - (per_row + 2));
+        control.disarm();
+
+        gm.erase_slot(0).unwrap();
+        assert!(!gm.kv_invalid[0]);
+        assert_eq!(gm.kv_caps()[0], 2048);
+        let rebuilt = control.kv_stats();
+        assert_eq!(rebuilt.live, 2049 * per_row);
+        assert_eq!(rebuilt.reserved, 0);
+        assert_eq!(rebuilt.protected, (4096 - 2049) * per_row);
     }
 
     /// Issue #200: a token-budget-fitting prompt whose exact whole-prompt target does not fit the device headroom

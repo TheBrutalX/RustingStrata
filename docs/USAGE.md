@@ -223,7 +223,19 @@ settings: ctx 32768, kv q8, chunk 2048 (calibration), mtp 1 (preset), short 32 (
   slots are reclaimed largest-first until both constraints hold. A growth whose token budget fits is no longer
   started when the bytes do not fit; with no eligible idle victim (for example, all other slots hold active
   conversations) it fails before any allocation or victim shrink with an error reporting the needed and
-  allocatable MiB, leaving the slot valid. The reclaimed slot loses its VRAM prefix cache; its
+  allocatable MiB, leaving the slot valid. Independently of that point-in-time headroom check, the unified budget is
+  a persistent per-device byte quota: the exact byte size of the shared K/V layout is derived from the installed
+  buffers, installed K/V counts as live, and the unallocated remainder (`quota - live`) is reserved from every
+  RustingStrata non-KV allocation after load (expert pool creation and resize, `/v1/vram`, lazy scratch, cuBLASLt and
+  top-k scratch, retained CUDA/HIP graphs, vision buffers and the HIP/Vulkan private paths). A non-KV allocation
+  that would consume that reserve is refused before reaching the allocator; K/V growth spends only its admitted
+  resize lease and pending whole-prompt plans claim their net draw so competing reservations cannot double-commit
+  the same protected bytes. Shrink, reset, replan, rollback, baseline rebuild, poisoning and model drop return the
+  ledger to the exact installed byte count; the quota is disabled outside `--kv-unified`, and `--vram-margin` stays
+  a separate floor applied after the reserve. Other processes or opaque driver allocations are outside the ledger,
+  so the headroom check remains the last-resort guard and can still reject a request cleanly. The load log and the
+  per-device `kv_quota` object of `POST /v1/vram` report quota, live, reserved, protected, inflight, free, effective
+  margin and the known expert/prefill-scratch bytes. The reclaimed slot loses its VRAM prefix cache; its
   saved prefix is first copied into the bounded host-RAM pool (`--cache-ram`) so it can be restored later (see
   [Prompt caching](#prompt-caching)). One GPU only; on a 32 GB card a 1M budget needs a compact KV type
   (`--kv q8`/`q4`) and enough free VRAM for the whole replacement set. A slot's saved
@@ -1020,7 +1032,9 @@ the model loaded with.
 
 - Experts that lose their slot run on the CPU, so answers go on, slower.
 - The answer has `status`, `reserve_mib`, `mapped`, `expert_slots`, `expert_slots_full`, `expert_cache_mib`,
-  `expert_cache_full_mib`, `vram_free_mib` and a `devices` list, or 400 with the reason.
+  `expert_cache_full_mib`, `vram_free_mib` and a `devices` list, or 400 with the reason. Under `--kv-unified` each
+  device entry also carries a `kv_quota` object (quota, live, reserved, protected, inflight, free, margin and known
+  expert/scratch bytes); the expert cache is resized without touching the protected unallocated KV quota.
 - `mapped: true` (`STRATA_MAP_EXPERTS`, see [HIP.md](HIP.md#integrated-gpus)) means the experts are read in place
   and there are no slots to resize: the call is a no-op and only reports the memory still free.
 - The cache never goes below its floor, so check `vram_free_mib` against the reserve.

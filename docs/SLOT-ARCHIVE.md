@@ -438,6 +438,11 @@ it. The admin can still restore explicitly with `force=1` where that behavior is
 - A restored slot may need to grow. `GpuModel::kv_plan_exact(slot, n)` (§9.3) reports which slots would be
   reclaimed, now requiring both the shared token budget and the physical VRAM headroom to fit; an infeasible plan
   is an error before anything is mutated.
+- Separate from the point-in-time headroom check, the unified budget is a persistent per-device byte quota: the
+  unallocated `quota - live` bytes are reserved from non-KV allocations, a pending whole-prompt reservation claims
+  its net unallocated draw (and its victims) so another reservation cannot double-commit the same bytes, and a K/V
+  resize spends only its admitted lease. Shrink/reset/rollback/rebuild release or restore the exact installed bytes;
+  external allocations outside the process remain outside the ledger and can still trigger a clean headroom error.
 - Automatic restore proceeds only if every victim is **empty** (or there are no victims). If a non-empty victim
   would be needed, skip the archive hit and prefill normally. Automatic restore never uses `force`.
 - The restored slot is pinned until the request holds it or `action=erase` clears it, so a later growth cannot take
@@ -502,8 +507,10 @@ if !extends { archive.checkpoint(slot, "divergence"); }
   While the reservation covers a position (`upto <= prompt`), `kv_need_plan` does not apply the 90% proactive
   policy. If state changes during cache setup, the same full prompt length is revalidated/recomputed and every
   victim of a fresh plan is parked before any shrink; if the preflighted plan's headroom no longer fits, growth
-  fails before any victim is touched and the parked prefix stays in RAM. Standalone explicit restores keep their
-  exact-prefix planning (no reservation). Outside unified KV nothing changes.
+  fails before any victim is touched and the parked prefix stays in RAM. The admission reservation also holds a
+  ledger claim on the unallocated unified-KV quota: replanning replaces it, `kv_clear_request` or a completed
+  growth releases it, and a second overlapping reservation is refused before parking or shrinking. Standalone
+  explicit restores keep their exact-prefix planning (no reservation). Outside unified KV nothing changes.
 - **Park/LRU eviction**: when `insert_parked` drops an old parked state to make room in `--cache-ram`, that state is
   simply evicted from the volatile pool (a cache miss, not a disk fallback). It is host-resident, so no GPU copy is
   involved; durable per-LRU-entry persistence would be a separate async-archive request.
@@ -536,8 +543,11 @@ with `kv_apply_request` before the first forward; restore paths use `kv_plan_exa
 active reservation instead of growing separately. The plan is deterministic on the single model thread; no other
 job can change capacities between planning and growing. A whole-prompt reservation is never replaced by a shorter
 phase's `upto`; a changed capacity or idle set recomputes for the same full prompt length and parks its victims in
-the RAM pool before any shrink, while a plan whose headroom no longer fits fails before mutation. Decode after
-`kv_clear_request` uses the proactive `kv_need` path unchanged.
+the RAM pool before any shrink, while a plan whose headroom no longer fits fails before mutation. Admission also
+records the plan's net claim in the shared quota ledger (`KvQuota`) so competing reservations cannot claim the same
+protected unallocated bytes; apply surrenders the claim to the resize transaction, and clearing the reservation or
+rollback/rebuild returns the ledger to the actual installed K/V bytes. Decode after `kv_clear_request` uses the
+proactive `kv_need` path unchanged.
 
 ### 9.4 Minimum work
 

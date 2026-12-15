@@ -5,6 +5,8 @@ use crate::quant::GgmlType;
 use crate::rope::RopeParams;
 use crate::weights::Tensor;
 use std::any::Any;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, Weak};
 
 /// Blocks per head in decode attention (positions split across them). Scratch sizes depend on it.
 pub const ATT_SPLITS: usize = 32;
@@ -188,6 +190,226 @@ pub fn set_margin_floor(on: bool) { MARGIN_FLOOR.store(on, std::sync::atomic::Or
 /// See `set_margin_floor`.
 pub fn margin_floor() -> bool { MARGIN_FLOOR.load(std::sync::atomic::Ordering::Relaxed) }
 
+/// Per-device unified-KV quota ledger snapshot (issue #202). `quota` is the exact byte size of the whole
+/// `--kv-unified` budget; `live` is the installed (or in-flight replacement) slot-capacity K/V bytes; `reserved` is
+/// the sum of pending whole-prompt plan claims (net bytes drawn from the unallocated quota); `protected` is
+/// `quota - live`, the unallocated unified-KV capacity non-KV allocations must leave free; `inflight` is the
+/// replacement bytes of the active K/V resize transaction, if any (already included in `live` while it runs).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct KvQuotaStats {
+    pub quota: usize,
+    pub live: usize,
+    pub reserved: usize,
+    pub protected: usize,
+    pub inflight: usize,
+}
+
+#[derive(Debug, Default)]
+struct KvClaim { bytes: usize, victims: Vec<usize> }
+
+#[derive(Debug)]
+struct KvTx { slot: usize, new: usize, allowance: usize, used: usize }
+
+#[derive(Debug, Default)]
+struct KvQuotaState {
+    quota: usize,
+    live: usize,
+    claims: BTreeMap<usize, KvClaim>,
+    tx: Option<KvTx>,
+    /// Known non-KV pool sizes for refusal logs (expert cache and prefill scratch bytes).
+    known_expert: usize,
+    known_scratch: usize,
+}
+
+/// Per-device unified-KV quota/lease ledger shared by backend handles for the same device (issue #202). It tracks
+/// the exact byte budget of the unified K/V slots, the installed and in-flight replacement bytes, and the pending
+/// whole-prompt reservations, and makes non-KV allocations keep the unallocated quota free while letting a K/V
+/// resize spend only its admitted transaction lease. Disabled (`quota == 0`) outside `--kv-unified`.
+#[derive(Debug, Default)]
+pub struct KvQuota { state: Mutex<KvQuotaState> }
+
+impl KvQuota {
+    fn lock(&self) -> MutexGuard<'_, KvQuotaState> { self.state.lock().unwrap_or_else(|e| e.into_inner()) }
+
+    /// Install the unified quota `quota` bytes and the bytes of the currently installed base K/V (`live`).
+    pub fn configure(&self, quota: usize, live: usize) {
+        let mut s = self.lock();
+        let known = (s.known_expert, s.known_scratch);
+        *s = KvQuotaState { quota, live, claims: BTreeMap::new(), tx: None, known_expert: known.0, known_scratch: known.1 };
+    }
+
+    /// Disable the quota and drop its accounting (model drop).
+    pub fn clear(&self) { *self.lock() = KvQuotaState::default(); }
+
+    /// Record the known expert/scratch pool sizes for the throttled refusal log line.
+    pub fn set_known_pools(&self, expert: usize, scratch: usize) {
+        let mut s = self.lock();
+        s.known_expert = expert;
+        s.known_scratch = scratch;
+    }
+
+    /// Current ledger snapshot.
+    pub fn stats(&self) -> KvQuotaStats {
+        let s = self.lock();
+        let reserved = s.claims.values().map(|c| c.bytes).sum::<usize>();
+        KvQuotaStats {
+            quota: s.quota,
+            live: s.live,
+            reserved,
+            protected: s.quota.saturating_sub(s.live),
+            inflight: s.tx.as_ref().map_or(0, |t| t.new),
+        }
+    }
+
+    /// Unallocated unified-KV bytes protected from non-KV allocations (`quota - live`, saturating).
+    pub fn protected(&self) -> usize {
+        let s = self.lock();
+        s.quota.saturating_sub(s.live)
+    }
+
+    /// Guard one non-KV allocation of `bytes` with `free` bytes free on the device. The unified KV reserve is
+    /// subtracted before the existing `--vram-margin` rule; `check_margin_floor` says whether the allocation is
+    /// large enough for the margin floor to apply (the backends keep their 1 MiB threshold for margin only, while
+    /// the KV reserve is enforced for every size, including sub-1-MiB scratch). With quota disabled or no
+    /// unallocated quota, only the existing margin policy applies.
+    pub fn check_non_kv(&self, bytes: usize, free: usize, margin: usize, check_margin_floor: bool) -> anyhow::Result<()> {
+        let (quota, live, expert, scratch) = { let s = self.lock(); (s.quota, s.live, s.known_expert, s.known_scratch) };
+        if quota == 0 {
+            return if check_margin_floor { check_margin(bytes, free, margin) } else { Ok(()) };
+        }
+        let protected = quota.saturating_sub(live);
+        if protected > 0 {
+            let avail = free.saturating_sub(protected);
+            if bytes > avail {
+                crate::say!("unified KV quota: refused {} B non-KV allocation: quota={}B live={}B reserved=0B protected={}B free={}B margin={}B experts={}B scratch={}B",
+                    bytes, quota, live, protected, free, margin, expert, scratch);
+                anyhow::bail!("out of memory: {} bytes ({} MiB) would consume the unified KV reserve ({} bytes protected, {} live of {} quota bytes, {} free)",
+                    bytes, bytes >> 20, protected, live, quota, free);
+            }
+            if check_margin_floor {
+                check_margin(bytes, avail, margin).map_err(|e| anyhow::anyhow!(
+                    "{e:#} (unified KV reserve: {} MiB protected of {} MiB quota, {} MiB live, {} MiB free after reserve)",
+                    protected >> 20, quota >> 20, live >> 20, avail >> 20))?;
+            }
+            Ok(())
+        } else if check_margin_floor {
+            check_margin(bytes, free, margin)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Start a K/V replacement transaction per slot: `old` is the slot's installed K/V bytes, `new` its planned
+    /// replacement bytes and `extra` the byte allowance for resize placeholders. The ledger moves `live` to the
+    /// planned post-replacement level at once, so non-KV allocations cannot spend the old slot's freed bytes while
+    /// the replacement is in flight, and records the transaction allowance for `alloc_kv`. Fails before mutation if
+    /// the replacement would overrun the quota or another transaction is active.
+    pub fn begin_replace(&self, slot: usize, old: usize, new: usize, extra: usize) -> anyhow::Result<()> {
+        let mut s = self.lock();
+        if s.quota == 0 { return Ok(()); }
+        if let Some(tx) = s.tx.as_ref() {
+            anyhow::bail!("unified KV quota: nested resize transaction for slot {slot} (slot {} already active)", tx.slot);
+        }
+        anyhow::ensure!(s.live >= old,
+            "unified KV quota: slot {slot} replacement frees {old} bytes but only {} bytes are live", s.live);
+        let other: usize = s.claims.values().map(|c| c.bytes).sum();
+        let final_live = s.live - old + new;
+        anyhow::ensure!(final_live.saturating_add(other) <= s.quota,
+            "unified KV quota exceeded: replacing slot {slot} ({old} -> {new} bytes) with {other} reserved bytes would need {} bytes of {} quota (live before {})", final_live.saturating_add(other), s.quota, s.live);
+        s.live = final_live;
+        s.tx = Some(KvTx { slot, new, allowance: new.saturating_add(extra), used: 0 });
+        Ok(())
+    }
+
+    /// Reserve `bytes` from the active resize transaction's lease (called by `Backend::alloc_kv` before the raw
+    /// allocation). Returns the ledger token to release if the raw allocation fails.
+    pub fn reserve_tx(&self, bytes: usize) -> anyhow::Result<usize> {
+        let mut s = self.lock();
+        if s.quota == 0 { return Ok(0); }
+        let Some(tx) = s.tx.as_mut() else {
+            anyhow::bail!("unified KV quota: {bytes}-byte K/V allocation without an active resize transaction");
+        };
+        anyhow::ensure!(tx.used.saturating_add(bytes) <= tx.allowance,
+            "unified KV lease exceeded: {} bytes requested after {} of {} admitted bytes", bytes, tx.used, tx.allowance);
+        tx.used += bytes;
+        Ok(bytes)
+    }
+
+    /// Return a permit whose raw allocation failed.
+    pub fn release_tx(&self, bytes: usize) {
+        let mut s = self.lock();
+        if let Some(tx) = s.tx.as_mut() { tx.used = tx.used.saturating_sub(bytes); }
+    }
+
+    /// End the active resize transaction and account the bytes actually installed (`installed`): the original
+    /// buffers on abort/rollback, placeholders on failure, or the new buffers on success. The planned `new` bytes
+    /// added to `live` at `begin_replace` are replaced by `installed`, so success, rollback and poisoning leave the
+    /// ledger on the exact installed byte count without leaking a claim.
+    pub fn finish_replace(&self, installed: usize) {
+        let mut s = self.lock();
+        let Some(tx) = s.tx.take() else { return; };
+        s.live = s.live.saturating_sub(tx.new).saturating_add(installed);
+    }
+
+    /// Set (or update) the pending whole-prompt reservation for slot `slot`: `bytes` is the net growth drawn from the
+    /// protected unallocated quota, `victims` the slots its plan relies on shrinking. Fails without changing any
+    /// claim when the bytes would overrun the quota or when the plan overlaps another pending plan's target/victims.
+    pub fn set_plan_claim(&self, slot: usize, bytes: usize, victims: &[usize]) -> anyhow::Result<()> {
+        let mut s = self.lock();
+        if s.quota == 0 { return Ok(()); }
+        let prev = s.claims.remove(&slot);
+        let res = (|| -> anyhow::Result<()> {
+            let mut other_bytes = 0usize;
+            let mut reserved_victims = BTreeSet::new();
+            for c in s.claims.values() {
+                other_bytes = other_bytes.saturating_add(c.bytes);
+                for &v in &c.victims { reserved_victims.insert(v); }
+            }
+            anyhow::ensure!(!reserved_victims.contains(&slot),
+                "unified KV quota: slot {slot} has a pending reservation but is reserved as a victim by another pending request");
+            for &v in victims {
+                anyhow::ensure!(v != slot, "unified KV quota: slot {slot} cannot reserve itself as a victim");
+                anyhow::ensure!(!s.claims.contains_key(&v),
+                    "unified KV quota: slot {slot} cannot reserve slot {v}, which has its own pending reservation");
+                anyhow::ensure!(!reserved_victims.contains(&v),
+                    "unified KV quota: victim slot {v} is already reserved by another pending request");
+            }
+            let total = s.live.saturating_add(other_bytes).saturating_add(bytes);
+            anyhow::ensure!(total <= s.quota,
+                "unified KV quota: slot {slot} reservation needs {} MiB beyond the {} MiB protected quota ({} MiB live, {} MiB already reserved, {} MiB quota)", bytes >> 20,
+                s.quota.saturating_sub(s.live).saturating_sub(other_bytes) >> 20,
+                s.live >> 20, other_bytes >> 20, s.quota >> 20);
+            if bytes > 0 || !victims.is_empty() {
+                s.claims.insert(slot, KvClaim { bytes, victims: victims.to_vec() });
+            }
+            Ok(())
+        })();
+        if res.is_err() {
+            if let Some(p) = prev { s.claims.insert(slot, p); }
+        }
+        res
+    }
+
+    /// Release the pending reservation of slot `slot`.
+    pub fn clear_plan_claim(&self, slot: usize) { self.lock().claims.remove(&slot); }
+}
+
+/// Per-device quota registry: separate backend handles opened on the same device (the main model, a vision encoder
+/// or an auxiliary draft via `Backend::share`) share one ledger while at least one handle is alive. The registry
+/// holds only a weak reference, so a failed load or closed model does not leave stale bytes behind for the next
+/// handle on that device (issue #202).
+static DEVICE_QUOTAS: LazyLock<Mutex<HashMap<String, Weak<KvQuota>>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// The shared quota ledger for `kind` backend `device`.
+pub fn device_kv_quota(kind: &str, device: usize) -> Arc<KvQuota> {
+    let key = format!("{kind}:{device}");
+    let mut m = DEVICE_QUOTAS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(q) = m.get(&key).and_then(Weak::upgrade) { return q; }
+    let q = Arc::new(KvQuota::default());
+    m.insert(key, Arc::downgrade(&q));
+    q
+}
+
 /// The `--vram-margin` floor check the backends share. The placement aims to keep the whole margin free; a buffer
 /// the engine makes later (scratch, K/V growth) may take up to half of it, with one warning, so a few MiB short of
 /// the margin does not fail a request. Past half the margin the allocation is refused as out of memory.
@@ -211,6 +433,36 @@ pub trait Backend: Send {
     }
     /// Zeroed buffer of `bytes` (at least 1).
     fn alloc(&self, bytes: usize) -> anyhow::Result<Buf>;
+    /// Zeroed buffer of a unified K/V resize, spending only the active resize transaction's admitted lease. Backends
+    /// with a quota ledger also keep the `--vram-margin` floor but do not subtract the KV reserve again.
+    fn alloc_kv(&self, bytes: usize) -> anyhow::Result<Buf> { self.alloc(bytes) }
+    /// Shared per-device unified-KV quota ledger (`None` on backends without one).
+    fn kv_quota(&self) -> Option<&KvQuota> { None }
+    /// Install the unified-KV quota and the bytes of the installed base K/V.
+    fn kv_quota_configure(&self, quota: usize, live: usize) {
+        if let Some(q) = self.kv_quota() { q.configure(quota, live); }
+    }
+    /// Disable the quota and drop its accounting.
+    fn kv_quota_clear(&self) { if let Some(q) = self.kv_quota() { q.clear(); } }
+    /// Current unified-KV quota ledger snapshot.
+    fn kv_quota_stats(&self) -> Option<KvQuotaStats> { self.kv_quota().map(KvQuota::stats) }
+    /// Unallocated unified-KV bytes protected from non-KV allocations.
+    fn kv_quota_protected(&self) -> usize { self.kv_quota().map_or(0, KvQuota::protected) }
+    fn kv_replace_begin(&self, slot: usize, old: usize, new: usize, extra: usize) -> anyhow::Result<()> {
+        match self.kv_quota() { Some(q) => q.begin_replace(slot, old, new, extra), None => Ok(()) }
+    }
+    fn kv_replace_commit(&self, installed: usize) {
+        if let Some(q) = self.kv_quota() { q.finish_replace(installed); }
+    }
+    fn kv_replace_abort(&self, installed: usize) {
+        if let Some(q) = self.kv_quota() { q.finish_replace(installed); }
+    }
+    fn kv_plan_claim(&self, slot: usize, bytes: usize, victims: &[usize]) -> anyhow::Result<()> {
+        match self.kv_quota() { Some(q) => q.set_plan_claim(slot, bytes, victims), None => Ok(()) }
+    }
+    fn kv_plan_clear(&self, slot: usize) {
+        if let Some(q) = self.kv_quota() { q.clear_plan_claim(slot); }
+    }
     /// Keep `bytes` of this device's VRAM free (`--vram-margin`): an `alloc` of 1 MiB or more that would leave less
     /// fails as out of memory, so the caller's fallback runs instead of the desktop losing its framebuffer. 0, the
     /// default, sets no floor. Backends that do not check it ignore it.
@@ -970,7 +1222,7 @@ impl<'a> dyn Backend + 'a {
 
 #[cfg(test)]
 mod tests {
-    use super::{check_devices, check_margin, device_order};
+    use super::{check_devices, check_margin, device_order, device_kv_quota, KvQuota};
 
     /// Issue 340: 22 MiB with 751 MiB free under a 768 MiB margin passes; past half the margin it is refused.
     #[test]
@@ -1005,5 +1257,99 @@ mod tests {
         assert_eq!(device_order(&[], &['A', 'B']), [Some(0), Some(1)]);
         assert_eq!(device_order(&[None, None], &['A', 'B']), [Some(0), Some(1)]);
         assert_eq!(device_order::<char>(&[Some('A')], &[]), [None]);
+    }
+
+    /// Issue #202: the per-device ledger protects `quota - live` from non-KV allocations of every size, keeps the
+    /// margin policy separate, and lets only a resize transaction's admitted lease allocate K/V bytes.
+    #[test]
+    fn unified_kv_quota_reserves_unallocated_bytes_and_checks_leases() {
+        let q = KvQuota::default();
+        q.configure(1000, 600);
+        let s = q.stats();
+        assert_eq!((s.quota, s.live, s.reserved, s.protected, s.inflight), (1000, 600, 0, 400, 0));
+        // 1,000 bytes free minus 400 protected leaves 600 for non-KV allocations.
+        assert!(q.check_non_kv(600, 1000, 0, false).is_ok());
+        assert!(q.check_non_kv(601, 1000, 0, false).is_err());
+        // The reserve applies to sub-1-MiB scratch too (no margin floor flag needed).
+        assert!(q.check_non_kv(1, 400, 0, false).is_err());
+        assert!(q.check_non_kv(0, 400, 0, false).is_ok());
+        // Margin applies after the reserve: 600 - 400 = 200 available; full margin 100 fails/in half margin?
+        let q2 = KvQuota::default();
+        q2.configure(1000, 600);
+        assert!(q2.check_non_kv(160, 600, 100, true).is_err(), "160 + 50 > 200 available after the reserve");
+        // With no quota configured, only the old margin policy applies and the reserve never blocks.
+        let off = KvQuota::default();
+        assert_eq!(off.protected(), 0);
+        assert!(off.check_non_kv(700, 100, 0, false).is_ok());
+        assert_eq!(off.reserve_tx(10).unwrap(), 0);
+        // Resize transaction: planned live moves at once, permits are bounded, commit/abort settle actual bytes.
+        q.begin_replace(0, 100, 250, 2).unwrap();
+        assert_eq!(q.stats().live, 750);
+        assert_eq!(q.stats().inflight, 250);
+        assert_eq!(q.reserve_tx(250).unwrap(), 250);
+        assert_eq!(q.reserve_tx(2).unwrap(), 2);
+        assert!(q.reserve_tx(1).is_err(), "the admitted lease is exhausted");
+        q.release_tx(2);
+        assert_eq!(q.reserve_tx(1).unwrap(), 1);
+        q.finish_replace(250);
+        let st = q.stats();
+        assert_eq!((st.live, st.inflight, st.protected), (750, 0, 250));
+        assert!(q.reserve_tx(1).is_err(), "no K/V allocation without an active transaction");
+        q.begin_replace(0, 250, 400, 0).unwrap();
+        assert_eq!(q.stats().live, 900);
+        q.finish_replace(260);
+        let st = q.stats();
+        assert_eq!((st.live, st.inflight), (760, 0), "rollback accounts the actually installed bytes");
+        assert!(q.begin_replace(0, 0, 500, 0).is_err(), "over-quota replacement is rejected before mutation");
+        q.clear();
+        assert_eq!(q.stats(), Default::default());
+    }
+
+    /// Issue #202: pending whole-prompt claims draw from the unallocated quota, replanning replaces the slot's own
+    /// claim, and a second reservation cannot overlap a claimed target or victim.
+    #[test]
+    fn unified_kv_quota_pending_claims_limit_competing_reservations() {
+        let q = KvQuota::default();
+        q.configure(1000, 600);
+        q.set_plan_claim(0, 200, &[]).unwrap();
+        assert_eq!(q.stats().reserved, 200);
+        assert!(q.set_plan_claim(1, 300, &[]).is_err(), "600 live + 200 + 300 > 1000 quota");
+        assert_eq!(q.stats().reserved, 200, "a failed claim leaves the ledger unchanged");
+        q.set_plan_claim(0, 150, &[2]).unwrap();
+        assert_eq!(q.stats().reserved, 150);
+        assert!(q.set_plan_claim(1, 0, &[2]).is_err(), "victim slot 2 is already reserved");
+        assert!(q.set_plan_claim(1, 0, &[0]).is_err(), "slot 0 already has a pending reservation");
+        assert!(q.set_plan_claim(2, 50, &[]).is_err(), "slot 2 is reserved as a victim by slot 0's plan");
+        assert!(q.set_plan_claim(0, 500, &[]).is_err(), "replanning over quota keeps the previous claim");
+        assert_eq!(q.stats().reserved, 150);
+        q.set_plan_claim(0, 0, &[]).unwrap();
+        assert_eq!(q.stats().reserved, 0, "a replan to no growth releases the claim");
+        q.set_plan_claim(1, 400, &[]).unwrap();
+        q.clear_plan_claim(0);
+        q.clear_plan_claim(1);
+        assert_eq!(q.stats().reserved, 0);
+    }
+
+    /// Issue #202: separate backend handles for the same device share one ledger; another device has another.
+    #[test]
+    fn unified_kv_quota_registry_shares_handles_per_device() {
+        let a = device_kv_quota("quota_unit_test", 0);
+        let b = device_kv_quota("quota_unit_test", 0);
+        let c = device_kv_quota("quota_unit_test", 1);
+        assert!(std::sync::Arc::ptr_eq(&a, &b));
+        assert!(!std::sync::Arc::ptr_eq(&a, &c));
+        a.configure(1000, 600);
+        assert_eq!(b.stats().quota, 1000);
+        assert_eq!(b.stats().protected, 400);
+        assert_eq!(c.stats(), Default::default());
+        a.clear();
+        assert_eq!(b.stats(), Default::default());
+        drop((a, b, c));
+        // With no live handle the registry drops the ledger, so the next handle on that device starts fresh.
+        let d = device_kv_quota("quota_unit_test_drop", 0);
+        d.configure(100, 50);
+        drop(d);
+        let e = device_kv_quota("quota_unit_test_drop", 0);
+        assert_eq!(e.stats(), Default::default());
     }
 }

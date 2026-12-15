@@ -3,7 +3,7 @@
 //! command buffer, which a host copy or `sync` submits and waits for. Every op ends with a full compute and transfer
 //! barrier, which also orders it before the work of later submissions.
 
-use crate::backend::{BATCHED, ATT_SPLITS, ATT_SPLITS_1, Backend, Buf, GpuTensor, SAME_X};
+use crate::backend::{BATCHED, ATT_SPLITS, ATT_SPLITS_1, Backend, Buf, GpuTensor, KvQuota, SAME_X, device_kv_quota};
 use crate::quant::GgmlType;
 use crate::rope::RopeParams;
 
@@ -220,6 +220,8 @@ struct Inner {
     freed: crate::hip::RecentFrees,
     /// `--vram-margin` in bytes (`Backend::set_vram_margin`): device-local VRAM `alloc` keeps free. 0: no floor.
     margin: std::sync::atomic::AtomicUsize,
+    /// Shared per-device unified-KV quota/lease ledger (issue #202).
+    kv_quota: Arc<KvQuota>,
     /// Integrated GPU (APU sharing unified system LPDDR memory between device and host heaps).
     igpu: bool,
     /// The device runs fixed 64-lane subgroups, split into logical 32-lane warps.
@@ -639,7 +641,7 @@ impl Vk {
         let delta_sg = if intel && has_sg(16) { 16 } else { 32 };  // Intel Xe spills at SIMD32 (as llama.cpp's gated delta net scan notes)
         let delta_nc = if intel { 2 } else { 4 };  // Intel: 128 GRF per lane at SIMD32
         let gqa1 = rcp_d && drv.driver_id != vk::DriverId::MESA_RADV && std::env::var_os("STRATA_ATT_GQA_MIN").is_none();
-        let inner = Inner { _entry: entry, instance, pd, dev, queue, tq, qfs: [qf, tf.unwrap_or(qf)], csem, tsem, mem, budget, freed: Default::default(), margin: Default::default(), igpu, gfx11, wave64, rcp_d, delta_nc, mm, mm_sg, delta_sg, gemv_wgs, fp64, gqa1, coop, dp_tile, coop_i8, dp4, amd_coherent, amd_plain, cr, llama: crate::cuda::llama_numerics() as u32, kv_k_mode, kv_v_mode, smem_limit, ts_period, stats, layout, st: Mutex::new(st) };
+        let inner = Inner { _entry: entry, instance, pd, dev, queue, tq, qfs: [qf, tf.unwrap_or(qf)], csem, tsem, mem, budget, freed: Default::default(), margin: Default::default(), kv_quota: device_kv_quota("vulkan", device), igpu, gfx11, wave64, rcp_d, delta_nc, mm, mm_sg, delta_sg, gemv_wgs, fp64, gqa1, coop, dp_tile, coop_i8, dp4, amd_coherent, amd_plain, cr, llama: crate::cuda::llama_numerics() as u32, kv_k_mode, kv_v_mode, smem_limit, ts_period, stats, layout, st: Mutex::new(st) };
         let staging = inner.buffer(STAGING, HOST)?;
         let map = unsafe { inner.dev.map_memory(staging.1, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()) };
         let mut st = inner.st();
@@ -1276,17 +1278,37 @@ impl Backend for Vk {
         Ok(Box::new(v))
     }
 
-    /// Refuses, past the `--vram-margin` floor, before the driver would hand out the VRAM the desktop needs, as the HIP
-    /// backend does. `mem_info` counts what other processes hold when the driver has `VK_EXT_memory_budget`. Not on an
-    /// iGPU, whose device-local allocations fall back to host memory, and not under 1 MiB (short-lived scratch).
+    /// Refuses, past the unified-KV reserve and the `--vram-margin` floor, before the driver would hand out the VRAM
+    /// the desktop needs, as the HIP backend does. `mem_info` counts what other processes hold when the driver has
+    /// `VK_EXT_memory_budget`. The unified-KV reserve is enforced for every allocation size (including sub-1-MiB
+    /// scratch); the margin floor is not applied on an iGPU, whose device-local allocations fall back to host memory,
+    /// nor under 1 MiB (short-lived scratch).
     fn alloc(&self, bytes: usize) -> anyhow::Result<Buf> {
         let margin = self.0.margin.load(std::sync::atomic::Ordering::Relaxed);
-        if margin > 0 && bytes >= 1 << 20 && !self.0.igpu {
+        let check_margin_floor = margin > 0 && bytes >= 1 << 20 && !self.0.igpu;
+        let quota = &self.0.kv_quota;
+        if quota.protected() > 0 || check_margin_floor {
             let (free, _) = self.mem_info()?;
-            crate::backend::check_margin(bytes, free, margin)?;
+            quota.check_non_kv(bytes, free, if self.0.igpu { 0 } else { margin }, check_margin_floor)?;
         }
         Ok(self.buf(bytes, DEVICE)?.0)
     }
+
+    fn alloc_kv(&self, bytes: usize) -> anyhow::Result<Buf> {
+        let margin = self.0.margin.load(std::sync::atomic::Ordering::Relaxed);
+        let permit = self.0.kv_quota.reserve_tx(bytes)?;
+        let r = (|| -> anyhow::Result<Buf> {
+            if margin > 0 && bytes >= 1 << 20 && !self.0.igpu {
+                let (free, _) = self.mem_info()?;
+                crate::backend::check_margin(bytes, free, margin)?;
+            }
+            Ok(self.buf(bytes, DEVICE)?.0)
+        })();
+        if r.is_err() { self.0.kv_quota.release_tx(permit); }
+        r
+    }
+
+    fn kv_quota(&self) -> Option<&KvQuota> { Some(&self.0.kv_quota) }
 
     fn set_vram_margin(&self, bytes: usize) { self.0.margin.store(bytes, std::sync::atomic::Ordering::Relaxed) }
 
