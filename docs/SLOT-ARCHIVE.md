@@ -491,15 +491,19 @@ if !extends { archive.checkpoint(slot, "divergence"); }
 - **Parallel admission**: the scheduler picks a free slot. If that slot holds another conversation and will be
   reset, checkpoint it first (same test as §9.1).
 - **Unified growth**: outside a unified budget, before `kv_need`/`kv_grow_unified` drops the victims' caches,
-  checkpoint each non-empty victim. Under `--kv-unified` the scheduler instead calls `park_slot_ram(v)` for each
-  planned victim (pinned while the copy runs, no file I/O), so no synchronous `reason=evict` checkpoint is written
-  on the request path. `KvPlan` follows the same order and `fits` rule; the scheduler computes it with
-  `kv_plan_preflight` for the whole prompt before growth. Chat prefill runs in `sys`/`keep`/tail phases with
-  shorter `upto` values: the first phase that needs growth applies that preflighted target and victim list, so a
-  changed memory snapshot cannot shrink a slot the scheduler never parked. If `cache_begin_unified` changed the
-  slot's capacity (reset/unpark) or the growth needs more than the preflighted length, the plan is recomputed and
-  **every** victim of the new plan is retained in the RAM pool before any shrink; if the preflighted plan no longer
-  fits, growth fails before any victim is touched and the parked prefix stays in RAM.
+  checkpoint each non-empty victim. Under `--kv-unified` the scheduler instead admits the complete prompt with
+  `kv_admit_request` before archive lookup/restore, victim parking or prefill; the returned exact `KvPlan` follows
+  the same order and `fits` rule, its non-empty victims are retained with `park_slot_ram(v)` (pinned while copied,
+  no file I/O) before any shrink, and `kv_apply_request` grows the slot once to the whole-prompt target before the
+  first forward. The reservation spans `sys`/`keep`/tail phases, short prompts, image rows, RAM unpark and
+  automatic archive restore (which reuses the full target instead of growing only for its shorter prefix); a
+  divergence/draft reset does not shrink below the reserved capacity, a failed restore that erases the target keeps
+  the reservation for the normal-prefill fallback, and the guard is cleared on completion/error before decode.
+  While the reservation covers a position (`upto <= prompt`), `kv_need_plan` does not apply the 90% proactive
+  policy. If state changes during cache setup, the same full prompt length is revalidated/recomputed and every
+  victim of a fresh plan is parked before any shrink; if the preflighted plan's headroom no longer fits, growth
+  fails before any victim is touched and the parked prefix stays in RAM. Standalone explicit restores keep their
+  exact-prefix planning (no reservation). Outside unified KV nothing changes.
 - **Park/LRU eviction**: when `insert_parked` drops an old parked state to make room in `--cache-ram`, that state is
   simply evicted from the volatile pool (a cache miss, not a disk fallback). It is host-resident, so no GPU copy is
   involved; durable per-LRU-entry persistence would be a separate async-archive request.
@@ -517,17 +521,23 @@ then lets the model grow.
 /// The rounded target and ordered victims for slot `s` to hold `n` tokens. Pure: reads capacities, active
 /// flags, installed K/V buffer lengths and a `mem_info` snapshot; changes nothing.
 pub fn kv_plan(&self, s: usize, n: usize) -> anyhow::Result<KvPlan>;
-pub fn kv_plan_exact(&self, s: usize, n: usize) -> anyhow::Result<KvPlan>; // restore: no proactive step
-pub fn kv_plan_preflight(&mut self, s: usize, n: usize) -> anyhow::Result<KvPlan>; // memoized for apply
+pub fn kv_plan_exact(&self, s: usize, n: usize) -> anyhow::Result<KvPlan>; // restore/whole prompt: no proactive step
+pub fn kv_admit_request(&mut self, s: usize, n: usize) -> anyhow::Result<KvPlan>; // exact whole-prompt reservation
+pub fn kv_apply_request(&mut self, s: usize, parked: bool) -> anyhow::Result<()>; // apply once before first forward
+pub fn kv_clear_request(&mut self, s: usize); // clear on completion/error before decode
+pub fn kv_plan_preflight(&mut self, s: usize, n: usize) -> anyhow::Result<KvPlan>; // alias of kv_admit_request
 ```
 
 It shares the `reclaim_plan`/`reclaim_plan_physical` helpers with `kv_grow_unified`: victims satisfy both the
 shared token budget and the physical VRAM headroom for the replacement K/V set, largest idle slot first. The
-scheduler uses `kv_plan_preflight` for prompt growth and `kv_plan_exact` for restore growth. The plan is
-deterministic on the single model thread; no other job can change capacities between planning and growing. A
-preflighted plan is applied by the first prefill phase that needs growth even when that phase's `upto` is smaller
-than the full prompt length. A changed capacity or a longer request recomputes the plan and parks its victims in
-the RAM pool before any shrink; a preflighted plan whose headroom no longer fits fails before mutation.
+scheduler admits an entire prompt with `kv_admit_request` (exact target for the full logical prompt length) before
+archive lookup/restore, victim parking and prefill, parks its planned victims, then applies the reservation once
+with `kv_apply_request` before the first forward; restore paths use `kv_plan_exact` for their prefix and reuse an
+active reservation instead of growing separately. The plan is deterministic on the single model thread; no other
+job can change capacities between planning and growing. A whole-prompt reservation is never replaced by a shorter
+phase's `upto`; a changed capacity or idle set recomputes for the same full prompt length and parks its victims in
+the RAM pool before any shrink, while a plan whose headroom no longer fits fails before mutation. Decode after
+`kv_clear_request` uses the proactive `kv_need` path unchanged.
 
 ### 9.4 Minimum work
 
