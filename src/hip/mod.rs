@@ -10,7 +10,7 @@
 //! against the CPU reference (`cargo test --release hip`). Everything not yet ported returns an error naming the op,
 //! so a run says exactly which kernel is missing instead of computing silently wrong numbers.
 
-use crate::backend::{ATT_SPLITS, ATT_SPLITS_1, Backend, Buf, GpuTensor, GEMM_BM, MOE_GATE_X, SAME_X};
+use crate::backend::{ATT_SPLITS, ATT_SPLITS_1, Backend, Buf, GpuTensor, GEMM_BM, KvQuota, MOE_GATE_X, SAME_X, device_kv_quota};
 use crate::cuda::{AMAX_PARTS, FA_BK, attn_prefill_smem_bk, dyn_shmem_need, kname, rpw_from, gemv_block_from, tuned};
 use crate::quant::GgmlType;
 use crate::rope::RopeParams;
@@ -94,6 +94,8 @@ pub struct Gpu {
     max_smem: usize,
     /// VRAM `alloc` keeps free (`Backend::set_vram_margin`), in bytes.
     margin: std::sync::atomic::AtomicUsize,
+    /// Shared per-device unified-KV quota/lease ledger (issue #202).
+    kv_quota: Arc<KvQuota>,
     /// What `alloc`'s buffers gave back lately, which the driver's counter still shows as used (`mem_info`).
     freed: Arc<RecentFrees>,
     /// Compute units (or workgroup processors), for key splits in kernels that loop over a query's keys.
@@ -235,11 +237,22 @@ fn cache_key(src: &str, arch: &str, rtc: &str) -> u64 {
 }
 
 impl Gpu {
-    /// Refuses, past the `--vram-margin` floor, before `hipMalloc` would take the VRAM the desktop needs: the driver
-    /// hands out the last megabytes, and the compositor then fails to pin its framebuffer. `mem_info` counts what
-    /// other processes hold. Allocations under 1 MiB are not checked: they are short-lived scratch, and a check costs
-    /// a `hipMemGetInfo` and a sysfs read. Shared by `Backend::alloc` and the lazily grown scratch buffers.
+    /// Refuses, past the unified-KV reserve and the `--vram-margin` floor, before `hipMalloc` would take the VRAM
+    /// the desktop needs: the driver hands out the last megabytes, and the compositor then fails to pin its
+    /// framebuffer. `mem_info` counts what other processes hold. The unified-KV reserve is enforced for every
+    /// allocation size (including sub-1-MiB scratch); the margin floor keeps its existing 1 MiB threshold. Shared by
+    /// `Backend::alloc` and the lazily grown scratch buffers.
     fn check_floor(&self, bytes: usize) -> anyhow::Result<()> {
+        let margin = self.margin.load(std::sync::atomic::Ordering::Relaxed);
+        let check_margin_floor = margin > 0 && bytes >= 1 << 20;
+        if self.kv_quota.protected() == 0 && !check_margin_floor { return Ok(()); }
+        let (free, _) = self.mem_info()?;
+        self.kv_quota.check_non_kv(bytes, free, margin, check_margin_floor)
+    }
+
+    /// Only the `--vram-margin` floor, without the unified-KV reserve: K/V resize allocations spend their admitted
+    /// transaction lease instead of leaving the reserve untouched.
+    fn check_margin_only(&self, bytes: usize) -> anyhow::Result<()> {
         let margin = self.margin.load(std::sync::atomic::Ordering::Relaxed);
         if margin > 0 && bytes >= 1 << 20 {
             let (free, _) = self.mem_info()?;
@@ -593,7 +606,7 @@ impl Gpu {
             .then(|| ffi::Blas::open().ok()).flatten()
             .filter(|b| b.set_stream(stream).is_ok());
         if blas.is_some() { crate::say!("hipblas: prefill GEMMs run on GemmEx (fp16 in, f32 compute)"); }
-        Ok(Gpu { hip, device, stream, side, marks, next_mark: Default::default(), pinned: Default::default(), beside: Default::default(), beside_lag: Default::default(), module, fns, arch, kv_mode: if kv_k_mode == kv_v_mode { kv_k_mode } else { 10 }, kv_k_mode, kv_v_mode, flags: ink_flags(), pci, max_smem, margin: Default::default(), freed: Default::default(), sms, mla_wmma, idx_wmma, am: am_buf, qsel,
+        Ok(Gpu { hip, device, stream, side, marks, next_mark: Default::default(), pinned: Default::default(), beside: Default::default(), beside_lag: Default::default(), module, fns, arch, kv_mode: if kv_k_mode == kv_v_mode { kv_k_mode } else { 10 }, kv_k_mode, kv_v_mode, flags: ink_flags(), pci, max_smem, margin: Default::default(), kv_quota: device_kv_quota("hip", device), freed: Default::default(), sms, mla_wmma, idx_wmma, am: am_buf, qsel,
                  graphs: Mutex::new(HashMap::new()), graph_failed: Default::default(), fr: Mutex::new((HashMap::new(), Vec::new())), staging: Mutex::new(staging), blas, att_kv: Default::default(), att_q: Default::default(), att_s: Default::default(), att_inv: Default::default(), blas_w: Default::default(), blas_x: Default::default(), blas_y: Default::default(), blas_idx: Default::default(), moe_plan: Default::default(),
                  q8: Mutex::new((q8, None)), q8_gate: Mutex::new((q8_gate, None)) })
     }
@@ -788,7 +801,9 @@ impl Gpu {
             fr.1.push(rope.clone());
             return Ok(0);
         }
-        let buf = alloc_raw(&self.hip, None, 8 * (n_rot / 2).max(1))?;
+        let need = 8 * (n_rot / 2).max(1);
+        self.check_floor(need)?;
+        let buf = alloc_raw(&self.hip, None, need)?;
         let p = buf.addr();
         let (bs, nr, fs, ext, c0, c1) = (rope.base, n_rot as i32, rope.freq_scale, rope.ext_factor, rope.corr[0], rope.corr[1]);
         launch!(self, "rope_freq", cfg((1, 1), 256, 0), p, bs, nr, fs, ext, c0, c1);
@@ -1311,6 +1326,20 @@ impl Backend for Gpu {
         Ok(b)
     }
 
+    fn alloc_kv(&self, bytes: usize) -> anyhow::Result<Buf> {
+        self.use_dev();
+        let permit = self.kv_quota.reserve_tx(bytes)?;
+        let r = self.check_margin_only(bytes).and_then(|()| {
+            let b = alloc_raw(&self.hip, Some(&self.freed), bytes)?;
+            self.memset(&b)?;
+            Ok(b)
+        });
+        if r.is_err() { self.kv_quota.release_tx(permit); }
+        r
+    }
+
+    fn kv_quota(&self) -> Option<&KvQuota> { Some(&self.kv_quota) }
+
     fn set_vram_margin(&self, bytes: usize) { self.margin.store(bytes, std::sync::atomic::Ordering::Relaxed) }
 
     /// `STRATA_KV_HOST` on HIP: the K/V cache in pinned host memory mapped into the device address space, so the
@@ -1459,6 +1488,16 @@ impl Backend for Gpu {
             crate::say!("hip: graph capture failed ({e:#}); forwards run uncaptured from here");
             f()
         };
+        // Retained HIP graphs hold device memory (non-KV). Never capture one that would consume the unified KV
+        // reserve (issue #202); run the forward uncaptured instead.
+        let reserve = self.kv_quota.protected();
+        let before_free = if reserve > 0 { self.mem_info().ok().map(|(f, _)| f) } else { None };
+        if reserve > 0 && before_free.is_some_and(|f| f < reserve) {
+            self.graph_failed.store(true, Ordering::Relaxed);
+            crate::say!("hip: {} MiB free is under the {} MiB unified KV reserve; forwards run uncaptured from here",
+                before_free.unwrap_or(0) >> 20, reserve >> 20);
+            return f();
+        }
         if let Err(e) = self.hip.check(unsafe { (self.hip.stream_begin_capture)(self.stream, ffi::CAPTURE_MODE_THREAD_LOCAL) }, "hipStreamBeginCapture") {
             return failed(e, f);
         }
@@ -1472,6 +1511,19 @@ impl Backend for Gpu {
         if let Err(e) = self.hip.check(unsafe { (self.hip.graph_instantiate)(&mut exec, graph, 0) }, "hipGraphInstantiate") {
             unsafe { (self.hip.graph_destroy)(graph) };
             return failed(e, f);
+        }
+        if reserve > 0 {
+            let after = self.mem_info().map(|(f, _)| f).unwrap_or(0);
+            if after < reserve {
+                unsafe {
+                    (self.hip.graph_exec_destroy)(exec);
+                    (self.hip.graph_destroy)(graph);
+                }
+                self.graph_failed.store(true, Ordering::Relaxed);
+                crate::say!("hip: graph capture left {} MiB free under the {} MiB unified KV reserve; forwards run uncaptured from here",
+                    after >> 20, reserve >> 20);
+                return f();
+            }
         }
         self.hip.check(unsafe { (self.hip.graph_launch)(exec, self.stream) }, "hipGraphLaunch")?;
         // A rope table the capture lacked: make it, and capture again next time (this graph computes it per call).

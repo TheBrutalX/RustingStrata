@@ -4,7 +4,7 @@
 use crate::quant::{GgmlType, tables::*};
 use crate::rope::RopeParams;
 use anyhow::{Context, bail};
-use crate::backend::{BATCHED, Backend, Buf, DeviceTimer, MOE_GATE_X, PrefillRead, SAME_X};
+use crate::backend::{BATCHED, Backend, Buf, DeviceTimer, KvQuota, MOE_GATE_X, PrefillRead, SAME_X, device_kv_quota};
 use cudarc::driver::{CudaContext, CudaEvent, CudaFunction, CudaGraph, CudaSlice, CudaStream, DevicePtr, PinnedHostSlice, LaunchConfig, PushKernelArg, result, sys};
 use cudarc::nvrtc::Ptx;
 use std::collections::{BTreeMap, HashMap, VecDeque};
@@ -216,6 +216,8 @@ pub struct Gpu {
     pinned: std::sync::Mutex<Vec<(usize, usize, bool)>>,
     /// VRAM `alloc` keeps free (`Backend::set_vram_margin`), in bytes.
     margin: AtomicUsize,
+    /// Shared per-device unified-KV quota/lease ledger (issue #202).
+    kv_quota: Arc<KvQuota>,
 }
 
 /// Scratch and algorithm cache of the cuBLASLt prefill path (`STRATA_PREFILL_CUBLAS`). Allocated on first use and
@@ -1012,7 +1014,7 @@ impl Gpu {
         let ring = std::sync::Mutex::new((unsafe { ctx.alloc_pinned::<u8>(RING)? }, 0, VecDeque::new()));
         let done = ctx.new_event(None)?;
         let sms = ctx.attribute(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)? as usize;
-        let g = Gpu { ctx, side: stream.fork()?, copy: stream.fork()?, in_copy: Default::default(), copy_ev: Default::default(), stream, nb: AtomicUsize::new(usize::MAX), fns, i8_gemm, dp4a_gemm, q8, prefill_input: Default::default(), moe_gate_q8: Default::default(), gd: Default::default(), sk: Default::default(), xh: Default::default(), xk: Default::default(), skc: Default::default(), sms, kv_mode: if kv_k_mode == kv_v_mode { kv_k_mode } else { 10 }, kv_k_mode, kv_v_mode, flags, int8_mma, turing, max_smem: max_optin, am, tk_part: Default::default(), tk_out: Default::default(), graphs: Default::default(), graphs_full: Default::default(), capturing: Default::default(), ring, marks: Default::default(), done, lag: Default::default(), fr: Default::default(), cs: Default::default(), mla_part: Default::default(), pinned: Default::default(), cb, margin: AtomicUsize::new(0) };
+        let g = Gpu { ctx, side: stream.fork()?, copy: stream.fork()?, in_copy: Default::default(), copy_ev: Default::default(), stream, nb: AtomicUsize::new(usize::MAX), fns, i8_gemm, dp4a_gemm, q8, prefill_input: Default::default(), moe_gate_q8: Default::default(), gd: Default::default(), sk: Default::default(), xh: Default::default(), xk: Default::default(), skc: Default::default(), sms, kv_mode: if kv_k_mode == kv_v_mode { kv_k_mode } else { 10 }, kv_k_mode, kv_v_mode, flags, int8_mma, turing, max_smem: max_optin, am, tk_part: Default::default(), tk_out: Default::default(), graphs: Default::default(), graphs_full: Default::default(), capturing: Default::default(), ring, marks: Default::default(), done, lag: Default::default(), fr: Default::default(), cs: Default::default(), mla_part: Default::default(), pinned: Default::default(), cb, margin: AtomicUsize::new(0), kv_quota: device_kv_quota("cuda", device) };
         LIVE_GPUS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok(g)
     }
@@ -1151,7 +1153,10 @@ impl Gpu {
                 if let Some(cache) = gate.as_mut() { cache.1 = None; }
             }
             if int8 {
-                if gate.is_none() { *gate = Some((self.stream.alloc_zeros::<u8>(1)?, None)); }
+                if gate.is_none() {
+                    self.check_floor(1)?;
+                    *gate = Some((self.stream.alloc_zeros::<u8>(1)?, None));
+                }
                 gate.as_mut().unwrap()
             } else { &mut *q8 }
         } else { &mut *q8 };
@@ -1357,6 +1362,7 @@ impl Gpu {
             let reuse = same && slot.1 == key;
             if !reuse {
                 if slot.0.as_ref().is_none_or(|b| b.len() < x_need) {
+                    if let Err(e) = self.check_floor(2 * x_need) { drop(slot); fallback("x scratch allocation", &e); return Ok(false); }
                     match self.stream.alloc_zeros::<u16>(x_need) {
                         Ok(b) => slot.0 = Some(b),
                         Err(e) => { drop(slot); fallback("x scratch allocation", &e); return Ok(false); }
@@ -1373,6 +1379,7 @@ impl Gpu {
         let wf = {
             let mut slot = cb.w.lock().unwrap();
             if slot.as_ref().is_none_or(|b| b.len() < w_need) {
+                if let Err(e) = self.check_floor(2 * w_need) { drop(slot); fallback("weight scratch allocation", &e); return Ok(false); }
                 match self.stream.alloc_zeros::<u16>(w_need) {
                     Ok(b) => slot.replace(b),
                     Err(e) => { drop(slot); fallback("weight scratch allocation", &e); return Ok(false); }
@@ -1389,6 +1396,7 @@ impl Gpu {
         let res = if act == 1 {
             let mut slot = cb.res.lock().unwrap();
             if slot.as_ref().is_none_or(|b| b.len() < r_need) {
+                if let Err(e) = self.check_floor(4 * r_need) { drop(slot); fallback("result scratch allocation", &e); return Ok(false); }
                 match self.stream.alloc_zeros::<f32>(r_need) {
                     Ok(b) => slot.replace(b),
                     Err(e) => { drop(slot); fallback("result scratch allocation", &e); return Ok(false); }
@@ -1398,6 +1406,7 @@ impl Gpu {
         } else { None };
         let (dst, ld_c) = res.map_or((y, y_stride), |p| (p, rows));
         if cb.ws.get().is_none() {
+            if let Err(e) = self.check_floor(cublas::WORKSPACE_BYTES) { fallback("workspace allocation", &e); return Ok(false); }
             match self.stream.alloc_zeros::<u8>(cublas::WORKSPACE_BYTES) {
                 Ok(b) => { let _ = cb.ws.set(b); }
                 Err(e) => { fallback("workspace allocation", &e); return Ok(false); }
@@ -1627,17 +1636,32 @@ impl Gpu {
         self.flags.decode_kernel(self.kv_mode, hd, nr)
     }
 
-    /// The `--vram-margin` floor, shared by `Backend::alloc` and the lazily grown scratch buffers that call
-    /// `stream.alloc_zeros` themselves: an allocation of 1 MiB or more that would leave less than the margin free
-    /// fails as out of memory, so the caller's fallback runs instead of the driver handing out the desktop's VRAM.
-    /// Under 1 MiB is not checked: it is short-lived scratch, and a check costs a `cuMemGetInfo`.
+    /// The unified-KV reserve and `--vram-margin` floor, shared by `Backend::alloc` and the lazily grown scratch
+    /// buffers that call `stream.alloc_zeros` themselves (issue #202). Non-KV allocations must leave the unallocated
+    /// unified-KV quota free (`KvQuota::check_non_kv`), for every size including sub-1-MiB scratch; the margin floor
+    /// keeps its existing 1 MiB threshold. With no active quota this is exactly the old margin check.
     fn check_floor(&self, bytes: usize) -> anyhow::Result<()> {
+        let margin = self.margin.load(Relaxed);
+        let check_margin_floor = margin > 0 && bytes >= 1 << 20;
+        if self.kv_quota.protected() == 0 && !check_margin_floor { return Ok(()); }
+        let (free, _) = self.mem_info()?;
+        self.kv_quota.check_non_kv(bytes, free, margin, check_margin_floor)
+    }
+
+    /// Only the `--vram-margin` floor, without the unified-KV reserve: K/V resize allocations spend their admitted
+    /// transaction lease instead of leaving the reserve untouched.
+    fn check_margin_only(&self, bytes: usize) -> anyhow::Result<()> {
         let margin = self.margin.load(Relaxed);
         if margin > 0 && bytes >= 1 << 20 {
             let (free, _) = self.mem_info()?;
             crate::backend::check_margin(bytes, free, margin)?;
         }
         Ok(())
+    }
+
+    fn alloc_raw(&self, bytes: usize) -> anyhow::Result<Buf> {
+        let s = self.stream.alloc_zeros::<u8>(bytes.max(1))?;
+        Ok(Buf::new(self.ptr(&s), s.len(), s))
     }
 }
 
@@ -1824,6 +1848,8 @@ impl Backend for Gpu {
     fn name(&self) -> &'static str { "cuda" }
     fn device(&self) -> String { self.ctx.name().unwrap_or_default() }
     fn share(&self) -> anyhow::Result<Box<dyn Backend>> {
+        self.check_floor(1)?;
+        self.check_floor(8 * 128 * AMAX_PARTS)?;
         let q8 = std::sync::Mutex::new((self.stream.alloc_zeros::<u8>(1)?, None));
         let am = self.stream.alloc_zeros(128 * AMAX_PARTS)?;
         let ring = std::sync::Mutex::new((unsafe { self.ctx.alloc_pinned::<u8>(RING)? }, 0, VecDeque::new()));
@@ -1873,6 +1899,7 @@ impl Backend for Gpu {
             // A handle on the same device: no floor until one is set, as on a backend from `new`. `load_part`, which
             // loads the draft through this handle, calls `set_vram_margin` on it.
             margin: AtomicUsize::new(0),
+            kv_quota: self.kv_quota.clone(),
         };
         LIVE_GPUS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok(Box::new(g))
@@ -1885,9 +1912,17 @@ impl Backend for Gpu {
     fn volta(&self) -> bool { !self.i8_gemm }
     fn alloc(&self, bytes: usize) -> anyhow::Result<Buf> {
         self.check_floor(bytes)?;
-        let s = self.stream.alloc_zeros::<u8>(bytes.max(1))?;
-        Ok(Buf::new(self.ptr(&s), s.len(), s))
+        self.alloc_raw(bytes)
     }
+
+    fn alloc_kv(&self, bytes: usize) -> anyhow::Result<Buf> {
+        let permit = self.kv_quota.reserve_tx(bytes)?;
+        let r = self.check_margin_only(bytes).and_then(|()| self.alloc_raw(bytes));
+        if r.is_err() { self.kv_quota.release_tx(permit); }
+        r
+    }
+
+    fn kv_quota(&self) -> Option<&KvQuota> { Some(&self.kv_quota) }
 
     fn set_vram_margin(&self, bytes: usize) { self.margin.store(bytes, Relaxed) }
 
@@ -2127,6 +2162,16 @@ impl Backend for Gpu {
         // ponytail: a fixed cap; key the graphs without slot numbers if many slots need the graphs' speed.
         if *SYNC_EACH || *KPROF || std::env::var_os("STRATA_NO_GRAPH").is_some() || self.graphs.lock().unwrap().len() >= GRAPHS_MAX
             || self.graphs_full.load(Relaxed) { return f(); }
+        // Retained graphs hold device memory (non-KV). Never capture one that would consume the unified KV reserve:
+        // when free memory is not above it, run the forward uncaptured. The post-instantiate check below catches a
+        // graph whose own memory dropped free below the reserve.
+        let reserve = self.kv_quota.protected();
+        let before_free = if reserve > 0 { self.mem_info().ok().map(|(f, _)| f) } else { None };
+        if reserve > 0 && before_free.is_some_and(|f| f < reserve) {
+            crate::say!("CUDA graphs: {} MiB free is under the {} MiB unified KV reserve; new forward shapes run uncaptured",
+                before_free.unwrap_or(0) >> 20, reserve >> 20);
+            return f();
+        }
         self.stream.begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)?;
         self.capturing.store(true, Relaxed);
         let r = f();
@@ -2144,6 +2189,17 @@ impl Backend for Gpu {
         };
         r?;
         let g = g.ok_or_else(|| anyhow::anyhow!("empty CUDA graph"))?;
+        if reserve > 0 {
+            let after = self.mem_info().map(|(f, _)| f).unwrap_or(0);
+            if after < reserve {
+                drop(g);
+                if !self.graphs_full.swap(true, Relaxed) {
+                    crate::say!("CUDA graphs: graph capture left {} MiB free under the {} MiB unified KV reserve; new forward shapes run uncaptured",
+                        after >> 20, reserve >> 20);
+                }
+                return f();
+            }
+        }
         g.launch()?;
         // A rope table the capture lacked: make it, and capture again next time (this graph computes it per call).
         let want = std::mem::take(&mut self.fr.lock().unwrap().1);
@@ -2404,6 +2460,10 @@ impl Backend for Gpu {
         let tk_part = match self.tk_part.get() {
             Some(b) => b,
             None => {
+                if let Err(e) = self.check_floor(8 * TOPK_MAX_ROWS * TOPK_PARTS * TOPK_MAX_K) {
+                    crate::detail!("topk_rows: scratch refused by the unified KV reserve or margin ({e:#}); using the CPU path");
+                    return Ok(None);
+                }
                 let b = self.stream.alloc_zeros(TOPK_MAX_ROWS * TOPK_PARTS * TOPK_MAX_K)?;
                 let _ = self.tk_part.set(b);
                 self.tk_part.get().unwrap()
@@ -2412,6 +2472,10 @@ impl Backend for Gpu {
         let tk_out = match self.tk_out.get() {
             Some(b) => b,
             None => {
+                if let Err(e) = self.check_floor(8 * TOPK_MAX_ROWS * TOPK_MAX_K) {
+                    crate::detail!("topk_rows: scratch refused by the unified KV reserve or margin ({e:#}); using the CPU path");
+                    return Ok(None);
+                }
                 let b = self.stream.alloc_zeros(TOPK_MAX_ROWS * TOPK_MAX_K)?;
                 let _ = self.tk_out.set(b);
                 self.tk_out.get().unwrap()

@@ -1071,6 +1071,11 @@ pub struct GpuModel<'a> {
     pub rpc: Vec<rpc::Remote>,
     /// The VRAM this part's load left free (`--vram-margin`): what `vram_reserve(None)` keeps free again.
     vram_margin: usize,
+    /// Bytes of unified K/V per slot-capacity row across this part's slot-capacity targets (attention layers and the
+    /// nextn MTP head); `kv_per_row * kv_budget` is the exact unified KV quota (issue #202).
+    kv_per_row: usize,
+    /// Whether this part installed the device's unified-KV quota and must clear it on drop.
+    kv_quota_owned: bool,
     /// The current slot (`load_slots`), whose state the other methods use, and the others' (entry `cur` is stale).
     cur: usize,
     seqs: Vec<Seq>,
@@ -1373,6 +1378,9 @@ struct KvRequestPlan {
     /// Minimum capacity preserved across a reset during cache setup (the plan target when it grows, otherwise the
     /// rounded prompt floor or `kv0` when the prompt already fits).
     needed: usize,
+    /// Net bytes this reservation currently claims from the device's unallocated unified-KV quota (0 once installed
+    /// or cleared; ledger bookkeeping for the quota guard, issue #202).
+    claim: usize,
 }
 
 /// Validate that a unified `ctx` can hold `ns` slots at the minimum capacity. A smaller budget used to be silently
@@ -1463,6 +1471,27 @@ fn after_cache_shrink<T>(ready: anyhow::Result<()>, run: impl FnOnce() -> anyhow
 fn image_reuse_keys(tokens: &[u32], keep: usize, draft_head: bool) -> &[u32] {
     if draft_head { return &[]; }
     &tokens[..keep.min(tokens.len().saturating_sub(1))]
+}
+
+/// Bytes of slot-capacity K/V per capacity row for every attention layer in `layers`, plus the nextn MTP head when
+/// it shares the slot capacity (not EAGLE3, whose cache is allocated at `ctx`). Derived from the installed buffers,
+/// not a hard-coded type table, so every KV layout/quantization is sized exactly (issue #202).
+fn slot_kv_per_row(layers: &[Layer], mtp: Option<&MtpHead>, cap: usize) -> usize {
+    if cap == 0 { return 0; }
+    let per = |l: &Layer| match &l.mixer {
+        Mixer::Attn { kc, vc, .. } => kc.first().map_or(0, |b| b.len() / cap) + vc.first().map_or(0, |b| b.len() / cap),
+        _ => 0,
+    };
+    layers.iter().map(per).sum::<usize>() + mtp.filter(|h| h.eagle.is_none()).map_or(0, |h| per(&h.layer))
+}
+
+/// The installed slot-capacity K/V bytes of every slot (all attention layers plus a shared nextn MTP head).
+fn slot_kv_live(layers: &[Layer], mtp: Option<&MtpHead>) -> usize {
+    let sum = |l: &Layer| match &l.mixer {
+        Mixer::Attn { kc, vc, .. } => kc.iter().chain(vc).map(Buf::len).sum::<usize>(),
+        _ => 0,
+    };
+    layers.iter().map(sum).sum::<usize>() + mtp.filter(|h| h.eagle.is_none()).map_or(0, |h| sum(&h.layer))
 }
 
 impl<'a> GpuModel<'a> {
@@ -2045,6 +2074,16 @@ impl<'a> GpuModel<'a> {
             }
         } else { None };
 
+        // Establish the per-device unified-KV quota from the installed base K/V before the expert pools and the rest
+        // of the post-load are sized (issue #202). The exact per-row bytes come from the installed buffers.
+        let kv_per_row = if unified { slot_kv_per_row(&layers, mtp_head.as_ref(), kv0) } else { 0 };
+        let kv_quota_owned = if unified && kv_per_row > 0 {
+            let quota = kv_per_row.saturating_mul(ctx);
+            let live = slot_kv_live(&layers, mtp_head.as_ref());
+            gpu.kv_quota_configure(quota, live);
+            true
+        } else { false };
+
         let ke = c.n_expert_used.max(1);
         let df_ff = c.dflash.as_ref().map_or(0, |d| d.n_ff);
         let df_q = c.dflash.as_ref().map_or(0, |d| d.n_head * d.head_dim);
@@ -2145,7 +2184,7 @@ impl<'a> GpuModel<'a> {
             dense + 2 * nattn * ctx * d.n_head_kv * d.head_dim * 2 + prefill::Scratch::bytes_for(dm, 4096.min(ctx))
         });
         let arena_bytes = if auto.is_some() && c.is_moe() && m.loras.is_empty() {
-            (&*gpu).mem_info()?.0.saturating_sub(held).saturating_sub(pf_extras).saturating_sub(draft_reserve)
+            (&*gpu).mem_info()?.0.saturating_sub(held).saturating_sub(pf_extras).saturating_sub(draft_reserve).saturating_sub(gpu.kv_quota_protected())
         } else {
             0
         };
@@ -2345,7 +2384,7 @@ impl<'a> GpuModel<'a> {
                         .and_then(|v| v.parse::<usize>().ok())
                         .unwrap_or(if cfg!(target_os = "windows") { 64 } else { 0 }) << 20;
                     let lazy = if floor_on || wddm_reserve { lazy_scratch(c, pf.as_ref().map_or(0, |p| p.chunk)) } else { 0 };
-                    free1.saturating_sub(vram_margin + lazy + slack).saturating_sub(after_pools(&*gpu, m))
+                    free1.saturating_sub(vram_margin + lazy + slack).saturating_sub(after_pools(&*gpu, m)).saturating_sub(gpu.kv_quota_protected())
                 }
             };
             Some(ExpertCache::new(m, &*gpu, budget, vram_margin, range.start..range.end + (mtp && c.eagle3.is_none()) as usize)?)
@@ -2440,14 +2479,16 @@ impl<'a> GpuModel<'a> {
         let pf_auto = pf.is_some().then_some(PfAuto { min: pf_min, max: pf_max }).filter(|_| auto.is_some() && pf_arena.is_some());
         let _ = &mut ext_draft;
         crate::weights::trim_working_set();
-        Ok(GpuModel { m, gpu, layers, output_norm, output_hc, output, ple_ring, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, x, worker, logits, amax, ids, slots, step_buf, rope_buf, rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, snap_start: 0, snap_nt: 0, saved, saved_pos: 0, saved_ids: vec![], history: vec![], reply_base: vec![], reply_mark: 0, reply_kept: false, sys: None, parked: vec![], owner: 0, conversation: None, saved_owner: 0, sys_owner: 0, live_scope: Scope::default(), saved_scope: Scope::default(), sys_scope: Scope::default(), cache_ram: 0, cache, adapt_every, adapt_swaps, keep_decode_set, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, dense_pf, host_exp, hc_defer: Default::default(), hc_pend: Default::default(), hc_cnt, cpu_time: Duration::ZERO, resumed: Default::default(), lora_applied: Default::default(), lora_down, lora_tmp, lora_host, lora_host_deltas: lora_host || std::env::var_os("STRATA_LORA_HOST").is_some(), drafts: (0, 0), split_time: Default::default(), k, nsnap, short: 32, pf, pf_auto, pf_arena, prompt_cache_path: None, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), drafts_off: None, mhc_ones, graph_tag: 0, ngram: None, ngrams: (0..ns).map(|_| None).collect(), ngram_cur: 0, first: range.start, next: None, rpc: Vec::new(), vram_margin,
+        let model = GpuModel { m, gpu, layers, output_norm, output_hc, output, ple_ring, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, x, worker, logits, amax, ids, slots, step_buf, rope_buf, rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, snap_start: 0, snap_nt: 0, saved, saved_pos: 0, saved_ids: vec![], history: vec![], reply_base: vec![], reply_mark: 0, reply_kept: false, sys: None, parked: vec![], owner: 0, conversation: None, saved_owner: 0, sys_owner: 0, live_scope: Scope::default(), saved_scope: Scope::default(), sys_scope: Scope::default(), cache_ram: 0, cache, adapt_every, adapt_swaps, keep_decode_set, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, dense_pf, host_exp, hc_defer: Default::default(), hc_pend: Default::default(), hc_cnt, cpu_time: Duration::ZERO, resumed: Default::default(), lora_applied: Default::default(), lora_down, lora_tmp, lora_host, lora_host_deltas: lora_host || std::env::var_os("STRATA_LORA_HOST").is_some(), drafts: (0, 0), split_time: Default::default(), k, nsnap, short: 32, pf, pf_auto, pf_arena, prompt_cache_path: None, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), drafts_off: None, mhc_ones, graph_tag: 0, ngram: None, ngrams: (0..ns).map(|_| None).collect(), ngram_cur: 0, first: range.start, next: None, rpc: Vec::new(), vram_margin, kv_per_row, kv_quota_owned,
                       cur: 0, seqs, kv_cap: if grow { vec![kv0; ns] } else { vec![] },
                       kv_invalid: if grow { vec![false; ns] } else { vec![] }, kv0,
                       kv_win: if grow { vec![0; ns] } else { vec![] }, kv_drop: if grow { vec![0; ns] } else { vec![] },
                       kv_window_on: std::env::var_os("STRATA_KV_WINDOW").is_some_and(|v| v != "0"),
                       kv_budget: if unified { ctx } else { 0 }, active: vec![false; ns],
                       kv_request: vec![None; ns],
-                      rows: vec![], row_keys: HashMap::new(), row_tokens: 0, cpu_frac: 0.5, cpu_unsampled: 0, kv_stage, hand: Vec::new() })
+                      rows: vec![], row_keys: HashMap::new(), row_tokens: 0, cpu_frac: 0.5, cpu_unsampled: 0, kv_stage, hand: Vec::new() };
+        if model.kv_quota_owned { model.kv_log_quota("load"); }
+        Ok(model)
     }
 
     /// Clear KV and recurrent state (and forget the `prefill_cached` prefix, whose KV this zeroes).
@@ -3076,6 +3117,48 @@ impl<'a> GpuModel<'a> {
     /// Whether the slots share one `--ctx` budget (`--kv-unified`).
     pub fn kv_unified(&self) -> bool { self.kv_budget > 0 }
 
+    /// Effective `--vram-margin` floor installed on this device (full margin when configured and smaller than the card).
+    fn effective_vram_margin(&self) -> usize {
+        let Ok((_, total)) = self.gpu.mem_info() else { return 0 };
+        if crate::backend::margin_floor() && self.vram_margin < total { self.vram_margin } else { 0 }
+    }
+
+    /// Structured unified-KV quota diagnostics for the existing VRAM response (issue #202).
+    pub fn kv_quota_diagnostics(&self) -> Option<serde_json::Value> {
+        let s = self.gpu.kv_quota_stats()?;
+        if s.quota == 0 { return None; }
+        let free = self.gpu.mem_info().map(|(f, _)| f).unwrap_or(0);
+        let margin = self.effective_vram_margin();
+        let expert = self.cache.as_ref().map_or(0, |c| c.slot_bytes_total());
+        let scratch = self.pf.as_ref().map_or(0, |p| p.bytes());
+        if let Some(q) = self.gpu.kv_quota() { q.set_known_pools(expert, scratch); }
+        Some(serde_json::json!({
+            "quota_bytes": s.quota, "quota_mib": s.quota >> 20,
+            "live_bytes": s.live, "live_mib": s.live >> 20,
+            "reserved_bytes": s.reserved, "reserved_mib": s.reserved >> 20,
+            "protected_bytes": s.protected, "protected_mib": s.protected >> 20,
+            "inflight_bytes": s.inflight, "inflight_mib": s.inflight >> 20,
+            "free_bytes": free, "free_mib": free >> 20,
+            "margin_bytes": margin, "margin_mib": margin >> 20,
+            "expert_bytes": expert, "expert_mib": expert >> 20,
+            "prefill_scratch_bytes": scratch, "prefill_scratch_mib": scratch >> 20,
+        }))
+    }
+
+    /// Structured quota log line: quota/live/reserved/protected, effective margin, free memory and known expert and
+    /// prefill-scratch bytes.
+    fn kv_log_quota(&self, tag: &str) {
+        let Some(s) = self.gpu.kv_quota_stats() else { return };
+        if s.quota == 0 { return; }
+        let free = self.gpu.mem_info().map(|(f, _)| f).unwrap_or(0);
+        let margin = self.effective_vram_margin();
+        let expert = self.cache.as_ref().map_or(0, |c| c.slot_bytes_total());
+        let scratch = self.pf.as_ref().map_or(0, |p| p.bytes());
+        if let Some(q) = self.gpu.kv_quota() { q.set_known_pools(expert, scratch); }
+        crate::say!("unified KV quota ({tag}): quota={}B live={}B reserved={}B protected={}B margin={}B free={}B experts={}B scratch={}B",
+            s.quota, s.live, s.reserved, s.protected, margin, free, expert, scratch);
+    }
+
     fn slot_pos_mut(&mut self, s: usize) -> &mut usize { if s == self.cur { &mut self.pos } else { &mut self.seqs[s].pos } }
 
     /// `kv_need` for slot `s`'s next token.
@@ -3289,9 +3372,54 @@ impl<'a> GpuModel<'a> {
             cap_before.min(self.prompt_capacity_floor(prompt_len).max(self.kv0))
         };
         if let Some(slot) = self.kv_request.get_mut(s) {
-            *slot = Some(KvRequestPlan { prompt: prompt_len, plan: plan.clone(), needed });
+            *slot = Some(KvRequestPlan { prompt: prompt_len, plan: plan.clone(), needed, claim: 0 });
         }
+        let claim = match self.kv_reserve_plan_claim(s, &plan) {
+            Ok(c) => c,
+            Err(e) => {
+                if let Some(slot) = self.kv_request.get_mut(s) { *slot = None; }
+                return Err(e);
+            }
+        };
+        if let Some(Some(r)) = self.kv_request.get_mut(s) { r.claim = claim; }
         Ok(plan)
+    }
+
+    /// Bytes of installed slot-capacity K/V in slot `s` (attention layers plus a shared nextn MTP head).
+    fn kv_slot_installed_bytes(&self, s: usize) -> usize {
+        self.slot_kv_targets().iter().map(|&t| { let (kc, vc) = self.kv_pair(t, s); kc.len() + vc.len() }).sum()
+    }
+
+    /// Net unallocated-quota bytes and victim slots a whole-prompt plan claims (issue #202): the target's growth
+    /// (`target_bytes - installed slot bytes`) minus the bytes its idle victims release to their one-row floor.
+    fn kv_claim_for_plan(&self, s: usize, plan: &KvPlan) -> (usize, Vec<usize>) {
+        let current = self.kv_slot_installed_bytes(s);
+        let target = self.kv_per_row.saturating_mul(plan.target);
+        let gross = target.saturating_sub(current);
+        let floor = self.kv_per_row;
+        let mut victims = Vec::new();
+        let mut release = 0usize;
+        for &v in &plan.victims {
+            if v == s || v >= self.kv_cap.len() || self.kv_cap[v] <= 1 || !self.kv_cap_matches_buffers(v) { continue; }
+            let cur = self.kv_slot_installed_bytes(v);
+            let rel = cur.saturating_sub(floor);
+            if rel > 0 { release = release.saturating_add(rel); victims.push(v); }
+        }
+        (gross.saturating_sub(release), victims)
+    }
+
+    /// Register a reservation's claim in the per-device quota ledger, refusing before any mutation when it would
+    /// overrun the unallocated quota or overlap another pending plan's target/victims.
+    fn kv_reserve_plan_claim(&mut self, s: usize, plan: &KvPlan) -> anyhow::Result<usize> {
+        let (bytes, victims) = self.kv_claim_for_plan(s, plan);
+        if let Err(e) = self.gpu.kv_plan_claim(s, bytes, &victims) {
+            self.kv_log_quota(&format!("refusal slot {s}"));
+            return Err(e);
+        }
+        if bytes > 0 || !victims.is_empty() {
+            self.kv_log_quota(&format!("claim slot {s} ({} MiB, victims {:?})", bytes >> 20, victims));
+        }
+        Ok(bytes)
     }
 
     /// Apply the whole-prompt reservation retained for slot `s` exactly once (no-op when none). `victims_parked`
@@ -3316,33 +3444,52 @@ impl<'a> GpuModel<'a> {
             }
             res.plan.clone()
         } else {
-            // State changed during cache setup: replan for the same full prompt (never the phase length) and park
-            // every fresh victim before a shrink can drop its prefix.
+            // State changed during cache setup: replan for the same full prompt (never the phase length), replace the
+            // reservation's quota claim, and park every fresh victim before a shrink can drop its prefix.
             let fresh = self.kv_plan_exact(s, res.prompt)?;
             if fresh.target <= cap {
+                self.gpu.kv_plan_clear(s);
                 res.plan = fresh;
                 res.needed = cap.min(res.needed.max(res.prompt));
+                res.claim = 0;
                 self.kv_request[s] = Some(res);
                 return Ok(());
             }
+            let claim = self.kv_reserve_plan_claim(s, &fresh)?;
+            res.plan = fresh.clone();
+            res.needed = fresh.target;
+            res.claim = claim;
+            self.kv_request[s] = Some(res.clone());
             for &v in &fresh.victims { if v != s { let _ = self.park_slot_ram(v); } }
             fresh
         };
         if plan.target <= cap {
+            self.gpu.kv_plan_clear(s);
             res.plan = plan;
             res.needed = cap.min(res.needed.max(res.prompt));
+            res.claim = 0;
             self.kv_request[s] = Some(res);
             return Ok(());
         }
+        // The admitted plan's pending claim is surrendered to the resize transaction (or a fresh plan's claim was
+        // set just above); clear it once the growth is about to run.
+        let had_claim = res.claim > 0 || !plan.victims.is_empty();
+        self.gpu.kv_plan_clear(s);
         res.plan = plan.clone();
         res.needed = plan.target;
+        res.claim = 0;
         self.kv_request[s] = Some(res);
+        if had_claim { self.kv_log_quota(&format!("slot {s} claim released to resize")); }
         self.kv_grow_unified(s, &plan)
     }
 
     /// Drop any whole-prompt reservation for slot `s` on every part (completion/error path before decode).
     pub fn kv_clear_request(&mut self, s: usize) {
+        let had_claim = self.kv_request.get(s).and_then(Option::as_ref)
+            .is_some_and(|r| r.claim > 0 || !r.plan.victims.is_empty());
+        self.gpu.kv_plan_clear(s);
         if let Some(r) = self.kv_request.get_mut(s) { *r = None; }
+        if had_claim { self.kv_log_quota(&format!("slot {s} claim released")); }
         if let Some(n) = self.next.as_mut() { n.kv_clear_request(s); }
     }
 
@@ -3430,7 +3577,7 @@ impl<'a> GpuModel<'a> {
         let mut fresh = Vec::with_capacity(staged.len());
         for (t, khost, vhost) in staged {
             let (kb, vb) = (khost.len() / cap * rows, vhost.len() / cap * rows);
-            fresh.push((*t, g.alloc(kb)?, g.alloc(vb)?));
+            fresh.push((*t, g.alloc_kv(kb)?, g.alloc_kv(vb)?));
         }
         let copy = (|| -> anyhow::Result<()> {
             for ((_, khost, vhost), (_, kn, vn)) in staged.iter().zip(&fresh) {
@@ -3451,18 +3598,34 @@ impl<'a> GpuModel<'a> {
     /// buffers were freed. Returns the slot to a coherent state; its history is dropped because the rows are new.
     fn kv_rebuild_baseline(&mut self, s: usize) -> anyhow::Result<()> {
         kv_resize_failpoint("rebuild")?;
-        let g = &*self.gpu;
-        g.graph_clear()?;
+        self.gpu.graph_clear()?;
         let kv = self.m.cfg.n_head_kv * self.m.cfg.head_dim;
         let hd = self.m.cfg.head_dim;
-        let (kb, vb) = (g.kv_words(self.kv0 * kv, hd) * 2, g.kv_words_v(self.kv0 * kv, hd) * 2);
-        let mut fresh = Vec::new();
-        for t in self.slot_kv_targets() {
-            fresh.push((t, g.alloc(kb)?, g.alloc(vb)?));
-        }
-        g.sync()?;
+        let (kb, vb) = (self.gpu.kv_words(self.kv0 * kv, hd) * 2, self.gpu.kv_words_v(self.kv0 * kv, hd) * 2);
+        let targets = self.slot_kv_targets();
+        let old = self.kv_slot_installed_bytes(s);
+        let new = (kb + vb).saturating_mul(targets.len());
+        self.gpu.kv_replace_begin(s, old, new, 0)?;
+        let install = (|| -> anyhow::Result<Vec<(KvTarget, Buf, Buf)>> {
+            let mut fresh = Vec::new();
+            for t in targets {
+                fresh.push((t, self.gpu.alloc_kv(kb)?, self.gpu.alloc_kv(vb)?));
+            }
+            self.gpu.sync()?;
+            Ok(fresh)
+        })();
+        let fresh = match install {
+            Ok(f) => f,
+            Err(e) => {
+                let actual = self.kv_slot_installed_bytes(s);
+                self.gpu.kv_replace_abort(actual);
+                return Err(e);
+            }
+        };
         self.kv_swap_in(s, fresh);
         self.kv_cap[s] = self.kv0;
+        let actual = self.kv_slot_installed_bytes(s);
+        self.gpu.kv_replace_commit(actual);
         if let Some(v) = self.kv_invalid.get_mut(s) { *v = false; }
         self.drop_slot_cache(s);
         Ok(())
@@ -3472,7 +3635,18 @@ impl<'a> GpuModel<'a> {
     /// base capacity, or poison it so `kv_need` refuses it until `reset` repairs it. Never leave a half-installed set.
     fn kv_resize_failed(&mut self, s: usize, cap: usize, staged: &[(KvTarget, Vec<u8>, Vec<u8>)],
                         cause: anyhow::Error) -> anyhow::Result<()> {
-        let restore = match kv_resize_failpoint("rollback").and_then(|_| self.kv_install_staged(s, cap, cap, staged)) {
+        let old_bytes = staged.iter().map(|(_, k, v)| k.len() + v.len()).sum::<usize>();
+        let rollback = (|| -> anyhow::Result<()> {
+            kv_resize_failpoint("rollback")?;
+            let current = self.kv_slot_installed_bytes(s);
+            self.gpu.kv_replace_begin(s, current, old_bytes, 0)?;
+            let r = self.kv_install_staged(s, cap, cap, staged);
+            match r {
+                Ok(()) => { let actual = self.kv_slot_installed_bytes(s); self.gpu.kv_replace_commit(actual); Ok(()) }
+                Err(e) => { let actual = self.kv_slot_installed_bytes(s); self.gpu.kv_replace_abort(actual); Err(e) }
+            }
+        })();
+        let restore = match rollback {
             Ok(()) => {
                 let _ = self.gpu.graph_clear();
                 return Err(cause.context(format!("unified KV resize failed; kept the previous {cap}-token caches")));
@@ -3603,9 +3777,31 @@ impl<'a> GpuModel<'a> {
                 staged.push((t, self.gpu.get::<u8>(kc, 0, kc.len())?, self.gpu.get::<u8>(vc, 0, vc.len())?));
             }
             kv_resize_failpoint("stage")?;
-            let mut placeholders = Vec::with_capacity(staged.len());
-            for _ in 0..staged.len() { placeholders.push((self.gpu.alloc(1)?, self.gpu.alloc(1)?)); }
-            kv_resize_failpoint("placeholder")?;
+            let old_bytes = self.kv_slot_installed_bytes(s);
+            let new_bytes: usize = staged.iter().map(|(_, k, v)| k.len() / cap * new + v.len() / cap * new).sum();
+            // The transaction owns the replacement allowance and moves the ledger's live bytes to the planned result
+            // at once, so non-KV allocations cannot spend the freed old rows while the replacement is in flight.
+            self.gpu.kv_replace_begin(s, old_bytes, new_bytes, 2 * staged.len())?;
+            let placeholders = (|| -> anyhow::Result<Vec<(Buf, Buf)>> {
+                let mut ph = Vec::with_capacity(staged.len());
+                for _ in 0..staged.len() { ph.push((self.gpu.alloc_kv(1)?, self.gpu.alloc_kv(1)?)); }
+                Ok(ph)
+            })();
+            let placeholders = match placeholders {
+                Ok(ph) => ph,
+                Err(e) => {
+                    // Old caches are still installed: restore the ledger and return without mutation.
+                    let actual = self.kv_slot_installed_bytes(s);
+                    self.gpu.kv_replace_abort(actual);
+                    return Err(e);
+                }
+            };
+            if let Err(e) = kv_resize_failpoint("placeholder") {
+                drop(placeholders);
+                let actual = self.kv_slot_installed_bytes(s);
+                self.gpu.kv_replace_abort(actual);
+                return Err(e);
+            }
             // Free the old caches before allocating the larger set; an error before this point changed nothing.
             let mut old = Vec::with_capacity(2 * staged.len());
             for ((t, _, _), (pk, pv)) in staged.iter().zip(placeholders) {
@@ -3619,9 +3815,9 @@ impl<'a> GpuModel<'a> {
                 // Allocate the whole set first: an allocation failure drops only zeroed buffers, no queued copies.
                 let mut fresh = Vec::with_capacity(staged.len());
                 for (t, khost, vhost) in &staged {
-                    let kn = self.gpu.alloc(khost.len() / cap * new).map_err(|e| anyhow::anyhow!(
+                    let kn = self.gpu.alloc_kv(khost.len() / cap * new).map_err(|e| anyhow::anyhow!(
                         "no VRAM for the {new}-token unified KV (lower --ctx or --parallel, or free device VRAM): {e:#}"))?;
-                    let vn = self.gpu.alloc(vhost.len() / cap * new).map_err(|e| anyhow::anyhow!(
+                    let vn = self.gpu.alloc_kv(vhost.len() / cap * new).map_err(|e| anyhow::anyhow!(
                         "no VRAM for the {new}-token unified KV (lower --ctx or --parallel, or free device VRAM): {e:#}"))?;
                     fresh.push((*t, kn, vn));
                     if fresh.len() == 1 { kv_resize_failpoint("alloc")?; }
@@ -3641,11 +3837,18 @@ impl<'a> GpuModel<'a> {
             })();
             let fresh = match install {
                 Ok(f) => f,
-                Err(e) => return self.kv_resize_failed(s, cap, &staged, e),
+                Err(e) => {
+                    // The slot holds placeholders now: account the actual installed bytes, then try rollback/rebuild.
+                    let actual = self.kv_slot_installed_bytes(s);
+                    self.gpu.kv_replace_abort(actual);
+                    return self.kv_resize_failed(s, cap, &staged, e);
+                }
             };
-            // Every buffer is allocated and filled: install them all, then publish the new capacity.
+            // Every buffer is allocated and filled: install them all, then publish the new capacity and commit live.
             self.kv_swap_in(s, fresh);
             self.kv_cap[s] = new;
+            let actual = self.kv_slot_installed_bytes(s);
+            self.gpu.kv_replace_commit(actual);
             return Ok(());
         }
         // A unified slot shrinking (reset/erase back to base, or a victim reclaimed to one token) must never hold
@@ -3664,9 +3867,23 @@ impl<'a> GpuModel<'a> {
                 let (kc, vc) = self.kv_pair(*t, s);
                 sizes.push((kc.len() / cap * new, vc.len() / cap * new));
             }
+            let old_bytes = self.kv_slot_installed_bytes(s);
+            let new_bytes: usize = sizes.iter().map(|(kb, vb)| kb + vb).sum();
+            self.gpu.kv_replace_begin(s, old_bytes, new_bytes, 2 * targets.len())?;
             // Allocate every placeholder before touching a real buffer: a failure here changes nothing.
-            let mut placeholders = Vec::with_capacity(2 * targets.len());
-            for _ in 0..2 * targets.len() { placeholders.push(self.gpu.alloc(1)?); }
+            let placeholders = (|| -> anyhow::Result<Vec<Buf>> {
+                let mut ph = Vec::with_capacity(2 * targets.len());
+                for _ in 0..2 * targets.len() { ph.push(self.gpu.alloc_kv(1)?); }
+                Ok(ph)
+            })();
+            let mut placeholders = match placeholders {
+                Ok(ph) => ph,
+                Err(e) => {
+                    let actual = self.kv_slot_installed_bytes(s);
+                    self.gpu.kv_replace_abort(actual);
+                    return Err(e);
+                }
+            };
             let mut ph = placeholders.drain(..);
             let mut old = Vec::with_capacity(2 * targets.len());
             for t in &targets {
@@ -3681,7 +3898,7 @@ impl<'a> GpuModel<'a> {
             let install = (|| -> anyhow::Result<Vec<(KvTarget, Buf, Buf)>> {
                 let mut fresh = Vec::with_capacity(targets.len());
                 for (t, (kb, vb)) in targets.iter().zip(&sizes) {
-                    fresh.push((*t, self.gpu.alloc(*kb)?, self.gpu.alloc(*vb)?));
+                    fresh.push((*t, self.gpu.alloc_kv(*kb)?, self.gpu.alloc_kv(*vb)?));
                 }
                 self.gpu.sync()?;
                 Ok(fresh)
@@ -3689,6 +3906,8 @@ impl<'a> GpuModel<'a> {
             let fresh = match install {
                 Ok(f) => f,
                 Err(e) => {
+                    let actual = self.kv_slot_installed_bytes(s);
+                    self.gpu.kv_replace_abort(actual);
                     self.kv_cap[s] = 1;
                     if let Some(v) = self.kv_invalid.get_mut(s) { *v = true; }
                     self.drop_slot_cache(s);
@@ -3699,6 +3918,8 @@ impl<'a> GpuModel<'a> {
             };
             self.kv_swap_in(s, fresh);
             self.kv_cap[s] = new;
+            let actual = self.kv_slot_installed_bytes(s);
+            self.gpu.kv_replace_commit(actual);
             if let Some(v) = self.kv_invalid.get_mut(s) { *v = false; }
             return Ok(());
         }
@@ -3856,24 +4077,28 @@ impl<'a> GpuModel<'a> {
         while let Some(g) = part {
             if let Some(cache) = g.cache.as_mut() {
                 let keep = reserve.unwrap_or(g.vram_margin);
+                let protected = g.gpu.kv_quota_protected();
                 if g.pf_arena.is_none() {
                     g.gpu.sync_freed()?;
                     let before = cache.slot_bytes_total();
-                    let want = (before + g.gpu.mem_info()?.0).saturating_sub(keep);
+                    let want = (before + g.gpu.mem_info()?.0).saturating_sub(keep.saturating_add(protected));
                     if cache.resize(g.m, &*g.gpu, want)? {
                         g.gpu.graph_clear()?;
                         g.gpu.sync_freed()?;
-                        crate::say!("vram: expert cache {} -> {} MB ({} of {} slots), {} MB of VRAM free",
-                            before >> 20, cache.slot_bytes_total() >> 20, cache.slots(), cache.full().1, g.gpu.mem_info()?.0 >> 20);
+                        crate::say!("vram: expert cache {} -> {} MB ({} of {} slots), {} MB of VRAM free ({} MB unified KV protected)",
+                            before >> 20, cache.slot_bytes_total() >> 20, cache.slots(), cache.full().1,
+                            g.gpu.mem_info()?.0 >> 20, protected >> 20);
                     }
                 }
                 mapped |= cache.mapped();
+                let (c_slots, c_bytes, c_mapped, c_full) = (cache.slots(), cache.slot_bytes_total(), cache.mapped_bytes(), cache.full());
                 let free = g.gpu.mem_info()?.0;
-                devices.push(serde_json::json!({"reserve_mib": keep >> 20, "expert_slots": cache.slots(),
-                    "expert_cache_mib": cache.slot_bytes_total() >> 20, "expert_mapped_mib": cache.mapped_bytes() >> 20,
-                    "vram_free_mib": free >> 20}));
-                (slots, full_slots) = (slots + cache.slots(), full_slots + cache.full().1);
-                (bytes, full_bytes) = (bytes + cache.slot_bytes_total(), full_bytes + cache.full().0);
+                let quota = g.kv_quota_diagnostics();
+                devices.push(serde_json::json!({"reserve_mib": keep >> 20, "expert_slots": c_slots,
+                    "expert_cache_mib": c_bytes >> 20, "expert_mapped_mib": c_mapped >> 20,
+                    "vram_free_mib": free >> 20, "kv_quota": quota}));
+                (slots, full_slots) = (slots + c_slots, full_slots + c_full.1);
+                (bytes, full_bytes) = (bytes + c_bytes, full_bytes + c_full.0);
                 free_min = free_min.min(free);
             }
             part = g.next.as_deref_mut();
@@ -4004,7 +4229,9 @@ impl<'a> GpuModel<'a> {
             q.gpu.sync_freed()?;
             let slots0 = q.cache.as_ref().map_or(0, |c| c.slots());
             let before = q.cache.as_ref().map_or(0, |c| c.slot_bytes_total());
-            let mut budget = (before + q.gpu.mem_info()?.0).saturating_sub(q.vram_margin).saturating_sub(prefill::Scratch::bytes_for(q.m, chunk));
+            let protected = q.gpu.kv_quota_protected();
+            let mut budget = (before + q.gpu.mem_info()?.0).saturating_sub(q.vram_margin)
+                .saturating_sub(prefill::Scratch::bytes_for(q.m, chunk)).saturating_sub(protected);
             let mut scratch = None;
             let mut err = None;
             for attempt in 0..2 {
@@ -4093,19 +4320,21 @@ impl<'a> GpuModel<'a> {
     /// Temporarily shrink GPU 0's expert cache so at least `need` bytes of VRAM are free while `f` runs (e.g.
     /// vision encoding when `--vram-margin 0` left GPU 0 full), then grow the cache back to its previous budget.
     pub fn with_vram_room<T>(&mut self, need: usize, f: impl FnOnce() -> anyhow::Result<T>) -> anyhow::Result<T> {
+        let protected = self.gpu.kv_quota_protected();
         let Some(cache) = self.cache.as_mut().filter(|_| need > 0) else { return f(); };
         self.gpu.sync_freed()?;
         let free = self.gpu.mem_info()?.0;
-        if free >= need { return f(); }
+        let need_total = need.saturating_add(protected);
+        if free >= need_total { return f(); }
         let prev_budget = cache.slot_bytes_total();
-        let want = (prev_budget + free).saturating_sub(need);
+        let want = (prev_budget + free).saturating_sub(need_total);
         if !cache.resize(self.m, &*self.gpu, want)? { return f(); }
         let ready = self.gpu.graph_clear().and_then(|_| self.gpu.sync_freed());
         after_cache_shrink(ready, f, || {
             let cur_budget = cache.slot_bytes_total();
             self.gpu.sync_freed()?;
             let target = (cur_budget + self.gpu.mem_info()?.0)
-                .saturating_sub(self.vram_margin)
+                .saturating_sub(self.vram_margin.saturating_add(protected))
                 .min(prev_budget);
             let resized = match cache.resize(self.m, &*self.gpu, target) {
                 Ok(changed) => changed,
@@ -8209,4 +8438,12 @@ fn kv_alloc(gpu: &dyn Backend, il: usize, bytes: usize, cpu_reads: bool) -> anyh
     if !crate::host_attn::on_host(il) { gpu.alloc(bytes) }
     else if cpu_reads { gpu.alloc_host(bytes) }
     else { gpu.alloc_host_gpu_reads(bytes) }
+}
+
+/// Clear the device's unified-KV quota ledger when the model part that installed it drops, so a later load on the
+/// same device (or a shared backend handle outliving this model) does not retain stale live/protected bytes.
+impl Drop for GpuModel<'_> {
+    fn drop(&mut self) {
+        if self.kv_quota_owned { self.gpu.kv_quota_clear(); }
+    }
 }
