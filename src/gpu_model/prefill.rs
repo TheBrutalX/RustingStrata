@@ -224,6 +224,71 @@ impl Scratch {
     }
 }
 
+/// Prompt-scoped cooperative yield shared by `prefill_cached`'s phases and the image/text spans of an image prompt.
+/// The prompt's first forward is never preempted; after a completed forward a boundary calls `between` before the next
+/// forward, unless a hook already ran since that forward (so a chunk-boundary yield is not repeated at a following
+/// phase/span boundary). The hook may make another slot current, so the prompt's slot is made current again after
+/// every call. `image_since` preserves the image-row policy across spans of one prompt: batched image forwards yield
+/// after each batch, and single-row image forwards yield after 64 rows.
+pub(super) struct PromptYield<'g, 'h> {
+    between: &'h mut dyn FnMut(&mut GpuModel<'g>) -> anyhow::Result<()>,
+    slot: usize,
+    worked: bool,
+    yielded: bool,
+    image_since: usize,
+}
+
+impl<'g, 'h> PromptYield<'g, 'h> {
+    pub(super) fn new(between: &'h mut dyn FnMut(&mut GpuModel<'g>) -> anyhow::Result<()>, slot: usize) -> Self {
+        Self { between, slot, worked: false, yielded: false, image_since: 0 }
+    }
+
+    /// Run the external hook, then restore the prompt's slot and record that a hook ran since the last forward.
+    pub(super) fn hook(&mut self, g: &mut GpuModel<'g>) -> anyhow::Result<()> {
+        let r = (self.between)(g);
+        g.use_slot(self.slot);
+        if r.is_ok() {
+            self.yielded = true;
+            self.image_since = 0;
+        }
+        r
+    }
+
+    /// Yield before the next work unit when a previous unit completed and no hook ran since it.
+    pub(super) fn boundary(&mut self, g: &mut GpuModel<'g>) -> anyhow::Result<()> {
+        if self.worked && !self.yielded { self.hook(g)?; }
+        Ok(())
+    }
+
+    /// Record that a work unit completed; the next boundary or chunk boundary may yield.
+    pub(super) fn after_work(&mut self) {
+        self.worked = true;
+        self.yielded = false;
+    }
+
+    /// Run one cached text phase: yield at its start if prior prompt work exists, forward through `prefill_with`
+    /// (which uses `hook` at its own chunk boundaries), then record the completed work.
+    pub(super) fn prefill(&mut self, g: &mut GpuModel<'g>, tokens: &[u32]) -> anyhow::Result<Vec<f32>> {
+        self.boundary(g)?;
+        let logits = g.prefill_with(tokens, &mut |s| self.hook(s))?;
+        self.after_work();
+        Ok(logits)
+    }
+
+    /// Yield before the next image row when a batched forward or 64 single-row forwards ran since the last yield.
+    pub(super) fn image_row_yield(&mut self, g: &mut GpuModel<'g>) -> anyhow::Result<()> {
+        if self.image_since >= 64 { self.hook(g)?; }
+        Ok(())
+    }
+
+    /// Record one image work unit: a batched forward yields before the next batch (the existing `since = 64`), while
+    /// a single-row forward counts toward the 64-row threshold across spans.
+    pub(super) fn image_work_done(&mut self, batched: bool, rows: usize) {
+        self.after_work();
+        if batched { self.image_since = 64; } else { self.image_since = self.image_since.saturating_add(rows); }
+    }
+}
+
 impl GpuModel<'_> {
     /// Run `tokens` from the current position; returns the logits after the last one. Short prompts (and models
     /// loaded without a prefill chunk) go through the decode step.
@@ -546,13 +611,14 @@ impl GpuModel<'_> {
         self.reset_shortlist();
         self.note_short_tokens(tokens);
         let reused = if self.kv_budget > 0 { self.cache_begin_unified(tokens, keep)? } else { self.cache_begin(tokens, keep)? };
+        let mut py = PromptYield::new(between, slot);
         if sys > reused {
-            self.prefill_with(&tokens[reused..sys], between)?;
+            py.prefill(self, &tokens[reused..sys])?;
             self.stash(&tokens[..sys])?;
         }
         let from = reused.max(sys);
         if keep > from {
-            self.prefill_with(&tokens[from..keep], between)?;
+            py.prefill(self, &tokens[from..keep])?;
             self.save_state()?;
             let scope = self.request_scope();
             (self.saved_ids, self.saved_scope) = (tokens[..keep].to_vec(), scope.clone());
@@ -569,7 +635,7 @@ impl GpuModel<'_> {
                 crate::say!("warning: could not save prompt cache: {e:#}");
             }
         }
-        let logits = self.prefill_with(&tokens[keep..], between)?;
+        let logits = py.prefill(self, &tokens[keep..])?;
         let scope = self.request_scope();
         self.set_live_scope_all(&scope);
         // The chunked prefill leaves the last token's hidden row in row 0 of `x`; keep it for the first draft pass

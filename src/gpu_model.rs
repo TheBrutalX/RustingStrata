@@ -2719,19 +2719,20 @@ impl<'a> GpuModel<'a> {
         // `sys` counts the rows before the first image, which are plain text ids, so their cache keys are the ids.
         let sys = if keep > 0 && sys <= keep && p.images.first().map_or(true, |s| s.start >= sys) { sys } else { 0 };
         let reused = self.cache_begin(&keys, keep)?;
+        let mut py = prefill::PromptYield::new(between, slot);
         if sys > reused {
-            self.prefill_image_range(p, embs, reused, sys, between)?;
+            self.prefill_image_range(p, embs, reused, sys, &mut py)?;
             self.stash(&keys[..sys])?;
         }
         let from = reused.max(sys);
         if keep > from {
-            self.prefill_image_range(p, embs, from, keep, between)?;
+            self.prefill_image_range(p, embs, from, keep, &mut py)?;
             self.save_state()?;
             let scope = self.request_scope();
             (self.saved_ids, self.saved_scope, self.saved_owner) = (keys[..keep].to_vec(), scope.clone(), scope.owner);
             self.set_saved_scope_all(&scope);
         }
-        let logits = self.prefill_image_range(p, embs, from.max(keep), p.ids.len(), between)?;
+        let logits = self.prefill_image_range(p, embs, from.max(keep), p.ids.len(), &mut py)?;
         self.rope_offset = p.next_position - self.pos as i32;
         let scope = self.request_scope();
         self.set_live_scope_all(&scope);
@@ -2784,18 +2785,17 @@ impl<'a> GpuModel<'a> {
     /// `parts_fit` for a parked state.
     fn parked_fits(&self, p: &Parked) -> bool { self.parts_fit(&p.parts, p.ids.len()) }
 
-    /// Rows `from..to` of an image prompt, from position `from`; returns the last row's logits.
+    /// Rows `from..to` of an image prompt, from position `from`; returns the last row's logits. `py` is the
+    /// prompt-scoped yield shared across text/image phases and spans, restoring this slot after every hook.
     fn prefill_image_range(&mut self, p: &crate::vision::Prompt, embs: &[Vec<Vec<f32>>], from: usize, to: usize,
-        between: &mut dyn FnMut(&mut Self) -> anyhow::Result<()>) -> anyhow::Result<Vec<f32>> {
-        let cur = self.cur;
+        py: &mut prefill::PromptYield<'a, '_>) -> anyhow::Result<Vec<f32>> {
         let mut logits = Vec::new();
         // Text runs go through the batched prefill: their positions follow one another, shifted by `rope_offset`.
         // Image rows go in batched forwards of up to a chunk (`prefill_image_rows`).
-        type Between<'a, M> = &'a mut dyn FnMut(&mut M) -> anyhow::Result<()>;
-        let text = |s: &mut Self, a: usize, b: usize, logits: &mut Vec<f32>, between: Between<Self>| -> anyhow::Result<()> {
+        let text = |s: &mut Self, a: usize, b: usize, logits: &mut Vec<f32>, py: &mut prefill::PromptYield<'a, '_>| -> anyhow::Result<()> {
             if a >= b { return Ok(()) }
             s.rope_offset = p.positions[a][0] - s.pos as i32;
-            *logits = s.prefill_with(&p.ids[a..b], &mut |s| { between(s)?; s.use_slot(cur); Ok(()) })?;
+            *logits = py.prefill(s, &p.ids[a..b])?;
             Ok(())
         };
         let mut i = from;
@@ -2804,21 +2804,24 @@ impl<'a> GpuModel<'a> {
             if end <= i { continue; }
             if span.start >= to { break; }
             ensure!(e.len() == span.n_tokens(), "image at {} has {} embeddings, expected {}", span.start, e.len(), span.n_tokens());
-            text(self, i, span.start.min(to), &mut logits, between)?;
-            // `between` after each batched run, or after 64 rows one per forward.
-            let (mut k, mut since) = (i.max(span.start) - span.start, 0);
+            text(self, i, span.start.min(to), &mut logits, py)?;
+            // Yield before this span's first row when prior work exists, then after each batched run or after 64 rows
+            // one per forward; the row count carries across spans of the same prompt.
+            let mut k = i.max(span.start) - span.start;
             let stop = end.min(to) - span.start;
+            if k < stop { py.boundary(self)?; }
             while k < stop {
-                if since >= 64 { between(self)?; self.use_slot(cur); since = 0; }
+                py.image_row_yield(self)?;
                 let j = span.start + k;
                 let n = self.prefill_image_rows(&e[k..stop], &p.positions[j..span.start + stop], &p.ids[j..span.start + stop])?;
-                if n > 0 { (k, since) = (k + n, 64); continue; }
+                if n > 0 { py.image_work_done(true, n); k += n; continue; }
                 logits = self.step_embed(&e[k], p.positions[j], p.ids[j])?;
-                (k, since) = (k + 1, since + 1);
+                py.image_work_done(false, 1);
+                k += 1;
             }
             i = end.min(to);
         }
-        text(self, i, to, &mut logits, between)?;
+        text(self, i, to, &mut logits, py)?;
         Ok(logits)
     }
 
