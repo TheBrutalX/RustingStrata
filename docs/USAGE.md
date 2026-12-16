@@ -232,8 +232,15 @@ settings: ctx 32768, kv q8, chunk 2048 (calibration), mtp 1 (preset), short 32 (
   resize lease and pending whole-prompt plans claim their net draw so competing reservations cannot double-commit
   the same protected bytes. Shrink, reset, replan, rollback, baseline rebuild, poisoning and model drop return the
   ledger to the exact installed byte count; the quota is disabled outside `--kv-unified`, and `--vram-margin` stays
-  a separate floor applied after the reserve. Other processes or opaque driver allocations are outside the ledger,
-  so the headroom check remains the last-resort guard and can still reject a request cleanly. The load log and the
+  a separate floor applied after the reserve. A failed unified growth or shrink clears the request's whole-prompt
+  reservation and leaves an explicitly accounted state: the previous caches restored by one rollback attempt, a
+  coherent slot rebuilt at its base capacity, or a clean `kv_invalid` placeholder state. If a baseline rebuild cannot
+  fit, one bounded recovery pass first parks and reclaims coherent inactive slots down to one row each and then
+  retries the rebuild once; it never shrinks an active slot or unloads model/expert weights. If the rebuild still
+  cannot fit, only that slot stays invalid and a later admissible request retries recovery; a resize/admission
+  failure in a batched prefill is returned only to the failed job. Other processes or opaque driver allocations are
+  outside the ledger, so the headroom check remains the last-resort guard and can still reject a request cleanly.
+  The load log and the
   per-device `kv_quota` object of `POST /v1/vram` report quota, live, reserved, protected, inflight, free, effective
   margin and the known expert/prefill-scratch bytes. The reclaimed slot loses its VRAM prefix cache; its
   saved prefix is first copied into the bounded host-RAM pool (`--cache-ram`) so it can be restored later (see
