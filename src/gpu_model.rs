@@ -2555,7 +2555,7 @@ impl<'a> GpuModel<'a> {
             .map_or(self.kv0, |r| r.needed.max(self.kv0));
         let shrink = self.kv_cap.get(self.cur).is_some_and(|&n| n > floor);
         if shrink { self.kv_resize(self.cur, floor, false)?; }
-        for l in self.layers.iter().chain(self.mtp.as_ref().map(|h| &h.layer)) {
+        for l in self.layers.iter().chain(self.mtp_head().map(|h| &h.layer)) {
             match &l.mixer {
                 Mixer::Delta { conv, s, .. } => { self.gpu.memset(&conv[self.cur])?; self.gpu.memset(&s[self.cur])?; }
                 Mixer::Attn { kc, vc, .. } if !shrink => { self.gpu.memset(&kc[self.cur])?; self.gpu.memset(&vc[self.cur])?; }
@@ -3091,7 +3091,7 @@ impl<'a> GpuModel<'a> {
                 out.push((false, rows(&kc[s], ek), rows(&vc[s], ev)));
             }
         }
-        if let Some(h) = self.mtp.as_ref().filter(|h| h.eagle.is_none()) {
+        if let Some(h) = self.mtp_head().filter(|h| h.eagle.is_none()) {
             if let Mixer::Attn { kc, vc, .. } = &h.layer.mixer {
                 out.push((true, rows(&kc[s], ek), rows(&vc[s], ev)));
             }
@@ -3407,6 +3407,10 @@ impl<'a> GpuModel<'a> {
     /// Net unallocated-quota bytes and victim slots a whole-prompt plan claims (issue #202): the target's growth
     /// (`target_bytes - installed slot bytes`) minus the bytes its idle victims release to their one-row floor.
     fn kv_claim_for_plan(&self, s: usize, plan: &KvPlan) -> (usize, Vec<usize>) {
+        // An unchanged plan (no growth, no victims) consumes no unallocated quota.
+        if plan.target <= self.kv_cap.get(s).copied().unwrap_or(0) && plan.victims.is_empty() {
+            return (0, Vec::new());
+        }
         let current = self.kv_slot_installed_bytes(s);
         let target = self.kv_per_row.saturating_mul(plan.target);
         let gross = target.saturating_sub(current);
@@ -3557,28 +3561,43 @@ impl<'a> GpuModel<'a> {
         self.kv_resize(s, new, true)
     }
 
+    /// The nextn MTP head whether loaded or temporarily set aside for an image prompt (`drafts_off`). Its KV
+    /// buffers stay installed in both states, so slot-capacity target enumeration and quota accounting must see it.
+    fn mtp_head(&self) -> Option<&MtpHead> {
+        self.mtp.as_ref().or_else(|| self.drafts_off.as_ref().and_then(|d| d.0.as_ref()))
+    }
+
+    fn mtp_head_mut(&mut self) -> Option<&mut MtpHead> {
+        let Self { mtp, drafts_off, .. } = self;
+        match mtp.as_mut() {
+            Some(h) => Some(h),
+            None => drafts_off.as_mut().and_then(|d| d.0.as_mut()),
+        }
+    }
+
     /// The MTP head's KV caches share the slot capacity only for the nextn block. The EAGLE3 head is allocated at
     /// `ctx` up front, so resizing it like a slot cache would overallocate (and later index it as if it held `kv_cap`).
-    fn mtp_uses_slot_kv(&self) -> bool { self.mtp.as_ref().is_some_and(|h| h.eagle.is_none()) }
+    fn mtp_uses_slot_kv(&self) -> bool { self.mtp_head().is_some_and(|h| h.eagle.is_none()) }
 
-    /// The KV caches that follow `kv_cap[s]`: the main attention layers plus the nextn MTP head (when loaded).
+    /// The KV caches that follow `kv_cap[s]`: the main attention layers plus the nextn MTP head (when loaded,
+    /// including while an image prompt has it in `drafts_off`).
     fn slot_kv_targets(&self) -> Vec<KvTarget> {
         let mut v: Vec<KvTarget> = self.layers.iter().enumerate()
             .filter(|(_, l)| matches!(l.mixer, Mixer::Attn { .. }))
             .map(|(i, _)| KvTarget::Layer(i)).collect();
-        if self.mtp_uses_slot_kv() && self.mtp.as_ref().is_some_and(|h| matches!(h.layer.mixer, Mixer::Attn { .. })) {
+        if self.mtp_uses_slot_kv() && self.mtp_head().is_some_and(|h| matches!(h.layer.mixer, Mixer::Attn { .. })) {
             v.push(KvTarget::Mtp);
         }
         v
     }
 
     fn kv_pair(&self, t: KvTarget, s: usize) -> (&Buf, &Buf) {
-        let l = match t { KvTarget::Layer(i) => &self.layers[i], KvTarget::Mtp => &self.mtp.as_ref().unwrap().layer };
+        let l = match t { KvTarget::Layer(i) => &self.layers[i], KvTarget::Mtp => &self.mtp_head().unwrap().layer };
         match &l.mixer { Mixer::Attn { kc, vc, .. } => (&kc[s], &vc[s]), _ => unreachable!() }
     }
 
     fn kv_pair_mut(&mut self, t: KvTarget, s: usize) -> (&mut Buf, &mut Buf) {
-        let l = match t { KvTarget::Layer(i) => &mut self.layers[i], KvTarget::Mtp => &mut self.mtp.as_mut().unwrap().layer };
+        let l = match t { KvTarget::Layer(i) => &mut self.layers[i], KvTarget::Mtp => &mut self.mtp_head_mut().unwrap().layer };
         match &mut l.mixer { Mixer::Attn { kc, vc, .. } => (&mut kc[s], &mut vc[s]), _ => unreachable!() }
     }
 
@@ -4056,7 +4075,7 @@ impl<'a> GpuModel<'a> {
         let (g, cap) = (&*self.gpu, self.kv_cap[s]);
         let grow = |this: &Self| -> anyhow::Result<Vec<Buf>> {
             let mut fresh = vec![];
-            for l in this.layers.iter().chain(this.mtp.as_ref().map(|h| &h.layer)) {
+            for l in this.layers.iter().chain(this.mtp_head().map(|h| &h.layer)) {
                 if let Mixer::Attn { kc, vc, .. } = &l.mixer {
                     for b in [&kc[s], &vc[s]] {
                         fresh.push(g.alloc(kv_replacement_bytes(b.len(), cap, new)).map_err(|e| KvNoRoom(format!(
@@ -4067,7 +4086,7 @@ impl<'a> GpuModel<'a> {
             Ok(fresh)
         };
         // Peak additional memory while both sets of buffers are live.
-        let need: usize = self.layers.iter().chain(self.mtp.as_ref().map(|h| &h.layer)).filter_map(|l| match &l.mixer {
+        let need: usize = self.layers.iter().chain(self.mtp_head().map(|h| &h.layer)).filter_map(|l| match &l.mixer {
             Mixer::Attn { kc, vc, .. } => Some([&kc[s], &vc[s]].into_iter().map(|b| kv_replacement_bytes(b.len(), cap, new)).sum::<usize>()),
             _ => None,
         }).sum();
@@ -4088,7 +4107,12 @@ impl<'a> GpuModel<'a> {
         };
         g.sync()?;
         let mut fresh = fresh.drain(..);
-        for l in self.layers.iter_mut().chain(self.mtp.as_mut().map(|h| &mut h.layer)) {
+        let (layers, mtp, drafts_off) = (&mut self.layers, &mut self.mtp, &mut self.drafts_off);
+        let head = match mtp.as_mut() {
+            Some(h) => Some(&mut h.layer),
+            None => drafts_off.as_mut().and_then(|d| d.0.as_mut()).map(|h| &mut h.layer),
+        };
+        for l in layers.iter_mut().chain(head) {
             if let Mixer::Attn { kc, vc, .. } = &mut l.mixer {
                 for b in [&mut kc[s], &mut vc[s]] {
                     let nb = fresh.next().unwrap();
