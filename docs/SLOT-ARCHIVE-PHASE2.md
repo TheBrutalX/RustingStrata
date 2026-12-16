@@ -253,8 +253,10 @@ independent of the async writer, which is why the synchronous v2 path could land
    **Partial:** v1-format entries use the async reader; v2 restores are synchronous. Fallback is implemented.
 3. Host staging memory is bounded by a flag (e.g. 128–512 MB) regardless of slot size. **Partial:** the async
    writer/reader use a fixed four-chunk × 64 MiB ring (256 MiB); there is no flag, and v2 does not use it.
-4. A slot that gets no new request can be archived while other slots keep decoding. **Not met:** there is no
-   scheduler interleaving yet.
+4. A slot that gets no new request can be archived while other slots keep decoding. **Not met in phase 2:** there
+   was no scheduler interleaving then. That status is historical: automatic checkpoints/restores now yield to other
+   held slots' decode/speculative work during copies, and chunked prefills do so between work units (see
+   “Phase 4 wave” above and `docs/USAGE.md` §Parallel requests).
 5. Operator lifecycle: TTL, per-key quota, admin pin/unpin, explicit delete; refcounts protect in-flight work.
    **Met.**
 6. Optional graceful-shutdown checkpoint with a deadline. **Not met.**
@@ -319,8 +321,11 @@ footer                                  fsync, rename temp -> final
 - The target design marks the slot `saving`: not held by a request, not available for admission, not a unified
   victim. **Not implemented:** there is no request-level `saving` state.
 - The target design copies one chunk per scheduler turn; other slots' forwards and decodes continue between
-  chunks. **Not implemented:** there is no scheduler interleaving yet. In the v2 path the model thread runs the
-  whole save, and the 256 MiB ring can only pace the model thread when the async writer API is used.
+  chunks. **Not implemented in the phase-2 design:** there was no scheduler interleaving then; the historical note
+  does not describe the current code, where automatic checkpoints/restores yield decode/speculative work to other
+  held slots during copies (“Phase 4 wave” above) and chunked prefills yield between work units (`docs/USAGE.md`
+  §Parallel requests). In the original synchronous v2 path the model thread ran the whole save, and the 256 MiB
+  ring could only pace it when the async writer API was used.
 - The snapshot captures the token list and the exact buffer lengths once. The slot must not change until the last
   chunk is copied; a chat request that needs this slot waits or is routed to another free slot. If every slot is
   saving/held, the request queues as today.
