@@ -1084,6 +1084,13 @@ pub struct GpuModel<'a> {
     kv_cap: Vec<usize>,
     /// A slot whose KV could not be restored after a failed resize: `kv_need` refuses it until `reset` rebuilds it.
     kv_invalid: Vec<bool>,
+    /// Set while the single bounded idle-resource recovery pass runs, so a nested resize/rebuild failure never
+    /// invokes it recursively (issue #204).
+    kv_recovering: bool,
+    /// Test-only per-instance fault schedule for the KV resize stages. A stage name at the front is consumed and
+    /// fails that point; no process-global environment variable is needed (issue #204).
+    #[cfg(test)]
+    kv_faults: std::cell::RefCell<std::collections::VecDeque<&'static str>>,
     /// Positions a growing slot starts with and shrinks back to (`KV_START` or `KV_MIN`).
     kv0: usize,
     /// Total token budget shared by the slots (`--kv-unified`); 0 when `ctx` is per slot.
@@ -2481,7 +2488,10 @@ impl<'a> GpuModel<'a> {
         crate::weights::trim_working_set();
         let model = GpuModel { m, gpu, layers, output_norm, output_hc, output, ple_ring, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, x, worker, logits, amax, ids, slots, step_buf, rope_buf, rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, snap_start: 0, snap_nt: 0, saved, saved_pos: 0, saved_ids: vec![], history: vec![], reply_base: vec![], reply_mark: 0, reply_kept: false, sys: None, parked: vec![], owner: 0, conversation: None, saved_owner: 0, sys_owner: 0, live_scope: Scope::default(), saved_scope: Scope::default(), sys_scope: Scope::default(), cache_ram: 0, cache, adapt_every, adapt_swaps, keep_decode_set, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, dense_pf, host_exp, hc_defer: Default::default(), hc_pend: Default::default(), hc_cnt, cpu_time: Duration::ZERO, resumed: Default::default(), lora_applied: Default::default(), lora_down, lora_tmp, lora_host, lora_host_deltas: lora_host || std::env::var_os("STRATA_LORA_HOST").is_some(), drafts: (0, 0), split_time: Default::default(), k, nsnap, short: 32, pf, pf_auto, pf_arena, prompt_cache_path: None, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), drafts_off: None, mhc_ones, graph_tag: 0, ngram: None, ngrams: (0..ns).map(|_| None).collect(), ngram_cur: 0, first: range.start, next: None, rpc: Vec::new(), vram_margin, kv_per_row, kv_quota_owned,
                       cur: 0, seqs, kv_cap: if grow { vec![kv0; ns] } else { vec![] },
-                      kv_invalid: if grow { vec![false; ns] } else { vec![] }, kv0,
+                      kv_invalid: if grow { vec![false; ns] } else { vec![] }, kv_recovering: false,
+                      #[cfg(test)]
+                      kv_faults: Default::default(),
+                      kv0,
                       kv_win: if grow { vec![0; ns] } else { vec![] }, kv_drop: if grow { vec![0; ns] } else { vec![] },
                       kv_window_on: std::env::var_os("STRATA_KV_WINDOW").is_some_and(|v| v != "0"),
                       kv_budget: if unified { ctx } else { 0 }, active: vec![false; ns],
@@ -2531,8 +2541,9 @@ impl<'a> GpuModel<'a> {
         self.ext_draft_pend.clear();
         // Only the current slot's drafter: `reset` clears the state of the selected slot (other slots keep theirs).
         if let Some(ng) = self.ngram.as_mut() { ng.reset(); }
-        // A slot poisoned by a failed resize is rebuilt at its base capacity before anything uses its caches.
-        if self.kv_invalid.get(self.cur).copied().unwrap_or(false) { self.kv_rebuild_baseline(self.cur)?; }
+        // A slot poisoned by a failed resize is rebuilt at its base capacity before anything uses its caches; the
+        // rebuild gets the same single bounded idle-resource recovery pass as a failed resize (issue #204).
+        if self.kv_invalid.get(self.cur).copied().unwrap_or(false) { self.kv_recover_baseline(self.cur)?; }
         // A window ends with its sequence: rows are positions again. The forwards recorded under it go.
         if self.windowed(self.cur) {
             (self.kv_win[self.cur], self.kv_drop[self.cur]) = (0, 0);
@@ -3201,7 +3212,7 @@ impl<'a> GpuModel<'a> {
                 if upto <= res.prompt {
                     let live = self.kv_cap[s];
                     if live < res.needed || live < upto {
-                        self.kv_apply_request_inner(s, false)?;
+                        self.kv_apply_request(s, false)?;
                     }
                     let live = self.kv_cap[s];
                     if live >= upto { return Ok(()); }
@@ -3427,7 +3438,9 @@ impl<'a> GpuModel<'a> {
     /// before any shrink. If the live state changed since admission, the plan is revalidated/recomputed for the
     /// same full prompt length and any new victims are parked before growing; never a shorter phase length.
     pub fn kv_apply_request(&mut self, s: usize, victims_parked: bool) -> anyhow::Result<()> {
-        self.kv_apply_request_inner(s, victims_parked)
+        let r = self.kv_apply_request_inner(s, victims_parked);
+        if r.is_err() { self.kv_clear_request(s); }
+        r
     }
 
     fn kv_apply_request_inner(&mut self, s: usize, victims_parked: bool) -> anyhow::Result<()> {
@@ -3503,6 +3516,12 @@ impl<'a> GpuModel<'a> {
     /// one token. Feasibility was checked by [`Self::kv_plan`] before this call, so no victim is touched for a growth
     /// that still cannot fit.
     fn kv_grow_unified(&mut self, s: usize, plan: &KvPlan) -> anyhow::Result<()> {
+        let r = self.kv_grow_unified_inner(s, plan);
+        if r.is_err() && self.kv_budget > 0 { self.kv_clear_request(s); }
+        r
+    }
+
+    fn kv_grow_unified_inner(&mut self, s: usize, plan: &KvPlan) -> anyhow::Result<()> {
         let budget = self.kv_budget;
         let new = plan.target;
         anyhow::ensure!(new > self.kv_cap[s], "unified KV: slot {s} does not need growth");
@@ -3594,10 +3613,83 @@ impl<'a> GpuModel<'a> {
         Ok(())
     }
 
+    /// Per-instance KV resize fault point: the test schedule fails first when its front stage matches; the old
+    /// `STRATA_KV_RESIZE_FAIL` environment hook stays as an explicit manual/test fallback.
+    fn kv_resize_failpoint(&self, stage: &str) -> anyhow::Result<()> {
+        #[cfg(test)]
+        {
+            let mut faults = self.kv_faults.borrow_mut();
+            if faults.front().copied() == Some(stage) {
+                faults.pop_front();
+                anyhow::bail!("injected KV resize failure at {stage}");
+            }
+        }
+        kv_resize_failpoint(stage)
+    }
+
+    /// One bounded emergency reclaim pass for an invalid slot whose base rebuild failed: reclaim only coherent
+    /// inactive KV slots, largest capacity first, parking each slot's reusable state in the RAM pool before shrinking
+    /// it to its one-row floor. Never touches the target, an active or pending-reservation slot, model/expert weights
+    /// or an invalid slot, and never recurses (guarded by `kv_recovering`). Returns the number of slots reclaimed.
+    fn kv_reclaim_idle_for_baseline(&mut self, s: usize) -> usize {
+        let _ = self.gpu.graph_clear();
+        let n = self.kv_cap.len();
+        let mut victims: Vec<usize> = (0..n)
+            .filter(|&i| i != s
+                && self.kv_cap[i] > 1
+                && !self.active.get(i).copied().unwrap_or(false)
+                && !self.kv_invalid.get(i).copied().unwrap_or(false)
+                && self.kv_request.get(i).and_then(Option::as_ref).is_none()
+                && self.kv_cap_matches_buffers(i))
+            .collect();
+        victims.sort_by_key(|&i| std::cmp::Reverse(self.kv_cap[i]));
+        let mut reclaimed = 0usize;
+        for i in victims {
+            // Preserve the idle slot's reusable prefix before its rows are dropped (issue #190/#191).
+            let _ = self.park_slot_ram(i);
+            match self.kv_resize(i, 1, false) {
+                Ok(()) => {
+                    self.drop_slot_cache(i);
+                    reclaimed += 1;
+                }
+                Err(e) => {
+                    crate::say!("unified KV recovery: reclaiming idle slot {i} failed: {e:#}");
+                    break;
+                }
+            }
+        }
+        reclaimed
+    }
+
+    /// Rebuild slot `s` at its base capacity with one bounded recovery pass if the first attempt cannot fit: attempt
+    /// the base rebuild once, perform one idle-resource reclaim pass, then retry the base rebuild once. Recursion is
+    /// refused while the pass runs. The caller keeps the slot marked invalid until `kv_rebuild_baseline` succeeds.
+    fn kv_recover_baseline(&mut self, s: usize) -> anyhow::Result<()> {
+        let first = match self.kv_rebuild_baseline(s) {
+            Ok(()) => return Ok(()),
+            Err(e) => e,
+        };
+        if self.kv_recovering { return Err(first); }
+        self.kv_recovering = true;
+        let reclaimed = self.kv_reclaim_idle_for_baseline(s);
+        self.kv_recovering = false;
+        match self.kv_rebuild_baseline(s) {
+            Ok(()) => {
+                if reclaimed > 0 {
+                    crate::say!("unified KV: rebuilt slot {s} at base capacity after reclaiming {reclaimed} idle slot(s)");
+                }
+                Ok(())
+            }
+            Err(second) => Err(anyhow::anyhow!(
+                "unified KV: base rebuild of slot {s} failed ({first:#}); emergency reclaim of {reclaimed} idle slot(s) \
+                 did not make it fit ({second:#})")),
+        }
+    }
+
     /// Rebuild slot `s` at its base capacity (`kv0`) with zeroed caches, for a slot whose resize failed after its old
     /// buffers were freed. Returns the slot to a coherent state; its history is dropped because the rows are new.
     fn kv_rebuild_baseline(&mut self, s: usize) -> anyhow::Result<()> {
-        kv_resize_failpoint("rebuild")?;
+        self.kv_resize_failpoint("rebuild")?;
         self.gpu.graph_clear()?;
         let kv = self.m.cfg.n_head_kv * self.m.cfg.head_dim;
         let hd = self.m.cfg.head_dim;
@@ -3632,15 +3724,18 @@ impl<'a> GpuModel<'a> {
     }
 
     /// A staged resize failed after the old buffers were freed. Restore them from `staged`, or rebuild the slot at its
-    /// base capacity, or poison it so `kv_need` refuses it until `reset` repairs it. Never leave a half-installed set.
-    fn kv_resize_failed(&mut self, s: usize, cap: usize, staged: &[(KvTarget, Vec<u8>, Vec<u8>)],
-                        cause: anyhow::Error) -> anyhow::Result<()> {
+    /// base capacity (with the one bounded idle-resource recovery pass), or poison it so `kv_need` refuses it until
+    /// `reset` repairs it. Never leave a half-installed set. The staged host rows live only for the single rollback
+    /// attempt and are released before fallback recovery.
+    fn kv_resize_failed(&mut self, s: usize, cap: usize,
+                        staged: Vec<(KvTarget, Vec<u8>, Vec<u8>)>, cause: anyhow::Error) -> anyhow::Result<()> {
+        self.kv_clear_request(s);
         let old_bytes = staged.iter().map(|(_, k, v)| k.len() + v.len()).sum::<usize>();
         let rollback = (|| -> anyhow::Result<()> {
-            kv_resize_failpoint("rollback")?;
+            self.kv_resize_failpoint("rollback")?;
             let current = self.kv_slot_installed_bytes(s);
             self.gpu.kv_replace_begin(s, current, old_bytes, 0)?;
-            let r = self.kv_install_staged(s, cap, cap, staged);
+            let r = self.kv_install_staged(s, cap, cap, &staged);
             match r {
                 Ok(()) => { let actual = self.kv_slot_installed_bytes(s); self.gpu.kv_replace_commit(actual); Ok(()) }
                 Err(e) => { let actual = self.kv_slot_installed_bytes(s); self.gpu.kv_replace_abort(actual); Err(e) }
@@ -3648,12 +3743,20 @@ impl<'a> GpuModel<'a> {
         })();
         let restore = match rollback {
             Ok(()) => {
+                self.kv_cap[s] = cap;
+                if let Some(v) = self.kv_invalid.get_mut(s) { *v = false; }
                 let _ = self.gpu.graph_clear();
                 return Err(cause.context(format!("unified KV resize failed; kept the previous {cap}-token caches")));
             }
             Err(e) => e,
         };
-        match self.kv_rebuild_baseline(s) {
+        // Rollback will not be attempted again: release the staged host rows before fallback recovery, and drop the
+        // target's stale metadata now that its old rows are gone. The slot stays invalid/cap=1 until rebuilt.
+        drop(staged);
+        self.kv_cap[s] = 1;
+        if let Some(v) = self.kv_invalid.get_mut(s) { *v = true; }
+        self.drop_slot_cache(s);
+        match self.kv_recover_baseline(s) {
             Ok(()) => Err(cause.context("unified KV resize failed; the slot was reset to its base capacity")),
             Err(base) => {
                 // No allocation succeeds: publish a capacity no buffer claims to hold, refuse the slot and drop the
@@ -3761,12 +3864,19 @@ impl<'a> GpuModel<'a> {
     /// Give slot `s` attention KV caches of `new` positions (zeroed; `keep`: with the old caches' rows), the MTP
     /// head's too when it shares the slot capacity (#150). Either all of them change or, out of VRAM, the previous
     /// state (or a fresh base capacity) is restored. Recorded graphs hold the old addresses and are cleared first.
+    /// A failed unified resize clears the slot's whole-prompt reservation/claim (issue #204).
     fn kv_resize(&mut self, s: usize, new: usize, keep: bool) -> anyhow::Result<()> {
+        let r = self.kv_resize_inner(s, new, keep);
+        if r.is_err() && self.kv_budget > 0 { self.kv_clear_request(s); }
+        r
+    }
+
+    fn kv_resize_inner(&mut self, s: usize, new: usize, keep: bool) -> anyhow::Result<()> {
         let cap = self.kv_cap[s];
         // A unified slot growing to 1M would need old + new rows at once. Stage the old rows in host RAM, free
         // them, then allocate the new size and put them back: the card only ever holds the new rows.
         if keep && self.kv_budget > 0 && new > cap && cap > 0 {
-            kv_resize_failpoint("graph")?;
+            self.kv_resize_failpoint("graph")?;
             // Graphs embed raw addresses: clear them before any buffer is replaced, so a failure below cannot leave
             // a recorded graph pointing at freed or replaced memory.
             self.gpu.graph_clear()?;
@@ -3776,7 +3886,7 @@ impl<'a> GpuModel<'a> {
                 let (kc, vc) = self.kv_pair(t, s);
                 staged.push((t, self.gpu.get::<u8>(kc, 0, kc.len())?, self.gpu.get::<u8>(vc, 0, vc.len())?));
             }
-            kv_resize_failpoint("stage")?;
+            self.kv_resize_failpoint("stage")?;
             let old_bytes = self.kv_slot_installed_bytes(s);
             let new_bytes: usize = staged.iter().map(|(_, k, v)| k.len() / cap * new + v.len() / cap * new).sum();
             // The transaction owns the replacement allowance and moves the ledger's live bytes to the planned result
@@ -3796,7 +3906,7 @@ impl<'a> GpuModel<'a> {
                     return Err(e);
                 }
             };
-            if let Err(e) = kv_resize_failpoint("placeholder") {
+            if let Err(e) = self.kv_resize_failpoint("placeholder") {
                 drop(placeholders);
                 let actual = self.kv_slot_installed_bytes(s);
                 self.gpu.kv_replace_abort(actual);
@@ -3810,6 +3920,10 @@ impl<'a> GpuModel<'a> {
                 old.push(std::mem::replace(vc, pv));
             }
             drop(old);
+            // The slot holds placeholders now: publish no old capacity and mark it invalid until coherent rows are
+            // installed (rollback, base rebuild or final poisoned placeholder state; issue #204).
+            self.kv_cap[s] = 1;
+            if let Some(v) = self.kv_invalid.get_mut(s) { *v = true; }
             let install = (|| -> anyhow::Result<Vec<(KvTarget, Buf, Buf)>> {
                 self.gpu.sync()?;
                 // Allocate the whole set first: an allocation failure drops only zeroed buffers, no queued copies.
@@ -3820,14 +3934,14 @@ impl<'a> GpuModel<'a> {
                     let vn = self.gpu.alloc_kv(vhost.len() / cap * new).map_err(|e| anyhow::anyhow!(
                         "no VRAM for the {new}-token unified KV (lower --ctx or --parallel, or free device VRAM): {e:#}"))?;
                     fresh.push((*t, kn, vn));
-                    if fresh.len() == 1 { kv_resize_failpoint("alloc")?; }
+                    if fresh.len() == 1 { self.kv_resize_failpoint("alloc")?; }
                 }
                 // Copy into the new buffers; a failure waits for the queued copies before dropping any of them.
                 let copy = (|| -> anyhow::Result<()> {
                     for (i, ((_, khost, vhost), (_, kn, vn))) in staged.iter().zip(&fresh).enumerate() {
                         self.gpu.put(khost, kn, 0)?;
                         self.gpu.put(vhost, vn, 0)?;
-                        if i == 0 { kv_resize_failpoint("copy")?; }
+                        if i == 0 { self.kv_resize_failpoint("copy")?; }
                     }
                     Ok(())
                 })();
@@ -3839,9 +3953,11 @@ impl<'a> GpuModel<'a> {
                 Ok(f) => f,
                 Err(e) => {
                     // The slot holds placeholders now: account the actual installed bytes, then try rollback/rebuild.
+                    // The partial replacement buffers dropped with `install`; `staged` moves into the single rollback
+                    // attempt and is released there before fallback recovery (issue #204).
                     let actual = self.kv_slot_installed_bytes(s);
                     self.gpu.kv_replace_abort(actual);
-                    return self.kv_resize_failed(s, cap, &staged, e);
+                    return self.kv_resize_failed(s, cap, staged, e);
                 }
             };
             // Every buffer is allocated and filled: install them all, then publish the new capacity and commit live.
@@ -3849,6 +3965,7 @@ impl<'a> GpuModel<'a> {
             self.kv_cap[s] = new;
             let actual = self.kv_slot_installed_bytes(s);
             self.gpu.kv_replace_commit(actual);
+            if let Some(v) = self.kv_invalid.get_mut(s) { *v = false; }
             return Ok(());
         }
         // A unified slot shrinking (reset/erase back to base, or a victim reclaimed to one token) must never hold
@@ -3892,6 +4009,10 @@ impl<'a> GpuModel<'a> {
                 old.push(std::mem::replace(vc, ph.next().unwrap()));
             }
             drop(old);
+            // The slot holds placeholders now: publish no old capacity and mark it invalid until the smaller set is
+            // installed coherently (issue #204). On success below the capacity and flag are published together.
+            self.kv_cap[s] = 1;
+            if let Some(v) = self.kv_invalid.get_mut(s) { *v = true; }
             // Allocate the whole smaller set before installing any of it. If one allocation fails the slot holds
             // only placeholders: poison it so `kv_need` refuses it until `reset` rebuilds it at base capacity,
             // and drop the state that described rows that no longer exist.
@@ -7812,7 +7933,7 @@ mod tests {
             g.use_slot(5);
             g.step(1).unwrap();
             Ok(())
-        }).unwrap();
+        }).unwrap().into_iter().map(|r| r.unwrap()).collect::<Vec<_>>();
         assert!(between_calls > 0, "one forward took every row: `between` never ran");
         assert_eq!(out.len(), prompts.len());
 

@@ -443,6 +443,12 @@ it. The admin can still restore explicitly with `force=1` where that behavior is
   its net unallocated draw (and its victims) so another reservation cannot double-commit the same bytes, and a K/V
   resize spends only its admitted lease. Shrink/reset/rollback/rebuild release or restore the exact installed bytes;
   external allocations outside the process remain outside the ledger and can still trigger a clean headroom error.
+- A failed unified resize keeps an explicitly accounted state: one rollback attempt restores the previous caches,
+  or the target is rebuilt at base capacity; if that rebuild cannot fit, one bounded pass parks and reclaims
+  coherent inactive slots down to one row each (never an active slot, the target, or model/expert weights) and
+  retries the rebuild once. A target that still cannot fit stays `kv_invalid` with its placeholder bytes accounted
+  and a later admissible request retries recovery before planning/unparking. A batched admission/resize failure is
+  confined to its job; healthy co-batched jobs and active slot contexts are untouched.
 - Automatic restore proceeds only if every victim is **empty** (or there are no victims). If a non-empty victim
   would be needed, skip the archive hit and prefill normally. Automatic restore never uses `force`.
 - The restored slot is pinned until the request holds it or `action=erase` clears it, so a later growth cannot take
