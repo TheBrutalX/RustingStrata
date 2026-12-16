@@ -3074,6 +3074,121 @@ mod tests {
         assert_eq!(rebuilt.protected, (4096 - 2049) * per_row);
     }
 
+    /// Issue #208: taking the nextn MTP head aside for an image prompt must not change unified quota accounting.
+    /// The head's KV buffers stay installed (the ledger's `live` still counts them), so an unchanged admission for
+    /// a short prompt must keep zero claim and succeed. On `4854facb`, the load-time `kv_per_row` includes the head
+    /// while `slot_kv_installed_bytes` omits it once `self.mtp` is `None`, turning an unchanged plan into a bogus
+    /// protected-quota growth refusal that also prevents the next text prefill from reaching `drafts_back`.
+    #[test]
+    fn unified_kv_admission_while_mtp_head_set_aside_keeps_zero_claim() {
+        let path = write_tiny_mtp_gguf("kv208_admit", 0);
+        let gg = Gguf::open(&path.0).unwrap();
+        let m = Model::load(&gg).unwrap();
+        let (backend, control) = StubBackend::new_with_control();
+        let mut gm = GpuModel::load_slots_kv_mtp(&m, backend, 1025, 4, 0, 2, 2, true).unwrap();
+        assert!(gm.kv_unified());
+        assert!(gm.mtp.is_some(), "fixture must load the nextn MTP head");
+        assert_eq!(gm.kv_caps(), &[512, 512]);
+        let per_row = gm.kv_per_row;
+        let installed_before: Vec<usize> = (0..gm.slots()).map(|s| gm.kv_slot_installed_bytes(s)).collect();
+        assert!(installed_before.iter().all(|&b| b == per_row * 512));
+        let rows_before = gm.kv_slot_rows(0);
+        assert_eq!(rows_before.len(), 2, "fixture must have its main attention target + the MTP head: {rows_before:?}");
+        assert_eq!(rows_before.iter().filter(|r| r.0).count(), 1);
+
+        // What `prefill_image_body` does for an image prompt (gpu_model.rs:2704): set the head aside, keeping its
+        // KV buffers installed.
+        let mtp = gm.mtp.take();
+        gm.drafts_off = Some((mtp, None, None));
+        assert!(gm.mtp.is_none() && gm.drafts_off.as_ref().is_some_and(|d| d.0.is_some()));
+
+        // 100 tokens fit the 512-row base capacity: unchanged plan, zero claim, no quota refusal.
+        let prompt: Vec<u32> = (1..=100u32).map(|i| 1 + i % 16).collect();
+        let plan = gm.kv_admit_request(0, prompt.len())
+            .unwrap_or_else(|e| panic!("short admission with the MTP head set aside must not be refused: {e:#}"));
+        assert_eq!(plan.target, 512);
+        assert!(plan.victims.is_empty());
+        assert_eq!(gm.kv_caps(), &[512, 512], "admission mutates no capacities");
+        let st = control.kv_stats();
+        assert_eq!(st.reserved, 0, "an unchanged plan claims no unallocated quota: {st:?}");
+        assert_eq!(st.live, per_row * 1024);
+
+        // Setting the head aside must not change the installed target set, its bytes, or the coherence view.
+        let installed_aside: Vec<usize> = (0..gm.slots()).map(|s| gm.kv_slot_installed_bytes(s)).collect();
+        assert_eq!(installed_aside, installed_before, "taking the MTP head aside keeps its KV bytes installed");
+        assert_eq!(gm.kv_slot_rows(0), rows_before);
+        assert!(gm.kv_cap_matches_buffers(0) && gm.kv_cap_matches_buffers(1));
+
+        gm.kv_apply_request(0, false).unwrap();
+        gm.use_slot(0);
+        let (_, reused) = gm.prefill_cached(&prompt, 0, 0).unwrap();
+        assert_eq!(reused, 0);
+        assert!(gm.mtp.is_some(), "the next text prefill takes the draft head back");
+        assert!(gm.drafts_off.is_none());
+        assert_eq!(gm.kv_caps(), &[512, 512]);
+        assert_coherent_slot(&gm, 0, 512);
+        assert_quota_clean(&gm, &control);
+    }
+
+    /// Issue #208: an admission that grows a unified slot while the MTP head is in `drafts_off` must size and
+    /// account the aside head like the live one: the plan's net claim includes the head bytes, the resize
+    /// transaction moves its buffers to the new capacity, `kv_slot_rows`/coherence see the new rows, and the quota
+    /// ledger settles on the exact installed bytes.
+    #[test]
+    fn unified_kv_growth_while_mtp_head_set_aside_resizes_head_and_settles_quota() {
+        let path = write_tiny_mtp_gguf("kv208_grow", 0);
+        let gg = Gguf::open(&path.0).unwrap();
+        let m = Model::load(&gg).unwrap();
+        let (backend, control) = StubBackend::new_with_control();
+        let mut gm = GpuModel::load_slots_kv_mtp(&m, backend, 2049, 4, 0, 2, 2, true).unwrap();
+        assert!(gm.kv_unified());
+        assert!(gm.mtp.is_some());
+        assert_eq!(gm.kv_caps(), &[1024, 1024]);
+        let per_row = gm.kv_per_row;
+        assert_eq!(gm.kv_slot_rows(0).len(), 2, "fixture must have its main attention target + the MTP head");
+        let mtp = gm.mtp.take();
+        gm.drafts_off = Some((mtp, None, None));
+        assert!(gm.mtp.is_none());
+
+        gm.use_slot(0);
+        gm.set_active(&[true, false]);
+        // 1,500 tokens grow slot 0 to 2,048 rows and reclaim idle slot 1 to its one-row floor.
+        let plan = gm.kv_admit_request(0, 1500)
+            .unwrap_or_else(|e| panic!("growth admission with the MTP head set aside must not be refused: {e:#}"));
+        assert_eq!(plan.target, 2048);
+        assert_eq!(plan.victims, vec![1]);
+        let st = control.kv_stats();
+        assert_eq!(st.reserved, per_row, "net growth: slot 0 +1,024 rows minus slot 1's 1,023 released rows");
+        assert_eq!(st.live, per_row * 2048, "live stays at the two base slots before the growth");
+        gm.kv_apply_request(0, false).unwrap();
+        assert_eq!(gm.kv_caps(), &[2048, 1]);
+        // The head was aside during the resize but shares the slot capacity: every target, including the MTP head,
+        // must now hold the new row count for the grown slot.
+        let rows = gm.kv_slot_rows(0);
+        assert_eq!(rows.len(), 2, "main attention target + the aside MTP head: {rows:?}");
+        assert_eq!(rows.iter().filter(|r| r.0).count(), 1);
+        for (mtp, k, v) in rows {
+            assert_eq!((k, v), (2048, 2048), "slot 0 rows (mtp {mtp})");
+        }
+        assert_eq!(gm.kv_slot_installed_bytes(0), per_row * 2048);
+        assert_eq!(gm.kv_slot_installed_bytes(1), per_row);
+        let st = control.kv_stats();
+        assert_eq!(st.live, per_row * 2049);
+        assert_eq!(st.reserved, 0);
+        assert_eq!(st.inflight, 0);
+        assert_eq!(st.live, installed_kv_bytes(&gm));
+
+        // The next text prefill's `drafts_back` restores the head while the whole-prompt reservation is active;
+        // reset keeps the reserved capacity and the restored slot stays coherent.
+        gm.drafts_back().unwrap();
+        assert!(gm.mtp.is_some());
+        assert!(gm.drafts_off.is_none());
+        assert_eq!(gm.kv_caps(), &[2048, 1]);
+        assert_coherent_slot(&gm, 0, 2048);
+        gm.kv_clear_request(0);
+        assert_quota_clean(&gm, &control);
+    }
+
     /// Issue #200: a token-budget-fitting prompt whose exact whole-prompt target does not fit the device headroom
     /// (with every other slot active, so no eligible victim) must fail at admission, before any cache/prefill
     /// mutation or forward. On the base revision the first `sys` phase grows the slot and runs forwards, then a
