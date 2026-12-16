@@ -3183,6 +3183,196 @@ mod tests {
         assert_eq!(gm.slot_pos(0), 5000);
     }
 
+    /// Issue #206: cached prompts call `prefill_with` separately for the `sys`, `keep` and tail phases. With
+    /// `chunk = 4`, `short = 0`, a 9-token prompt and `sys = 3`, `keep = 6`, each phase is one chunk, so on the base
+    /// revision the between-chunk hook never runs and a held decoding slot is not serviced until the whole prompt ends.
+    /// The prompt-scoped yield must run the held slot's decode step after the phase boundary at positions 3 and 6,
+    /// keep the prompt's slot current and its whole-prompt reservation active, and leave the prompt's logits, history,
+    /// saved prefix/scope, capacity and cleared reservation equal to a no-interleave run.
+    #[test]
+    fn unified_cached_prompt_yields_between_phases_without_changing_state() {
+        use crate::gpu_model::Scope;
+        let tokens = [1u32, 2, 3, 4, 5, 6, 7, 8, 9];
+        let (sys, keep) = (3usize, 6usize);
+        let (owner, conversation) = (7u64, Some("interleave-conv"));
+        let scope = Scope::new(owner, conversation);
+
+        let path = write_tiny_qwen3_gguf("interleave_phases");
+        let gg = Gguf::open(&path.0).unwrap();
+        let m = Model::load(&gg).unwrap();
+        let mut gm = GpuModel::load_slots_kv(&m, StubBackend::new(), 1024, 4, 0, 2, true).unwrap();
+        assert!(gm.kv_unified());
+        gm.short = 0;
+        gm.set_active(&[true, true]);
+        // Slot 1 holds an active decoding sequence while slot 0 prefills its cached prompt.
+        gm.use_slot(1);
+        gm.step(10).unwrap();
+        gm.use_slot(0);
+        gm.owner = owner;
+        gm.conversation = conversation.map(str::to_string);
+
+        let mut yields = Vec::new();
+        let mut guard_active = true;
+        let (logits, reused) = gm.prefill_cached_with(&tokens, sys, keep, &mut |g| {
+            assert_eq!(g.current_slot(), 0, "the prefill slot must be current at a yield");
+            let pos = g.slot_pos(0);
+            assert_eq!(g.slot_tokens(0), &tokens[..pos], "prompt history must match the current phase position");
+            yields.push(pos);
+            guard_active &= g.kv_request[0].is_some();
+            // Leave another slot current, as the real scheduler hook may: the prompt must restore its own slot.
+            g.use_slot(1);
+            g.step(11 + yields.len() as u32 - 1)?;
+            Ok(())
+        }).unwrap_or_else(|e| panic!("cached prompt failed: {e:#}"));
+
+        assert_eq!(yields, vec![3, 6], "one yield after each cached phase boundary, none before the first forward");
+        assert!(guard_active, "the whole-prompt reservation must stay active across phase yields");
+        assert_eq!(gm.current_slot(), 0, "the prefill slot must be current after the prompt");
+        assert_eq!(gm.slot_pos(0), tokens.len());
+        assert_eq!(gm.slot_tokens(0), &tokens[..]);
+        assert_eq!(reused, 0);
+        assert_eq!(gm.slot_saved(0).0, &tokens[..keep], "the saved prefix must be the keep phase's prompt prefix");
+        assert_eq!(gm.slot_saved_scope(0), &scope);
+        assert_eq!(gm.slot_live_scope(0), &scope);
+        assert!(gm.kv_request[0].is_none(), "the reservation must be cleared before decode");
+        // Both yields ran a real decode step on the held slot.
+        assert_eq!(gm.slot_pos(1), 3);
+        assert_eq!(gm.slot_tokens(1), &[10, 11, 12]);
+
+        // The identical prompt without interleaving must produce the same result and slot state.
+        let oracle_path = write_tiny_qwen3_gguf("interleave_phases_oracle");
+        let oracle_gg = Gguf::open(&oracle_path.0).unwrap();
+        let oracle_m = Model::load(&oracle_gg).unwrap();
+        let mut oracle = GpuModel::load_slots_kv(&oracle_m, StubBackend::new(), 1024, 4, 0, 2, true).unwrap();
+        oracle.short = 0;
+        oracle.set_active(&[true, true]);
+        oracle.use_slot(1);
+        oracle.step(10).unwrap();
+        oracle.use_slot(0);
+        oracle.owner = owner;
+        oracle.conversation = conversation.map(str::to_string);
+        let (want_logits, want_reused) = oracle.prefill_cached_with(&tokens, sys, keep, &mut |_| Ok(())).unwrap();
+        assert_eq!(logits, want_logits);
+        assert_eq!(reused, want_reused);
+        assert_eq!(gm.slot_tokens(0), oracle.slot_tokens(0));
+        assert_eq!(gm.slot_pos(0), oracle.slot_pos(0));
+        assert_eq!(gm.slot_saved(0), oracle.slot_saved(0));
+        assert_eq!(gm.slot_saved_scope(0), oracle.slot_saved_scope(0));
+        assert_eq!(gm.slot_live_scope(0), oracle.slot_live_scope(0));
+        assert_eq!(gm.current_slot(), oracle.current_slot());
+        assert_eq!(gm.kv_caps(), oracle.kv_caps());
+        assert_eq!(gm.kv_request[0].is_some(), oracle.kv_request[0].is_some());
+        assert_eq!(oracle.slot_tokens(1), &[10], "the no-interleave run leaves the held slot untouched");
+    }
+
+    /// Issue #206: three image spans of 30 rows each (all under the per-span 64-row threshold, 90 rows in total)
+    /// separated by short text runs. On the base revision `since` reset for each span and every text run fit in one
+    /// chunk, so the held slot was never serviced; the prompt-scoped hook must yield across text/image and span
+    /// boundaries, keep the prompt's state equal to a no-interleave run and not yield before the first or after the
+    /// final forward.
+    #[test]
+    fn unified_image_prompt_yields_across_short_spans_without_changing_state() {
+        use crate::gpu_model::Scope;
+        let path = write_tiny_qwen3_gguf("interleave_image_spans");
+        let gg = Gguf::open(&path.0).unwrap();
+        let m = Model::load(&gg).unwrap();
+        let mut gm = GpuModel::load_slots_kv(&m, StubBackend::new(), 1024, 4, 0, 2, true).unwrap();
+        assert!(gm.kv_unified());
+        gm.short = 0;
+        gm.set_active(&[true, true]);
+        gm.use_slot(1);
+        gm.step(10).unwrap();
+        gm.use_slot(0);
+        let (owner, conversation) = (5u64, None);
+        let scope = Scope::new(owner, conversation);
+        gm.owner = owner;
+        gm.conversation = None;
+
+        // 4 (text), then three [vision_start, image_pad x 30, vision_end] groups separated by text tokens.
+        let base_ids: Vec<u32> = vec![4, 1, 3, 2, 4, 1, 3, 2, 4, 1, 3, 2, 4];
+        let p = crate::vision::expand_images(&base_ids, 1, 2, 3, &[(6, 5), (6, 5), (6, 5)]).unwrap();
+        assert_eq!(p.images.len(), 3);
+        assert!(p.images.iter().all(|s| s.n_tokens() == 30 && s.n_tokens() < 64));
+        assert!(p.images.iter().map(|s| s.n_tokens()).sum::<usize>() == 90);
+        assert_eq!(p.ids.len(), 100);
+        let embs = vec![vec![vec![0.1f32; 64]; 30]; 3];
+        let hashes = [7u64, 8, 9];
+        let keys = p.cache_keys(&hashes);
+        let (sys, keep) = (1usize, 35usize);
+
+        let mut yields = Vec::new();
+        let mut guard_active = true;
+        let (logits, reused) = gm.prefill_image_cached_with(&p, &embs, &hashes, sys, keep, &mut |g| {
+            assert_eq!(g.current_slot(), 0, "the image prompt slot must be current at a yield");
+            let pos = g.slot_pos(0);
+            yields.push(pos);
+            guard_active &= g.kv_request[0].is_some();
+            g.use_slot(1);
+            g.step(11 + (yields.len() as u32 - 1) % 4)?;
+            Ok(())
+        }).unwrap_or_else(|e| panic!("image prompt failed: {e:#}"));
+
+        assert!(!yields.is_empty(), "short image/text spans must not bypass every yield");
+        assert!(yields.len() >= 4, "expected yields across the text/image/phase boundaries, got {yields:?}");
+        assert!(yields.windows(2).all(|w| w[0] < w[1]), "duplicate or out-of-order yields: {yields:?}");
+        assert!(yields.iter().all(|&pos| pos > 0 && pos < p.ids.len()),
+            "no yield before the first forward or after the final one: {yields:?}");
+        assert!(guard_active, "the whole-prompt reservation must stay active across image yields");
+        assert_eq!(gm.current_slot(), 0);
+        assert_eq!(gm.slot_pos(0), p.ids.len());
+        assert_eq!(gm.slot_tokens(0), &p.ids[..]);
+        assert_eq!(reused, 0);
+        assert_eq!(gm.slot_saved(0).0, &keys[..keep]);
+        assert_eq!(gm.slot_saved_scope(0), &scope);
+        assert_eq!(gm.slot_live_scope(0), &scope);
+        assert!(gm.kv_request[0].is_none(), "the reservation must be cleared before decode");
+        assert_eq!(gm.slot_pos(1), 1 + yields.len());
+        assert_eq!(gm.slot_tokens(1).len(), 1 + yields.len());
+
+        let oracle_path = write_tiny_qwen3_gguf("interleave_image_spans_oracle");
+        let oracle_gg = Gguf::open(&oracle_path.0).unwrap();
+        let oracle_m = Model::load(&oracle_gg).unwrap();
+        let mut oracle = GpuModel::load_slots_kv(&oracle_m, StubBackend::new(), 1024, 4, 0, 2, true).unwrap();
+        oracle.short = 0;
+        oracle.set_active(&[true, true]);
+        oracle.use_slot(1);
+        oracle.step(10).unwrap();
+        oracle.use_slot(0);
+        oracle.owner = owner;
+        oracle.conversation = None;
+        let (want_logits, want_reused) = oracle.prefill_image_cached_with(&p, &embs, &hashes, sys, keep, &mut |_| Ok(())).unwrap();
+        assert_eq!(logits, want_logits);
+        assert_eq!(reused, want_reused);
+        assert_eq!(gm.slot_tokens(0), oracle.slot_tokens(0));
+        assert_eq!(gm.slot_pos(0), oracle.slot_pos(0));
+        assert_eq!(gm.slot_saved(0), oracle.slot_saved(0));
+        assert_eq!(gm.slot_saved_scope(0), oracle.slot_saved_scope(0));
+        assert_eq!(gm.slot_live_scope(0), oracle.slot_live_scope(0));
+        assert_eq!(gm.current_slot(), oracle.current_slot());
+        assert_eq!(gm.kv_caps(), oracle.kv_caps());
+        assert_eq!(oracle.slot_tokens(1), &[10], "the no-interleave run leaves the held slot untouched");
+    }
+
+    /// Issue #206: the first forward of a prompt is never preempted and an ordinary chunk-boundary yield is not
+    /// repeated at the following phase boundary. With chunk 4, `sys = 3`, `keep = 8` and 14 tokens: the sys phase is
+    /// one chunk (phase yield at 3), the keep phase spans chunks 3..7 and 7..8 (chunk yield at 7, phase yield at 8),
+    /// the tail spans 8..12 and 12..14 (chunk yield at 12, none after the final chunk).
+    #[test]
+    fn prefill_cached_with_yields_once_per_completed_work_unit() {
+        let path = write_tiny_qwen3_gguf("interleave_units");
+        let gg = Gguf::open(&path.0).unwrap();
+        let m = Model::load(&gg).unwrap();
+        let mut gm = GpuModel::load_slots_kv(&m, StubBackend::new(), 1024, 4, 0, 2, true).unwrap();
+        gm.short = 0;
+        let tokens: Vec<u32> = (1..=14).map(|i| i % 15 + 1).collect();
+        let mut positions = Vec::new();
+        gm.prefill_cached_with(&tokens, 3, 8, &mut |g| {
+            positions.push(g.slot_pos(0));
+            Ok(())
+        }).unwrap();
+        assert_eq!(positions, vec![3, 7, 8, 12]);
+    }
+
     /// Issue #200: a RAM prefix shorter than the prompt must reuse the whole-prompt reservation instead of growing
     /// once for the parked prefix and again for the prompt. On the base revision unparking 999 tokens grows the
     /// slot to 1,024, then the keep/tail phases grow proactively to 4,096 and 6,144 (three target growths).
