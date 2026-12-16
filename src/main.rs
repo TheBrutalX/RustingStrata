@@ -8123,7 +8123,7 @@ impl Serving {
                                 (*sl, *owner, conversation.as_deref(), &ids[..], *sys, *keep)
                             }).collect();
                             match g.prefill_slots(&list, &mut between) {
-                                Ok(v) => v.into_iter().map(Ok).collect(),
+                                Ok(v) => v.into_iter().map(|r| r.map_err(|e| serve::copy_err(&e))).collect(),
                                 Err(e) => adm.iter().map(|_| Err(serve::copy_err(&e))).collect(),
                             }
                         } else {

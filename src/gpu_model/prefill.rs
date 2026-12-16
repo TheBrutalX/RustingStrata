@@ -736,14 +736,20 @@ impl GpuModel<'_> {
     /// `prefill_cached` for several slots in shared forwards (models with `batch_cap`): `jobs` holds (slot, owner,
     /// conversation, tokens, sys, keep) for distinct slots, each prompt within the context. The rows of all prompts go
     /// through the batched forward in job order; `between` runs between two forwards (it may make another slot current,
-    /// and an unshifted slot is made current again after it). Returns per job the logits and the tokens reused. On an
-    /// error the jobs' slots are reset.
+    /// and an unshifted slot is made current again after it). Returns one result per job (in job order): the logits and
+    /// tokens reused for an accepted job, or its own error for an admission/resize failure. On a batch-wide error the
+    /// jobs' slots are reset (as before); a per-job admission failure leaves the healthy jobs/contexts untouched.
     pub fn prefill_slots(&mut self, jobs: &[(usize, u64, Option<&str>, &[u32], usize, usize)], between: &mut dyn FnMut(&mut Self) -> anyhow::Result<()>)
-        -> anyhow::Result<Vec<(Vec<f32>, usize)>> {
+        -> anyhow::Result<Vec<anyhow::Result<(Vec<f32>, usize)>>> {
         let r = self.prefill_slots_run(jobs, between);
         for j in jobs { self.kv_clear_request(j.0); }
-        if r.is_err() { for j in jobs { self.use_slot(j.0); self.reset()?; } }
-        r
+        match r {
+            Ok(v) => Ok(v.into_iter().map(Ok).collect()),
+            Err(e) => {
+                for j in jobs { self.use_slot(j.0); self.reset()?; }
+                Err(e)
+            }
+        }
     }
 
     fn prefill_slots_run(&mut self, jobs: &[(usize, u64, Option<&str>, &[u32], usize, usize)], between: &mut dyn FnMut(&mut Self) -> anyhow::Result<()>)
@@ -2255,7 +2261,7 @@ mod tests {
             between_calls += 1;
             g.use_slot(0);
             Ok(())
-        }).unwrap();
+        }).unwrap().into_iter().map(|r| r.unwrap()).collect::<Vec<_>>();
         assert_eq!(out.len(), 2);
         assert_eq!(between_calls, 2);
         assert_eq!(gm.slot_pos(1), p1.len());
@@ -2436,7 +2442,8 @@ mod tests {
         let p = [1u32, 2, 3, 4, 5];
         let jobs = [(1usize, 0u64, None, &p[..], 0usize, 4usize)];
         let out = gm.prefill_slots(&jobs, &mut |_| Ok(()))
-            .unwrap_or_else(|e| panic!("batched preflight rejected a recoverable slot: {e:#}"));
+            .unwrap_or_else(|e| panic!("batched preflight rejected a recoverable slot: {e:#}"))
+            .into_iter().map(|r| r.unwrap_or_else(|e| panic!("job failed: {e:#}"))).collect::<Vec<_>>();
         assert_eq!(out.len(), 1);
         assert!(!gm.kv_invalid[1], "the batched preflight must recover the poisoned slot");
         assert!(gm.kv_cap[1] > 1, "the slot must be rebuilt at base capacity");
@@ -3291,6 +3298,414 @@ mod tests {
         assert!(saw_guard, "the request reservation must stay active through the prefill phases");
         assert!(gm.kv_request[0].is_none(), "the reservation must be cleared before decode");
         assert_eq!(gm.kv_caps()[0], 1024);
+    }
+
+    /// Arm the test-only per-instance KV resize fault schedule (front stage consumed in order).
+    fn arm_kv_faults(gm: &mut GpuModel<'_>, stages: &[&'static str]) {
+        let mut q = gm.kv_faults.borrow_mut();
+        q.clear();
+        q.extend(stages.iter().copied());
+    }
+    fn kv_faults_left(gm: &GpuModel<'_>) -> usize { gm.kv_faults.borrow().len() }
+
+    /// Exact installed slot-capacity K/V bytes across every slot (K + V buffered lengths).
+    fn installed_kv_bytes(gm: &GpuModel<'_>) -> usize {
+        (0..gm.slots()).map(|s| gm.kv_slot_installed_bytes(s)).sum()
+    }
+
+    /// Slot `s` publishes `cap` and every installed K/V buffer really holds `cap` rows, with the valid flag set.
+    fn assert_coherent_slot(gm: &GpuModel<'_>, s: usize, cap: usize) {
+        assert_eq!(gm.kv_caps()[s], cap, "slot {s} capacity");
+        assert!(!gm.kv_invalid[s], "slot {s} must be valid");
+        let rows = gm.kv_slot_rows(s);
+        assert!(!rows.is_empty(), "slot {s} has no slot-capacity KV");
+        for (mtp, k, v) in rows {
+            assert_eq!((k, v), (cap, cap), "slot {s} rows (mtp {mtp})");
+        }
+    }
+
+    /// The quota ledger has no active transaction, no stale reservation, and its live bytes equal the exactly
+    /// installed K/V buffers (placeholders included for a still-invalid slot).
+    fn assert_quota_clean(gm: &GpuModel<'_>, control: &StubControl) {
+        let st = control.kv_stats();
+        assert_eq!(st.inflight, 0, "no resize transaction may remain: {st:?}");
+        assert_eq!(st.reserved, 0, "no stale whole-prompt reservation may remain: {st:?}");
+        assert_eq!(st.live, installed_kv_bytes(gm), "ledger live must equal installed K/V bytes: {st:?}");
+        assert!(st.live <= st.quota, "live bytes exceed the quota: {st:?}");
+    }
+
+    /// Issue #204: every unified growth stage failing before the old buffers are released keeps the old caches and
+    /// leaves no transaction or S1 request claim behind. On the base revision a direct `kv_apply_request` failure
+    /// leaves `kv_request[slot]` set with the stale plan; the fix clears it at the resize boundary.
+    #[test]
+    fn unified_kv_pre_release_failures_keep_caches_and_clear_request_claim() {
+        for &stage in &["graph", "stage", "placeholder"] {
+            let path = write_tiny_qwen3_gguf(&format!("kv204_pre_{stage}"));
+            let gg = Gguf::open(&path.0).unwrap();
+            let m = Model::load(&gg).unwrap();
+            let (backend, control) = StubBackend::new_with_control();
+            let mut gm = GpuModel::load_slots_kv(&m, backend, 4096, 4, 0, 2, true).unwrap();
+            gm.use_slot(0);
+            gm.kv_resize(1, 1, false).unwrap();
+            let before = control.kv_stats();
+            let caps_before = gm.kv_caps().to_vec();
+            let plan = gm.kv_admit_request(0, 3000).unwrap();
+            assert_eq!(plan.target, 3072);
+
+            arm_kv_faults(&mut gm, &[stage]);
+            let err = gm.kv_apply_request(0, false).unwrap_err();
+            assert!(format!("{err:#}").contains(&format!("injected KV resize failure at {stage}")), "{err:#}");
+            assert_eq!(kv_faults_left(&gm), 0, "the schedule must be consumed exactly once");
+            assert_eq!(gm.kv_caps(), &caps_before[..], "{stage} must not change capacities");
+            assert_coherent_slot(&gm, 0, 2048);
+            assert_coherent_slot(&gm, 1, 1);
+            assert!(gm.kv_request[0].is_none(), "{stage} must clear the S1 request reservation on error");
+            assert_eq!(control.kv_stats(), before, "{stage} must leave the quota ledger unchanged");
+            assert_quota_clean(&gm, &control);
+        }
+    }
+
+    /// Issue #204: a post-release allocation/copy failure either restores the previous caches via the single
+    /// rollback attempt (keeping the slot's metadata) or reports the original cause; every exit settles the quota
+    /// transaction on actual installed bytes and clears the whole-prompt request claim.
+    #[test]
+    fn unified_kv_post_release_growth_failure_rolls_back_and_clears_claim() {
+        for &stage in &["alloc", "copy"] {
+            let path = write_tiny_qwen3_gguf(&format!("kv204_rollback_{stage}"));
+            let gg = Gguf::open(&path.0).unwrap();
+            let m = Model::load(&gg).unwrap();
+            let (backend, control) = StubBackend::new_with_control();
+            let mut gm = GpuModel::load_slots_kv(&m, backend, 4096, 4, 0, 2, true).unwrap();
+            gm.use_slot(0);
+            let prefix = [1u32, 2, 3, 4, 5];
+            let (_, reused) = gm.prefill_cached(&prefix, 0, 4).unwrap();
+            assert_eq!(reused, 0);
+            let saved_ids = gm.saved_ids.clone();
+            let history = gm.history.clone();
+            gm.kv_resize(1, 1, false).unwrap();
+            let before = control.kv_stats();
+
+            let plan = gm.kv_admit_request(0, 3000).unwrap();
+            assert_eq!(plan.target, 3072);
+            arm_kv_faults(&mut gm, &[stage]);
+            let err = gm.kv_apply_request(0, false).unwrap_err();
+            let msg = format!("{err:#}");
+            assert!(msg.contains("kept the previous 2048-token caches"), "{stage}: {msg}");
+            assert_eq!(kv_faults_left(&gm), 0);
+            assert_eq!(gm.kv_caps(), &[2048, 1], "{stage}: rollback restores the old capacity");
+            assert_coherent_slot(&gm, 0, 2048);
+            assert_coherent_slot(&gm, 1, 1);
+            assert_eq!(gm.saved_ids, saved_ids, "{stage}: rollback keeps the saved prefix");
+            assert_eq!(gm.history, history, "{stage}: rollback keeps the live history");
+            assert!(gm.kv_request[0].is_none(), "{stage}: failed apply must clear the request reservation");
+            assert_eq!(control.kv_stats(), before, "{stage}: rollback restores exact ledger bytes");
+            assert_quota_clean(&gm, &control);
+        }
+    }
+
+    /// Issue #204 acceptance: one call combines a low-memory post-release growth failure, an injected rollback
+    /// failure, and low-memory baseline rebuild failures. The one bounded recovery pass reclaims the coherent idle
+    /// slot (parking its prefix first) and the single final baseline rebuild succeeds; the active slot is untouched.
+    /// On the base revision no reclaim is attempted, the target stays poisoned, and the idle slot is not parked.
+    #[test]
+    fn unified_kv_recovery_reclaims_one_idle_slot_after_growth_rollback_and_low_memory_rebuild_failures() {
+        let path = write_tiny_qwen3_gguf("kv204_lowmem_recover");
+        let gg = Gguf::open(&path.0).unwrap();
+        let m = Model::load(&gg).unwrap();
+        let (backend, control) = StubBackend::new_with_control();
+        let mut gm = GpuModel::load_slots_kv(&m, backend, 6144, 4, 0, 3, true).unwrap();
+        assert_eq!(gm.kv_caps(), &[2048, 2048, 2048]);
+        let per_row = per_row_bytes(&gm);
+        gm.cache_ram = 8 << 20;
+        gm.owner = 0;
+        gm.conversation = None;
+
+        let h1 = [1u32, 2, 3, 4, 5];
+        let h2 = [6u32, 7, 8, 9, 10];
+        gm.use_slot(1);
+        gm.prefill_cached(&h1, 0, 4).unwrap();
+        gm.use_slot(2);
+        gm.prefill_cached(&h2, 0, 4).unwrap();
+        gm.kv_resize(0, 1, false).unwrap();
+        gm.set_active(&[true, true, false]);
+        let caps_before = gm.kv_caps().to_vec();
+        assert_eq!(caps_before, vec![1, 2048, 2048]);
+
+        // Room for the two 1-byte placeholders only: the 1,024-row growth, 1-row rollback and 2,048-row base
+        // rebuild all fail at the physical ceiling; reclaiming idle slot 2 (2,048 -> 1 row) makes the base fit.
+        control.set_ceiling(control.live_bytes() + 2);
+        let plan = gm.kv_admit_request(0, 500).unwrap();
+        assert_eq!(plan.target, 1024, "exact target for the 500-token prompt");
+        assert!(plan.victims.is_empty(), "the token budget fits without a planned victim");
+        assert!(control.kv_stats().reserved > 0, "admission claims its net growth");
+        arm_kv_faults(&mut gm, &["rollback"]);
+        let allocs_before = control.alloc_count();
+
+        let err = gm.kv_apply_request(0, false).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("reset to its base capacity"), "{msg}");
+        assert_eq!(kv_faults_left(&gm), 0);
+        assert_eq!(gm.kv_caps(), &[2048, 2048, 1], "target rebuilt at base; active slot kept; idle slot reclaimed");
+        assert_coherent_slot(&gm, 0, 2048);
+        assert_coherent_slot(&gm, 1, 2048);
+        assert_coherent_slot(&gm, 2, 1);
+        assert!(gm.kv_invalid.iter().all(|&v| !v));
+        assert_eq!(gm.slot_tokens(1), &h1[..], "the active slot keeps its live context");
+        assert_eq!(gm.slot_tokens(2), &h2[..], "parking keeps the reclaimed slot's live history");
+        assert!(gm.parked.iter().any(|p| p.ids == h2[..4] && p.scope.owner == 0),
+            "the idle slot's reusable prefix must be parked in the RAM pool before shrinking");
+        assert!(gm.kv_request[0].is_none(), "the failed request claim must be cleared");
+        let st = control.kv_stats();
+        assert_eq!(st.inflight, 0);
+        assert_eq!(st.reserved, 0);
+        assert_eq!(st.live, (2048 + 2048 + 1) * per_row);
+        assert_eq!(st.live, installed_kv_bytes(&gm));
+        assert_eq!(st.quota, 6144 * per_row);
+
+        // Boundedness: the growth attempt logged its one failed replacement buffer, the first baseline rebuild its
+        // one failed buffer, and the single final baseline rebuild its two buffers; no repeated base retries.
+        let allocs = growth_allocs(&control.allocations_since(allocs_before), per_row);
+        let base_buf = per_row / 2 * 2048;
+        assert_eq!(allocs, vec![per_row / 2 * 1024, base_buf, base_buf, base_buf],
+            "unexpected allocation sequence: {allocs:?}");
+
+        // A healthy active slot still serves a short request immediately after the failure.
+        gm.set_active(&[false, true, false]);
+        gm.use_slot(1);
+        let mut h1b = h1.to_vec();
+        h1b.push(11);
+        let (logits, _) = gm.prefill_cached(&h1b, 0, h1.len())
+            .unwrap_or_else(|e| panic!("healthy active slot request failed: {e:#}"));
+        assert!(logits.iter().all(|x| x.is_finite()));
+        assert_eq!(gm.slot_tokens(1), &h1b[..], "healthy slot context is retained and extended");
+        assert_eq!(gm.slot_pos(1), h1b.len());
+        assert_quota_clean(&gm, &control);
+    }
+
+    /// Issue #204: with no eligible idle slot (the other slot is active) and no headroom, recovery returns one
+    /// bounded error, leaves only the target invalid with its placeholders exactly accounted, preserves the active
+    /// slot's context (whose short request succeeds), and a later admission rebuilds once memory is available,
+    /// parking and reclaiming the now-idle slot before planning.
+    #[test]
+    fn unified_kv_unrecoverable_failure_poisons_only_target_and_later_admission_recovers() {
+        let path = write_tiny_qwen3_gguf("kv204_poison_later");
+        let gg = Gguf::open(&path.0).unwrap();
+        let m = Model::load(&gg).unwrap();
+        let (backend, control) = StubBackend::new_with_control();
+        let mut gm = GpuModel::load_slots_kv(&m, backend, 4096, 4, 0, 2, true).unwrap();
+        let per_row = per_row_bytes(&gm);
+        gm.cache_ram = 8 << 20;
+        gm.owner = 0;
+        gm.conversation = None;
+        gm.use_slot(1);
+        let h1 = [1u32, 2, 3, 4, 5];
+        gm.prefill_cached(&h1, 0, 4).unwrap();
+        gm.kv_resize(0, 1, false).unwrap();
+        gm.set_active(&[true, true]);
+        control.set_ceiling(control.live_bytes() + per_row);
+        let plan = gm.kv_admit_request(0, 500).unwrap();
+        assert_eq!(plan.target, 1024);
+        arm_kv_faults(&mut gm, &["rollback"]);
+        let allocs_before = control.alloc_count();
+
+        let err = gm.kv_apply_request(0, false).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("invalid until reset"), "{msg}");
+        assert_eq!(kv_faults_left(&gm), 0);
+        assert_eq!(gm.kv_caps(), &[1, 2048], "only the target is invalid; the active slot is untouched");
+        assert!(gm.kv_invalid[0] && !gm.kv_invalid[1]);
+        let codes = installed_kv_bytes(&gm);
+        assert_eq!(control.kv_stats().live, codes);
+        assert_eq!(control.kv_stats().inflight, 0);
+        assert_eq!(control.kv_stats().reserved, 0);
+        assert!(gm.kv_request[0].is_none());
+        assert_eq!(gm.kv_slot_installed_bytes(0), 2, "one layer has two 1-byte placeholders (K and V)");
+        assert_eq!(gm.slot_tokens(1), &h1[..], "active slot context preserved");
+        // Bounded retries: one failed growth buffer + one failed buffer in each of the two baseline attempts.
+        let base_buf = per_row / 2 * 2048;
+        let allocs = growth_allocs(&control.allocations_since(allocs_before), per_row);
+        assert_eq!(allocs.len(), 3, "unexpected allocation attempts: {allocs:?}");
+        assert_eq!(allocs.iter().filter(|&&b| b == base_buf).count(), 2,
+            "at most two baseline rebuild attempts: {allocs:?}");
+
+        // The healthy active slot's short request succeeds after the failure and keeps its context.
+        gm.use_slot(1);
+        let mut h1b = h1.to_vec();
+        h1b.push(11);
+        let (logits, _) = gm.prefill_cached(&h1b, 0, h1.len())
+            .unwrap_or_else(|e| panic!("healthy slot short request failed: {e:#}"));
+        assert!(logits.iter().all(|x| x.is_finite()));
+        assert_eq!(gm.slot_tokens(1), &h1b[..]);
+        assert_eq!(gm.kv_caps(), &[1, 2048], "healthy request must not grow or reset the failed slot");
+        assert!(gm.kv_invalid[0]);
+        assert_eq!(gm.kv_slot_installed_bytes(0), 2);
+
+        // Later admission on the invalid target with the other slot now idle: low ceiling fails the first base
+        // rebuild, the bounded reclaim pass parks/shrinks the idle slot, and the final rebuild succeeds before the
+        // request is planned.
+        gm.set_active(&[false, false]);
+        let live_now = control.live_bytes();
+        control.set_ceiling(live_now + 100 * per_row);
+        let plan = gm.kv_admit_request(0, 5)
+            .unwrap_or_else(|e| panic!("later admission must recover the invalid slot: {e:#}"));
+        assert_eq!(plan.target, 2048);
+        assert_eq!(gm.kv_caps(), &[2048, 1], "target rebuilt at base, idle slot reclaimed");
+        assert!(!gm.kv_invalid[0], "the coherent rebuild clears the invalid flag");
+        assert_coherent_slot(&gm, 0, 2048);
+        assert_coherent_slot(&gm, 1, 1);
+        assert_eq!(gm.slot_tokens(1), &h1b[..], "slot 1 keeps its live history while parked");
+        assert!(gm.parked.iter().any(|p| p.ids == h1b[..h1.len()] || p.ids == h1[..4]),
+            "the idle slot's reusable state must be parked before shrinking");
+        assert!(gm.kv_request[0].is_some(), "admission retains its plan");
+        let st = control.kv_stats();
+        assert_eq!(st.inflight, 0);
+        assert_eq!(st.live, (2048 + 1) * per_row);
+        assert_eq!(st.live, installed_kv_bytes(&gm));
+        gm.kv_clear_request(0);
+        assert_eq!(control.kv_stats().reserved, 0);
+    }
+
+    /// Issue #204: a post-release shrink failure poisons the slot with placeholders accounted, drops the stale
+    /// request reservation (S1), and releases no quota lease; reset/rebuild recovers it later.
+    #[test]
+    fn unified_kv_shrink_failure_accounts_placeholders_and_clears_request() {
+        let path = write_tiny_qwen3_gguf("kv204_shrink_fail_request");
+        let gg = Gguf::open(&path.0).unwrap();
+        let m = Model::load(&gg).unwrap();
+        let (backend, control) = StubBackend::new_with_control();
+        let mut gm = GpuModel::load_slots_kv(&m, backend, 4096, 4, 0, 2, true).unwrap();
+        let per_row = per_row_bytes(&gm);
+        gm.use_slot(0);
+        gm.kv_resize(1, 1, false).unwrap();
+        gm.kv_admit_request(0, 3000).unwrap();
+        gm.kv_apply_request(0, false).unwrap();
+        assert_eq!(gm.kv_caps(), &[3072, 1]);
+        // A fitting reservation keeps only the base floor; resetting the slot tries to shrink 3,072 -> 2,048.
+        let plan = gm.kv_admit_request(0, 500).unwrap();
+        assert_eq!(plan.target, 3072);
+        assert!(gm.kv_request[0].is_some());
+        control.arm_fail_min(1024);
+        let err = gm.erase_slot(0).unwrap_err();
+        assert!(format!("{err:#}").contains("invalid until reset"), "{err:#}");
+        assert_eq!(gm.kv_caps(), &[1, 1]);
+        assert!(gm.kv_invalid[0] && !gm.kv_invalid[1]);
+        assert!(gm.kv_request[0].is_none(), "failed shrink must clear the S1 reservation");
+        let st = control.kv_stats();
+        assert_eq!(st.inflight, 0);
+        assert_eq!(st.reserved, 0);
+        assert_eq!(gm.kv_slot_installed_bytes(0), 2, "shrink placeholders accounted exactly");
+        assert_eq!(st.live, installed_kv_bytes(&gm));
+        assert_eq!(st.live, per_row + 2);
+        control.disarm();
+        gm.erase_slot(0).unwrap();
+        assert_eq!(gm.kv_caps(), &[2048, 1]);
+        assert!(!gm.kv_invalid[0]);
+        assert_coherent_slot(&gm, 0, 2048);
+        assert_quota_clean(&gm, &control);
+    }
+
+    /// Issue #204: in a batched prefill, a resize failure on one job is returned only to that job; a healthy active
+    /// slot keeps its context and its co-batched continuation succeeds, and another co-batched short job runs.
+    #[test]
+    fn prefill_slots_isolates_resize_failure_from_healthy_co_batched_jobs() {
+        let path = write_tiny_qwen3_gguf("kv204_batch_resize_isolated");
+        let gg = Gguf::open(&path.0).unwrap();
+        let m = Model::load(&gg).unwrap();
+        let (backend, control) = StubBackend::new_with_control();
+        // 5 slots, ctx 4096 -> base 819 each; chunk 4 enables batched prefill (`ns > STEP_ROWS`).
+        let mut gm = GpuModel::load_slots_kv(&m, backend, 4096, 4, 0, 5, true).unwrap();
+        assert!(gm.batch_cap() >= 3, "fixture needs batched prefill");
+        gm.cache_ram = 8 << 20;
+        gm.kv_resize(2, 512, false).unwrap();
+        gm.kv_resize(3, 1, false).unwrap();
+        gm.kv_resize(4, 1, false).unwrap();
+        let base = gm.kv0;
+        assert_eq!(gm.kv_caps(), &[base, base, 512, 1, 1]);
+        gm.use_slot(0);
+        let h = [1u32, 2, 3, 4, 5];
+        gm.prefill_cached(&h, 0, 4).unwrap();
+        gm.kv_clear_request(0);
+        gm.set_active(&[true, false, false, false, false]);
+
+        let long: Vec<u32> = (0..1200).map(|i| ((i % 100) + 1) as u32).collect();
+        let short = [6u32, 7, 8, 9, 10];
+        let mut cont = h.to_vec();
+        cont.push(11);
+        arm_kv_faults(&mut gm, &["alloc"]);
+        let jobs = [
+            (1usize, 0u64, None, &long[..], 0usize, long.len() - 1),
+            (2usize, 0u64, None, &short[..], 0usize, 4usize),
+            (0usize, 0u64, None, &cont[..], 0usize, h.len()),
+        ];
+        let results = gm.prefill_slots(&jobs, &mut |_| Ok(()))
+            .unwrap_or_else(|e| panic!("batch should contain per-job results: {e:#}"));
+        assert_eq!(results.len(), 3);
+        let failed = results[0].as_ref().err().unwrap_or_else(|| panic!("long job must fail"));
+        assert!(format!("{failed:#}").contains("kept the previous 819-token caches"), "{failed:#}");
+        assert_eq!(kv_faults_left(&gm), 0, "the resize fault must have fired");
+        let (ok_short, reused_short) = results[1].as_ref().unwrap_or_else(|e| panic!("short job failed: {e:#}"));
+        assert!(ok_short.iter().all(|x| x.is_finite()));
+        assert_eq!(*reused_short, 0);
+        let (ok_cont, reused_cont) = results[2].as_ref().unwrap_or_else(|e| panic!("continuation failed: {e:#}"));
+        assert!(ok_cont.iter().all(|x| x.is_finite()));
+        assert!(*reused_cont >= h.len(), "the healthy active slot must reuse its context (reused {reused_cont})");
+
+        assert_eq!(gm.slot_tokens(0), &cont[..], "healthy active slot context is retained in the batch");
+        assert_eq!(gm.slot_pos(0), cont.len());
+        assert_eq!(gm.slot_tokens(2), &short[..], "the co-batched short job ran and kept its history");
+        assert_eq!(gm.slot_pos(2), short.len());
+        assert!(gm.slot_tokens(1).is_empty(), "failed job holds no partial history");
+        assert_eq!(gm.kv_caps(), &[base, base, 512, 1, 1], "failed resize rolled back; healthy slots untouched");
+        assert_coherent_slot(&gm, 0, base);
+        assert_coherent_slot(&gm, 1, base);
+        assert_coherent_slot(&gm, 2, 512);
+        assert!(gm.kv_invalid.iter().all(|&v| !v));
+        assert_quota_clean(&gm, &control);
+    }
+
+    /// Issue #204: an admission failure (physical headroom exhausted before any mutation) in one batch job is
+    /// confined to that job; a feasible co-batched short job runs and the healthy slot keeps its context.
+    #[test]
+    fn prefill_slots_isolates_admission_failure_from_co_batched_job() {
+        let path = write_tiny_qwen3_gguf("kv204_batch_admit_isolated");
+        let gg = Gguf::open(&path.0).unwrap();
+        let m = Model::load(&gg).unwrap();
+        let (backend, control) = StubBackend::new_with_control();
+        let mut gm = GpuModel::load_slots_kv(&m, backend, 4096, 4, 0, 5, true).unwrap();
+        gm.kv_resize(2, 512, false).unwrap();
+        gm.kv_resize(3, 1, false).unwrap();
+        gm.kv_resize(4, 1, false).unwrap();
+        let base = gm.kv0;
+        let per_row = per_row_bytes(&gm);
+        gm.use_slot(0);
+        let h = [1u32, 2, 3, 4, 5];
+        gm.prefill_cached(&h, 0, 4).unwrap();
+        gm.kv_clear_request(0);
+        gm.use_slot(4);
+        gm.set_active(&[true, true, true, true, false]);
+        // No physical headroom and the target itself is active; no idle slot may be a victim.
+        control.set_mem_free(10 * per_row);
+        let long: Vec<u32> = (0..1200).map(|i| ((i % 100) + 1) as u32).collect();
+        let short = [6u32, 7, 8, 9, 10];
+        let jobs = [
+            (1usize, 0u64, None, &long[..], 0usize, long.len() - 1),
+            (2usize, 0u64, None, &short[..], 0usize, 4usize),
+        ];
+        let allocs_before = control.alloc_count();
+        let results = gm.prefill_slots(&jobs, &mut |_| Ok(()))
+            .unwrap_or_else(|e| panic!("batch should return per-job results: {e:#}"));
+        assert_eq!(results.len(), 2);
+        let err = results[0].as_ref().err().unwrap_or_else(|| panic!("long job must fail admission"));
+        assert!(format!("{err:#}").contains("headroom"), "{err:#}");
+        let (logits, reused) = results[1].as_ref().unwrap_or_else(|e| panic!("short job failed: {e:#}"));
+        assert!(logits.iter().all(|x| x.is_finite()));
+        assert_eq!(*reused, 0);
+        assert_eq!(gm.kv_caps(), &[base, base, 512, 1, 1], "failed admission mutates no capacity");
+        assert_eq!(gm.slot_tokens(0), &h[..], "healthy slot keeps its context");
+        assert_eq!(gm.slot_tokens(2), &short[..], "short co-batched job runs");
+        assert!(control.allocations_since(allocs_before).is_empty(), "rejected admission must not allocate");
+        assert!(gm.kv_request.iter().all(Option::is_none));
+        assert_quota_clean(&gm, &control);
     }
 
     fn write_tiny_mtp_gguf(tag: &str, hc_n: usize) -> TempFile {

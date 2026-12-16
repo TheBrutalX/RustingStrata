@@ -1194,7 +1194,7 @@ fn prefill_slots_scopes_owner_and_conversation() {
         let pi = [&p1[..], &[42u32]].concat();
         let run = |gm: &mut GpuModel, owner: u64, conversation: Option<&str>, prompt: &[u32], keep: usize| -> usize {
             let jobs: Vec<(usize, u64, Option<&str>, &[u32], usize, usize)> = vec![(0, owner, conversation, prompt, 0, keep)];
-            gm.prefill_slots(&jobs, &mut |_| Ok(())).unwrap().remove(0).1
+            gm.prefill_slots(&jobs, &mut |_| Ok(())).unwrap().remove(0).unwrap().1
         };
         let install = |gm: &mut GpuModel, owner: u64, conversation: Option<&str>| -> usize {
             gm.reset().unwrap();
@@ -1742,7 +1742,7 @@ fn split_batch_matches_one_part() {
                 for s in 0..prompts.len() { gm.use_slot(s); gm.reset().unwrap(); }
                 if shared {
                     let jobs: Vec<_> = prompts.iter().enumerate().map(|(s, ids)| (s, 0u64, None, &ids[..], 0, ids.len() - 1)).collect();
-                    out.extend(gm.prefill_slots(&jobs, &mut |_| Ok(())).unwrap().into_iter().map(|(l, _)| (0, l)));
+                    out.extend(gm.prefill_slots(&jobs, &mut |_| Ok(())).unwrap().into_iter().map(|r| (0, r.unwrap().0)));
                 } else {
                     for (s, ids) in prompts.iter().enumerate() { gm.use_slot(s); out.push((0, gm.prefill(ids).unwrap())); }
                 }
@@ -1793,7 +1793,7 @@ fn prefill_slots_matches_single() {
     let jobs: Vec<(usize, u64, Option<&str>, &[u32], usize, usize)> = prompts.iter().enumerate()
         .map(|(i, ids)| ([3, 0, 1, 5][i], 0, None, &ids[..], if i == 0 { 2 } else { 0 }, ids.len() - 1)).collect();
     let mut calls = 0;
-    let got = gm.prefill_slots(&jobs, &mut |_| { calls += 1; Ok(()) }).unwrap();
+    let got = gm.prefill_slots(&jobs, &mut |_| { calls += 1; Ok(()) }).unwrap().into_iter().map(|r| r.unwrap()).collect::<Vec<_>>();
     assert!(calls > 0, "one forward took every row");
     let cpu: Vec<Vec<Vec<f32>>> = prompts.iter().zip(&want).map(|(ids, w)| cpu_logits(&m, ids, &[ops::argmax(w) as u32])).collect();
     let mut gaps = vec![];
