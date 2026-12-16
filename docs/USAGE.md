@@ -725,6 +725,14 @@ The server answers one request at a time. `serve --parallel N` (GPU) decodes up 
 [HOSTING.md](HOSTING.md).
 
 - `--spec-type` and `--mtp` still work with `--parallel > 1`; `--parallel` is lowered to the slots that fit in VRAM.
+- A prompt prefills one chunk at a time before its reply decodes. Between chunks, and across the `sys`/`keep`/tail
+  phases of a cached prompt and the text/image-span boundaries of an image prompt, the model thread yields to the
+  ready decode and speculative work of the other already-held slots for roughly the time the previous prefill work
+  unit took (an even share). The first forward of a prompt is never preempted, and the yield does not admit queued
+  prompts or new chats: it services only slots that requests already hold. A batch of prompts admitted together
+  yields between its batches the same way. The slice is cooperative and approximate, not a latency guarantee: one
+  synchronous forward or speculative step can overrun it, and a held request without ready work can consume it in
+  the scheduler's bounded waits. A single-slot request has no other held slot to service.
 - For a model without experts each slot's KV cache starts at 512 tokens and doubles when needed, up to `--ctx`. A
   request whose cache cannot grow for lack of VRAM fails alone, or with `STRATA_KV_WINDOW=1` keeps a sliding window
   (see [K/V cache](#kv-cache)).
