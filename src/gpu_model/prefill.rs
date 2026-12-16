@@ -744,7 +744,7 @@ impl GpuModel<'_> {
         let r = self.prefill_slots_run(jobs, between);
         for j in jobs { self.kv_clear_request(j.0); }
         match r {
-            Ok(v) => Ok(v.into_iter().map(Ok).collect()),
+            Ok(v) => Ok(v),
             Err(e) => {
                 for j in jobs { self.use_slot(j.0); self.reset()?; }
                 Err(e)
@@ -753,53 +753,75 @@ impl GpuModel<'_> {
     }
 
     fn prefill_slots_run(&mut self, jobs: &[(usize, u64, Option<&str>, &[u32], usize, usize)], between: &mut dyn FnMut(&mut Self) -> anyhow::Result<()>)
-        -> anyhow::Result<Vec<(Vec<f32>, usize)>> {
+        -> anyhow::Result<Vec<anyhow::Result<(Vec<f32>, usize)>>> {
         use crate::backend::ATT_SPLITS;
         let (cap, max) = (self.batch_cap(), self.bt.as_ref().map_or(0, |b| b.rows));
         anyhow::ensure!((1..=cap).contains(&jobs.len()), "prefill_slots: {} prompts, {cap} at most", jobs.len());
+        for &(_, _, _, tokens, sys, keep) in jobs {
+            anyhow::ensure!(sys <= keep && keep < tokens.len() && tokens.len() <= self.ctx, "prefill_slots: sys {sys}, keep {keep} of {} tokens", tokens.len());
+        }
         let dense = self.bt.as_ref().is_some_and(|b| b.dense);
         // Rows of three phases: up to `sys`, up to `keep`, the rest. A model without recurrent state runs them as one
         // (a saved state is a position, and the forwards write its KV); else a phase's forwards end where the
-        // states of its prompts are stashed or saved.
+        // states of its prompts are stashed or saved. A job whose admission/resize setup fails gets its own error and
+        // takes no part in the shared forwards, leaving the healthy co-batched jobs and their slots untouched.
         let (mut phases, mut reused) = ([vec![], vec![], vec![]], vec![]);
-        for &(sl, owner, conversation, tokens, sys, keep) in jobs {
-            anyhow::ensure!(sys <= keep && keep < tokens.len() && tokens.len() <= self.ctx, "prefill_slots: sys {sys}, keep {keep} of {} tokens", tokens.len());
+        let mut results: Vec<Option<anyhow::Result<(Vec<f32>, usize)>>> = (0..jobs.len()).map(|_| None).collect();
+        let mut admitted: Vec<usize> = Vec::with_capacity(jobs.len());
+        for (ji, &(sl, owner, conversation, tokens, sys, keep)) in jobs.iter().enumerate() {
             self.use_slot(sl);
-            // `kv_need` calls `kv_need_plan`, which refuses an invalid slot before `cache_begin_unified` (and its
-            // recovery) runs. Rebuild the poisoned slot at the same prefill boundary as the single-admission path
-            // (issue #191); a healthy slot is a no-op.
-            self.recover_invalid_slot(sl)?;
-            if self.kv_budget > 0 {
-                if self.kv_request.get(sl).and_then(Option::as_ref).is_none() {
-                    self.kv_admit_request(sl, tokens.len())?;
+            let setup = (|| -> anyhow::Result<usize> {
+                // `kv_need` calls `kv_need_plan`, which refuses an invalid slot before `cache_begin_unified` (and its
+                // recovery) runs. Rebuild the poisoned slot at the same prefill boundary as the single-admission path
+                // (issue #191); a healthy slot is a no-op.
+                self.recover_invalid_slot(sl)?;
+                if self.kv_budget > 0 {
+                    if self.kv_request.get(sl).and_then(Option::as_ref).is_none() {
+                        self.kv_admit_request(sl, tokens.len())?;
+                    }
+                    self.kv_apply_request(sl, false)?;
+                } else {
+                    self.kv_need(sl, tokens.len())?;
                 }
-                self.kv_apply_request(sl, false)?;
-            } else {
-                self.kv_need(sl, tokens.len())?;
-            }
-            self.owner = owner;
-            self.conversation = conversation.map(str::to_string);
-            let n = if self.kv_budget > 0 { self.cache_begin_unified(tokens, keep)? } else { self.cache_begin(tokens, keep)? };
-            let scope = self.request_scope();
-            if dense {
-                if sys > n { self.pos = sys; self.stash(&tokens[..sys])?; }
-                if keep > n.max(sys) {
-                    self.pos = keep;
-                    self.save_state()?;
-                    (self.saved_ids, self.saved_scope) = (tokens[..keep].to_vec(), scope.clone());
-                    self.set_saved_scope_all(&scope);
+                self.owner = owner;
+                self.conversation = conversation.map(str::to_string);
+                let n = if self.kv_budget > 0 { self.cache_begin_unified(tokens, keep)? } else { self.cache_begin(tokens, keep)? };
+                let scope = self.request_scope();
+                if dense {
+                    if sys > n { self.pos = sys; self.stash(&tokens[..sys])?; }
+                    if keep > n.max(sys) {
+                        self.pos = keep;
+                        self.save_state()?;
+                        (self.saved_ids, self.saved_scope) = (tokens[..keep].to_vec(), scope.clone());
+                        self.set_saved_scope_all(&scope);
+                    }
                 }
-            }
-            self.set_live_scope_all(&scope);
-            self.pos = n;
+                self.set_live_scope_all(&scope);
+                self.pos = n;
+                Ok(n)
+            })();
+            let n = match setup {
+                Ok(n) => n,
+                Err(e) => {
+                    self.kv_clear_request(sl);
+                    results[ji] = Some(Err(e));
+                    continue;
+                }
+            };
             let cut = if dense { [n, n, n] } else { [n, sys.max(n), keep.max(n)] };
             for (ph, w) in phases.iter_mut().zip([cut[0]..cut[1], cut[1]..cut[2], cut[2]..tokens.len()]) {
                 ph.extend(w.map(|i| (sl, tokens[i], i + 1 == tokens.len())));
             }
-            reused.push(n);
+            reused.push((ji, n));
+            admitted.push(ji);
         }
+        if admitted.is_empty() {
+            return Ok(results.into_iter().map(|r| r.expect("every job was resolved")).collect());
+        }
+        // A failed last setup may have left its slot current: make an admitted job's slot current before the phases.
+        self.use_slot(jobs[*admitted.last().unwrap()].0);
         // The attention partials hold `cap` rows at ATT_SPLITS splits; short prompts need fewer splits a row.
-        let splits = jobs.iter().map(|j| j.3.len()).max().unwrap().div_ceil(256).clamp(1, ATT_SPLITS);
+        let splits = admitted.iter().map(|&ji| jobs[ji].3.len()).max().unwrap().div_ceil(256).clamp(1, ATT_SPLITS);
         let (mut out, mut first) = (vec![], true);
         for (p, rows) in phases.iter().enumerate() {
             for ch in rows.chunks(max.min(cap * ATT_SPLITS / splits)) {
@@ -818,7 +840,8 @@ impl GpuModel<'_> {
                 }
             }
             if rows.is_empty() || p == 2 { continue; }
-            for &(sl, owner, conversation, tokens, sys, keep) in jobs {
+            for &ji in &admitted {
+                let &(sl, owner, conversation, tokens, sys, keep) = &jobs[ji];
                 let at = if p == 0 { sys } else { keep };
                 if !rows.iter().any(|r| r.0 == sl) { continue; }
                 self.use_slot(sl);
@@ -834,7 +857,8 @@ impl GpuModel<'_> {
             }
         }
         // The live sequence each slot now holds belongs to the scope of the job that prefilled it.
-        for &(sl, owner, conversation, _, _, _) in jobs {
+        for &ji in &admitted {
+            let &(sl, owner, conversation, _, _, _) = &jobs[ji];
             self.use_slot(sl);
             self.owner = owner;
             self.conversation = conversation.map(str::to_string);
@@ -844,11 +868,19 @@ impl GpuModel<'_> {
         // Seed each slot's ngram drafter with its prompt, as `prefill_cached_with` does for a lone request. Without
         // this the batched path (two or more prompts admitted together) leaves every drafter empty, so the hybrid
         // speculative path falls back to MTP only.
-        for &(sl, _, _, tokens, _, _) in jobs {
+        for &ji in &admitted {
+            let &(sl, _, _, tokens, _, _) = &jobs[ji];
             self.use_slot(sl);
             if let Some(ng) = self.ngram.as_mut() { ng.begin(tokens); }
         }
-        Ok(out.into_iter().zip(reused).map(|((_, l), n)| (l, n)).collect())
+        let out: Vec<(Vec<f32>, usize)> = out.into_iter()
+            .zip(reused.iter().map(|&(_, n)| n))
+            .map(|((_, l), n)| (l, n))
+            .collect();
+        for ((l, n), &ji) in out.into_iter().zip(&admitted) {
+            results[ji] = Some(Ok((l, n)));
+        }
+        Ok(results.into_iter().map(|r| r.expect("every job was resolved")).collect())
     }
 
     fn step_all(&mut self, tokens: &[u32]) -> anyhow::Result<Vec<f32>> {
@@ -3451,7 +3483,7 @@ mod tests {
         assert_coherent_slot(&gm, 2, 1);
         assert!(gm.kv_invalid.iter().all(|&v| !v));
         assert_eq!(gm.slot_tokens(1), &h1[..], "the active slot keeps its live context");
-        assert_eq!(gm.slot_tokens(2), &h2[..], "parking keeps the reclaimed slot's live history");
+        assert!(gm.slot_tokens(2).is_empty(), "the reclaimed idle slot drops its live history after parking");
         assert!(gm.parked.iter().any(|p| p.ids == h2[..4] && p.scope.owner == 0),
             "the idle slot's reusable prefix must be parked in the RAM pool before shrinking");
         assert!(gm.kv_request[0].is_none(), "the failed request claim must be cleared");
@@ -3553,8 +3585,8 @@ mod tests {
         assert!(!gm.kv_invalid[0], "the coherent rebuild clears the invalid flag");
         assert_coherent_slot(&gm, 0, 2048);
         assert_coherent_slot(&gm, 1, 1);
-        assert_eq!(gm.slot_tokens(1), &h1b[..], "slot 1 keeps its live history while parked");
-        assert!(gm.parked.iter().any(|p| p.ids == h1b[..h1.len()] || p.ids == h1[..4]),
+        assert!(gm.slot_tokens(1).is_empty(), "the reclaimed idle slot drops its live history after parking");
+        assert!(gm.parked.iter().any(|p| p.ids == h1[..4]),
             "the idle slot's reusable state must be parked before shrinking");
         assert!(gm.kv_request[0].is_some(), "admission retains its plan");
         let st = control.kv_stats();
