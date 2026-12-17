@@ -1787,7 +1787,8 @@ fn prefill_slots_matches_single() {
     if gm.batch_cap() == 0 { eprintln!("prefill_slots_matches_single {bk}: no step_batch for this model, skipped"); continue; }
     let want: Vec<Vec<f32>> = prompts.iter().map(|ids| { gm.reset().unwrap(); gm.prefill(ids).unwrap() }).collect();
     gm.reset().unwrap();
-    // Slot 1 holds the first 3 tokens of prompt 2 as its saved state.
+    // Slot 1 holds the first 3 tokens of prompt 2 as its saved state, with the fourth token still prefetched
+    // into its live sequence.
     gm.use_slot(1);
     gm.prefill_cached(&prompts[2][..4], 0, 3).unwrap();
     let jobs: Vec<(usize, u64, Option<&str>, &[u32], usize, usize)> = prompts.iter().enumerate()
@@ -1798,7 +1799,7 @@ fn prefill_slots_matches_single() {
     let cpu: Vec<Vec<Vec<f32>>> = prompts.iter().zip(&want).map(|(ids, w)| cpu_logits(&m, ids, &[ops::argmax(w) as u32])).collect();
     let mut gaps = vec![];
     for (i, ((l, reused), w)) in got.iter().zip(&want).enumerate() {
-        assert_eq!(*reused, if i == 2 { 3 } else { 0 }, "{bk} prompt {i}");
+        assert_eq!(*reused, if i == 2 { 4 } else { 0 }, "{bk} prompt {i}");
         gaps.push((max_diff(l, &cpu[i][0]), max_diff(w, &cpu[i][0]), max_diff(l, w)));
     }
     // Decode goes on from the prefilled slots.
