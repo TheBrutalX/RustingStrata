@@ -3610,14 +3610,14 @@ mod tests {
     }
 
     /// M1-T5, CPU-only: the loaded name list drops `gemmi_*`/`gemmis_*` only on a device where kernels.cu compiles
-    /// them out. 600 names today (sm_80), 528 on sm_70.
+    /// them out. 601 names today (sm_80), 529 on sm_70.
     #[test]
     fn kernel_names() {
         let (sm70, sm80) = (super::kernel_names_with(false, false), super::kernel_names_with(true, false));
-        // Upstream's 597/525 (incl. qsa_score_s, dflash_capture and its 3 new ink_attn kernels) plus the fork's
-        // 3 cuBLASLt helpers.
-        assert_eq!(sm80.len(), 600);
-        assert_eq!(sm70.len(), 528);
+        // Upstream's 598/526 (incl. qsa_score_s, dflash_capture, its 3 new ink_attn kernels and ink_attn_128_q5) plus
+        // the fork's 3 cuBLASLt helpers.
+        assert_eq!(sm80.len(), 601);
+        assert_eq!(sm70.len(), 529);
         assert!(sm70.iter().all(|n| !n.starts_with("gemmi") && !n.starts_with("gemmd")),
             "sm_70 must not load the int8 prefill GEMM: {:?}",
             sm70.iter().filter(|n| n.starts_with("gemmi")).collect::<Vec<_>>());
@@ -3631,7 +3631,7 @@ mod tests {
     #[test]
     fn kernel_names_tu11x_dp4a() {
         let tu11x = super::kernel_names_with(false, true);
-        assert_eq!(tu11x.len(), 576); // upstream 573 (incl. qsa_score_s, dflash_capture + 3 ink_attn) + 3 fork cuBLASLt dequant kernels
+        assert_eq!(tu11x.len(), 577); // upstream 574 (incl. qsa_score_s, dflash_capture + 3 ink_attn + ink_attn_128_q5) + 3 fork cuBLASLt dequant kernels
         assert!(tu11x.contains(&"gemmi_q4_k".to_string()));
         assert!(tu11x.contains(&"gemmis_q8_0".to_string()));
         assert!(tu11x.iter().all(|n| !n.starts_with("gemmd")),
