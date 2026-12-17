@@ -297,20 +297,42 @@ impl Scope {
     }
 }
 
-/// A saved conversation state in host memory: its tokens, the PLE tokens before it, the `slot` buffers and the KV
-/// rows of its positions in each attention layer.
+/// One saved conversation state in the bounded host-RAM prompt-cache pool: its tokens, the PLE tokens before it,
+/// the `slot` buffers and the KV rows of its positions in each attention layer, and the copied-payload byte total.
 /// `sys`: the state right after a system prompt (`stash`). It is kept when a conversation that starts with it is parked,
 /// and copied, not taken, when a prompt starts from it, so several system prompts stay reusable across conversations.
 /// `scope` keeps the API-key owner and the optional conversation id, so a cached state cannot cross conversations.
 #[derive(Clone)]
-struct Parked { ids: Vec<u32>, scope: Scope, parts: Vec<PartCopy>, sys: bool }
+struct Parked {
+    ids: Vec<u32>,
+    scope: Scope,
+    parts: Vec<PartCopy>,
+    sys: bool,
+    /// Copied slot + KV payload bytes (not Rust metadata), computed once when the entry is built.
+    bytes: usize,
+    /// Stable handle and monotonic access stamp assigned by the pool on insertion.
+    handle: usize,
+    last_used: u64,
+    /// In-flight restore protection: pinned entries are never evicted, replaced or shadowed.
+    pinned: bool,
+}
 
-/// One part's share of a parked state: its history ring position, saved slot buffers and KV rows.
+/// One part's share of a parked state: its history ring position, logical token rows, saved slot buffers and KV rows.
 #[derive(Clone)]
-struct PartCopy { ple_prev: [i64; 2], slot: Vec<Vec<u8>>, kv: Vec<Vec<u8>> }
+struct PartCopy { ple_prev: [i64; 2], rows: usize, slot: Vec<Vec<u8>>, kv: Vec<Vec<u8>> }
 
 impl Parked {
-    fn bytes(&self) -> usize { self.parts.iter().flat_map(|p| p.slot.iter().chain(&p.kv)).map(Vec::len).sum() }
+    fn new(ids: Vec<u32>, scope: Scope, parts: Vec<PartCopy>, sys: bool) -> Parked {
+        let bytes = parts.iter().flat_map(|p| p.slot.iter().chain(&p.kv)).map(Vec::len).sum();
+        Parked { ids, scope, parts, sys, bytes, handle: 0, last_used: 0, pinned: false }
+    }
+
+    fn bytes(&self) -> usize { self.bytes }
+
+    /// A payload copy for another pool entry (fresh handle/recency/pin assigned on insertion).
+    fn clone_entry(&self) -> Parked {
+        Parked::new(self.ids.clone(), self.scope.clone(), self.parts.clone(), self.sys)
+    }
 
     /// Whether two states hold the same buffers. A draft head present or set aside changes which the model has, so a
     /// state parked with one must not replace or shadow a state parked without it. Slot buffers are whole copies and
@@ -321,12 +343,149 @@ impl Parked {
         if self.ids.is_empty() || other.ids.is_empty() { return false }
         self.parts.len() == other.parts.len()
             && self.parts.iter().zip(&other.parts).all(|(x, y)| {
-                x.slot.len() == y.slot.len() && x.slot.iter().zip(&y.slot).all(|(m, n)| m.len() == n.len())
-                    && x.kv.len() == y.kv.len()
-                    && x.kv.iter().zip(&y.kv).all(|(m, n)| m.len() % self.ids.len() == 0
-                        && n.len() % other.ids.len() == 0
-                        && m.len() / self.ids.len() == n.len() / other.ids.len())
+                x.rows == self.ids.len() && y.rows == other.ids.len()
+                    && x.slot.len() == y.slot.len() && x.slot.iter().zip(&y.slot).all(|(m, n)| m.len() == n.len())
+                    && x.kv.len() == y.kv.len() && x.rows > 0 && y.rows > 0
+                    && x.kv.iter().zip(&y.kv).all(|(m, n)| m.len() % x.rows == 0
+                        && n.len() % y.rows == 0 && m.len() / x.rows == n.len() / y.rows)
             })
+    }
+}
+
+/// Bounded host-RAM prompt-cache pool: owner-scoped entries with exact copied-payload byte accounting, deterministic
+/// access-based LRU eviction under the global `--cache-ram` cap, and pins for in-flight restores.
+#[derive(Default)]
+struct ParkedPool {
+    entries: Vec<Parked>,
+    total_bytes: usize,
+    next_handle: usize,
+    clock: u64,
+}
+
+impl ParkedPool {
+    fn len(&self) -> usize { self.entries.len() }
+    fn is_empty(&self) -> bool { self.entries.is_empty() }
+    #[cfg(test)]
+    fn entries(&self) -> &[Parked] { &self.entries }
+    #[cfg(test)]
+    fn iter(&self) -> std::slice::Iter<'_, Parked> { self.entries.iter() }
+    #[cfg(test)]
+    fn total_bytes(&self) -> usize { self.total_bytes }
+    fn index_of(&self, handle: usize) -> Option<usize> { self.entries.iter().position(|p| p.handle == handle) }
+    fn get(&self, handle: usize) -> Option<&Parked> {
+        self.index_of(handle).map(|i| &self.entries[i])
+    }
+
+    /// Pin an entry so target/victim snapshots during an in-flight restore cannot evict or replace it.
+    fn pin(&mut self, handle: usize) -> bool {
+        match self.index_of(handle) {
+            Some(i) => { self.entries[i].pinned = true; true }
+            None => false,
+        }
+    }
+    fn unpin(&mut self, handle: usize) {
+        if let Some(i) = self.index_of(handle) { self.entries[i].pinned = false; }
+    }
+
+    /// Advance an entry's monotonic access stamp (no wall clock); equal stamps tie-break on the stable handle.
+    fn touch(&mut self, handle: usize) -> bool {
+        let Some(i) = self.index_of(handle) else { return false };
+        self.clock += 1;
+        self.entries[i].last_used = self.clock;
+        true
+    }
+
+    /// Remove an entry by stable handle and return it, updating the exact byte total.
+    fn consume(&mut self, handle: usize) -> Option<Parked> {
+        let i = self.index_of(handle)?;
+        let entry = self.entries.remove(i);
+        self.total_bytes -= entry.bytes;
+        Some(entry)
+    }
+
+    /// Longest entry matching the exact `Scope` whose tokens are a prefix of `prefix` and whose buffers pass `fits`.
+    /// Returns `(tokens, stable handle)`; ties prefer the most recently used entry, then the newest handle.
+    fn best_prefix<F>(&self, scope: &Scope, prefix: &[u32], fits: F) -> Option<(usize, usize)>
+    where F: Fn(&Parked) -> bool {
+        self.entries.iter()
+            .filter(|p| p.scope == *scope && prefix.starts_with(&p.ids) && fits(p))
+            .max_by_key(|p| (p.ids.len(), p.last_used, p.handle))
+            .map(|p| (p.ids.len(), p.handle))
+    }
+
+    /// Entries sorted by recency (most recent first) with the stable handle as tie-break.
+    fn recent(&self, n: usize) -> Vec<&Parked> {
+        let mut v: Vec<&Parked> = self.entries.iter().collect();
+        v.sort_by(|a, b| b.last_used.cmp(&a.last_used).then_with(|| b.handle.cmp(&a.handle)));
+        v.truncate(n);
+        v
+    }
+    fn recent_has_state(&self, scope: &Scope, ids: &[u32], n: usize) -> bool {
+        self.recent(n).iter().any(|p| p.scope == *scope && p.ids == ids)
+    }
+
+    /// Insert an entry under `cap`: preserve the `sys` stash bit and same-shape/prefix replacement rules, assign a
+    /// stable handle and access stamp, account its cached payload bytes, and evict deterministic LRU entries until
+    /// within the cap. An oversized entry or one that cannot fit beside pinned entries is a miss and changes nothing.
+    fn insert(&mut self, mut entry: Parked, cap: usize) -> bool {
+        if entry.bytes > cap {
+            crate::detail!("park: a {}-token state needs {} B, cache_ram is {cap} B: not parked",
+                entry.ids.len(), entry.bytes);
+            return false
+        }
+        // A system-prompt state stays when a longer conversation that starts with it is parked. The scope keeps it
+        // within the API-key owner and the conversation that created it. Only a state of the same shape is replaced
+        // or shadowed: one parked with the draft head aside must not drop the one parked with it, which a later
+        // text prompt can still use.
+        let inherit_sys = self.entries.iter().any(|old| old.sys && old.scope == entry.scope
+            && old.ids == entry.ids && old.same_shape(&entry));
+        entry.sys |= inherit_sys;
+        // An in-flight restore pins its candidate: a new state must not replace or shadow it.
+        if self.entries.iter().any(|old| old.pinned && old.scope == entry.scope
+            && old.ids == entry.ids && old.same_shape(&entry))
+        {
+            crate::detail!("park: the matching state is pinned by an in-flight restore; not parked");
+            return false
+        }
+        let pinned_bytes: usize = self.entries.iter().filter(|p| p.pinned).map(|p| p.bytes).sum();
+        if pinned_bytes.saturating_add(entry.bytes) > cap {
+            crate::detail!("park: {} B does not fit beside {pinned_bytes} B pinned in cache_ram {cap} B: not parked",
+                entry.bytes);
+            return false
+        }
+        let mut removed_bytes = 0usize;
+        self.entries.retain(|old| {
+            let shadowed = old.scope == entry.scope && old.same_shape(&entry)
+                && (old.ids == entry.ids || (!old.sys && entry.ids.starts_with(&old.ids)));
+            if shadowed && !old.pinned {
+                removed_bytes += old.bytes;
+                false
+            } else {
+                true
+            }
+        });
+        self.total_bytes -= removed_bytes;
+        let handle = self.next_handle;
+        self.next_handle += 1;
+        self.clock += 1;
+        entry.handle = handle;
+        entry.last_used = self.clock;
+        entry.pinned = false;
+        self.total_bytes += entry.bytes;
+        self.entries.push(entry);
+        let mut dropped = 0usize;
+        while self.total_bytes > cap {
+            let victim = self.entries.iter().enumerate()
+                .filter(|(_, p)| !p.pinned)
+                .min_by_key(|(_, p)| (p.last_used, p.handle))
+                .map(|(i, _)| i);
+            let Some(i) = victim else { break };
+            let removed = self.entries.remove(i);
+            self.total_bytes -= removed.bytes;
+            dropped += 1;
+        }
+        crate::detail!("park: {} states, {} of {cap} B, {dropped} evicted", self.entries.len(), self.total_bytes);
+        true
     }
 }
 
@@ -955,8 +1114,8 @@ pub struct GpuModel<'a> {
     /// tokens behind it. A request whose history no longer extends the saved one (a rewritten or compacted
     /// conversation) restarts from it.
     sys: Option<Stash>,
-    /// Saved states that a request with another history replaced, most recent first (`park`).
-    parked: Vec<Parked>,
+    /// Bounded host-RAM prompt cache of saved states that a request with another history replaced (`park`).
+    parked: ParkedPool,
     /// Whose request `prefill_cached` serves (an API key's number): it reuses only states of the same owner, so one
     /// key cannot learn from the cached-token count or the response time what another key sent.
     pub owner: u64,
@@ -2486,7 +2645,7 @@ impl<'a> GpuModel<'a> {
         let pf_auto = pf.is_some().then_some(PfAuto { min: pf_min, max: pf_max }).filter(|_| auto.is_some() && pf_arena.is_some());
         let _ = &mut ext_draft;
         crate::weights::trim_working_set();
-        let model = GpuModel { m, gpu, layers, output_norm, output_hc, output, ple_ring, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, x, worker, logits, amax, ids, slots, step_buf, rope_buf, rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, snap_start: 0, snap_nt: 0, saved, saved_pos: 0, saved_ids: vec![], history: vec![], reply_base: vec![], reply_mark: 0, reply_kept: false, sys: None, parked: vec![], owner: 0, conversation: None, saved_owner: 0, sys_owner: 0, live_scope: Scope::default(), saved_scope: Scope::default(), sys_scope: Scope::default(), cache_ram: 0, cache, adapt_every, adapt_swaps, keep_decode_set, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, dense_pf, host_exp, hc_defer: Default::default(), hc_pend: Default::default(), hc_cnt, cpu_time: Duration::ZERO, resumed: Default::default(), lora_applied: Default::default(), lora_down, lora_tmp, lora_host, lora_host_deltas: lora_host || std::env::var_os("STRATA_LORA_HOST").is_some(), drafts: (0, 0), split_time: Default::default(), k, nsnap, short: 32, pf, pf_auto, pf_arena, prompt_cache_path: None, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), drafts_off: None, mhc_ones, graph_tag: 0, ngram: None, ngrams: (0..ns).map(|_| None).collect(), ngram_cur: 0, first: range.start, next: None, rpc: Vec::new(), vram_margin, kv_per_row, kv_quota_owned,
+        let model = GpuModel { m, gpu, layers, output_norm, output_hc, output, ple_ring, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, x, worker, logits, amax, ids, slots, step_buf, rope_buf, rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, snap_start: 0, snap_nt: 0, saved, saved_pos: 0, saved_ids: vec![], history: vec![], reply_base: vec![], reply_mark: 0, reply_kept: false, sys: None, parked: ParkedPool::default(), owner: 0, conversation: None, saved_owner: 0, sys_owner: 0, live_scope: Scope::default(), saved_scope: Scope::default(), sys_scope: Scope::default(), cache_ram: 0, cache, adapt_every, adapt_swaps, keep_decode_set, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, dense_pf, host_exp, hc_defer: Default::default(), hc_pend: Default::default(), hc_cnt, cpu_time: Duration::ZERO, resumed: Default::default(), lora_applied: Default::default(), lora_down, lora_tmp, lora_host, lora_host_deltas: lora_host || std::env::var_os("STRATA_LORA_HOST").is_some(), drafts: (0, 0), split_time: Default::default(), k, nsnap, short: 32, pf, pf_auto, pf_arena, prompt_cache_path: None, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), drafts_off: None, mhc_ones, graph_tag: 0, ngram: None, ngrams: (0..ns).map(|_| None).collect(), ngram_cur: 0, first: range.start, next: None, rpc: Vec::new(), vram_margin, kv_per_row, kv_quota_owned,
                       cur: 0, seqs, kv_cap: if grow { vec![kv0; ns] } else { vec![] },
                       kv_invalid: if grow { vec![false; ns] } else { vec![] }, kv_recovering: false,
                       #[cfg(test)]
@@ -2776,6 +2935,7 @@ impl<'a> GpuModel<'a> {
         let mut q = self.parts();
         parts.iter().all(|c| {
             let Some(m) = q.next() else { return false };
+            if c.rows != n { return false }
             let (slot, kv) = (m.slot_lens(), m.kv_bufs());
             slot.len() == c.slot.len() && slot.iter().zip(&c.slot).all(|(&b, d)| b == d.len())
                 && kv.len() == c.kv.len() && kv.iter().zip(&c.kv).all(|((b, r), d)| d.len() == b.len() / r * n)
@@ -4510,7 +4670,7 @@ impl<'a> GpuModel<'a> {
     /// present, and a windowed slot's rows are not positions, so both report nothing here while `cache_begin` (which
     /// takes the head aside, and resets a window) may still find a state. Encoding an image this misses is wasteful,
     /// skipping one it claims is not: the fit predicate below is the same one `cache_begin` selects with.
-    pub fn cached_image_prefix(&self, tokens: &[u32], keep: usize) -> usize {
+    pub fn cached_image_prefix(&mut self, tokens: &[u32], keep: usize) -> usize {
         let t = self.tail();
         let keys = image_reuse_keys(tokens, keep, t.mtp.is_some() || t.dflash.is_some());
         // As `cache_begin`: a slot whose K/V slid starts over.
@@ -4519,10 +4679,12 @@ impl<'a> GpuModel<'a> {
         let stashed = self.sys.as_ref().filter(|_| self.sys_scope.matches(scope.owner, scope.conversation.as_deref()))
             .map_or(0, |s| if keys.starts_with(&s.3) { s.3.len() } else { 0 });
         let extends = hit > 0 && hit >= stashed && self.saved_scope == scope && keys.starts_with(&self.saved_ids);
-        let best = self.parked.iter().filter(|p| p.scope == scope && keys.starts_with(&p.ids) && self.parked_fits(p))
-            .map(|p| p.ids.len()).max()
-            .filter(|&n| n > stashed && !(extends && n <= hit));
-        if let Some(n) = best { n } else if extends { hit } else { stashed }
+        let best = self.parked.best_prefix(&scope, &keys, |p| self.parked_fits(p))
+            .filter(|&(n, _)| n > stashed && !(extends && n <= hit));
+        if let Some((n, handle)) = best {
+            self.parked.touch(handle);
+            n
+        } else if extends { hit } else { stashed }
     }
 
     /// The part that computes the logits.
@@ -4942,7 +5104,7 @@ impl<'a> GpuModel<'a> {
             .collect()
     }
 
-    /// Snapshot the current saved GPU state into a host-memory `Parked` record if it fits in `cache_ram`.
+    /// Snapshot the current saved GPU state into a host-memory `Parked` entry if it fits in `cache_ram`.
     fn snapshot_saved(&self, cap: usize) -> anyhow::Result<Option<Parked>> {
         let n = self.saved_ids.len();
         // A window's rows are not the positions of its ids; a worker's state has no host copy.
@@ -4966,26 +5128,16 @@ impl<'a> GpuModel<'a> {
             let g = &q.gpu;
             let slot = q.slot().iter().map(|b| g.get::<u8>(b, 0, b.len())).collect::<anyhow::Result<_>>()?;
             let kv = q.kv_bufs().iter().map(|(b, r)| g.get::<u8>(b, 0, b.len() / r * n)).collect::<anyhow::Result<_>>()?;
-            parts.push(PartCopy { ple_prev: q.saved_ple_prev, slot, kv });
+            parts.push(PartCopy { ple_prev: q.saved_ple_prev, rows: n, slot, kv });
             p = q.next.as_deref();
         }
-        Ok(Some(Parked { ids: self.saved_ids.clone(), scope: self.saved_scope.clone(), parts, sys: false }))
+        let pk = Parked::new(self.saved_ids.clone(), self.saved_scope.clone(), parts, false);
+        debug_assert_eq!(pk.bytes(), size, "snapshot payload byte accounting");
+        Ok(Some(pk))
     }
 
-    fn insert_parked(&mut self, mut pk: Parked) {
-        // A system-prompt state stays when a longer conversation that starts with it is parked. The scope keeps it
-        // within the API-key owner and the conversation that created it. Only a state of the same shape is replaced
-        // or shadowed: one parked with the draft head aside must not drop the one parked with it, which a later
-        // text prompt can still use.
-        pk.sys |= self.parked.iter().any(|old| old.sys && old.same_shape(&pk) && old.scope == pk.scope && old.ids == pk.ids);
-        self.parked.retain(|old| !(old.same_shape(&pk) && old.scope == pk.scope
-            && (old.ids == pk.ids || (!old.sys && pk.ids.starts_with(&old.ids)))));
-        self.parked.insert(0, pk);
-        let (mut dropped, mut total) = (0, self.parked.iter().map(Parked::bytes).sum::<usize>());
-        while total > self.cache_ram {
-            match self.parked.pop() { Some(p) => { total -= p.bytes(); dropped += 1; } None => break }
-        }
-        crate::detail!("park: {} states, {total} of {} B, {dropped} evicted", self.parked.len(), self.cache_ram);
+    fn insert_parked(&mut self, pk: Parked) -> bool {
+        self.parked.insert(pk, self.cache_ram)
     }
 
     /// Snapshot the current slot's saved state into the bounded RAM pool without any file I/O. `true` when a state
@@ -4993,8 +5145,7 @@ impl<'a> GpuModel<'a> {
     /// host RAM (fast, bounded by `cache_ram`) and never serialises the pool on the request path.
     fn park_ram(&mut self) -> anyhow::Result<bool> {
         if let Some(pk) = self.snapshot_saved(self.cache_ram)? {
-            self.insert_parked(pk);
-            return Ok(true)
+            return Ok(self.insert_parked(pk))
         }
         Ok(false)
     }
@@ -5010,59 +5161,67 @@ impl<'a> GpuModel<'a> {
         r
     }
 
-    /// The longest parked state that `tokens[..keep]` continues exactly, for the given scope. Pure (no mutation):
-    /// the scheduler uses it to score the global RAM pool against resident states and disk hits, and `cache_begin`
-    /// uses it to pick a state to unpark. `conversation_id` is an optional namespace, never a requirement.
-    pub fn best_parked_prefix(&self, owner: u64, conversation: Option<&str>, tokens: &[u32], keep: usize)
+    /// The longest parked state that `tokens[..keep]` continues exactly, for the given scope. The scheduler uses it to
+    /// score the global RAM pool against resident states and disk hits, and `cache_begin` uses it to pick a state to
+    /// unpark. A hit advances the entry's recency (`last_used`); returns `(tokens, stable handle)`.
+    /// `conversation_id` is an optional namespace, never a requirement.
+    pub fn best_parked_prefix(&mut self, owner: u64, conversation: Option<&str>, tokens: &[u32], keep: usize)
         -> Option<(usize, usize)> {
         let scope = Scope::new(owner, conversation);
-        self.parked.iter().enumerate()
-            .filter(|(_, p)| p.scope == scope && tokens[..keep].starts_with(&p.ids) && self.parked_fits(p))
-            .max_by_key(|(_, p)| p.ids.len())
-            .map(|(i, p)| (p.ids.len(), i))
+        let best = self.parked.best_prefix(&scope, &tokens[..keep], |p| self.parked_fits(p));
+        if let Some((_, handle)) = best { self.parked.touch(handle); }
+        best
     }
 
-    /// Make parked state `i` the saved state of the current slot under `--kv-unified`. Unlike the non-unified
-    /// `unpark`, the candidate is cloned first and no pool entry or victim is touched until the exact growth plan
-    /// and the copy have been accepted: the exact plan (never the proactive step) sizes the target, planned victims
-    /// are snapshotted before they shrink, and the candidate is removed only after the rows are installed.
-    fn unpark_unified(&mut self, i: usize) -> anyhow::Result<usize> {
+    /// Make parked state `handle` the saved state of the current slot under `--kv-unified`. Unlike the non-unified
+    /// `unpark`, the candidate is cloned first and pinned while outgoing and planned-victim snapshots are inserted:
+    /// no snapshot insertion or LRU eviction can lose it. The exact growth plan is computed before any mutation, the
+    /// planned victims are snapshotted before they shrink, and the candidate is consumed only after the rows are
+    /// installed. A failed restore unpins and leaves the candidate available.
+    fn unpark_unified(&mut self, handle: usize) -> anyhow::Result<usize> {
         let target = self.cur;
-        let p = self.parked[i].clone();
+        let p = self.parked.get(handle).cloned()
+            .ok_or_else(|| anyhow::anyhow!("unified unpark: parked state {handle} is gone"))?;
         let n = p.ids.len();
         anyhow::ensure!(self.parked_fits(&p), "unified unpark: parked state does not fit this slot's buffers");
         // The exact plan both sizes the target and names the victims. `kv_plan_exact` already errors when the
         // end state cannot fit the budget, so preflight here never mutates anything.
         let plan = self.kv_plan_exact(target, n)?;
-        // Snapshot the outgoing state and every planned victim while their KV rows are still intact. The candidate
-        // is a clone, so an LRU eviction caused by these snapshots cannot lose it.
         self.use_slot(target);
         if self.reply_on_stash() { self.unstash()?; }
-        let _ = self.park_ram()?;
-        for &v in &plan.victims {
-            if v != target { let _ = self.park_slot_ram(v)?; }
+        anyhow::ensure!(self.parked.pin(handle), "unified unpark: parked state {handle} is gone");
+        let copied = (|| -> anyhow::Result<()> {
+            // Snapshot the outgoing state and every planned victim while their KV rows are still intact. The
+            // candidate is pinned, so these insertions cannot evict or replace it.
+            let _ = self.park_ram()?;
+            for &v in &plan.victims {
+                if v != target { let _ = self.park_slot_ram(v)?; }
+            }
+            self.use_slot(target);
+            // Apply exactly the preflighted plan, then copy the owned rows in.
+            self.kv_need_plan(target, n, Some(&plan))?;
+            if self.saved.is_empty() { self.save_state()?; }
+            anyhow::ensure!(self.parts_fit(&p.parts, n), "unified unpark: parked state does not fit after growth");
+            let mut q = Some(&mut *self);
+            for c in &p.parts {
+                let Some(m) = q else { break };
+                for (b, d) in m.slot().iter().zip(&c.slot) { m.gpu.put(d, b, 0)?; }
+                for ((b, _), d) in m.kv_bufs().iter().zip(&c.kv) { m.gpu.put(d, b, 0)?; }
+                (m.saved_pos, m.saved_ple_prev, m.saved_ids) = (n, c.ple_prev, p.ids.clone());
+                m.saved_scope = p.scope.clone();
+                m.saved_owner = p.scope.owner;
+                m.live_scope = p.scope.clone();
+                m.history = p.ids.clone();
+                q = m.next.as_deref_mut();
+            }
+            Ok(())
+        })();
+        if let Err(e) = copied {
+            self.parked.unpin(handle);
+            return Err(e)
         }
-        self.use_slot(target);
-        // Apply exactly the preflighted plan, then copy the owned rows in.
-        self.kv_need_plan(target, n, Some(&plan))?;
-        if self.saved.is_empty() { self.save_state()?; }
-        anyhow::ensure!(self.parts_fit(&p.parts, n), "unified unpark: parked state does not fit after growth");
-        let mut q = Some(&mut *self);
-        for c in p.parts {
-            let Some(m) = q else { break };
-            for (b, d) in m.slot().iter().zip(&c.slot) { m.gpu.put(d, b, 0)?; }
-            for ((b, _), d) in m.kv_bufs().iter().zip(&c.kv) { m.gpu.put(d, b, 0)?; }
-            (m.saved_pos, m.saved_ple_prev, m.saved_ids) = (n, c.ple_prev, p.ids.clone());
-            m.saved_scope = p.scope.clone();
-            m.saved_owner = p.scope.owner;
-            m.live_scope = p.scope.clone();
-            m.history = p.ids.clone();
-            q = m.next.as_deref_mut();
-        }
-        // Only now, with the rows accepted, drop the candidate from the pool.
-        if let Some(at) = self.parked.iter().position(|q| q.scope == p.scope && q.ids == p.ids && q.sys == p.sys) {
-            self.parked.remove(at);
-        }
+        // Only now, with the rows accepted, consume the candidate from the pool.
+        self.parked.consume(handle);
         self.reply_kept = false;
         self.restore_state()?;
         Ok(n)
@@ -5093,15 +5252,15 @@ impl<'a> GpuModel<'a> {
         // A state parked with the draft head set aside does not fit the current buffers.
         if self.tail().drafts_off.is_some() { return Ok(false) }
         if !self.saved_ids.is_empty()
-            && self.parked.iter().take(2).any(|pk| pk.scope == self.saved_scope && pk.ids == self.saved_ids)
+            && self.parked.recent_has_state(&self.saved_scope, &self.saved_ids, 2)
         {
             return Ok(false);
         }
         if let Some(pk) = self.snapshot_saved(self.cache_ram)? {
             let stash = self.stash_parked(&pk)?;
-            self.insert_parked(pk);
+            let accepted = self.insert_parked(pk);
             if let Some(st) = stash { self.insert_parked(st); }
-            return Ok(true)
+            return Ok(accepted)
         }
         Ok(false)
     }
@@ -5118,7 +5277,7 @@ impl<'a> GpuModel<'a> {
         if self.kv_budget == 0
             && !self.saved_ids.is_empty()
             && path.exists()
-            && self.parked.iter().take(2).any(|pk| pk.scope == self.saved_scope && pk.ids == self.saved_ids)
+            && self.parked.recent_has_state(&self.saved_scope, &self.saved_ids, 2)
         {
             return Ok(());
         }
@@ -5157,11 +5316,12 @@ impl<'a> GpuModel<'a> {
         h.finish()
     }
 
-    /// Save up to 4 most recent `Parked` states to `self.prompt_cache_path` atomically.
+    /// Save up to 4 most recent `Parked` states (in recency order) to `self.prompt_cache_path` atomically.
     pub fn save_prompt_cache(&self) -> anyhow::Result<()> {
         let Some(path) = &self.prompt_cache_path else { return Ok(()) };
-        if self.parked.is_empty() { return Ok(()) }
-        self.write_states(path, &self.parked.iter().take(4).collect::<Vec<_>>())
+        let entries = self.parked.recent(4);
+        if entries.is_empty() { return Ok(()) }
+        self.write_states(path, &entries)
     }
 
     /// Write `entries` to `path` (a temporary file renamed over it), in the format `read_states` reads.
@@ -5339,9 +5499,9 @@ impl<'a> GpuModel<'a> {
                     r.read_exact(&mut buf)?;
                     kv.push(buf);
                 }
-                parts.push(PartCopy { ple_prev: [p0, p1], slot, kv });
+                parts.push(PartCopy { ple_prev: [p0, p1], rows: n_ids, slot, kv });
             }
-            loaded.push(Parked { ids, scope: Scope { owner, conversation }, parts, sys: false });
+            loaded.push(Parked::new(ids, Scope { owner, conversation }, parts, false));
         }
         Ok(loaded)
     }
@@ -5360,34 +5520,57 @@ impl<'a> GpuModel<'a> {
         while let Some(q) = p {
             let s = q.sys.as_ref().context("stash missing in a part")?;
             let kv = pk.parts[parts.len()].kv.iter().zip(q.kv_bufs()).map(|(d, (b, r))| d[..b.len() / r * n].to_vec()).collect();
-            parts.push(PartCopy { ple_prev: s.2, slot: s.0.clone(), kv });
+            parts.push(PartCopy { ple_prev: s.2, rows: n, slot: s.0.clone(), kv });
             p = q.next.as_deref();
         }
-        Ok(Some(Parked { ids: s.3.clone(), scope: pk.scope.clone(), parts, sys: false }))
+        Ok(Some(Parked::new(s.3.clone(), pk.scope.clone(), parts, false)))
     }
 
-    /// Make parked state `i` the saved state and return to it; the saved state is parked in its place.
-    fn unpark(&mut self, i: usize) -> anyhow::Result<()> {
-        let p = self.parked.remove(i);
-        // As `cache_begin`: park the history before a kept reply, not the reply.
-        if self.reply_on_stash() { self.unstash()?; }
-        self.park()?;
-        self.kv_need(self.cur, p.ids.len())?;
-        // A slot that never saved has no buffers to take the state yet.
-        if self.saved.is_empty() { self.save_state()?; }
-        // A state read from a file must fit the buffers it goes to.
-        ensure!(self.parts_fit(&p.parts, p.ids.len()), "saved state does not fit this model's buffers");
-        let mut q = Some(&mut *self);
-        for c in p.parts {
-            let Some(m) = q else { break };
-            for (b, d) in m.slot().iter().zip(&c.slot) { m.gpu.put(d, b, 0)?; }
-            for ((b, _), d) in m.kv_bufs().iter().zip(&c.kv) { m.gpu.put(d, b, 0)?; }
-            (m.saved_pos, m.saved_ple_prev, m.saved_ids) = (p.ids.len(), c.ple_prev, p.ids.clone());
-            m.saved_scope = p.scope.clone();
-            m.saved_owner = p.scope.owner;
-            m.live_scope = p.scope.clone();
-            m.history = p.ids.clone();
-            q = m.next.as_deref_mut();
+    /// Make parked state `handle` the saved state and return to it. The candidate is pinned while the outgoing state
+    /// is snapshotted and is consumed only after the rows are accepted; the outgoing state is parked in its place
+    /// afterwards. An incompatible shape is a miss and a failed restore unpins and keeps the candidate available.
+    fn unpark(&mut self, handle: usize) -> anyhow::Result<()> {
+        let p = self.parked.get(handle).cloned()
+            .ok_or_else(|| anyhow::anyhow!("unpark: parked state {handle} is gone"))?;
+        let n = p.ids.len();
+        // A state read from a file must fit the buffers it goes to; check before mutating anything.
+        ensure!(self.parts_fit(&p.parts, n), "saved state does not fit this model's buffers");
+        anyhow::ensure!(self.parked.pin(handle), "unpark: parked state {handle} is gone");
+        let result = (|| -> anyhow::Result<Option<Parked>> {
+            // As `cache_begin`: park the history before a kept reply, not the reply.
+            if self.reply_on_stash() { self.unstash()?; }
+            // Snapshot the outgoing saved state before mutating; it is inserted after the candidate is consumed, so
+            // a tight cap can swap the two states and a failed restore keeps the candidate.
+            let parked_out = self.snapshot_saved(self.cache_ram)?;
+            self.kv_need(self.cur, n)?;
+            // A slot that never saved has no buffers to take the state yet.
+            if self.saved.is_empty() { self.save_state()?; }
+            let mut q = Some(&mut *self);
+            for c in &p.parts {
+                let Some(m) = q else { break };
+                for (b, d) in m.slot().iter().zip(&c.slot) { m.gpu.put(d, b, 0)?; }
+                for ((b, _), d) in m.kv_bufs().iter().zip(&c.kv) { m.gpu.put(d, b, 0)?; }
+                (m.saved_pos, m.saved_ple_prev, m.saved_ids) = (n, c.ple_prev, p.ids.clone());
+                m.saved_scope = p.scope.clone();
+                m.saved_owner = p.scope.owner;
+                m.live_scope = p.scope.clone();
+                m.history = p.ids.clone();
+                q = m.next.as_deref_mut();
+            }
+            Ok(parked_out)
+        })();
+        let parked_out = match result {
+            Ok(parked_out) => parked_out,
+            Err(e) => { self.parked.unpin(handle); return Err(e) }
+        };
+        // Copy accepted: consume the candidate, then park the outgoing state in its place (and flush if enabled).
+        self.parked.consume(handle);
+        if let Some(entry) = parked_out {
+            if self.insert_parked(entry) && self.prompt_cache_path.is_some() {
+                if let Err(e) = self.save_prompt_cache() {
+                    crate::say!("warning: could not save prompt cache: {e:#}");
+                }
+            }
         }
         self.reply_kept = false;
         self.restore_state()
@@ -7731,15 +7914,120 @@ mod tests {
         assert!(super::image_reuse_keys(&ids, 2, false).starts_with(&ids[..2]));
     }
 
+    fn pool_entry(ids: &[u32], scope: super::Scope, sys: bool) -> super::Parked {
+        let rows = ids.len();
+        super::Parked::new(ids.to_vec(), scope, vec![super::PartCopy {
+            ple_prev: [0, 0], rows, slot: vec![vec![0u8; 8]], kv: vec![vec![0u8; rows * 4]],
+        }], sys)
+    }
+
+    /// The RAM prompt-cache pool: exact copied-payload bytes, duplicate/prefix replacement, deterministic LRU with
+    /// access touches and handle tie-break, oversized/large-beside-pinned rejection without flushing residents, and
+    /// stable-handle consumption.
+    #[test]
+    fn prompt_cache_pool_lru_accounting_pin_and_tie_break() {
+        use super::{ParkedPool, Scope};
+        let entry = |ids: &[u32], sys: bool| pool_entry(ids, Scope::new(0, None), sys);
+        let bytes = |ids: &[u32]| 8 + ids.len() * 4;
+        let mut pool = ParkedPool::default();
+        let a_ids = [1u32, 2, 3, 4];
+        let a = entry(&a_ids, false);
+        assert_eq!(a.bytes(), bytes(&a_ids), "slot + KV payload only");
+        assert!(pool.insert(a, 1000));
+        assert_eq!((pool.len(), pool.total_bytes()), (1, bytes(&a_ids)));
+        // Replacing the same state keeps one copy and inherits the sys stash bit.
+        assert!(pool.insert(entry(&a_ids, true), 1000));
+        assert_eq!((pool.len(), pool.total_bytes()), (1, bytes(&a_ids)));
+        assert!(pool.entries[0].sys);
+        // A then B, touch A via a prefix match, then insert C under a two-entry cap: B is evicted.
+        let b = [5u32, 6, 7, 8];
+        let c = [9u32, 10, 11, 12];
+        let cap = 2 * bytes(&a_ids);
+        assert!(pool.insert(entry(&b, false), cap));
+        let a_handle = pool.best_prefix(&Scope::new(0, None), &[1u32, 2, 3, 4, 9], |_| true).unwrap().1;
+        assert!(pool.touch(a_handle));
+        assert!(pool.insert(entry(&c, false), cap));
+        assert_eq!(pool.len(), 2);
+        assert!(pool.entries.iter().any(|p| p.ids == a_ids), "scored A survives");
+        assert!(pool.entries.iter().any(|p| p.ids == c));
+        assert!(!pool.entries.iter().any(|p| p.ids == b), "unscored B evicted");
+        assert_eq!(pool.total_bytes(), cap);
+        // Oversized entry is rejected without flushing residents.
+        let big = pool_entry(&[1u32; 16], Scope::new(0, None), false);
+        let before = (pool.len(), pool.total_bytes());
+        assert!(big.bytes() > cap);
+        assert!(!pool.insert(big, cap));
+        assert_eq!((pool.len(), pool.total_bytes()), before);
+        // Prefix shadowing drops a non-sys shorter state but keeps a sys state.
+        let short = [1u32, 2, 3, 4];
+        let long = [1u32, 2, 3, 4, 5, 6];
+        let mut pool = ParkedPool::default();
+        assert!(pool.insert(entry(&short, false), 1000));
+        assert!(pool.insert(entry(&long, false), 1000));
+        assert_eq!(pool.len(), 1);
+        assert!(pool.entries[0].ids == long);
+        assert_eq!(pool.total_bytes(), bytes(&long));
+        let mut pool = ParkedPool::default();
+        assert!(pool.insert(entry(&short, true), 1000));
+        assert!(pool.insert(entry(&long, false), 1000));
+        assert_eq!(pool.len(), 2, "a sys state is not shadowed");
+        assert_eq!(pool.total_bytes(), bytes(&short) + bytes(&long));
+        // Pin protection: a pinned candidate is never evicted or replaced; snapshots that cannot fit beside it are
+        // rejected without flushing other residents; unpin keeps it retryable.
+        let mut pool = ParkedPool::default();
+        let cap = bytes(&long);
+        assert!(pool.insert(entry(&long, false), cap));
+        let h = pool.best_prefix(&Scope::new(0, None), &long, |_| true).unwrap().1;
+        assert!(pool.pin(h));
+        assert!(!pool.insert(entry(&long, false), cap), "a duplicate of the pinned candidate is rejected");
+        let other = [7u32, 8, 9, 10];
+        assert!(!pool.insert(entry(&other, false), cap), "does not fit beside the pinned candidate");
+        assert_eq!(pool.len(), 1);
+        assert!(pool.get(h).is_some());
+        // A fitting entry beside a pinned one is accepted; eviction skips the pinned candidate.
+        let mut pool2 = ParkedPool::default();
+        let cap3 = 3 * bytes(&short);
+        assert!(pool2.insert(entry(&short, false), cap3));
+        let h2 = pool2.entries[0].handle;
+        assert!(pool2.pin(h2));
+        assert!(pool2.insert(entry(&long, false), cap3));
+        assert!(pool2.insert(entry(&other, false), cap3));
+        assert!(pool2.entries.iter().any(|p| p.handle == h2), "pinned entry never evicted");
+        assert!(pool2.total_bytes() <= cap3);
+        assert!(pool2.entries.iter().any(|p| p.ids == other));
+        // Deterministic tie-break with equal access stamps: the older stable handle is evicted first.
+        let mut pool3 = ParkedPool::default();
+        let first = [1u32, 2, 3, 4];
+        let second = [5u32, 6, 7, 8];
+        let third = [9u32, 10, 11, 12];
+        assert!(pool3.insert(entry(&first, false), 1000));
+        assert!(pool3.insert(entry(&second, false), 1000));
+        pool3.entries[0].last_used = 1;
+        pool3.entries[1].last_used = 1;
+        assert!(pool3.entries[0].handle < pool3.entries[1].handle);
+        assert!(pool3.insert(entry(&third, false), 2 * bytes(&first)));
+        assert!(!pool3.entries.iter().any(|p| p.ids == first), "the smaller handle is evicted on a timestamp tie");
+        assert!(pool3.entries.iter().any(|p| p.ids == second));
+        assert!(pool3.entries.iter().any(|p| p.ids == third));
+        // Consume removes by stable handle and subtracts its cached payload bytes exactly.
+        let handle = pool3.entries[0].handle;
+        let before = pool3.total_bytes();
+        let removed = pool3.consume(handle).unwrap();
+        assert_eq!(pool3.total_bytes(), before - removed.bytes());
+        assert_eq!(pool3.len(), 1);
+        pool.unpin(h);
+        assert!(pool.get(h).is_some(), "unpinned candidate remains retryable");
+    }
+
     /// A parked state's shape is its buffers, not how many tokens it holds: a KV copy holds one row per token of its
     /// own state, so the same layout parked at two lengths is one shape. A draft head set aside drops KV buffers, and
     /// a different row width or slot buffer length is another shape.
     #[test]
     fn parked_shape_is_the_buffers_not_the_token_count() {
         // `kv` is each copy's length in bytes, as `snapshot_saved` writes it (`one row per token`).
-        let parked = |ids: usize, slot: &[usize], kv: &[usize]| super::Parked { ids: vec![0; ids], scope: super::Scope::default(), sys: false,
-            parts: vec![super::PartCopy { ple_prev: [0, 0], slot: slot.iter().map(|&n| vec![0u8; n]).collect(),
-                kv: kv.iter().map(|&n| vec![0u8; n]).collect() }] };
+        let parked = |ids: usize, slot: &[usize], kv: &[usize]| super::Parked::new(vec![0; ids], super::Scope::default(),
+            vec![super::PartCopy { ple_prev: [0, 0], rows: ids, slot: slot.iter().map(|&n| vec![0u8; n]).collect(),
+                kv: kv.iter().map(|&n| vec![0u8; n]).collect() }], false);
         let base = parked(10, &[4], &[80]);
         assert!(base.same_shape(&parked(20, &[4], &[160])), "the same row width at twice the tokens is one shape");
         assert!(!base.same_shape(&parked(10, &[4], &[80, 80])), "a KV buffer the head set aside changes the shape");
@@ -8501,7 +8789,7 @@ mod tests {
             let (_, reused) = gm.prefill_cached(&q, 0, q.len() - 1).unwrap();
             assert_eq!(reused, 0);
             assert_eq!(gm.kv_cap[0], kv0, "the reset did not shrink the slot");
-            assert!(gm.parked.len() == 1 && gm.parked[0].ids == p[..k], "P's state is not parked");
+            assert!(gm.parked.len() == 1 && gm.parked.entries()[0].ids == p[..k], "P's state is not parked");
             // P again: its parked state comes back into the regrown K/V.
             let (l1, reused) = gm.prefill_cached(&p, 0, k).unwrap();
             assert_eq!(reused, k, "P's state was not taken back");
