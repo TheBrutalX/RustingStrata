@@ -638,8 +638,9 @@ impl Runner<'_> {
         live.prefill_cached(reused);
         Ok((logits, reused))
     }
-    /// Number of prefix rows `chat_image` would reuse for `keys` and `keep`, without mutating state.
-    fn cached_image_prefix(&self, keys: &[u32], keep: usize) -> usize {
+    /// Number of prefix rows `chat_image` would reuse for `keys` and `keep`, without mutating GPU state (scoring a
+    /// parked match advances its prompt-cache recency).
+    fn cached_image_prefix(&mut self, keys: &[u32], keep: usize) -> usize {
         match self {
             Runner::Gpu(g) => g.cached_image_prefix(keys, keep),
             _ => 0,

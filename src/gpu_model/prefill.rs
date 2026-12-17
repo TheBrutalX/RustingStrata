@@ -671,20 +671,20 @@ impl GpuModel<'_> {
         // Why a request reused nothing (the caller reports only the count): one line per request at STRATA_VERBOSE=1.
         crate::detail!("cache_begin: keep {keep} of {} windowed {win} | saved {hit} (owner {} vs {}) | stash {stashed} (owner {} vs {}) | parked {} {:?}",
             tokens.len(), self.saved_owner, scope.owner, self.sys_owner, scope.owner, self.parked.len(),
-            self.parked.iter().map(|p| (p.scope.owner, p.ids.len())).collect::<Vec<_>>());
+            self.parked.recent(usize::MAX).iter().map(|p| (p.scope.owner, p.ids.len())).collect::<Vec<_>>());
         // The longest parked state this prompt continues, if it beats the saved one and the stash. Only a state whose
         // buffers this prompt's shape still fits: an image prompt leaves the head aside, so a state parked with it is
         // skipped, not dropped, and the text prompt that follows takes it back. Scope keeps a state within its owner
         // and conversation.
-        let best = self.parked.iter().enumerate().filter(|(_, p)| p.scope == scope && tokens[..keep].starts_with(&p.ids) && self.parked_fits(p))
-            .max_by_key(|(_, p)| p.ids.len()).map(|(i, p)| (i, p.ids.len()))
-            .filter(|&(_, n)| n > stashed && !(extends && n <= hit));
-        if live > 0 && live >= stashed && best.map_or(true, |(_, n)| n <= live) && (live > hit || !extends) {
+        let best = self.parked.best_prefix(&scope, &tokens[..keep], |p| self.parked_fits(p))
+            .filter(|&(n, _)| n > stashed && !(extends && n <= hit));
+        if live > 0 && live >= stashed && best.map_or(true, |(n, _)| n <= live) && (live > hit || !extends) {
             return Ok(live);
         }
-        let reused = if let Some((i, n)) = best {
-            let copy = self.parked[i].sys.then(|| self.parked[i].clone());
-            self.unpark(i)?;
+        let reused = if let Some((n, handle)) = best {
+            let copy = self.parked.get(handle).filter(|p| p.sys).map(|p| p.clone_entry());
+            self.parked.touch(handle);
+            self.unpark(handle)?;
             if let Some(c) = copy { self.insert_parked(c); }
             n
         } else if extends {
@@ -737,12 +737,12 @@ impl GpuModel<'_> {
         // every slot. A parked state is a hit only for the same scope, an exact saved-token prefix, buffers that fit,
         // and a feasible exact growth plan (checked in `unpark_unified` before anything is removed or reclaimed).
         let best = self.best_parked_prefix(scope.owner, scope.conversation.as_deref(), tokens, keep);
-        if let Some((n, idx)) = best
+        if let Some((n, handle)) = best
             && n > live
             && (!extends || n > hit)
         {
             crate::detail!("cache_begin_unified: unparking {n} tokens from the RAM prefix pool");
-            return self.unpark_unified(idx);
+            return self.unpark_unified(handle);
         }
         // The live sequence may be longer than the saved prefix (the reply decoded after the prompt boundary): keep
         // it when it continues the prompt, even if the saved prefix alone would be shorter. A prompt that does not
@@ -2404,7 +2404,7 @@ mod tests {
     /// Under `--kv-unified`, a prompt that diverges from the slot's saved prefix must park that prefix in the
     /// bounded host-RAM pool instead of dropping it, and a later request that returns to it must reuse it from RAM.
     /// The parked entry keeps the `Scope` that created it; a different owner or an explicit conversation id cannot
-    /// use it, and a small `cache_ram` evicts the least recently parked state. This is the CPU form of the A→B→A
+    /// use it, and a small `cache_ram` evicts the least recently used state. This is the CPU form of the A→B→A
     /// agentic workload (issue #189): before the fix `cache_begin_unified` never parks or unparks, so returning to A
     /// re-prefills it from the two-token live common prefix (or from zero).
     #[test]
@@ -2428,8 +2428,8 @@ mod tests {
         assert_eq!(rb, 2, "only A's first two tokens are a common prefix with B");
         assert_eq!(gm.saved_ids, b[..4]);
         assert_eq!(gm.parked.len(), 1, "the diverging prefix must be parked in host RAM");
-        assert_eq!(gm.parked[0].ids, a[..4]);
-        assert_eq!(gm.parked[0].scope, Scope::new(0, None));
+        assert_eq!(gm.parked.entries()[0].ids, a[..4]);
+        assert_eq!(gm.parked.entries()[0].scope, Scope::new(0, None));
         let (_, ra) = gm.prefill_cached(&a, 0, 4).unwrap();
         assert_eq!(ra, 4, "the parked A prefix must be reused, not re-prefilled");
         assert_eq!(gm.saved_ids, a[..4]);
@@ -2448,14 +2448,14 @@ mod tests {
         assert!(ry < 4, "an explicit conversation must not reuse the unscoped parked state");
         gm.conversation = None;
 
-        // A small cache_ram evicts the least recently parked state (the cap counts copied payload bytes).
+        // A small cache_ram evicts the least recently used state (the cap counts copied payload bytes).
         gm.prefill_cached(&a, 0, 4).unwrap();
         let _ = gm.park();
-        gm.cache_ram = gm.parked[0].bytes();
+        gm.cache_ram = gm.parked.entries()[0].bytes();
         gm.prefill_cached(&b, 0, 4).unwrap();
         let _ = gm.park();
         assert_eq!(gm.parked.len(), 1, "the pool must stay within cache_ram");
-        assert_eq!(gm.parked[0].ids, b[..4], "the least recently parked state must be evicted");
+        assert_eq!(gm.parked.entries()[0].ids, b[..4], "the least recently parked state must be evicted");
     }
 
     /// An infeasible unified restore must fail cleanly: the parked candidate stays in the pool and the target slot
@@ -2518,6 +2518,235 @@ mod tests {
         assert_eq!(gm.saved_ids, oracle.saved_ids, "retry state must match a fresh prefill of A");
         assert_eq!(gm.saved_pos, oracle.saved_pos);
         assert_eq!(gm.history, oracle.history);
+    }
+
+    /// LRU is based on access, not insertion: with two entries under a two-entry byte budget, scoring a matching A
+    /// makes B the least recently used state, so inserting C evicts B and keeps A. On the base vector,
+    /// `best_parked_prefix` did not touch A and insertion order evicted A instead (issue #213).
+    #[test]
+    fn prompt_cache_lru_touches_scored_prefix_before_eviction() {
+        let path = write_tiny_qwen3_gguf("prompt_cache_lru");
+        let gg = Gguf::open(&path.0).unwrap();
+        let m = Model::load(&gg).unwrap();
+        let mut gm = GpuModel::load(&m, StubBackend::new(), 64, 4, 0, 0).unwrap();
+        gm.cache_ram = 8 << 20;
+        gm.owner = 0;
+        gm.conversation = None;
+        let a = [1u32, 2, 3, 4, 5];
+        let b = [9u32, 8, 7, 6, 5];
+        let c = [11u32, 12, 13, 14, 15];
+        // A is saved, B diverges at the first token and parks A, then parking the saved B puts two entries in the pool.
+        assert_eq!(gm.prefill_cached(&a, 0, 4).unwrap().1, 0);
+        assert_eq!(gm.prefill_cached(&b, 0, 4).unwrap().1, 0);
+        gm.park().unwrap();
+        assert_eq!(gm.parked.len(), 2, "A and B form a two-entry pool");
+        let entry_bytes = gm.parked.iter().next().unwrap().bytes();
+        assert!(gm.parked.iter().all(|p| p.bytes() == entry_bytes), "A and B have the same copied payload size");
+        gm.cache_ram = 2 * entry_bytes;
+        // Score a matching A: this must advance A's last_used so B, not A, is the next LRU victim.
+        assert_eq!(gm.best_parked_prefix(0, None, &a, 4).map(|(n, _)| n), Some(4));
+        // Insert C by parking the current saved boundary with C's tokens (same token-row shape and payload size).
+        gm.saved_ids = c[..4].to_vec();
+        gm.saved_pos = 4;
+        gm.saved_scope = crate::gpu_model::Scope::new(0, None);
+        gm.park().unwrap();
+        assert_eq!(gm.parked.len(), 2, "the pool must stay within the two-entry cap");
+        let ids: Vec<Vec<u32>> = gm.parked.iter().map(|p| p.ids.clone()).collect();
+        assert!(ids.iter().any(|p| p == &c[..4]), "C must be resident");
+        assert!(ids.iter().any(|p| p == &a[..4]), "the scored A must survive");
+        assert!(!ids.iter().any(|p| p == &b[..4]), "the unscored B must be evicted");
+        assert!(gm.parked.iter().map(|p| p.bytes()).sum::<usize>() <= gm.cache_ram);
+    }
+
+    /// Exact owner + conversation scoping on the pool lookup: foreign scopes are misses that leave the parked entry
+    /// available, and returning to the matching scope restores it from RAM.
+    #[test]
+    fn prompt_cache_pool_scope_isolation_keeps_entry() {
+        use crate::gpu_model::Scope;
+        let path = write_tiny_qwen3_gguf("prompt_cache_scope");
+        let gg = Gguf::open(&path.0).unwrap();
+        let m = Model::load(&gg).unwrap();
+        let mut gm = GpuModel::load(&m, StubBackend::new(), 64, 4, 0, 0).unwrap();
+        gm.cache_ram = 8 << 20;
+        gm.owner = 0;
+        gm.conversation = None;
+        let a = [1u32, 2, 3, 4, 5];
+        let b = [9u32, 8, 7, 6, 5];
+        gm.prefill_cached(&a, 0, 4).unwrap();
+        gm.prefill_cached(&b, 0, 4).unwrap();
+        assert_eq!(gm.parked.len(), 1);
+        assert!(gm.best_parked_prefix(1, None, &a, 4).is_none(), "another owner must miss");
+        assert!(gm.best_parked_prefix(0, Some("chat-1"), &a, 4).is_none(), "an explicit conversation must miss");
+        assert!(gm.best_parked_prefix(0, Some("chat-2"), &a, 4).is_none(), "another conversation must miss");
+        assert_eq!(gm.parked.len(), 1, "scope misses must keep the entry available");
+        assert!(gm.parked.iter().any(|p| p.ids == a[..4] && p.scope == Scope::new(0, None)));
+        assert_eq!(gm.best_parked_prefix(0, None, &a, 4).map(|(n, _)| n), Some(4));
+        // A different conversation must not reuse the unscoped parked prefix and leaves it parked.
+        gm.conversation = Some("chat-1".into());
+        let (_, r) = gm.prefill_cached(&a, 0, 4).unwrap();
+        assert!(r < 4, "an explicit conversation must not reuse the unscoped parked state");
+        assert!(gm.parked.iter().any(|p| p.ids == a[..4] && p.scope == Scope::new(0, None)),
+            "the unscoped entry must remain after a conversation miss");
+        // The unscoped conversation restores the still-parked A prefix from RAM.
+        gm.conversation = None;
+        let (_, r) = gm.prefill_cached(&a, 0, 4).unwrap();
+        assert_eq!(r, 4, "the unscoped parked prefix must be reused");
+    }
+
+    /// A parked state whose buffers do not match the model's shape is a cache miss: it is skipped by lookup and
+    /// stays in the pool untouched, never selected and failed mid-copy.
+    #[test]
+    fn prompt_cache_incompatible_shape_is_a_miss_and_keeps_candidate() {
+        let path = write_tiny_qwen3_gguf("prompt_cache_shape_miss");
+        let gg = Gguf::open(&path.0).unwrap();
+        let m = Model::load(&gg).unwrap();
+        let mut gm = GpuModel::load(&m, StubBackend::new(), 64, 4, 0, 0).unwrap();
+        gm.cache_ram = 8 << 20;
+        let a = [1u32, 2, 3, 4, 5];
+        gm.prefill_cached(&a, 0, 4).unwrap();
+        let mut pk = gm.snapshot_saved(usize::MAX).unwrap().unwrap();
+        assert_eq!(pk.ids, a[..4]);
+        pk.parts[0].kv[0].push(0); // change the KV copy length: the row shape no longer fits this model
+        let corrupted_bytes = pk.bytes();
+        let corrupted_kv_len = pk.parts[0].kv[0].len();
+        gm.insert_parked(pk);
+        gm.reset().unwrap();
+        assert_eq!(gm.parked.len(), 1);
+        let (_, reused) = gm.prefill_cached(&a, 0, 4).unwrap();
+        assert_eq!(reused, 0, "an incompatible-shape entry must be a cache miss");
+        assert_eq!(gm.parked.len(), 1, "the incompatible entry must remain parked");
+        assert!(gm.parked.iter().any(|p| p.ids == a[..4] && p.bytes() == corrupted_bytes
+            && p.parts[0].kv[0].len() == corrupted_kv_len), "the incompatible entry must stay untouched");
+    }
+
+    /// Exact copied-payload accounting, duplicate/prefix replacement, and an oversized entry rejected without
+    /// flushing residents under the global `cache_ram` cap.
+    #[test]
+    fn prompt_cache_bytes_accounting_replacement_and_oversized_miss() {
+        let path = write_tiny_qwen3_gguf("prompt_cache_bytes");
+        let gg = Gguf::open(&path.0).unwrap();
+        let m = Model::load(&gg).unwrap();
+        let mut gm = GpuModel::load(&m, StubBackend::new(), 64, 4, 0, 0).unwrap();
+        gm.cache_ram = 8 << 20;
+        let a = [1u32, 2, 3, 4, 5];
+        gm.prefill_cached(&a, 0, 4).unwrap();
+        let pk = gm.snapshot_saved(usize::MAX).unwrap().unwrap();
+        let payload: usize = pk.parts.iter().flat_map(|p| p.slot.iter().chain(&p.kv)).map(Vec::len).sum();
+        assert_eq!(pk.bytes(), payload, "entry bytes are exactly the copied slot+KV payload");
+        let bytes_a = payload;
+        // Inserting the same state twice replaces the duplicate, so the total stays exactly one copy.
+        gm.insert_parked(pk);
+        let pk2 = gm.snapshot_saved(usize::MAX).unwrap().unwrap();
+        gm.insert_parked(pk2);
+        assert_eq!(gm.parked.len(), 1);
+        assert_eq!(gm.parked.iter().map(|p| p.bytes()).sum::<usize>(), bytes_a);
+        // A shorter non-sys state followed by a longer continuation is shadowed by the longer state.
+        let short = [1u32, 2, 3, 4, 5, 6];
+        gm.saved_ids = short[..4].to_vec();
+        gm.saved_pos = 4;
+        gm.saved_scope = crate::gpu_model::Scope::new(0, None);
+        let short_entry = gm.snapshot_saved(usize::MAX).unwrap().unwrap();
+        let short_bytes = short_entry.bytes();
+        gm.saved_ids = short.to_vec();
+        gm.saved_pos = short.len();
+        let long_entry = gm.snapshot_saved(usize::MAX).unwrap().unwrap();
+        let long_bytes = long_entry.bytes();
+        assert!(long_bytes > short_bytes);
+        gm.parked = Default::default();
+        gm.insert_parked(short_entry);
+        gm.insert_parked(long_entry);
+        assert_eq!(gm.parked.len(), 1, "the longer state shadows the non-sys prefix");
+        assert!(gm.parked.iter().any(|p| p.ids == short));
+        assert_eq!(gm.parked.iter().map(|p| p.bytes()).sum::<usize>(), long_bytes);
+        // With room for one current state, an entry larger than the cap is a miss and must not flush the resident.
+        gm.cache_ram = long_bytes;
+        gm.saved_ids = vec![7u32; 8];
+        gm.saved_pos = 8;
+        let oversized = gm.snapshot_saved(usize::MAX).unwrap().unwrap();
+        assert!(oversized.bytes() > gm.cache_ram);
+        gm.insert_parked(oversized);
+        assert_eq!(gm.parked.len(), 1, "an oversized entry must not flush the resident state");
+        assert!(gm.parked.iter().any(|p| p.ids == short), "the resident state must remain");
+        assert_eq!(gm.parked.iter().map(|p| p.bytes()).sum::<usize>(), long_bytes);
+        assert!(gm.parked.iter().map(|p| p.bytes()).sum::<usize>() <= gm.cache_ram);
+    }
+
+    /// A `sys` stash entry is copied, not taken, by restore, stays reusable across conversations, and is not
+    /// shadowed by a longer non-sys state that starts with the same prefix.
+    #[test]
+    fn prompt_cache_sys_stash_reuse_and_longer_state_keeps_it() {
+        use crate::gpu_model::Scope;
+        let path = write_tiny_qwen3_gguf("prompt_cache_sys");
+        let gg = Gguf::open(&path.0).unwrap();
+        let m = Model::load(&gg).unwrap();
+        let mut gm = GpuModel::load(&m, StubBackend::new(), 64, 4, 0, 0).unwrap();
+        gm.cache_ram = 8 << 20;
+        gm.owner = 0;
+        gm.conversation = None;
+        let sys = [1u32, 2, 3];
+        gm.prefill_cached(&[1u32, 2, 3, 4, 5], sys.len(), 4).unwrap();
+        assert!(gm.parked.iter().any(|p| p.ids == sys && p.sys), "the system prompt must be parked with its sys bit");
+        gm.reset().unwrap();
+        let (_, r) = gm.prefill_cached(&[1u32, 2, 3, 6, 7], 0, 4).unwrap();
+        assert_eq!(r, sys.len(), "a prompt starting with the system prompt reuses the parked sys entry");
+        assert!(gm.parked.iter().any(|p| p.ids == sys && p.sys), "the sys entry is copied, not taken");
+        gm.reset().unwrap();
+        let (_, r) = gm.prefill_cached(&[1u32, 2, 3, 8, 9], 0, 4).unwrap();
+        assert_eq!(r, sys.len(), "the sys entry stays reusable across conversations");
+        assert!(gm.parked.iter().any(|p| p.ids == sys && p.sys));
+        // A longer non-sys state that starts with the sys prompt must not shadow the sys entry.
+        gm.reset().unwrap();
+        let longer_ids = [1u32, 2, 3, 4];
+        gm.saved_ids = longer_ids.to_vec();
+        gm.saved_pos = longer_ids.len();
+        gm.saved_scope = Scope::new(0, None);
+        let longer = gm.snapshot_saved(usize::MAX).unwrap().unwrap();
+        gm.insert_parked(longer);
+        assert!(gm.parked.iter().any(|p| p.ids == sys && p.sys), "the sys entry must not be shadowed");
+        assert!(gm.parked.iter().any(|p| p.ids == longer_ids));
+        assert_eq!(gm.parked.len(), 2);
+    }
+
+    /// A failed unified restore under a tight cap: the in-flight candidate is pinned while the outgoing state is
+    /// snapshotted (the snapshot cannot evict it) and a failed growth leaves it available; a retry restores and
+    /// consumes it. On the base vector the snapshot insertion evicted the candidate before the failure.
+    #[test]
+    fn prompt_cache_failed_restore_keeps_the_candidate() {
+        let path = write_tiny_qwen3_gguf("prompt_cache_failed_restore");
+        let gg = Gguf::open(&path.0).unwrap();
+        let m = Model::load(&gg).unwrap();
+        let (backend, control) = StubBackend::new_with_control();
+        let mut gm = GpuModel::load_slots_kv(&m, backend, 1024, 4, 0, 2, true).unwrap();
+        assert!(gm.kv_unified());
+        gm.cache_ram = 8 << 20;
+        let base = gm.kv0;
+        let a: Vec<u32> = (0..700).collect();
+        let ak = a.len() - 1;
+        let b = [1u32, 2, 9, 9, 9];
+        gm.owner = 0;
+        gm.conversation = None;
+        gm.prefill_cached(&a, 0, ak).unwrap();
+        assert!(gm.kv_cap[0] > base, "A must have grown the slot");
+        // A short divergence parks the grown A state and shrinks the slot back to base.
+        gm.prefill_cached(&b, 0, 4).unwrap();
+        assert_eq!(gm.kv_cap[0], base);
+        assert!(gm.parked.iter().any(|p| p.ids == a[..ak]), "A must be parked in RAM");
+        // Tight cap: only the candidate fits, so snapshotting the outgoing state must not evict it.
+        let a_bytes = gm.parked.iter().find(|p| p.ids == a[..ak]).unwrap().bytes();
+        gm.cache_ram = a_bytes;
+        // Fail real growth allocations on restore; call the unified cache entry directly so the failure happens
+        // inside the unpark path (after the outgoing snapshot, not at the request admission preflight).
+        control.arm_fail_min(1024);
+        let err = gm.cache_begin_unified(&a, ak).unwrap_err();
+        assert!(!err.to_string().is_empty(), "a full card must fail the restore");
+        control.disarm();
+        assert!(gm.parked.iter().any(|p| p.ids == a[..ak]), "the pinned candidate must survive a failed restore");
+        assert_ne!(gm.saved_ids.as_slice(), &a[..ak], "the failed restore must not install the parked prefix");
+        // Retry once the card has room again: the still-parked candidate is restored and consumed.
+        let reused = gm.cache_begin_unified(&a, ak)
+            .unwrap_or_else(|e| panic!("retry after failed restore: {e:#}"));
+        assert_eq!(reused, ak, "the retry must reuse the surviving candidate");
+        assert!(!gm.parked.iter().any(|p| p.ids == a[..ak]), "an accepted restore consumes the candidate");
     }
 
     /// `prefill_slots` calls `kv_need` in its preflight before `cache_begin_unified`, so a slot poisoned by a failed
