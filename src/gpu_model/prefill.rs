@@ -2375,6 +2375,29 @@ mod tests {
         assert_eq!(gm.slot_pos(2), p2.len() + 1);
     }
 
+    /// The saved-state boundary (`keep`) and the slot's live sequence are different lengths: prefilling four tokens
+    /// with `keep = 3` saves the first three tokens while the fourth token is still prefilled into the live sequence.
+    /// A continuation whose own `keep` covers all four live tokens must reuse four, not the three-token saved prefix
+    /// (issue #168; the batched prefill parity test's prompt 2).
+    #[test]
+    fn prefill_cached_reuses_live_tail_beyond_saved_boundary() {
+        let path = write_tiny_qwen3_gguf("live_tail_reuse");
+        let gg = Gguf::open(&path.0).unwrap();
+        let m = Model::load(&gg).unwrap();
+        let mut gm = GpuModel::load_slots(&m, StubBackend::new(), 64, 4, 0, 2).unwrap();
+        gm.use_slot(1);
+        gm.owner = 0;
+        gm.conversation = None;
+        let seeded = [1u32, 2, 3, 4];
+        let (_, reused) = gm.prefill_cached(&seeded, 0, 3).unwrap();
+        assert_eq!(reused, 0, "the first prefill of the slot reuses nothing");
+        assert_eq!(gm.saved_ids, seeded[..3], "keep = 3 saves the first three tokens as the saved boundary");
+        assert_eq!(gm.slot_tokens(1), &seeded[..], "the keep tail is still prefilled into the live sequence");
+        let continuation = [1u32, 2, 3, 4, 5];
+        let (_, reused) = gm.prefill_cached(&continuation, 0, 4).unwrap();
+        assert_eq!(reused, 4, "the continuation reuses all four live tokens, not just the three saved tokens");
+    }
+
     /// The unified prefill entry (`--kv-unified`, `kv_budget > 0`) resets the reply state like `cache_begin`: a mark
     /// left by the previous reply must not survive into the next sequence, or `keep_reply` could match it against a
     /// later reply (F7 of the 1.7.0 sync). The saved prefix is extended (not reset), so only the entry's own reset
