@@ -3317,6 +3317,8 @@ mod tests {
         let src = super::source(0, 0, true);
         super::ptx(&src, "sm_70", (7, 0)).unwrap_or_else(|e| panic!("sm_70 must compile: M1-T4 removed the last blocker: {e:#}"));
         super::ptx(&src, "sm_80", (8, 0)).expect("the sm_80 path must keep compiling (cubin for sm_80)");
+        // q5 (mode 7) is not TurboQuant: the tensor-core epilogue must compile without `tro`/`tq_wht4`.
+        super::ptx(&super::source(7, 7, true), "sm_70", (7, 0)).expect("the sm_70 kv_q5 tensor-core source must compile");
         // Same sm_70 source with the FMA fallback selected: both variants must produce a cubin (M2-T1).
         super::ptx(&super::source(0, 0, false), "sm_70", (7, 0)).expect("the STRATA_GEMM_FMA sm_70 source must compile");
         // M2-T3 candidates C2 (`__launch_bounds__(·, 2)`) and C3 (`GEMM_BK = 32`) must compile before the window.
@@ -3636,6 +3638,20 @@ mod tests {
         assert!(tu11x.contains(&"gemmis_q8_0".to_string()));
         assert!(tu11x.iter().all(|n| !n.starts_with("gemmd")),
             "TU11x dp4a path must not require sm_80 gemmd_* kernels");
+    }
+
+    /// TurboQuant is modes 4..=6 (`TURBO`), while q5 is mode 7. A raw `>= 4` preprocessor guard also matches q5
+    /// and enters code using `tro`/`tq_wht4`, which exist only under `TURBO(...)`: keep those guards on `TURBO`.
+    #[test]
+    fn kernel_source_turbo_guards_use_turbo() {
+        let stale: Vec<_> = include_str!("kernels.cu").lines().enumerate()
+            .filter(|(_, line)| {
+                let t = line.trim_start();
+                t.starts_with("#if") && (t.contains("V_MODE >= 4") || t.contains("K_MODE >= 4"))
+            })
+            .map(|(i, line)| format!("{}: {}", i + 1, line.trim()))
+            .collect();
+        assert!(stale.is_empty(), "TurboQuant guards must use TURBO(K_MODE/V_MODE), not raw `>= 4` (q5 is mode 7): {stale:?}");
     }
 
     /// M1-T7/M2-T3, CPU-only: the per-family dynamic shared memory a launch can ask for, from the launcher's tile

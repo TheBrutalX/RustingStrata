@@ -8480,7 +8480,7 @@ __device__ __forceinline__ void attn_prefill_t(const float* q, const u16* kc, co
             lT[j][p2] += __shfl_xor_sync(0xffffffff, lT[j][p2], 4);
             lT[j][p2] += __shfl_xor_sync(0xffffffff, lT[j][p2], 8);
         }
-#if V_MODE >= 4
+#if TURBO(V_MODE)
     // TurboQuant V is stored in the WHT basis, so this PV sum is still rotated: inverse-rotate each query row
     // before the Q gate, exactly as attn_merge and the non-tensor-core epilogue below do. tro gathers one row's
     // 128 dims so the 32 lanes can each rotate a contiguous group of four.
