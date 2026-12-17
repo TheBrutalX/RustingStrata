@@ -750,7 +750,38 @@ fn stats_keep_totals_across_loads() {
     for l in ["strata_up 0\n", "strata_waiting 3\n", "strata_uptime_seconds 9\n", "strata_prompt_tokens_total 450\n", "# TYPE strata_requests_total counter\n"] {
         assert!(p.contains(l), "{l:?} missing from\n{p}");
     }
-    assert!(!p.contains("vram") && !p.contains("expert"));
+    assert!(!p.contains("vram") && !p.contains("expert") && !p.contains("parked_cache"));
+    assert!(!p.starts_with('\n') && !p.starts_with('\r'));
+    use rusting_strata::serve::ParkedCacheStats;
+    s.parked_cache = Some(ParkedCacheStats {
+        entries: 2, bytes: 4096, capacity_bytes: 1 << 20, hits: 3, misses: 5,
+        miss_scope_mismatch: 1, miss_divergence_position: 2, miss_capacity: 0, miss_disabled: 2,
+        evictions: 4, restores: 3,
+    });
+    assert!(serde_json::to_value(&s).unwrap().get("parked_cache").is_none(), "parked metrics stay off /api/stats");
+    let p = s.prometheus(3, 9);
+    assert!(!p.starts_with('\n') && !p.starts_with('\r'));
+    assert_eq!(p.matches("# HELP strata_parked_cache_miss_reasons_total ").count(), 1);
+    assert_eq!(p.matches("# TYPE strata_parked_cache_miss_reasons_total counter\n").count(), 1);
+    for l in [
+        "# TYPE strata_parked_cache_capacity_bytes gauge\nstrata_parked_cache_capacity_bytes 1048576\n",
+        "# TYPE strata_parked_cache_bytes gauge\nstrata_parked_cache_bytes 4096\n",
+        "# TYPE strata_parked_cache_entries gauge\nstrata_parked_cache_entries 2\n",
+        "# TYPE strata_parked_cache_hits_total counter\nstrata_parked_cache_hits_total 3\n",
+        "# TYPE strata_parked_cache_misses_total counter\nstrata_parked_cache_misses_total 5\n",
+        "strata_parked_cache_miss_reasons_total{reason=\"scope_mismatch\"} 1\n",
+        "strata_parked_cache_miss_reasons_total{reason=\"divergence_position\"} 2\n",
+        "strata_parked_cache_miss_reasons_total{reason=\"capacity\"} 0\n",
+        "strata_parked_cache_miss_reasons_total{reason=\"disabled\"} 2\n",
+        "# TYPE strata_parked_cache_evictions_total counter\nstrata_parked_cache_evictions_total 4\n",
+        "# TYPE strata_parked_cache_restores_total counter\nstrata_parked_cache_restores_total 3\n",
+    ] {
+        assert!(p.contains(l), "{l:?} missing from\n{p}");
+    }
+    for l in p.lines().filter(|l| l.starts_with("strata_parked_cache_")) {
+        let (sample, value) = l.rsplit_once(' ').unwrap_or_else(|| panic!("malformed sample {l:?}"));
+        assert!(!sample.is_empty() && value.parse::<u64>().is_ok(), "{l:?} must have a numeric sample value");
+    }
 }
 
 #[test]

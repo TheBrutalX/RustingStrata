@@ -297,6 +297,74 @@ impl Scope {
     }
 }
 
+/// Fixed, bounded reason a real prompt-cache boundary missed the parked host-RAM prefix pool. Labels are the only
+/// miss text logged or exported; no prompt, token, owner or conversation data is part of a reason.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ParkedMissReason {
+    ScopeMismatch,
+    DivergencePosition,
+    Capacity,
+    Disabled,
+}
+
+impl ParkedMissReason {
+    /// Fixed exposition order and complete label set (`scope_mismatch`, `divergence_position`, `capacity`, `disabled`).
+    pub const ALL: [ParkedMissReason; 4] = [
+        ParkedMissReason::ScopeMismatch,
+        ParkedMissReason::DivergencePosition,
+        ParkedMissReason::Capacity,
+        ParkedMissReason::Disabled,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            ParkedMissReason::ScopeMismatch => "scope_mismatch",
+            ParkedMissReason::DivergencePosition => "divergence_position",
+            ParkedMissReason::Capacity => "capacity",
+            ParkedMissReason::Disabled => "disabled",
+        }
+    }
+
+    pub const fn index(self) -> usize {
+        match self {
+            ParkedMissReason::ScopeMismatch => 0,
+            ParkedMissReason::DivergencePosition => 1,
+            ParkedMissReason::Capacity => 2,
+            ParkedMissReason::Disabled => 3,
+        }
+    }
+}
+
+/// Current parked host-RAM prompt-cache pool gauges and cumulative outcome counters since the model loaded.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ParkedCacheSnapshot {
+    pub entries: u64,
+    pub bytes: u64,
+    pub capacity_bytes: u64,
+    pub hits: u64,
+    pub misses: u64,
+    /// Counts indexed by [`ParkedMissReason::index`] (`ALL` order); some misses have no provable reason.
+    pub miss_reasons: [u64; 4],
+    pub evictions: u64,
+    pub restores: u64,
+}
+
+impl ParkedCacheSnapshot {
+    pub fn miss_reason(&self, reason: ParkedMissReason) -> u64 { self.miss_reasons[reason.index()] }
+}
+
+/// The one fixed line logged for a parked-cache miss (at `STRATA_VERBOSE=1`): only the bounded reason or
+/// `aggregate`, never request, token, owner or conversation data.
+fn parked_miss_log_line(reason: Option<ParkedMissReason>) -> &'static str {
+    match reason {
+        Some(ParkedMissReason::ScopeMismatch) => "parked cache miss: scope_mismatch",
+        Some(ParkedMissReason::DivergencePosition) => "parked cache miss: divergence_position",
+        Some(ParkedMissReason::Capacity) => "parked cache miss: capacity",
+        Some(ParkedMissReason::Disabled) => "parked cache miss: disabled",
+        None => "parked cache miss: aggregate",
+    }
+}
+
 /// One saved conversation state in the bounded host-RAM prompt-cache pool: its tokens, the PLE tokens before it,
 /// the `slot` buffers and the KV rows of its positions in each attention layer, and the copied-payload byte total.
 /// `sys`: the state right after a system prompt (`stash`). It is kept when a conversation that starts with it is parked,
@@ -360,6 +428,11 @@ struct ParkedPool {
     total_bytes: usize,
     next_handle: usize,
     clock: u64,
+    hits: u64,
+    misses: u64,
+    miss_reasons: [u64; 4],
+    evictions: u64,
+    restores: u64,
 }
 
 impl ParkedPool {
@@ -482,10 +555,62 @@ impl ParkedPool {
             let Some(i) = victim else { break };
             let removed = self.entries.remove(i);
             self.total_bytes -= removed.bytes;
+            self.evictions = self.evictions.saturating_add(1);
             dropped += 1;
         }
         crate::detail!("park: {} states, {} of {cap} B, {dropped} evicted", self.entries.len(), self.total_bytes);
         true
+    }
+
+    /// Read-only miss classification from the current pool contents. Never touches recency or mutates an entry.
+    /// `None` is an aggregate miss: a cold pool or one where the four bounded reasons are not provable.
+    fn classify_miss<F>(&self, scope: &Scope, prefix: &[u32], cap: usize, fits: F) -> Option<ParkedMissReason>
+    where F: Fn(&Parked) -> bool {
+        if cap == 0 { return Some(ParkedMissReason::Disabled); }
+        if self.entries.is_empty() { return None; }
+        let (mut same_scope, mut same_prefix, mut same_fits, mut other_fits) = (false, false, false, false);
+        for p in &self.entries {
+            let matches = prefix.starts_with(&p.ids);
+            if p.scope == *scope {
+                same_scope = true;
+                if matches {
+                    same_prefix = true;
+                    if fits(p) { same_fits = true; }
+                }
+            } else if matches && fits(p) {
+                other_fits = true;
+            }
+        }
+        if !same_prefix {
+            if other_fits { return Some(ParkedMissReason::ScopeMismatch); }
+            if same_scope { return Some(ParkedMissReason::DivergencePosition); }
+            return None;
+        }
+        if !same_fits { return Some(ParkedMissReason::Capacity); }
+        None
+    }
+
+    fn record_hit(&mut self) { self.hits = self.hits.saturating_add(1); }
+    fn record_restore(&mut self) { self.restores = self.restores.saturating_add(1); }
+    fn record_miss(&mut self, reason: Option<ParkedMissReason>) {
+        self.misses = self.misses.saturating_add(1);
+        if let Some(r) = reason {
+            let i = r.index();
+            self.miss_reasons[i] = self.miss_reasons[i].saturating_add(1);
+        }
+    }
+
+    fn snapshot(&self, capacity: usize) -> ParkedCacheSnapshot {
+        ParkedCacheSnapshot {
+            entries: self.len() as u64,
+            bytes: self.total_bytes as u64,
+            capacity_bytes: capacity as u64,
+            hits: self.hits,
+            misses: self.misses,
+            miss_reasons: self.miss_reasons,
+            evictions: self.evictions,
+            restores: self.restores,
+        }
     }
 }
 
@@ -5173,6 +5298,23 @@ impl<'a> GpuModel<'a> {
         best
     }
 
+    /// Read-only miss classification at a real cache-use boundary, before any parking mutates the pool.
+    fn parked_miss_reason(&self, scope: &Scope, tokens: &[u32], keep: usize) -> Option<ParkedMissReason> {
+        self.parked.classify_miss(scope, &tokens[..keep], self.cache_ram, |p| self.parked_fits(p))
+    }
+
+    /// Record one parked-cache miss and log its fixed reason (or aggregate) at `STRATA_VERBOSE=1`. No request,
+    /// token, owner or conversation data is logged.
+    fn note_parked_miss(&mut self, reason: Option<ParkedMissReason>) {
+        self.parked.record_miss(reason);
+        crate::detail!("{}", crate::gpu_model::parked_miss_log_line(reason));
+    }
+
+    /// Current parked host-RAM prompt-cache pool gauges and cumulative outcome counters since the model loaded.
+    pub fn parked_cache_snapshot(&self) -> ParkedCacheSnapshot {
+        self.parked.snapshot(self.cache_ram)
+    }
+
     /// Make parked state `handle` the saved state of the current slot under `--kv-unified`. Unlike the non-unified
     /// `unpark`, the candidate is cloned first and pinned while outgoing and planned-victim snapshots are inserted:
     /// no snapshot insertion or LRU eviction can lose it. The exact growth plan is computed before any mutation, the
@@ -8017,6 +8159,56 @@ mod tests {
         assert_eq!(pool3.len(), 1);
         pool.unpin(h);
         assert!(pool.get(h).is_some(), "unpinned candidate remains retryable");
+    }
+
+    /// Equal-length eligible parked prefixes break ties by most recent `last_used`, then stable handle, and scoring
+    /// reads recency without changing it (the caller advances the stamp).
+    #[test]
+    fn parked_pool_best_prefix_orders_equal_length_by_last_used_then_handle() {
+        use super::{ParkedPool, Scope};
+        let scope = Scope::new(0, None);
+        let ids = [1u32, 2, 3, 4];
+        let mut pool = ParkedPool::default();
+        // Two eligible entries of the same length/scope (e.g. a retained sys copy and its replacement): distinct
+        // stable handles with equal access stamps first prove the deterministic handle tie-break.
+        let mut first = pool_entry(&ids, scope.clone(), false);
+        first.handle = 3;
+        first.last_used = 0;
+        let mut second = pool_entry(&ids, scope.clone(), false);
+        second.handle = 7;
+        second.last_used = 0;
+        pool.entries.extend([first, second]);
+        let query = [1u32, 2, 3, 4, 9];
+        assert_eq!(pool.best_prefix(&scope, &query, |_| true), Some((4, 7)), "newer stable handle wins a recency tie");
+        let stamps = pool.entries.iter().map(|p| p.last_used).collect::<Vec<_>>();
+        assert_eq!(pool.best_prefix(&scope, &query, |_| true), Some((4, 7)));
+        assert_eq!(pool.entries.iter().map(|p| p.last_used).collect::<Vec<_>>(), stamps, "lookup is read-only");
+        // Recency beats the handle tie-break, and lookup still leaves the stamps untouched.
+        assert!(pool.touch(3));
+        assert_eq!(pool.best_prefix(&scope, &query, |_| true), Some((4, 3)), "most recent last_used wins");
+        let touched = pool.entries.iter().map(|p| p.last_used).collect::<Vec<_>>();
+        assert_eq!(pool.best_prefix(&scope, &query, |_| true), Some((4, 3)));
+        assert_eq!(pool.entries.iter().map(|p| p.last_used).collect::<Vec<_>>(), touched, "lookup is read-only");
+        assert!(pool.touch(7));
+        assert_eq!(pool.best_prefix(&scope, &query, |_| true), Some((4, 7)));
+    }
+
+    /// Miss-reason labels and the verbose miss line are a fixed bounded set with no request, token, owner or
+    /// conversation data; an unprovable miss logs only the aggregate form.
+    #[test]
+    fn parked_miss_reasons_are_fixed_and_private() {
+        use super::{ParkedMissReason, parked_miss_log_line};
+        let labels: Vec<_> = ParkedMissReason::ALL.iter().map(|r| r.label()).collect();
+        assert_eq!(labels, ["scope_mismatch", "divergence_position", "capacity", "disabled"]);
+        for (i, r) in ParkedMissReason::ALL.into_iter().enumerate() {
+            assert_eq!(r.index(), i);
+            let line = parked_miss_log_line(Some(r));
+            assert_eq!(line, format!("parked cache miss: {}", r.label()));
+            for forbidden in ["owner", "conversation", "token", "prompt", "=", "42", "101"] {
+                assert!(!line.contains(forbidden), "{line:?} must stay fixed and private");
+            }
+        }
+        assert_eq!(parked_miss_log_line(None), "parked cache miss: aggregate");
     }
 
     /// A parked state's shape is its buffers, not how many tokens it holds: a KV copy holds one row per token of its
