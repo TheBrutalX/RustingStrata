@@ -279,15 +279,15 @@ struct Engine {
     /// low, medium, high, xhigh, max, or a number from 0 to 0.99 (Inkling 2). A request's own value wins.
     #[arg(long, value_parser = parse_effort)]
     reasoning_effort: Option<String>,
-    /// KV cache format (GPU): f16, q8 (q8_0, half KV memory), q4 (q4_0, quarter KV memory), or q2 (2-bit affine,
-    /// 5.3x smaller KV memory for 512k-1M ctx; numerics differ from f16). A "K-V" pair like f16-q8 sets the two
-    /// cache types independently.
+    /// KV cache format (GPU): f16, q8 (q8_0, half KV memory), q5 (5-bit codes), q4 (q4_0, quarter KV memory), q2
+    /// (2-bit affine, 5.3x smaller KV memory for 512k-1M ctx; numerics differ from f16), or the TurboQuant types
+    /// turbo4, turbo3, turbo2. A "K-V" pair like f16-q8 sets the two cache types independently.
     #[arg(long, default_value = "f16", value_parser = parse_kv_arg)]
     kv: String,
-    /// K cache type; overrides the K half of `--kv`. Supported: f16, q8, q4, q2, turbo4, turbo3, turbo2.
+    /// K cache type; overrides the K half of `--kv`. Supported: f16, q8, q5, q4, q2, turbo4, turbo3, turbo2.
     #[arg(long, value_parser = ["f16", "q8", "q5", "q4", "q2", "turbo4", "turbo3", "turbo2"])]
     k: Option<String>,
-    /// V cache type; overrides the V half of `--kv`. Supported: f16, q8, q4, q2, turbo4, turbo3, turbo2.
+    /// V cache type; overrides the V half of `--kv`. Supported: f16, q8, q5, q4, q2, turbo4, turbo3, turbo2.
     #[arg(long, value_parser = ["f16", "q8", "q5", "q4", "q2", "turbo4", "turbo3", "turbo2"])]
     v: Option<String>,
     /// GPU backend: cuda, vulkan or hip [default: cuda if it loads, else vulkan].
