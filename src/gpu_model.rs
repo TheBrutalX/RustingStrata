@@ -8199,6 +8199,27 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    /// Issue #176: the six-slot batched-prefill regression skips with this exact line when fewer than six slots fit.
+    fn batched_prefill_six_slot_skip(slots: usize) -> Option<String> {
+        (slots < 6).then(|| {
+            format!(
+                "SKIP: batched_prefill_seeds_each_slot_ngram_after_interleaving_forwards requires 6 slots to exercise batched prefill; only {slots} fit in VRAM"
+            )
+        })
+    }
+
+    /// Issue #176: five fitted slots produce the skip line; six run the batched assertions.
+    #[test]
+    fn batched_prefill_six_slot_skip_boundary() {
+        assert_eq!(
+            batched_prefill_six_slot_skip(5).as_deref(),
+            Some(
+                "SKIP: batched_prefill_seeds_each_slot_ngram_after_interleaving_forwards requires 6 slots to exercise batched prefill; only 5 fit in VRAM"
+            )
+        );
+        assert_eq!(batched_prefill_six_slot_skip(6), None);
+    }
+
     /// Issue #55: a genuinely batched prefill (non-unified, more slots than `STEP_ROWS`) must seed every job's
     /// n-gram drafter from that job's own prompt, even after `between` ran other slots' forwards over the shared
     /// hidden-row slab. Five distinct repeating cycles give each slot a known, different `draft(1, 4)`.
@@ -8220,6 +8241,11 @@ mod tests {
         // unified KV keep the batched path; chunk 8 and ctx 64 hold five 16-token prompts (CLI: --parallel 6,
         // --chunk 8, --ctx 64, --mtp 0, --spec-type ngram-simple, without --kv-unified).
         let mut gm = GpuModel::load_slots(&m, bk, 64, 8, 0, 6).unwrap();
+        if let Some(skip) = batched_prefill_six_slot_skip(gm.slots()) {
+            eprintln!("{skip}");
+            std::fs::remove_dir_all(&dir).ok();
+            return;
+        }
         assert_eq!(gm.slots(), 6, "six slots must fit to exercise the batched path");
         assert!(gm.batch_cap() >= 5, "no batched prefill: capacity {}", gm.batch_cap());
         assert!(!gm.mtp_active(), "the tiny fixture must not load an MTP head");
