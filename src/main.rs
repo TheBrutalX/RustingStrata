@@ -7,7 +7,7 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::AtomicUsize;
 use rusting_strata::{detail, say, term};
 use rusting_strata::model::{Model, State};
-use rusting_strata::{backend, gpu_model::{GpuModel, KvPlan, SegmentSink, rpc::Remote}};
+use rusting_strata::{backend, gpu_model::{GpuModel, KvPlan, ParkedMissReason, SegmentSink, rpc::Remote}};
 use rusting_strata::{config::ModelConfig, gguf::Gguf, hf, ops, ops::{Sampler, ThinkBoundary}, quant::GgmlType, serve, tokenizer::Tokenizer};
 use rusting_strata::chat::{Hold, Jinja, Msg, Template, Think};
 use rusting_strata::jinja::JinjaTemplate;
@@ -8542,6 +8542,16 @@ fn gpu_model_stats(g: &GpuModel, s: &mut serve::Stats) {
     s.experts = g.parts().any(|p| p.cache.is_some()).then(|| g.parts().fold((0, 0), |a, p| (a.0 + p.hits as u64, a.1 + p.misses as u64)));
     s.drafts = (g.drafts.0 > 0).then_some((g.drafts.0 as u64, g.drafts.1 as u64));
     s.draft_kind = (g.drafts.0 > 0).then(|| gpu_draft_kind(g));
+    let pc = g.parked_cache_snapshot();
+    s.parked_cache = Some(serve::ParkedCacheStats {
+        entries: pc.entries, bytes: pc.bytes, capacity_bytes: pc.capacity_bytes,
+        hits: pc.hits, misses: pc.misses,
+        miss_scope_mismatch: pc.miss_reason(ParkedMissReason::ScopeMismatch),
+        miss_divergence_position: pc.miss_reason(ParkedMissReason::DivergencePosition),
+        miss_capacity: pc.miss_reason(ParkedMissReason::Capacity),
+        miss_disabled: pc.miss_reason(ParkedMissReason::Disabled),
+        evictions: pc.evictions, restores: pc.restores,
+    });
 }
 
 /// One `/slots` record. `cap`/`live`/`pinned` are the slot's real KV capacity, live history and pin; `saved` is

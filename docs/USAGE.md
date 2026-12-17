@@ -1021,6 +1021,19 @@ reports it as `usage.prompt_tokens_details.cached_tokens`.
   serialising the pool during a prefill, and not by an explicit `action=checkpoint`. Without `--prompt-cache`, parked
   LRU entries are not durable across a restart — explicit checkpoints and `--slot-archive-on-shutdown` saves remain
   the durable options.
+- `/metrics` (admin key only, like `/api/stats`) exports the parked prompt-cache pool while a model is loaded. All
+  values are numeric and never contain prompt text, token ids, owner ids or conversation ids. Counters reset with
+  the loaded model (a model load/unload starts a new counting period); the pool is global across slots, so there
+  are no `/slots` fields for it. Counters: `strata_parked_cache_hits_total` (real prefill reuse of a parked prefix,
+  not a scheduler or archive scoring probe), `strata_parked_cache_misses_total` (prefills that did not reuse a
+  parked prefix), `strata_parked_cache_miss_reasons_total{reason="scope_mismatch|divergence_position|capacity|disabled"}`
+  (the subset with a provable fixed reason; a cold or otherwise unprovable miss only increments the aggregate
+  misses; `capacity` means a same-scope prefix candidate does not fit this slot/model's buffers),
+  `strata_parked_cache_restores_total` (parked prefixes successfully installed into a slot) and
+  `strata_parked_cache_evictions_total` (entries removed by the `--cache-ram` budget LRU, not restore consumption
+  or prefix replacement). Gauges: `strata_parked_cache_capacity_bytes`, `strata_parked_cache_bytes` and
+  `strata_parked_cache_entries`. With `STRATA_VERBOSE=1` a miss prints only one fixed reason or `aggregate`.
+  Archive metrics (`strata_slot_archive_*`) remain separate and unchanged.
 - With customer keys, each key reuses only its own cached conversations. See [HOSTING.md](HOSTING.md).
 - A `conversation_id` on the request narrows slot reuse and archive hits further to that conversation; without it,
   reuse is by token prefix within the same API-key owner.

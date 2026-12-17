@@ -668,10 +668,6 @@ impl GpuModel<'_> {
         let stashed = self.sys.as_ref().filter(|_| self.sys_scope.matches(scope.owner, scope.conversation.as_deref()))
             .map_or(0, |s| if tokens[..keep].starts_with(&s.3) { s.3.len() } else { 0 });
         let extends = hit > 0 && hit >= stashed && self.saved_scope == scope && tokens[..keep].starts_with(&self.saved_ids);
-        // Why a request reused nothing (the caller reports only the count): one line per request at STRATA_VERBOSE=1.
-        crate::detail!("cache_begin: keep {keep} of {} windowed {win} | saved {hit} (owner {} vs {}) | stash {stashed} (owner {} vs {}) | parked {} {:?}",
-            tokens.len(), self.saved_owner, scope.owner, self.sys_owner, scope.owner, self.parked.len(),
-            self.parked.recent(usize::MAX).iter().map(|p| (p.scope.owner, p.ids.len())).collect::<Vec<_>>());
         // The longest parked state this prompt continues, if it beats the saved one and the stash. Only a state whose
         // buffers this prompt's shape still fits: an image prompt leaves the head aside, so a state parked with it is
         // skipped, not dropped, and the text prompt that follows takes it back. Scope keeps a state within its owner
@@ -679,29 +675,39 @@ impl GpuModel<'_> {
         let best = self.parked.best_prefix(&scope, &tokens[..keep], |p| self.parked_fits(p))
             .filter(|&(n, _)| n > stashed && !(extends && n <= hit));
         if live > 0 && live >= stashed && best.map_or(true, |(n, _)| n <= live) && (live > hit || !extends) {
+            let reason = self.parked_miss_reason(&scope, tokens, keep);
+            self.note_parked_miss(reason);
             return Ok(live);
         }
         let reused = if let Some((n, handle)) = best {
             let copy = self.parked.get(handle).filter(|p| p.sys).map(|p| p.clone_entry());
             self.parked.touch(handle);
             self.unpark(handle)?;
+            self.parked.record_hit();
+            self.parked.record_restore();
             if let Some(c) = copy { self.insert_parked(c); }
             n
         } else if extends {
+            let reason = self.parked_miss_reason(&scope, tokens, keep);
             self.restore_state()?;
+            self.note_parked_miss(reason);
             hit
         } else if stashed > 0 {
             // A kept reply this prompt does not continue (its reasoning dropped, a regenerate): the prompt goes on
             // from the history before it, so the reply state is not worth a host copy of its KV.
+            let reason = self.parked_miss_reason(&scope, tokens, keep);
             if !self.reply_on_stash() { self.park()?; }
             self.unstash()?;
+            self.note_parked_miss(reason);
             stashed
         } else {
             // Park the history before a kept reply rather than the reply: a later prompt that returns to that
             // conversation renders the reply as its history does, not as it was decoded.
+            let reason = self.parked_miss_reason(&scope, tokens, keep);
             if self.reply_on_stash() { self.unstash()?; }
             self.park()?;
             self.reset()?;
+            self.note_parked_miss(reason);
             0
         };
         self.reply_kept = false;
@@ -742,25 +748,34 @@ impl GpuModel<'_> {
             && (!extends || n > hit)
         {
             crate::detail!("cache_begin_unified: unparking {n} tokens from the RAM prefix pool");
-            return self.unpark_unified(handle);
+            let reused = self.unpark_unified(handle)?;
+            self.parked.record_hit();
+            self.parked.record_restore();
+            return Ok(reused);
         }
         // The live sequence may be longer than the saved prefix (the reply decoded after the prompt boundary): keep
         // it when it continues the prompt, even if the saved prefix alone would be shorter. A prompt that does not
         // extend the saved prefix will overwrite it at the end of this prefill, so park it in RAM first.
         if live > 0 && (live > hit || !extends) {
+            let reason = self.parked_miss_reason(&scope, tokens, keep);
             if !extends && hit > 0 { let _ = self.park_ram()?; }
+            self.note_parked_miss(reason);
             return Ok(live);
         }
         if extends {
+            let reason = self.parked_miss_reason(&scope, tokens, keep);
             self.restore_state()?;
+            self.note_parked_miss(reason);
             Ok(hit)
         } else {
             // Divergence: keep the outgoing prefix in the bounded RAM pool so the conversation can be restored
             // later. The synchronous archive write on the admission path is skipped under a unified budget; explicit
             // checkpoints and graceful-shutdown saves still write to disk.
+            let reason = self.parked_miss_reason(&scope, tokens, keep);
             if self.reply_on_stash() { self.unstash()?; }
             let _ = self.park_ram()?;
             self.reset()?;
+            self.note_parked_miss(reason);
             Ok(0)
         }
     }
@@ -2456,6 +2471,9 @@ mod tests {
         let (_, ra) = gm.prefill_cached(&a, 0, 4).unwrap();
         assert_eq!(ra, 4, "the parked A prefix must be reused, not re-prefilled");
         assert_eq!(gm.saved_ids, a[..4]);
+        let hits = gm.parked_cache_snapshot();
+        assert_eq!((hits.hits, hits.restores), (1, 1), "a successful RAM restore counts as one hit and one restore");
+        assert!(hits.bytes > 0 && hits.bytes <= hits.capacity_bytes && hits.capacity_bytes == (8 << 20));
 
         // A different owner cannot use the unscoped parked state.
         gm.owner = 1;
@@ -2566,8 +2584,11 @@ mod tests {
         let entry_bytes = gm.parked.iter().next().unwrap().bytes();
         assert!(gm.parked.iter().all(|p| p.bytes() == entry_bytes), "A and B have the same copied payload size");
         gm.cache_ram = 2 * entry_bytes;
-        // Score a matching A: this must advance A's last_used so B, not A, is the next LRU victim.
+        // Score a matching A: this must advance A's last_used so B, not A, is the next LRU victim. Scoring is a
+        // probe, not a real cache use: it must not count a hit or a restore.
         assert_eq!(gm.best_parked_prefix(0, None, &a, 4).map(|(n, _)| n), Some(4));
+        let probe = gm.parked_cache_snapshot();
+        assert_eq!((probe.hits, probe.restores), (0, 0), "a scoring probe is not a cache hit");
         // Insert C by parking the current saved boundary with C's tokens (same token-row shape and payload size).
         gm.saved_ids = c[..4].to_vec();
         gm.saved_pos = 4;
@@ -2579,6 +2600,10 @@ mod tests {
         assert!(ids.iter().any(|p| p == &a[..4]), "the scored A must survive");
         assert!(!ids.iter().any(|p| p == &b[..4]), "the unscored B must be evicted");
         assert!(gm.parked.iter().map(|p| p.bytes()).sum::<usize>() <= gm.cache_ram);
+        let evicted = gm.parked_cache_snapshot();
+        assert_eq!(evicted.evictions, 1, "only the budget-driven LRU removal is an eviction");
+        assert_eq!((evicted.entries, evicted.bytes, evicted.capacity_bytes),
+            (2, 2 * entry_bytes as u64, gm.cache_ram as u64));
     }
 
     /// Exact owner + conversation scoping on the pool lookup: foreign scopes are misses that leave the parked entry
@@ -2635,11 +2660,83 @@ mod tests {
         gm.insert_parked(pk);
         gm.reset().unwrap();
         assert_eq!(gm.parked.len(), 1);
+        let before = gm.parked_cache_snapshot();
         let (_, reused) = gm.prefill_cached(&a, 0, 4).unwrap();
         assert_eq!(reused, 0, "an incompatible-shape entry must be a cache miss");
+        let after = gm.parked_cache_snapshot();
+        assert_eq!(after.misses - before.misses, 1);
+        assert_eq!(after.hits, before.hits);
+        assert_eq!(after.miss_reason(crate::gpu_model::ParkedMissReason::Capacity)
+            - before.miss_reason(crate::gpu_model::ParkedMissReason::Capacity), 1,
+            "a same-scope prefix candidate that does not fit is a capacity miss");
         assert_eq!(gm.parked.len(), 1, "the incompatible entry must remain parked");
         assert!(gm.parked.iter().any(|p| p.ids == a[..4] && p.bytes() == corrupted_bytes
             && p.parts[0].kv[0].len() == corrupted_kv_len), "the incompatible entry must stay untouched");
+    }
+
+    /// Miss classification at the real cache-use boundary is read-only and bounded: disabled, scope mismatch,
+    /// divergence position and capacity are only recorded when provable; a cold empty pool adds an aggregate miss
+    /// without inventing a reason; a real restore increments both hit and restore only after installation succeeds.
+    #[test]
+    fn parked_cache_miss_reasons_are_bounded_and_aggregate_when_unprovable() {
+        use crate::gpu_model::ParkedMissReason;
+        let path = write_tiny_qwen3_gguf("parked_miss_reasons");
+        let gg = Gguf::open(&path.0).unwrap();
+        let m = Model::load(&gg).unwrap();
+        let a = [1u32, 2, 3, 4, 5];
+        let b = [9u32, 8, 7, 6, 5];
+
+        // Disabled: cache_ram = 0 is provable even with an empty pool.
+        let mut off = GpuModel::load(&m, StubBackend::new(), 64, 4, 0, 0).unwrap();
+        off.cache_ram = 0;
+        off.owner = 0;
+        let (_, r) = off.prefill_cached(&a, 0, 4).unwrap();
+        assert_eq!(r, 0);
+        let s = off.parked_cache_snapshot();
+        assert_eq!((s.hits, s.misses, s.restores, s.entries, s.capacity_bytes), (0, 1, 0, 0, 0));
+        assert_eq!(s.miss_reason(ParkedMissReason::Disabled), 1);
+        assert_eq!(s.miss_reasons.iter().sum::<u64>(), 1);
+
+        let mut gm = GpuModel::load(&m, StubBackend::new(), 64, 4, 0, 0).unwrap();
+        gm.cache_ram = 8 << 20;
+        gm.owner = 0;
+        gm.conversation = None;
+        // Cold/empty enabled pool: aggregate miss only, no invented reason.
+        gm.prefill_cached(&a, 0, 4).unwrap();
+        let s = gm.parked_cache_snapshot();
+        assert_eq!((s.hits, s.misses, s.restores, s.entries), (0, 1, 0, 0));
+        assert_eq!(s.miss_reasons, [0; 4], "a cold empty pool has no provable reason");
+        // Divergence parks A; a foreign owner presenting A's exact tokens is a provable scope mismatch.
+        gm.prefill_cached(&b, 0, 4).unwrap();
+        assert_eq!(gm.parked.len(), 1);
+        let before = gm.parked_cache_snapshot();
+        gm.owner = 1;
+        let (_, r) = gm.prefill_cached(&a, 0, 4).unwrap();
+        assert_eq!(r, 0, "another owner cannot reuse A");
+        let after = gm.parked_cache_snapshot();
+        assert_eq!((after.hits - before.hits, after.restores - before.restores, after.misses - before.misses), (0, 0, 1));
+        assert_eq!(after.miss_reason(ParkedMissReason::ScopeMismatch)
+            - before.miss_reason(ParkedMissReason::ScopeMismatch), 1);
+        assert_eq!(after.miss_reasons.iter().sum::<u64>() - before.miss_reasons.iter().sum::<u64>(), 1);
+
+        // A same-scope prompt that diverges from every parked prefix is a provable divergence_position miss.
+        gm.owner = 0;
+        let before = gm.parked_cache_snapshot();
+        let c = [21u32, 22, 23, 24, 25];
+        let (_, r) = gm.prefill_cached(&c, 0, 4).unwrap();
+        assert_eq!(r, 0);
+        let after = gm.parked_cache_snapshot();
+        assert_eq!(after.misses - before.misses, 1);
+        assert_eq!(after.miss_reason(ParkedMissReason::DivergencePosition)
+            - before.miss_reason(ParkedMissReason::DivergencePosition), 1);
+
+        // Returning to A reuses the parked prefix: one hit and one restore, with no miss for this request.
+        let before = gm.parked_cache_snapshot();
+        let (_, r) = gm.prefill_cached(&a, 0, 4).unwrap();
+        assert_eq!(r, 4, "A must come back from the parked pool");
+        let after = gm.parked_cache_snapshot();
+        assert_eq!((after.hits - before.hits, after.restores - before.restores, after.misses - before.misses), (1, 1, 0));
+        assert_eq!(after.miss_reasons, before.miss_reasons, "a hit does not add a miss reason");
     }
 
     /// Exact copied-payload accounting, duplicate/prefix replacement, and an oversized entry rejected without
@@ -2760,15 +2857,22 @@ mod tests {
         // Fail real growth allocations on restore; call the unified cache entry directly so the failure happens
         // inside the unpark path (after the outgoing snapshot, not at the request admission preflight).
         control.arm_fail_min(1024);
+        let before = gm.parked_cache_snapshot();
         let err = gm.cache_begin_unified(&a, ak).unwrap_err();
         assert!(!err.to_string().is_empty(), "a full card must fail the restore");
         control.disarm();
+        let failed = gm.parked_cache_snapshot();
+        assert_eq!((failed.hits, failed.restores), (before.hits, before.restores),
+            "a failed restore is neither a cache hit nor a successful restore");
+        assert_eq!(failed.entries, 1, "the candidate remains the only entry");
         assert!(gm.parked.iter().any(|p| p.ids == a[..ak]), "the pinned candidate must survive a failed restore");
         assert_ne!(gm.saved_ids.as_slice(), &a[..ak], "the failed restore must not install the parked prefix");
         // Retry once the card has room again: the still-parked candidate is restored and consumed.
         let reused = gm.cache_begin_unified(&a, ak)
             .unwrap_or_else(|e| panic!("retry after failed restore: {e:#}"));
         assert_eq!(reused, ak, "the retry must reuse the surviving candidate");
+        let restored = gm.parked_cache_snapshot();
+        assert_eq!((restored.hits - before.hits, restored.restores - before.restores), (1, 1));
         assert!(!gm.parked.iter().any(|p| p.ids == a[..ak]), "an accepted restore consumes the candidate");
     }
 

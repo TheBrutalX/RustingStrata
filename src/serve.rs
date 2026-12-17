@@ -1009,6 +1009,23 @@ pub struct SlotSnapshot {
     pub pinned: bool,
 }
 
+/// Parked host-RAM prompt-cache counters and pool gauges exported on `/metrics` (global pool, reset with the loaded
+/// model). Never contains prompt text, token ids, owner ids or conversation ids.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ParkedCacheStats {
+    pub entries: u64,
+    pub bytes: u64,
+    pub capacity_bytes: u64,
+    pub hits: u64,
+    pub misses: u64,
+    pub miss_scope_mismatch: u64,
+    pub miss_divergence_position: u64,
+    pub miss_capacity: u64,
+    pub miss_disabled: u64,
+    pub evictions: u64,
+    pub restores: u64,
+}
+
 /// What the chat page's side panel shows about the server, kept by the request loop and answered by the reader
 /// threads (`GET /api/stats`), so it is current while a reply is generated or a model loads.
 #[derive(Clone, serde::Serialize)]
@@ -1045,6 +1062,9 @@ pub struct Stats {
     pub drafts: Option<(u64, u64)>,
     /// Label for `drafts` (used for the unload summary of `Runner::Own` models).
     pub draft_kind: Option<&'static str>,
+    /// Parked prompt-cache gauges/counters while a model is loaded, exported on `/metrics` only (not in `/api/stats`).
+    #[serde(skip)]
+    pub parked_cache: Option<ParkedCacheStats>,
     /// Replies being generated, and their tokens so far.
     pub busy: usize,
     pub live_tokens: usize,
@@ -1257,7 +1277,8 @@ impl Default for Stats {
         Stats {
             model: None, file: String::new(), loading: false, unloaded: false, backend: String::new(),
             device: String::new(), ctx: 0, ctx_train: None, slots: 0, own: false, efforts: Vec::new(),
-            vram: None, ram_cap: None, experts: None, drafts: None, draft_kind: None, busy: 0, live_tokens: 0,
+            vram: None, ram_cap: None, experts: None, drafts: None, draft_kind: None, parked_cache: None,
+            busy: 0, live_tokens: 0,
             slot_list: Vec::new(), slot_held: Vec::new(), slot_prefill: Vec::new(), slot_pinned: Vec::new(),
             state: "idle", live_prompt: 0, live_prompt_read: 0, live_prefill_tok_s: 0.0,
             prefill_base: 0, prefill_started: None,
@@ -1354,6 +1375,24 @@ impl Stats {
         if let Some((h, x)) = self.experts {
             m("expert_hits_total", "counter", "Routed experts found on the GPU since the model loaded.", h);
             m("expert_misses_total", "counter", "Routed experts computed on the CPU since the model loaded.", x);
+        }
+        if let Some(p) = self.parked_cache {
+            m("parked_cache_capacity_bytes", "gauge", "Configured host-RAM cap of the parked prompt-cache pool in bytes.", p.capacity_bytes);
+            m("parked_cache_bytes", "gauge", "Copied payload bytes currently held by the parked prompt-cache pool.", p.bytes);
+            m("parked_cache_entries", "gauge", "Saved states currently held by the parked prompt-cache pool.", p.entries);
+            m("parked_cache_hits_total", "counter", "Prompt prefills that reused a prefix from the parked prompt-cache pool.", p.hits);
+            m("parked_cache_misses_total", "counter", "Prompt prefills that did not reuse a parked prompt-cache prefix.", p.misses);
+            m("parked_cache_evictions_total", "counter", "Parked prompt-cache entries evicted by the --cache-ram budget.", p.evictions);
+            m("parked_cache_restores_total", "counter", "Parked prompt-cache prefixes successfully installed into a slot.", p.restores);
+            s += "# HELP strata_parked_cache_miss_reasons_total Parked prompt-cache misses by bounded reason.\n# TYPE strata_parked_cache_miss_reasons_total counter\n";
+            for (reason, v) in [
+                ("scope_mismatch", p.miss_scope_mismatch),
+                ("divergence_position", p.miss_divergence_position),
+                ("capacity", p.miss_capacity),
+                ("disabled", p.miss_disabled),
+            ] {
+                s += &format!("strata_parked_cache_miss_reasons_total{{reason=\"{reason}\"}} {v}\n");
+            }
         }
         s
     }
