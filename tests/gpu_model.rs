@@ -1995,10 +1995,13 @@ fn reclaim_keeps_the_configured_drafter_and_reseeds_it() {
     for (bk, gpu) in common::backends() {
         let mut gm = GpuModel::load_slots_kv_mtp(&m, gpu, 1024, 64, 512 << 20, 2, 2, true).unwrap();
         gm.adapt_every = 0;
+        // S5b: a non-empty victim is reclaimed only after its exact-scope state is saved in the L2 RAM pool, so
+        // both trades save a reusable boundary (prefill_cached) under a host cache before the other slot grows.
+        gm.cache_ram = 512 << 20;
         for s in 0..2 { gm.set_slot_ngram(s, Some(NgramDrafter::new(cfg(), Some(&tok)).unwrap())); }
         let p = tok.encode(text).unwrap();
         gm.use_slot(0);
-        gm.prefill(&p).unwrap();
+        gm.prefill_cached(&p, 0, p.len() - 1).unwrap();
         gm.ngram.as_mut().unwrap().begin(&p);
         assert_eq!(gm.slot_ngram(0).unwrap().history, p);
         // Slot 1 grows and reclaims slot 0's inactive KV.
@@ -2007,7 +2010,7 @@ fn reclaim_keeps_the_configured_drafter_and_reseeds_it() {
         gm.set_active(&[false, true]);
         gm.use_slot(1);
         let long = tok.encode(&"The quick brown fox jumps over the lazy dog. ".repeat(80)).unwrap();
-        gm.prefill(&long).unwrap();
+        gm.prefill_cached(&long, 0, long.len() - 1).unwrap();
         gm.ngram.as_mut().unwrap().begin(&long);
         assert!(gm.slot_tokens(0).is_empty(), "{bk}: slot 0 was not reclaimed");
         assert!(gm.slot_ngram_any(0), "{bk}: the reclaim removed the configured drafter");
@@ -2017,6 +2020,8 @@ fn reclaim_keeps_the_configured_drafter_and_reseeds_it() {
         // reclaim the inactive slot 1 (whose drafter stays configured, reset).
         gm.set_active(&[true, false]);
         gm.use_slot(0);
+        gm.owner = 0;
+        gm.conversation = None;
         let (logits, _) = gm.prefill_cached(&p, 0, p.len() - 1).unwrap();
         assert_eq!(gm.slot_ngram(0).unwrap().history, p, "{bk}: readmission did not reseed the drafter");
         let t = ops::argmax(&logits) as u32;

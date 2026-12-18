@@ -814,11 +814,13 @@ curl -s -X POST -H 'Content-Type: application/json' \
   ```
 
 - `--kv-unified`: a restore grows the slot exactly to the restored token count (not by the proactive prefill step)
-  and reclaims only inactive slots. If the growth
-  needs a non-empty victim, the restore answers `409` unless the request has `&force=1`; with force those idle
-  victims are erased. A restored slot is pinned until a request uses it or `action=erase` clears it, so another
-  slot's growth cannot take the restored KV. The next prompt from the same key that starts with the restored tokens
-  reuses them (`cached_tokens > 0`) instead of prefilling from zero.
+  and reclaims only inactive slots. If the growth needs a non-empty victim, this explicit restore answers `409`
+  unless the request has `&force=1`; with force those idle victims are erased (best-effort RAM parking only, not the
+  automatic archive rule). These manual preflight/eviction semantics are unchanged; automatic archive restore never
+  uses `force=1` and follows the stricter L2-preservation rule in [Conversation archive](#conversation-archive). A
+  restored slot is pinned until a request uses it or `action=erase` clears it, so another slot's growth cannot take
+  the restored KV. The next prompt from the same key that starts with the restored tokens reuses them
+  (`cached_tokens > 0`) instead of prefilling from zero.
 - Privacy: a file is plaintext. It holds the full token history (prompt, system prompt, tools and generated tokens)
   and the KV/recurrent state, not a compressed transcript. Its size is roughly the slot state (KV plus
   DeltaNet/MTP/PLE/QSA state plus 4 bytes per token of history); a 1M-token q8 slot is about 10.9 GB with the
@@ -829,9 +831,11 @@ curl -s -X POST -H 'Content-Type: application/json' \
 
 `serve --slot-archive-dir DIR` turns slot state files into a cache the server manages itself. Before a slot
 is reused for a prompt that does not extend its history, before `--kv-unified` reclaims it, and before an
-automatic restore overwrites a free slot's conversation, the server checkpoints its state to `DIR`. A later
-request whose prompt starts with an archived history restores that state into a free slot and prefills only the
-new suffix. The client keeps sending the full message list and sees the usual
+automatic restore overwrites a free slot's conversation, the server preserves its state: outside unified or for
+explicit checkpoints that is the archive in `DIR`; under `--kv-unified` the first-choice copy is the bounded
+host-RAM L2 prompt cache (`--cache-ram`), with non-blocking asynchronous spill toward the archive when eligible. A
+later request whose prompt starts with an archived history restores that state into an idle slot and prefills only
+the new suffix. The client keeps sending the full message list and sees the usual
 `usage.prompt_tokens_details.cached_tokens`. No client change is required: without a conversation id everything
 matches by tokens exactly as before.
 
@@ -955,11 +959,16 @@ curl -s -X POST -H 'Content-Type: application/json' -d '{}' \
   has owner 0, so the archive is shared by all clients. With keys, `GET /slots/archive`, `DELETE`,
   `POST /slots/archive/{id}?action=pin|unpin`, `POST /slots/archive/gc` and `POST /slots/{id}?action=checkpoint`
   are admin-only: a customer key gets `403`, like the explicit slot routes.
-- **Unified KV.** Automatic restore uses a free slot only, never takes a slot a request holds, and never forces.
-  If that free slot holds another conversation, the server checkpoints it before the restore overwrites it. If
-  the growth would need a non-empty reclaim victim, the server skips the archive hit and prefills normally; that
-  is not a `409`. An explicit `action=restore` keeps its `force=1` behavior. A restored slot is pinned until the
-  request is admitted or `action=erase` clears it, so a reclaim cannot take it between restore and admission.
+- **Unified KV.** Automatic restore uses an idle slot only (not held, prefilling, pinned, admitted in the batch,
+  active in the model, queued, or carrying a conflicting pending KV/quota claim), never takes a protected slot,
+  and never forces. Under `--kv-unified` it may reclaim an idle **non-empty** victim or overwrite a non-empty
+  restore target only after preserving its exact-scope state in a confirmed, pinned host-RAM L2 `ParkedPool`
+  handle (`--cache-ram`) before any shrink; a handle-less/uncommitted asynchronous spill is not enough. If the
+  plan needs any protected/uncertain victim, the target state cannot be preserved, or the L2 copy is unavailable
+  (including an oversized state), the server skips the archive hit, drops the archive lease and prefills normally;
+  that is not a `409` (prefill may still fail with its own clean admission error if it cannot fit). An explicit
+  `action=restore` keeps its `force=1` behavior unchanged. A restored slot is pinned until the request is admitted
+  or `action=erase` clears it, so a reclaim cannot take it between restore and admission.
 - **Best effort.** A missing, corrupt, truncated, foreign or owner-mismatched entry is a cache miss, not a
   request error: the chat still runs and prefills from position 0. A read or write that fails at run time is
   logged and skipped (a lookup is a miss); a directory that cannot be opened at startup stops the server with
@@ -1005,12 +1014,15 @@ reports it as `usage.prompt_tokens_details.cached_tokens`.
 - A request with another history, such as an agent's side request for a title, parks the conversation in host memory
   (`--cache-ram`). The next request that continues it takes it back.
 - Under `--kv-unified` this bounded host-RAM pool is the first-level prefix cache for all slots. A diverging prompt
-  parks its saved prefix (and a slot about to be reclaimed parks its state) instead of writing a 1–2 GB v2 archive
-  checkpoint on the request path; a later same-owner request whose tokens continue that exact saved prefix restores
-  it from RAM after an exact KV preflight. A parked entry keeps the owner and optional `conversation_id` that created
-  it. A full or disabled pool is a cache miss, not a synchronous disk fallback: the prefix is simply re-prefilled.
-  `--cache-ram` bounds the copied payload bytes, with least-recently-parked eviction; token ids and scope metadata
-  are not counted. Parked states are volatile and process-local unless `--prompt-cache` is set.
+  parks its saved prefix instead of writing a 1–2 GB v2 archive checkpoint on the request path; a later same-owner
+  request whose tokens continue that exact saved prefix restores it from RAM after an exact KV preflight. A parked
+  entry keeps the owner and optional `conversation_id` that created it. A full or disabled pool is a cache miss,
+  not a synchronous disk fallback: the prefix is simply re-prefilled. Unified reclaim of a non-empty idle slot, and
+  automatic archive restore overwriting a non-empty restore target, save and pin the exact-scope state in this pool
+  before any shrink/overwrite; if that L2 copy is missing (including an oversized state with only a handle-less
+  asynchronous spill), the slot is left untouched and admission fails cleanly or automatic restore falls back to
+  prefill. `--cache-ram` bounds the copied payload bytes, with least-recently-parked eviction; token ids and scope
+  metadata are not counted. Parked states are volatile and process-local unless `--prompt-cache` is set.
 - `--prompt-cache PATH` keeps the last conversation and the newest 4 parked ones over a restart or model switch.
   Pass a file for a single model, or a directory (existing, or ending with `/`) to store one
   `<model>-<hash>.stratapc` file per model path so switching models keeps each model's cache. Each file is only read

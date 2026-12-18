@@ -7252,14 +7252,132 @@ fn archive_lookup(archive: &ArchiveHandle, owner: u64, conversation: Option<&str
     }
 }
 
-/// An automatic restore is only allowed when the exact KV plan is feasible and every victim other than the target
-/// is empty. An infeasible/missing plan is blocked too: never force an eviction for a disk hit. A blocked hit
-/// leaves the slot untouched and falls back to ordinary prefill.
-fn restore_blocked(plan: Option<&[usize]>, target: usize, nonempty: impl Fn(usize) -> bool) -> bool {
+/// Pure state of one planned unified victim for the S5b fail-closed predicate. Each boolean maps to one observed
+/// protection or model fact; `idle_victim_ok` is the single conjunction used by automatic restore and admission.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct VictimState {
+    /// The slot is the target of its own plan (never a victim).
+    target: bool,
+    /// Already admitted earlier in this scheduler batch.
+    admitted: bool,
+    /// Held by a request, prefilling, or pinned (restore target).
+    held: bool,
+    prefill: bool,
+    pinned: bool,
+    /// A queued decode step or speculative/verify/rollback job names the slot.
+    queued: bool,
+    /// Fresh `GpuModel::active` snapshot says the slot is held/protected.
+    active: bool,
+    /// The slot has its own pending KV request or overlaps another pending/quota claim.
+    pending: bool,
+    /// Published KV capacity is above the one-row floor.
+    above_floor: bool,
+    /// Published KV capacity matches every installed slot-capacity buffer.
+    coherent: bool,
+    /// A failed resize marked the slot invalid until reset.
+    invalid: bool,
+    /// The slot holds no live history and no saved state (no L2 copy required).
+    empty: bool,
+    /// A confirmed/obtainable exact-scope L2 `ParkedPool` copy exists for a non-empty slot.
+    l2_ready: bool,
+}
+
+/// The narrow S5b idle-victim predicate. Anything uncertain fails closed (returns false).
+fn idle_victim_ok(x: &VictimState) -> bool {
+    !x.target && !x.admitted && !x.held && !x.prefill && !x.pinned && !x.queued
+        && !x.active && !x.pending && x.above_floor && x.coherent && !x.invalid
+        && (x.empty || x.l2_ready)
+}
+
+/// Build the predicate state for slot `v` of `plan` targeting `target` from the scheduler batch/protections and the
+/// model's fresh active, request/quota-claim, capacity, coherence, validity and L2 snapshot facts.
+fn victim_state(s: &Sched, g: &mut GpuModel, admitted: &[(usize, Job)], v: usize, target: usize)
+    -> VictimState
+{
+    if v >= g.slots() || v >= s.held.len() {
+        return VictimState { target: v == target, ..Default::default() };
+    }
+    let empty = g.kv_slot_empty_for_reclaim(v);
+    let l2_ready = if empty { true } else { g.kv_l2_snapshot_available(v) };
+    VictimState {
+        target: v == target,
+        admitted: admitted.iter().any(|(x, _)| *x == v),
+        held: s.held.get(v).copied().unwrap_or(true),
+        prefill: s.prefill.get(v).copied().unwrap_or(true),
+        pinned: s.pinned.get(v).copied().unwrap_or(true),
+        queued: s.has_queued_work(v),
+        active: g.kv_active().get(v).copied().unwrap_or(true),
+        pending: g.kv_slot_pending_overlap(v, target),
+        above_floor: g.kv_caps().get(v).copied().unwrap_or(0) > 1,
+        coherent: g.kv_slot_capacity_coherent(v),
+        invalid: g.kv_slot_invalid_flag(v),
+        empty,
+        l2_ready,
+    }
+}
+
+fn victim_eligible(s: &Sched, g: &mut GpuModel, admitted: &[(usize, Job)], v: usize, target: usize) -> bool {
+    idle_victim_ok(&victim_state(s, g, admitted, v, target))
+}
+
+/// Single-slot automatic restore has no scheduler queue; only model protections and the L2 rule apply to a victim.
+fn single_restore_victim_eligible(g: &mut GpuModel, v: usize, target: usize) -> bool {
+    if v >= g.slots() || v == target { return false; }
+    let empty = g.kv_slot_empty_for_reclaim(v);
+    let l2_ready = if empty { true } else { g.kv_l2_snapshot_available(v) };
+    idle_victim_ok(&VictimState {
+        active: g.kv_active().get(v).copied().unwrap_or(true),
+        pending: g.kv_slot_pending_overlap(v, target),
+        above_floor: g.kv_caps().get(v).copied().unwrap_or(0) > 1,
+        coherent: g.kv_slot_capacity_coherent(v),
+        invalid: g.kv_slot_invalid_flag(v),
+        empty,
+        l2_ready,
+        ..Default::default()
+    })
+}
+
+/// Scheduler-side idle slot filter: not held/prefilling/pinned/admitted and no queued step/spec work.
+fn sched_slot_idle(s: &Sched, admitted: &[(usize, Job)], i: usize) -> bool {
+    i < s.held.len()
+        && !s.held.get(i).copied().unwrap_or(true)
+        && !s.prefill.get(i).copied().unwrap_or(true)
+        && !s.pinned.get(i).copied().unwrap_or(false)
+        && !admitted.iter().any(|(x, _)| *x == i)
+        && !s.has_queued_work(i)
+}
+
+/// Whether `rs` is an idle restore target (same full idle rule, not `!held` alone). `sl` is the request's fallback
+/// admission slot whose own pending reservation is allowed only when `rs == sl`.
+fn restore_target_ok(s: &Sched, g: &GpuModel, admitted: &[(usize, Job)], rs: usize, sl: usize) -> bool {
+    rs < g.slots()
+        && !s.held.get(rs).copied().unwrap_or(true)
+        && !s.prefill.get(rs).copied().unwrap_or(true)
+        && !s.pinned.get(rs).copied().unwrap_or(true)
+        && !admitted.iter().any(|(x, _)| *x == rs)
+        && !s.has_queued_work(rs)
+        && !g.kv_active().get(rs).copied().unwrap_or(true)
+        && g.kv_slot_usable_target(rs)
+        && (rs == sl || !g.kv_slot_has_pending_request(rs))
+        && !g.kv_slot_pending_overlap(rs, if rs == sl { sl } else { rs })
+}
+
+/// An automatic restore is allowed only when the exact KV plan is feasible and every victim other than the target
+/// passes the fail-closed idle/saved eligibility predicate. An infeasible/missing plan is blocked too: never force
+/// an eviction for a disk hit. A blocked hit leaves the slot untouched and falls back to ordinary prefill.
+fn restore_blocked(plan: Option<&[usize]>, target: usize, mut eligible: impl FnMut(usize) -> bool) -> bool {
     match plan {
         None => true,
-        Some(victims) => victims.iter().any(|&v| v != target && nonempty(v)),
+        Some(victims) => victims.iter().any(|&v| v != target && !eligible(v)),
     }
+}
+
+/// Fail-closed plan check for both automatic-restore plans: set the fresh active set, then verify every victim.
+fn plan_restore_blocked(s: &Sched, g: &mut GpuModel, admitted: &[(usize, Job)], plan: Option<&KvPlan>,
+                        target: usize) -> bool {
+    g.set_active(&s.active());
+    restore_blocked(plan.map(|p| p.victims.as_slice()), target,
+        |v| victim_eligible(s, g, admitted, v, target))
 }
 
 /// The setup for a format-2 async restore: one validated plan is built under the short archive lock and shared with
@@ -7360,25 +7478,57 @@ fn archive_before_single(archive: &ArchiveHandle, g: &mut GpuModel, owner: u64, 
         // prefix is RAM as well, so a shorter disk hit is not worth restoring.
         let ram = slot_archive::resident_reusable_prefix(saved, live, full, full_cursor).max(parked);
         if slot_archive::disk_hit_beats_resident(ram, hit.n_tokens, keep) {
-            // Automatic restore never evicts a non-empty slot (under a unified budget). An infeasible plan is blocked too.
+            // Fail-closed automatic-restore admission: an infeasible plan is blocked, and every non-target victim
+            // must be a provably idle slot (empty, or non-empty with an exact-scope L2 copy ready). Never force.
             let plan = g.kv_plan_exact(0, hit.n_tokens).ok();
             let blocked = restore_blocked(plan.as_ref().map(|p| p.victims.as_slice()), 0,
-                |v| !g.slot_tokens(v).is_empty());
+                |v| single_restore_victim_eligible(g, v, 0));
             if !blocked {
-                if !g.slot_tokens(0).is_empty() {
-                    if g.kv_unified() {
-                        let _ = g.park_slot_ram(0);
-                    } else {
+                let mut target_pin: Option<usize> = None;
+                let mut restore_ok = true;
+                if g.kv_unified() {
+                    // Preserve the restore target's old non-empty state in a pinned exact-scope L2 handle before any
+                    // shrink or overwrite. A miss skips the restore and falls back to ordinary prefill.
+                    if !g.kv_slot_empty_for_reclaim(0) {
+                        match g.kv_pin_saved_state(0) {
+                            Ok(Some(h)) => target_pin = Some(h),
+                            Ok(None) => {
+                                say!("archive: restore into slot 0 skipped: restore target state could not be preserved in RAM");
+                                restore_ok = false;
+                            }
+                            Err(e) => {
+                                say!("archive: restore into slot 0 skipped: preserving restore target state failed: {e:#}");
+                                restore_ok = false;
+                            }
+                        }
+                    }
+                    if restore_ok && let Some(plan) = plan.as_ref() && let Err(e) = g.kv_apply_exact_plan(0, plan) {
+                        say!("archive: restore into slot 0 skipped: {e:#}");
+                        restore_ok = false;
+                    }
+                    if restore_ok {
+                        match archive_restore(archive, g, 0, &hit, lease, &mut no_yield) {
+                            Ok(_) => {
+                                if let Some(h) = target_pin.take() { g.kv_unpin_saved(h); }
+                                g.use_slot(0);
+                                return;
+                            }
+                            Err(e) => say!("archive: restore into slot 0 (falling back to prefill): {e:#}"),
+                        }
+                    }
+                } else {
+                    if !g.slot_tokens(0).is_empty() {
                         let slot_conv = g.slot_conversation(0).map(str::to_string);
                         if let Err(e) = checkpoint_slot(archive, g, 0, 0, "evict", false, slot_conv.as_deref()) {
                             say!("archive: checkpoint slot 0 before restore: {e:#}");
                         }
                     }
+                    match archive_restore(archive, g, 0, &hit, lease, &mut no_yield) {
+                        Ok(_) => { g.use_slot(0); return; }
+                        Err(e) => say!("archive: restore into slot 0 (falling back to prefill): {e:#}"),
+                    }
                 }
-                match archive_restore(archive, g, 0, &hit, lease, &mut no_yield) {
-                    Ok(_) => { g.use_slot(0); return; }
-                    Err(e) => say!("archive: restore into slot 0 (falling back to prefill): {e:#}"),
-                }
+                if let Some(h) = target_pin.take() { g.kv_unpin_saved(h); }
             }
         }
         // A `lease` that was not moved into a restore is dropped here: nothing protects the entry any more.
@@ -7706,6 +7856,15 @@ impl Sched {
     /// Slots a request holds or is prefilling now; `GpuModel` may reclaim only from the others.
     fn active(&self) -> Vec<bool> {
         (0..self.held.len()).map(|i| self.held[i] || self.prefill[i] || self.pinned.get(i).copied().unwrap_or(false)).collect()
+    }
+
+    /// Whether any queued decode step or speculative job (`SpecStep`/`Verify`/`Rollback`) still targets `slot`.
+    fn has_queued_work(&self, slot: usize) -> bool {
+        self.steps.iter().any(|s| s.0 == slot)
+            || self.spec.iter().any(|j| match j {
+                Job::SpecStep { slot: s, .. } | Job::Verify { slot: s, .. } | Job::Rollback { slot: s, .. } => *s == slot,
+                _ => false,
+            })
     }
 
     /// The queued chat to start next: the one whose key holds the fewest slots, the oldest among those, so that one
@@ -8063,22 +8222,18 @@ fn scheduler_admission_result(job: &Job, result: anyhow::Result<KvPlan>) -> Resu
     }
 }
 
-/// Park the admitted plan's victims in the bounded RAM pool (pinning each while copied) before any planned shrink,
-/// then apply the whole-prompt reservation once. A failed apply clears the reservation so no guard leaks.
+/// Revalidate the admitted unified plan's victims with the narrow S5b idle predicate, then apply the whole-prompt
+/// reservation once. The model saves and pins the exact-scope L2 handle of every non-empty victim before shrinking
+/// it; any miss/failure clears the reservation/quota claim so no guard leaks and no victim is touched.
 fn park_and_apply_admission(s: &mut Sched, g: &mut GpuModel, slot: usize, plan: &KvPlan,
-                            saved: &mut std::collections::HashSet<usize>) -> anyhow::Result<()> {
+                            admitted: &[(usize, Job)]) -> anyhow::Result<()> {
     g.set_active(&s.active());
-    for &v in &plan.victims {
-        if v != slot && !g.slot_tokens(v).is_empty() && saved.insert(v) {
-            let pin = s.pinned.get(v).copied().unwrap_or(false);
-            if v < s.pinned.len() { s.pinned[v] = true; }
-            g.set_active(&s.active());
-            let _ = g.park_slot_ram(v);
-            if v < s.pinned.len() { s.pinned[v] = pin; }
-            g.set_active(&s.active());
-        }
+    if restore_blocked(Some(plan.victims.as_slice()), slot,
+        |v| victim_eligible(s, g, admitted, v, slot))
+    {
+        g.kv_clear_request(slot);
+        anyhow::bail!("unified KV: slot {slot} plan names a victim that is not an eligible idle saved slot");
     }
-    g.set_active(&s.active());
     if let Err(e) = g.kv_apply_request(slot, true) {
         g.kv_clear_request(slot);
         return Err(e);
@@ -8199,7 +8354,7 @@ impl Serving {
                         let job = s.chats.remove(j).unwrap();
                         g.set_active(&s.active());
                         match scheduler_admission_result(&job, g.kv_admit_request(sl, prompt_len)) {
-                            Ok(plan) => match park_and_apply_admission(&mut s, g, sl, &plan, &mut saved) {
+                            Ok(plan) => match park_and_apply_admission(&mut s, g, sl, &plan, &adm) {
                                 Ok(()) => { s.pinned[sl] = false; adm.push((sl, job)); }
                                 Err(err) => { let _ = scheduler_admission_result(&job, Err(err)); }
                             },
@@ -8213,7 +8368,6 @@ impl Serving {
                     let Job::Chat { ids, keep, owner, conversation, .. } = &s.chats[j] else { break };
                     // Copy the scalars so the borrow of `s.chats` ends before the admission/archive hooks need `&mut s`.
                     let (owner, keep, conversation) = (*owner, *keep, conversation.clone());
-                    let free = |i: usize| !s.held[i] && !adm.iter().any(|(x, _)| *x == i);
                     // The bounded RAM pool is global, not attached to a slot: score its best exact prefix once for
                     // this request. When it beats the resident states, prefer an empty slot so the parked copy can be
                     // installed without discarding another conversation's state (issue #189).
@@ -8221,7 +8375,7 @@ impl Serving {
                     // The free slot whose saved state the prompt extends the furthest, else the least recently used.
                     // A saved prefix is only reusable by the conversation that put it there (both `None` is the old
                     // behavior).
-                    let Some(mut sl) = (0..n).filter(|&i| free(i)).max_by_key(|&i| {
+                    let Some(mut sl) = (0..n).filter(|&i| sched_slot_idle(&s, &adm, i)).max_by_key(|&i| {
                         let (sv, _) = g.slot_saved(i);
                         let own = |scope: &rusting_strata::gpu_model::Scope| scope.matches(owner, conversation.as_deref());
                         let saved = if own(g.slot_saved_scope(i)) && ids[..keep].starts_with(sv) { sv.len() } else { 0 };
@@ -8270,13 +8424,14 @@ impl Serving {
                         if let Some((hit, lease)) = archive_lookup(archive, owner, conversation.as_deref(), ids, keep,
                             g.slot_fingerprint(), g.ctx())
                             && slot_archive::disk_hit_beats_resident(ram, hit.n_tokens, keep)
-                            && let Some(rs) = (0..n).filter(|&i| free(i))
+                            && let Some(rs) = (0..n).filter(|&i| sched_slot_idle(&s, &adm, i)
+                                    && restore_target_ok(&s, g, &adm, i, sl))
                                 .min_by_key(|&i| (if g.slot_tokens(i).is_empty() { 0u8 } else { 1 }, s.freed[i])) {
-                            // Under a unified KV budget, never evict a non-empty slot for an automatic restore.
+                            // Fail-closed automatic-restore admission for the prefix plan: only idle victims pass, and
+                            // a non-empty one needs a confirmed/obtainable exact-scope L2 copy. Never force.
                             g.set_active(&s.active());
                             let plan = g.kv_plan_exact(rs, hit.n_tokens).ok();
-                            let blocked = restore_blocked(plan.as_ref().map(|p| p.victims.as_slice()), rs,
-                                |v| !g.slot_tokens(v).is_empty());
+                            let blocked = plan_restore_blocked(&s, g, &adm, plan.as_ref(), rs);
                             if !blocked {
                                 let mut restore_plan: Option<KvPlan> = None;
                                 let mut restore_ok = true;
@@ -8300,66 +8455,76 @@ impl Serving {
                                             }
                                         }
                                         g.set_active(&s.active());
-                                        if let Some(plan) = &restore_plan
-                                            && restore_blocked(Some(plan.victims.as_slice()), rs,
-                                                |v| !g.slot_tokens(v).is_empty()) {
-                                            // Keep the automatic-restore policy even for the full prompt's plan:
-                                            // restoring into another slot never evicts an unrelated non-empty one.
-                                            say!("archive: restore into slot {rs} skipped: the whole-prompt plan would evict a non-empty slot");
-                                            g.kv_clear_request(rs);
-                                            restore_ok = false;
-                                        }
                                     }
-                                    if restore_ok {
-                                        // Park the plan's victims and apply the full-prompt capacity once now, so
-                                        // the automatic restore reuses it instead of growing only for its prefix.
-                                        s.pinned[rs] = true;
-                                        g.set_active(&s.active());
-                                        if let Some(plan) = &restore_plan {
-                                            if let Err(e) = park_and_apply_admission(&mut s, g, rs, plan, &mut saved) {
-                                                g.kv_clear_request(rs);
-                                                s.pinned[rs] = false;
-                                                g.set_active(&s.active());
-                                                if rs == sl {
-                                                    let _ = scheduler_admission_result(&job, Err(e));
-                                                    continue;
-                                                }
+                                    if restore_ok && let Some(plan) = &restore_plan
+                                        && plan_restore_blocked(&s, g, &adm, Some(plan), rs) {
+                                        // Keep the fail-closed policy for the full prompt's plan too: restoring into
+                                        // another slot never reclaims a protected, unsaved or uncertain victim.
+                                        say!("archive: restore into slot {rs} skipped: the whole-prompt plan would reclaim a protected or unsaved slot");
+                                        if rs != sl { g.kv_clear_request(rs); }
+                                        restore_ok = false;
+                                    }
+                                }
+                                let mut target_pin: Option<usize> = None;
+                                if restore_ok && g.kv_unified() {
+                                    // Preserve the restore target's old non-empty state in a pinned exact-scope L2
+                                    // handle before any shrink or overwrite. A miss skips the restore and falls back.
+                                    s.pinned[rs] = true;
+                                    g.set_active(&s.active());
+                                    if !g.kv_slot_empty_for_reclaim(rs) {
+                                        match g.kv_pin_saved_state(rs) {
+                                            Ok(Some(h)) => target_pin = Some(h),
+                                            Ok(None) => {
+                                                say!("archive: restore into slot {rs} skipped: restore target state could not be preserved in RAM");
+                                                restore_ok = false;
+                                            }
+                                            Err(e) => {
+                                                say!("archive: restore into slot {rs} skipped: preserving restore target state failed: {e:#}");
                                                 restore_ok = false;
                                             }
                                         }
                                     }
+                                    if restore_ok && let Some(plan) = &restore_plan {
+                                        // Apply the full-prompt capacity once now so the restore reuses it instead of
+                                        // growing only for its prefix; every non-empty victim is saved/pinned first.
+                                        if let Err(e) = park_and_apply_admission(&mut s, g, rs, plan, &adm) {
+                                            say!("archive: restore into slot {rs} skipped: {e:#}");
+                                            g.kv_clear_request(rs);
+                                            if let Some(h) = target_pin.take() { g.kv_unpin_saved(h); }
+                                            s.pinned[rs] = false;
+                                            g.set_active(&s.active());
+                                            if rs == sl {
+                                                let _ = scheduler_admission_result(&job, Err(e));
+                                                continue;
+                                            }
+                                            restore_ok = false;
+                                        }
+                                    }
                                 }
                                 if restore_ok {
-                                    // The target's old conversation is lost by the restore: checkpoint it first. The
-                                    // slot is pinned while the copy runs, so decodes of the other slots may proceed
-                                    // but the saving slot is never reclaimed or stepped.
                                     if !g.kv_unified() {
+                                        // The target's old conversation is lost by the restore: checkpoint it first.
+                                        // The slot is pinned while the copy runs, so decodes of the other slots may
+                                        // proceed but the saving slot is never reclaimed or stepped.
                                         s.pinned[rs] = true;
                                         g.set_active(&s.active());
-                                    }
-                                    if !g.slot_tokens(rs).is_empty() {
-                                        if g.kv_unified() {
-                                            // A unified restore target is retained in the bounded RAM pool, not
-                                            // written to disk synchronously on the admission path (issue #189).
-                                            let _ = g.park_slot_ram(rs);
-                                        } else {
+                                        if !g.slot_tokens(rs).is_empty() {
                                             let busy = s.held[rs] || s.prefill[rs];
                                             let victim = g.slot_conversation(rs).map(str::to_string);
-                                            // Only defer the commit when another slot is decoding; otherwise the hook
-                                            // has no work and a poll loop would spin. The blocking sink is equivalent.
                                             let service = s.decoding() > 0;
                                             let mut hook = |g: &mut GpuModel<'_>| s.yield_between(&jobs, g, rs);
                                             if let Err(e) = checkpoint_slot_yielding(archive, g, rs, rs, "evict", busy, false,
                                                 victim.as_deref(), if service { Some(&mut hook) } else { None }) {
                                                 say!("archive: checkpoint slot {rs} before restore: {e:#}");
                                             }
+                                            saved.insert(rs);
                                         }
-                                        saved.insert(rs);
                                     }
                                     g.set_active(&s.active());
                                     match archive_restore(archive, g, rs, &hit, lease,
                                         &mut |g| s.yield_between(&jobs, g, rs)) {
                                         Ok(_) => {
+                                            if let Some(h) = target_pin.take() { g.kv_unpin_saved(h); }
                                             if g.kv_unified() {
                                                 if rs != sl { g.kv_clear_request(sl); }
                                                 admission_plan = restore_plan;
@@ -8368,6 +8533,7 @@ impl Serving {
                                         }
                                         Err(e) => {
                                             say!("archive: restore into slot {rs} (falling back to prefill): {e:#}");
+                                            if let Some(h) = target_pin.take() { g.kv_unpin_saved(h); }
                                             s.pinned[rs] = false;
                                             if g.kv_unified() && rs != sl {
                                                 // This was not the admitted/fallback slot: release the short-lived
@@ -8383,6 +8549,13 @@ impl Serving {
                                             g.set_active(&s.active());
                                         }
                                     }
+                                } else {
+                                    // Restore skipped/failed before the copy: release temporary pin/reservation and
+                                    // continue with the ordinary prefill path on the admitted slot.
+                                    if let Some(h) = target_pin.take() { g.kv_unpin_saved(h); }
+                                    if g.kv_unified() && rs != sl { g.kv_clear_request(rs); }
+                                    s.pinned[rs] = false;
+                                    g.set_active(&s.active());
                                 }
                             }
                         }
@@ -8391,7 +8564,7 @@ impl Serving {
                     // the prefill begins (a restore target already applied it; this is then a no-op).
                     if g.kv_unified() {
                         if let Some(plan) = &admission_plan {
-                            if let Err(err) = park_and_apply_admission(&mut s, g, sl, plan, &mut saved) {
+                            if let Err(err) = park_and_apply_admission(&mut s, g, sl, plan, &adm) {
                                 g.kv_clear_request(sl);
                                 let _ = scheduler_admission_result(&job, Err(err));
                                 continue;
@@ -12357,18 +12530,193 @@ mod archive_admission_tests {
         assert!(!disk_hit_beats_resident(0, 9, 8));
     }
 
+    fn idle_base() -> crate::VictimState {
+        crate::VictimState {
+            above_floor: true, coherent: true, empty: false, l2_ready: true, ..Default::default()
+        }
+    }
+
     #[test]
-    fn infeasible_restore_does_not_evict_nonempty_victim() {
-        let empty = |_v: usize| false;
-        let nonempty_one = |v: usize| v == 1;
-        assert!(restore_blocked(None, 0, empty), "an infeasible plan is blocked");
-        assert!(!restore_blocked(Some(&[]), 0, empty), "an empty plan needs no victim");
-        assert!(restore_blocked(Some(&[0, 1]), 0, nonempty_one), "a non-empty victim blocks");
-        assert!(!restore_blocked(Some(&[0, 2]), 0, nonempty_one), "the target and empty victims are fine");
+    fn idle_victim_predicate_table_is_fail_closed() {
+        use crate::idle_victim_ok;
+        let cases: Vec<(&str, crate::VictimState, bool)> = vec![
+            ("safe saved idle non-empty victim", idle_base(), true),
+            ("empty idle victim needs no L2 copy", crate::VictimState { empty: true, l2_ready: false, ..idle_base() }, true),
+            ("target is never a victim", crate::VictimState { target: true, ..idle_base() }, false),
+            ("admitted in this batch", crate::VictimState { admitted: true, ..idle_base() }, false),
+            ("held slot", crate::VictimState { held: true, ..idle_base() }, false),
+            ("prefilling slot", crate::VictimState { prefill: true, ..idle_base() }, false),
+            ("pinned restore target", crate::VictimState { pinned: true, ..idle_base() }, false),
+            ("queued step/spec work", crate::VictimState { queued: true, ..idle_base() }, false),
+            ("model active/protected slot", crate::VictimState { active: true, ..idle_base() }, false),
+            ("pending KV request/quota overlap", crate::VictimState { pending: true, ..idle_base() }, false),
+            ("at the one-row floor", crate::VictimState { above_floor: false, ..idle_base() }, false),
+            ("incoherent published buffers", crate::VictimState { coherent: false, ..idle_base() }, false),
+            ("invalid after failed resize", crate::VictimState { invalid: true, ..idle_base() }, false),
+            ("non-empty with L2 miss/spill only", crate::VictimState { l2_ready: false, ..idle_base() }, false),
+        ];
+        for (name, state, want) in cases {
+            assert_eq!(idle_victim_ok(&state), want, "case {name}: {state:?}");
+        }
+    }
+
+    #[test]
+    fn restore_blocked_uses_fail_closed_eligibility_table() {
+        assert!(restore_blocked(None, 0, |_| true), "an infeasible/missing plan is blocked");
+        assert!(!restore_blocked(Some(&[]), 0, |_| true), "an empty plan needs no victim");
+        assert!(!restore_blocked(Some(&[0]), 0, |_| false), "the target is never a victim");
+        assert!(!restore_blocked(Some(&[1]), 0, |v| v == 1), "an eligible idle/saved victim is allowed");
+        assert!(!restore_blocked(Some(&[0, 2]), 0, |v| v == 2), "target plus eligible victim is allowed");
+        assert!(restore_blocked(Some(&[1]), 0, |_| false), "an ineligible victim blocks");
+        assert!(restore_blocked(Some(&[1, 2]), 0, |v| v == 2), "one bad victim blocks the plan");
         // A blocked hit never restores, so the resident slot keeps its tokens and prefill proceeds unchanged.
         let ram = resident_reusable_prefix(0, 0, 12, true);
         assert!(disk_hit_beats_resident(ram, 8, 16));
-        assert!(restore_blocked(Some(&[1]), 0, nonempty_one));
+        assert!(restore_blocked(Some(&[1]), 0, |_| false));
+    }
+
+    /// Locked GPU regression for S5b: automatic restore into a unified target reclaims a **saved idle non-empty**
+    /// victim only after its exact-scope L2 copy is pinned, restores the archived entry, reuses the restored prefix
+    /// for a continuation with fresh-prefill parity, and leaves a protected (active) victim untouched with the lease
+    /// dropped. Ignored by default; run under `strata-gpu-lock` with `STRATA_MODEL` and `STRATA_TEST_BACKENDS` set.
+    #[test]
+    #[ignore = "locked GPU regression: requires STRATA_MODEL and STRATA_TEST_BACKENDS"]
+    fn automatic_restore_reclaims_saved_idle_victim() {
+        let (Some(path), Some(backends)) = (
+            std::env::var("STRATA_MODEL").ok().map(PathBuf::from).filter(|p| p.exists()),
+            std::env::var("STRATA_TEST_BACKENDS").ok(),
+        ) else {
+            eprintln!("SKIP: automatic restore GPU regression needs STRATA_MODEL and STRATA_TEST_BACKENDS");
+            return;
+        };
+        let backend_name = backends
+            .split(',')
+            .map(str::trim)
+            .find(|s| !s.is_empty())
+            .unwrap_or("cuda")
+            .to_string();
+        let gpu = match backend::open(Some(&backend_name), 0) {
+            Ok(g) => g,
+            Err(e) => {
+                eprintln!("SKIP: backend {backend_name} could not open: {e:#}");
+                return;
+            }
+        };
+        let gguf = match Gguf::open(&path) {
+            Ok(g) => g,
+            Err(e) => panic!("could not open {}: {e:#}", path.display()),
+        };
+        let m = Model::load(&gguf).unwrap();
+        let tok = Tokenizer::from_gguf(&gguf).unwrap();
+        let owner = 7u64;
+        let conv = "s5b-gpu-auto";
+        let mut b = tok.encode(&"The quick brown fox jumps over the lazy dog. ".repeat(120)).unwrap();
+        if b.len() < 1100 {
+            b = tok.encode(&"The quick brown fox jumps over the lazy dog. ".repeat(240)).unwrap();
+        }
+        assert!(b.len() > 1100, "prompt B is too short ({} tokens) to force unified growth", b.len());
+        let b = b[..b.len().min(1800)].to_vec();
+        let a_full = tok.encode(&"A quiet valley with rivers and mountains. ".repeat(40)).unwrap();
+        assert!(a_full.len() > 16, "victim prompt A is too short");
+        let a = a_full[..a_full.len().min(200)].to_vec();
+        let tail = tok.encode(" Paris.").unwrap();
+        assert!(b.len() + tail.len() <= 2048, "continuation does not fit ctx");
+
+        let dir = std::env::temp_dir().join(format!("strata-s5b-gpu-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = ArchiveConfig {
+            dir: dir.clone(), budget_bytes: 64 << 30, min_tokens: 1, min_delta: 0, versions: 1,
+        };
+        let archive: ArchiveHandle = Arc::new(std::sync::Mutex::new(Archive::open(config.clone()).unwrap()));
+        let mut gm = GpuModel::load_slots_kv(&m, gpu, 2048, 64, 512 << 20, 2, true).unwrap();
+        gm.adapt_every = 0;
+        gm.cache_ram = 2 << 30;
+        gm.owner = owner;
+        gm.conversation = Some(conv.to_string());
+        gm.use_slot(1);
+        gm.prefill_cached(&b, 0, b.len() - 1).unwrap();
+        let entry_id = checkpoint_slot_sync(&archive, &mut gm, 1, 1, "checkpoint", false, Some(conv))
+            .unwrap().expect("checkpoint B").id;
+
+        // The victim slot holds a different, non-empty saved conversation A.
+        gm.use_slot(1);
+        gm.reset().unwrap();
+        gm.conversation = Some(conv.to_string());
+        gm.prefill_cached(&a, 0, a.len() - 1).unwrap();
+        let a_saved = gm.slot_saved(1).0.to_vec();
+        assert!(!a_saved.is_empty() && !gm.slot_tokens(1).is_empty());
+
+        // Negative: an active/protected victim blocks the automatic restore, with no mutation and no leaked lease.
+        gm.set_active(&[false, true]);
+        let caps_before = gm.kv_caps().to_vec();
+        let history_before = gm.slot_tokens(1).to_vec();
+        archive_before_single(&archive, &mut gm, owner, &b, b.len(), Some(conv));
+        assert!(gm.slot_tokens(0).is_empty(), "a protected victim must block automatic restore");
+        assert_eq!(gm.slot_tokens(1), &history_before[..], "the protected victim history must stay intact");
+        assert_eq!(gm.kv_caps(), &caps_before[..], "a blocked restore must not change capacities");
+        assert_eq!(archive.lock().unwrap().leases(&entry_id), 0, "a blocked restore drops the lease");
+
+        // Positive: idle non-empty victim A is saved/pinned, shrunk, and archived B is restored into slot 0.
+        gm.set_active(&[false, false]);
+        archive_before_single(&archive, &mut gm, owner, &b, b.len(), Some(conv));
+        assert_eq!(gm.slot_tokens(0), &b[..], "archived B must be restored into the target");
+        assert!(gm.slot_tokens(1).is_empty(), "the saved idle victim must be reclaimed");
+        assert_eq!(gm.kv_caps()[1], 1, "victim shrank to its one-row floor");
+        assert!(gm.kv_caps()[0] >= b.len(), "target grew for the restored entry: {:?}", gm.kv_caps());
+        assert_eq!(archive.lock().unwrap().leases(&entry_id), 0, "a completed restore releases the lease");
+
+        // Continuation parity from the restored prefix against a fresh prefill of the same sequence.
+        gm.set_active(&[false, false]);
+        gm.use_slot(0);
+        gm.owner = owner;
+        gm.conversation = Some(conv.to_string());
+        let mut cont = b.clone();
+        cont.extend_from_slice(&tail);
+        let (logits_restored, reused) = gm.prefill_cached(&cont, 0, b.len())
+            .unwrap_or_else(|e| panic!("continuation from the restored prefix failed: {e:#}"));
+        assert_eq!(reused, b.len(), "the restored prefix must be reused by the continuation");
+        let mut want_greedy = Vec::new();
+        let mut logits = logits_restored.clone();
+        for _ in 0..4 {
+            let t = ops::argmax(&logits) as u32;
+            want_greedy.push(t);
+            logits = gm.step(t).unwrap();
+        }
+
+        // The saved victim A is still usable from L2: reset the restored target to free capacity, then re-prefill A.
+        gm.use_slot(0);
+        gm.reset().unwrap();
+        gm.set_active(&[false, false]);
+        gm.use_slot(1);
+        gm.owner = owner;
+        gm.conversation = Some(conv.to_string());
+        let (a_logits, a_reused) = gm.prefill_cached(&a, 0, a.len() - 1)
+            .unwrap_or_else(|e| panic!("re-prefilling the reclaimed victim A failed: {e:#}"));
+        assert!(a_logits.iter().all(|x| x.is_finite()));
+        assert_eq!(a_reused, a_saved.len(), "the reclaimed victim's saved prefix must be reused from L2");
+
+        drop(gm);
+        let gpu2 = backend::open(Some(&backend_name), 0).unwrap();
+        let mut oracle = GpuModel::load(&m, gpu2, 2048, 64, 512 << 20, 0).unwrap();
+        oracle.adapt_every = 0;
+        let logits_fresh = oracle.prefill(&cont).unwrap();
+        let mut fresh_greedy = Vec::new();
+        let mut l = logits_fresh.clone();
+        for _ in 0..4 {
+            let t = ops::argmax(&l) as u32;
+            fresh_greedy.push(t);
+            l = oracle.step(t).unwrap();
+        }
+        assert_eq!(want_greedy, fresh_greedy, "greedy continuation after automatic restore differs from fresh");
+        let diff = logits_restored.iter().zip(&logits_fresh).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
+        let range = logits_fresh.iter().copied().fold(f32::MIN, f32::max)
+            - logits_fresh.iter().copied().fold(f32::MAX, f32::min);
+        eprintln!("{backend_name} automatic restore continuation: max |dlogit| {diff} (range {range})");
+        assert!(diff <= 0.02 * range, "{backend_name}: restored continuation logits differ by {diff} (range {range})");
+        drop(oracle);
+        drop(archive);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
