@@ -493,6 +493,176 @@ fn read_kv_segment_header<R: Read>(inp: &mut R) -> Result<KvSegmentHeader> {
     Ok(KvSegmentHeader { start, end, parts, payload_len })
 }
 
+/// Validate the shape of a parked state for the existing v2 `STRKVSEG`/`STRRSEG` encodings without copying.
+fn validate_parked_spill(job: &super::ParkedSpillJob) -> Result<()> {
+    let n = job.ids.len();
+    ensure!(n > 0, "parked spill has no tokens");
+    ensure!(n <= (1usize << 24), "parked spill has {n} tokens, above the archive state limit");
+    ensure!((1..=MAX_SEGMENT_PARTS).contains(&job.parts.len()),
+        "parked spill has {} parts, the range is 1..={MAX_SEGMENT_PARTS}", job.parts.len());
+    let Some(first) = job.parts.first() else { bail!("parked spill has no parts") };
+    for (pi, part) in job.parts.iter().enumerate() {
+        ensure!(part.rows == n, "parked spill part {pi} has {} rows for {n} tokens", part.rows);
+        ensure!(part.ple_prev == first.ple_prev,
+            "parked spill part {pi} has a different PLE token pair; the v2 state header holds one");
+        ensure!(part.slot.len() <= MAX_SEGMENT_BUFFERS,
+            "parked spill part {pi} has {} slot buffers, limit {MAX_SEGMENT_BUFFERS}", part.slot.len());
+        ensure!(part.kv.len() <= MAX_SEGMENT_BUFFERS,
+            "parked spill part {pi} has {} KV buffers, limit {MAX_SEGMENT_BUFFERS}", part.kv.len());
+        for (bi, b) in part.slot.iter().enumerate() {
+            ensure!((b.len() as u64) <= MAX_SEGMENT_BUFFER_LEN,
+                "parked spill part {pi} slot buffer {bi} is {} bytes, above the limit", b.len());
+        }
+        for (bi, kv) in part.kv.iter().enumerate() {
+            ensure!(!kv.is_empty() && kv.len() % n == 0,
+                "parked spill part {pi} KV buffer {bi} is {} bytes for {n} rows", kv.len());
+            let row = kv.len() / n;
+            ensure!((row as u64) <= MAX_SEGMENT_BUFFER_LEN,
+                "parked spill part {pi} KV buffer {bi} row {row} exceeds the limit");
+        }
+    }
+    Ok(())
+}
+
+/// Encode one 1024-token KV range of the parked state as a `STRKVSEG` v1 payload without touching the GPU.
+fn parked_kv_segment_payload(job: &super::ParkedSpillJob, start: usize, end: usize) -> Result<Vec<u8>> {
+    let n = job.ids.len();
+    ensure!(start < end && end <= n, "parked KV segment range [{start}, {end}) is outside {n} tokens");
+    let rows = end - start;
+    let mut parts: Vec<Vec<u64>> = Vec::with_capacity(job.parts.len());
+    for part in &job.parts {
+        let mut lens = Vec::with_capacity(part.kv.len());
+        for kv in &part.kv {
+            let row = kv.len() / n;
+            ensure!(row > 0, "parked spill KV buffer has an empty row");
+            lens.push(row as u64);
+        }
+        parts.push(lens);
+    }
+    let mut out = Vec::new();
+    let payload_len = write_kv_segment_header(&mut out, start as u64, end as u64, &parts)?;
+    let mut written = 0u64;
+    for part in &job.parts {
+        for kv in &part.kv {
+            let row = kv.len() / n;
+            let offset = row * start;
+            let bytes = row * rows;
+            out.extend_from_slice(&kv[offset..offset + bytes]);
+            written = written.saturating_add(bytes as u64);
+        }
+    }
+    ensure!(written == payload_len,
+        "parked spill KV segment wrote {written} payload bytes, header describes {payload_len}");
+    Ok(out)
+}
+
+/// Encode the parked state's recurrent snapshot as an opaque `STRRSEG` v1 payload without touching the GPU.
+fn parked_recurrent_payload(job: &super::ParkedSpillJob) -> Result<Vec<u8>> {
+    let first = job.parts.first().context("parked spill has no parts")?;
+    let header = RecurrentSegmentHeader {
+        ple_prev: first.ple_prev,
+        parts: job.parts.iter().map(|p| p.slot.iter().map(|b| b.len() as u64).collect()).collect(),
+    };
+    let mut out = Vec::new();
+    write_recurrent_segment_header(&mut out, &header)?;
+    for part in &job.parts {
+        for b in &part.slot {
+            out.extend_from_slice(b);
+        }
+    }
+    Ok(out)
+}
+
+/// Stream a parked prompt state into a [`SegmentSink`] as the existing v2 segmented format: 1024-token
+/// `STRKVSEG` KV segments followed by one `STRRSEG` recurrent payload. Host-only: no GPU buffer is touched, so
+/// the spill worker never needs the model or its backend. `cancelled` is polled between segments so a shutdown
+/// cutoff aborts the writer cleanly.
+pub fn write_parked_spill(
+    job: &super::ParkedSpillJob,
+    sink: &mut dyn SegmentSink,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<()> {
+    validate_parked_spill(job)?;
+    if cancelled() { bail!("parked spill cancelled"); }
+    let tokens = &job.ids;
+    sink.begin(tokens, job.scope.owner, job.fingerprint, job.rope_offset)?;
+    let mut parent: Option<String> = None;
+    for (index, chunk) in tokens.chunks(SEGMENT_TOKENS).enumerate() {
+        if cancelled() { bail!("parked spill cancelled"); }
+        let start = index * SEGMENT_TOKENS;
+        let end = start + chunk.len();
+        let payload = parked_kv_segment_payload(job, start, end)?;
+        parent = Some(sink.put(parent.as_deref(), chunk, &payload)?);
+    }
+    if cancelled() { bail!("parked spill cancelled"); }
+    let state = parked_recurrent_payload(job)?;
+    sink.state(tokens, &state)?;
+    if cancelled() { bail!("parked spill cancelled"); }
+    sink.finish()
+}
+
+/// Conservative upper bound of the committed v2 entry's logical bytes for a parked spill: the `STRSTATE` file
+/// size plus every `STRATSEG` segment file assuming none deduplicates. Checked arithmetic rejects overflow.
+pub fn parked_spill_upper_bound(job: &super::ParkedSpillJob) -> Result<u64> {
+    validate_parked_spill(job)?;
+    let n = job.ids.len() as u64;
+    let n_segments = n.div_ceil(SEGMENT_TOKENS as u64);
+    let conv = match job.scope.conversation.as_deref() {
+        Some(id) => {
+            ensure!(id.len() <= (1 << 20), "parked spill conversation id is {} bytes", id.len());
+            5u64.checked_add(id.len() as u64).context("state conversation length overflow")?
+        }
+        None => 0,
+    };
+    let header = 40u64; // STATE_HEADER_LEN (v2/v3 shared header through n_segments)
+    let refs = n_segments.checked_mul(32).context("state refs overflow")?;
+    let tokens_bytes = n.checked_mul(4).context("state tokens overflow")?;
+    let state_fixed = 7u64 + 4 + 16 + 4;
+    let state_header = state_fixed
+        .checked_add(
+            (job.parts.len() as u64).checked_mul(4).context("state part count overflow")?
+        ).context("state recurrent header overflow")?;
+    let slot_lens = job.parts.iter().map(|p| p.slot.len() as u64).sum::<u64>();
+    let slot_bytes = job.parts.iter().flat_map(|p| p.slot.iter()).map(|b| b.len() as u64).sum::<u64>();
+    let state_payload = state_header
+        .checked_add(slot_lens.checked_mul(8).context("slot length header overflow")?)
+        .and_then(|v| v.checked_add(slot_bytes))
+        .context("state payload size overflow")?;
+    let state_size = header
+        .checked_add(conv)
+        .and_then(|v| v.checked_add(refs))
+        .and_then(|v| v.checked_add(tokens_bytes))
+        .and_then(|v| v.checked_add(8))
+        .and_then(|v| v.checked_add(state_payload))
+        .context("state file size overflow")?;
+
+    let n_parts = job.parts.len() as u64;
+    let n_kv: u64 = job.parts.iter().map(|p| p.kv.len() as u64).sum();
+    let row_bytes: u64 = job.parts.iter().flat_map(|p| p.kv.iter()).map(|kv| (kv.len() / job.ids.len()) as u64).sum();
+    let kv_header = 40u64
+        .checked_add(n_parts.checked_mul(4).context("KV part header overflow")?)
+        .and_then(|v| v.checked_add(n_kv.checked_mul(8)?))
+        .context("KV segment header overflow")?;
+    let mut files = 0u64;
+    let mut left = n as usize;
+    while left > 0 {
+        let chunk = left.min(SEGMENT_TOKENS) as u64;
+        let payload = kv_header
+            .checked_add(row_bytes.checked_mul(chunk).context("KV payload size overflow")?)
+            .context("KV payload size overflow")?;
+        // STRATSEG file: 40-byte header + 16-byte parent id (worst case) + token ids + payload + 16-byte footer.
+        let file = 40u64
+            .checked_add(16)
+            .and_then(|v| v.checked_add(chunk.checked_mul(4)?))
+            .and_then(|v| v.checked_add(payload))
+            .and_then(|v| v.checked_add(16))
+            .context("segment file size overflow")?;
+        files = files.checked_add(file).context("total segment size overflow")?;
+        left -= chunk as usize;
+    }
+    state_size.checked_add(files).context("spill archive size overflow")
+}
+
 /// Parsed `STRRSEG` header: the PLE token pair and one saved-buffer length vector per part.
 #[derive(Debug, PartialEq, Eq)]
 struct RecurrentSegmentHeader {
@@ -2763,5 +2933,156 @@ mod tests {
         let bytes = synthetic_slot_bytes(&wrong, &tokens);
         let err = walk(&layout, &bytes).unwrap_err();
         assert!(format!("{err:#}").contains("recurrent buffers"), "{err:#}");
+    }
+
+    /// Host-only v2 serializer: a synthetic multi-part parked state goes through a test `SegmentSink` with
+    /// 1024-token ranges and the exact `STRKVSEG`/`STRRSEG` payloads, with no GPU involved.
+    #[test]
+    fn parked_spill_serializer_writes_expected_segment_and_state_payloads() {
+        use super::super::{ParkedSpillJob, PartCopy, Scope};
+        use crate::gpu_model::SegmentSink;
+        let n = 2050usize;
+        let ids: Vec<u32> = (1000..1000 + n as u32).collect();
+        let slot0 = vec![vec![0x11u8; 8], vec![0x22u8; 12]];
+        let slot1 = vec![vec![0x33u8; 4]];
+        let kv0 = vec![pattern(4 * n), pattern(2 * n)];
+        let kv1 = vec![pattern(3 * n)];
+        let parts = vec![
+            PartCopy { ple_prev: [3, -4], rows: n, slot: slot0.clone(), kv: kv0.clone() },
+            PartCopy { ple_prev: [3, -4], rows: n, slot: slot1.clone(), kv: kv1.clone() },
+        ];
+        let bytes = parts.iter().flat_map(|p| p.slot.iter().chain(&p.kv)).map(Vec::len).sum();
+        let job = ParkedSpillJob {
+            ids: ids.clone(), scope: Scope::new(7, Some("conv-a")), parts,
+            fingerprint: 0x5151_0000_0000_0042, rope_offset: 0, handle: Some(3), bytes,
+        };
+        #[derive(Default)]
+        struct CollectSink {
+            tokens: Vec<u32>, owner: u64, fingerprint: u64, rope_offset: i32,
+            ranges: Vec<(usize, usize, Vec<u8>, Option<String>)>, state: Vec<u8>, finished: bool,
+        }
+        impl SegmentSink for CollectSink {
+            fn begin(&mut self, tokens: &[u32], owner: u64, fingerprint: u64, rope_offset: i32) -> Result<()> {
+                self.tokens = tokens.to_vec(); self.owner = owner; self.fingerprint = fingerprint; self.rope_offset = rope_offset; Ok(())
+            }
+            fn put(&mut self, parent: Option<&str>, tokens: &[u32], payload: &[u8]) -> Result<String> {
+                let start = self.ranges.last().map_or(0, |x| x.1);
+                let expected_parent = self.ranges.last().map(|x| x.3.clone().unwrap());
+                assert_eq!(parent.map(str::to_string), expected_parent, "segment parent chain");
+                let id = format!("seg-{:016x}", self.ranges.len());
+                self.ranges.push((start, start + tokens.len(), payload.to_vec(), Some(id.clone())));
+                Ok(id)
+            }
+            fn state(&mut self, _tokens: &[u32], payload: &[u8]) -> Result<()> { self.state = payload.to_vec(); Ok(()) }
+            fn finish(&mut self) -> Result<()> { self.finished = true; Ok(()) }
+        }
+        let mut sink = CollectSink::default();
+        write_parked_spill(&job, &mut sink, &|| false).unwrap();
+        assert!(sink.finished);
+        assert_eq!((sink.owner, sink.fingerprint, sink.rope_offset), (7, job.fingerprint, 0));
+        assert_eq!(sink.tokens, ids);
+        assert_eq!(sink.ranges.iter().map(|x| (x.0, x.1)).collect::<Vec<_>>(),
+            vec![(0, 1024), (1024, 2048), (2048, 2050)], "1024-token segments in history order");
+        for (start, end, payload, _) in &sink.ranges {
+            let mut r = &payload[..];
+            let header = read_kv_segment_header(&mut r).unwrap();
+            assert_eq!((header.start, header.end), (*start as u64, *end as u64));
+            assert_eq!(header.parts, vec![vec![4, 2], vec![3]]);
+            let rows = end - start;
+            let mut expected = Vec::new();
+            expected.extend_from_slice(&kv0[0][4 * start..4 * end]);
+            expected.extend_from_slice(&kv0[1][2 * start..2 * end]);
+            expected.extend_from_slice(&kv1[0][3 * start..3 * end]);
+            assert_eq!(r, &expected[..], "KV range payload bytes");
+            assert_eq!(r.len() as u64, header.payload_len);
+            let _ = rows;
+        }
+        let mut r = &sink.state[..];
+        let header = read_recurrent_segment_header(&mut r).unwrap();
+        assert_eq!(header.ple_prev, [3, -4]);
+        assert_eq!(header.parts, vec![vec![8, 12], vec![4]]);
+        let mut expected = Vec::new();
+        for b in slot0.iter().chain(&slot1) { expected.extend_from_slice(b); }
+        assert_eq!(r, &expected[..], "recurrent payload bytes");
+        let bound = parked_spill_upper_bound(&job).unwrap();
+        assert!(bound >= bytes as u64, "upper bound covers the payload");
+    }
+
+    /// Scoped v2 archive round-trip: the same host-only serializer commits through the existing async spill
+    /// writer, lookup requires exact owner+conversation+rope and fingerprint, the entry validates on reopen, the
+    /// bounded restore reader yields the same ranges/state, and the spill budget reservation is released on commit.
+    #[test]
+    fn parked_spill_v2_archive_round_trip_and_exact_scope() {
+        use super::super::{ParkedSpillJob, PartCopy, Scope};
+        use crate::gpu_model::SegmentSource;
+        use crate::slot_archive::{Archive, ArchiveConfig, RESERVE_BYTES, start_async_segmented_spill_save, start_async_segmented_restore};
+        let dir = test_dir("spill-archive");
+        let cfg = ArchiveConfig { dir: dir.clone(), budget_bytes: RESERVE_BYTES + (64 << 20), min_tokens: 1, min_delta: 0, versions: 1 };
+        let n = 2050usize;
+        let ids: Vec<u32> = (2000..2000 + n as u32).collect();
+        let fp = 0x5151_0000_0000_0042u64;
+        let slot0 = vec![vec![0x41u8; 16], vec![0x42u8; 8]];
+        let slot1 = vec![vec![0x43u8; 12]];
+        let kv0 = vec![vec![0x51u8; 8 * n], vec![0x52u8; 4 * n]];
+        let kv1 = vec![vec![0x53u8; 2 * n]];
+        let parts = vec![
+            PartCopy { ple_prev: [9, 10], rows: n, slot: slot0, kv: kv0 },
+            PartCopy { ple_prev: [9, 10], rows: n, slot: slot1, kv: kv1 },
+        ];
+        let bytes = parts.iter().flat_map(|p| p.slot.iter().chain(&p.kv)).map(Vec::len).sum();
+        let job = ParkedSpillJob {
+            ids: ids.clone(), scope: Scope::new(7, Some("conv-a")), parts,
+            fingerprint: fp, rope_offset: 0, handle: Some(0), bytes,
+        };
+        let bound = parked_spill_upper_bound(&job).unwrap();
+        let archive = Arc::new(Mutex::new(Archive::open(cfg.clone()).unwrap()));
+        let (mut sink, writer) = start_async_segmented_spill_save(
+            archive.clone(), 7, Some("conv-a"), "spill", &ids, fp, 0, bound,
+        ).unwrap();
+        write_parked_spill(&job, &mut sink, &|| false).unwrap();
+        drop(sink);
+        let entry = writer.join().unwrap();
+        assert_eq!((entry.format, entry.n_tokens, entry.owner, entry.fingerprint), (2, n, 7, fp));
+        assert_eq!(entry.conversation.as_deref(), Some("conv-a"));
+        assert_eq!(entry.segments.iter().map(|s| (s.start, s.end)).collect::<Vec<_>>(),
+            vec![(0, 1024), (1024, 2048), (2048, 2050)]);
+        assert!(!archive.lock().unwrap().release_spill(&entry.id), "commit released the spill reservation");
+
+        let mut a = archive.lock().unwrap();
+        assert!(a.lookup_leased_conv(7, Some("conv-a"), &ids, n, fp, 4096).unwrap().is_some());
+        assert!(a.lookup_leased_conv(7, None, &ids, n, fp, 4096).unwrap().is_none(), "unscoped miss");
+        assert!(a.lookup_leased_conv(7, Some(""), &ids, n, fp, 4096).unwrap().is_none(), "empty conversation miss");
+        assert!(a.lookup_leased_conv(7, Some("conv-b"), &ids, n, fp, 4096).unwrap().is_none(), "other conversation miss");
+        assert!(a.lookup_leased_conv(8, Some("conv-a"), &ids, n, fp, 4096).unwrap().is_none(), "other owner miss");
+        let plan = a.segmented_restore_plan(&entry).unwrap();
+        assert_eq!((plan.tokens.as_slice(), plan.owner, plan.fingerprint, plan.rope_offset), (&ids[..], 7, fp, 0));
+        assert_eq!(plan.conversation.as_deref(), Some("conv-a"));
+        drop(a);
+
+        let lease = archive.lock().unwrap().lease(&entry.id).unwrap();
+        let (_plan, mut source, reader) = start_async_segmented_restore(archive.clone(), entry.clone(), Some(lease)).unwrap();
+        let mut ranges = Vec::new();
+        while let Some((start, end, payload)) = source.next().unwrap() {
+            let mut r = &payload[..];
+            let header = read_kv_segment_header(&mut r).unwrap();
+            assert_eq!((header.start, header.end), (start as u64, end as u64));
+            assert_eq!(header.parts, vec![vec![8, 4], vec![2]]);
+            ranges.push((start, end));
+        }
+        assert_eq!(ranges, vec![(0, 1024), (1024, 2048), (2048, 2050)]);
+        let state = source.state().unwrap();
+        let mut r = &state[..];
+        let header = read_recurrent_segment_header(&mut r).unwrap();
+        assert_eq!(header.ple_prev, [9, 10]);
+        assert_eq!(header.parts, vec![vec![16, 8], vec![12]]);
+        assert_eq!(r.len(), 16 + 8 + 12);
+        reader.join().unwrap();
+        drop(archive);
+
+        let mut reopened = Archive::open(cfg).unwrap();
+        assert!(reopened.lookup_leased_conv(7, Some("conv-a"), &ids, n, fp, 4096).unwrap().is_some());
+        assert!(reopened.lookup_leased_conv(7, Some("conv-b"), &ids, n, fp, 4096).unwrap().is_none());
+        assert!(reopened.lookup_leased_conv(8, Some("conv-a"), &ids, n, fp, 4096).unwrap().is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

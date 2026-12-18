@@ -7,7 +7,7 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::AtomicUsize;
 use rusting_strata::{detail, say, term};
 use rusting_strata::model::{Model, State};
-use rusting_strata::{backend, gpu_model::{GpuModel, KvPlan, ParkedMissReason, SegmentSink, rpc::Remote}};
+use rusting_strata::{backend, gpu_model::{GpuModel, KvPlan, ParkedMissReason, ParkedSpillJob, ParkedSpillSink, SegmentSink, SpillCompletion, write_parked_spill, rpc::Remote}};
 use rusting_strata::{config::ModelConfig, gguf::Gguf, hf, ops, ops::{Sampler, ThinkBoundary}, quant::GgmlType, serve, tokenizer::Tokenizer};
 use rusting_strata::chat::{Hold, Jinja, Msg, Template, Think};
 use rusting_strata::jinja::JinjaTemplate;
@@ -4229,9 +4229,10 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                     let _ = tx.send((c, q, i, hold));
                 });
             });
+            let spill = archive.as_ref().map(|a| SpillQueue::start(a.clone()));
             let s = Serving { rx: rx.into(), waiting, stop, addr, allowed_hosts, keys, usage, max_tokens: host.max_tokens.unwrap_or(usize::MAX), dir, model: model.clone(), extra,
                 dl: Default::default(), stats, opts: Default::default(), idle: host.auto_unload.map(Duration::from_secs).into(),
-                slot_dir: host.slot_save_path.clone(), archive, pending: Default::default(), asleep: Default::default(), parked: Default::default(), alias: host.alias,
+                slot_dir: host.slot_save_path.clone(), archive, spill, pending: Default::default(), asleep: Default::default(), parked: Default::default(), alias: host.alias,
                 shutdown_checkpoint, _gc: gc_timer, routed, base: engine.clone() };
             // The model to load next and the /api/load request waiting for the outcome (none for --model).
             let mut next = model.or(load).map(|p| (p, None));
@@ -6087,6 +6088,8 @@ struct Serving {
     slot_dir: Option<PathBuf>,
     /// `--slot-archive-dir`: the automatic conversation archive; the archive routes answer 501 without it.
     archive: Option<ArchiveHandle>,
+    /// Bounded asynchronous prompt-cache spill queue beside the archive; `None` without an archive.
+    spill: Option<Arc<SpillQueue>>,
     /// `--slot-archive-on-shutdown`: checkpoint every resident slot on a graceful stop, with an admission-only
     /// deadline checked before each save; an admitted save (or the accepted-request drain before it) can overrun it.
     shutdown_checkpoint: Option<Duration>,
@@ -6135,6 +6138,14 @@ fn on_sigterm() -> &'static std::sync::atomic::AtomicBool {
 }
 
 impl Serving {
+    /// Stop background archive work that must not overlap a shutdown checkpoint: spill admission is closed,
+    /// queued spills are cancelled, the active spill writer is drained/cancelled and joined, and the periodic GC
+    /// timer is stopped before the checkpoint deadline starts.
+    fn stop_archive_background(&self) {
+        if let Some(spill) = &self.spill { spill.stop_and_join(); }
+        if let Some(gc) = &self._gc { gc.stop_and_join(); }
+    }
+
     /// Answers requests until one asks for a model to be loaded, or until the model is to be freed or loaded again
     /// for `--auto-unload`.
     fn serve(&self, l: Option<&mut Loaded>, e: &Engine) -> Next {
@@ -6142,6 +6153,13 @@ impl Serving {
         // Every loop end (stop, idle, model switch) happens after the model thread and its request threads: join
         // the automatic archive commits, bounded so a wedged disk cannot hold a restart.
         drain_pending_saves(&self.pending);
+        if matches!(next, Next::Stop) {
+            // Single-slot shutdown: stop spill/GC before the caller starts the checkpoint deadline.
+            self.stop_archive_background();
+        } else if let Some(spill) = &self.spill {
+            // Idle/unload/model switch: cancel queued spills and drain the active writer before the model drops.
+            spill.drain_cancel();
+        }
         next
     }
 
@@ -6164,6 +6182,7 @@ impl Serving {
         let rx = self.rx.lock().unwrap();
         let mut last = Instant::now();
         loop {
+            if let Some(l) = l.as_deref_mut() && let Runner::Gpu(g) = &mut l.r { g.poll_spill_completions(); }
             // The chat that asked for the freed model comes first.
             let parked = self.parked.lock().unwrap().take();
             let (c, q, i, hold) = match parked.map_or_else(|| rx.recv_timeout(Duration::from_millis(200)), Ok) {
@@ -6374,7 +6393,7 @@ fn drain_pending_saves(pending: &PendingSaves) { drain_pending_saves_within(pend
 /// bounded time for a GC already running (a wedged disk must not hold shutdown).
 struct GcTimer {
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    handle: Option<std::thread::JoinHandle<()>>,
+    handle: std::sync::Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
 /// How long shutdown waits for a periodic GC already running before leaving it to the process exit.
@@ -6405,18 +6424,332 @@ impl GcTimer {
                 }
             }
         }).expect("spawn the slot-archive GC thread");
-        GcTimer { stop, handle: Some(handle) }
+        GcTimer { stop, handle: std::sync::Mutex::new(Some(handle)) }
     }
-}
 
-impl Drop for GcTimer {
-    fn drop(&mut self) {
+    /// Stop the periodic GC and wait (bounded) for a running pass before a shutdown checkpoint starts.
+    fn stop_and_join(&self) {
         self.stop.store(true, Relaxed);
-        let Some(h) = self.handle.take() else { return };
+        let Some(h) = self.handle.lock().unwrap_or_else(|p| p.into_inner()).take() else { return };
         let deadline = Instant::now() + GC_JOIN;
         while !h.is_finished() && Instant::now() < deadline { std::thread::sleep(Duration::from_millis(20)); }
         if h.is_finished() { let _ = h.join(); }
         else { say!("archive: periodic gc still running at shutdown; not waiting further"); }
+    }
+}
+
+impl Drop for GcTimer {
+    fn drop(&mut self) { self.stop_and_join(); }
+}
+
+/// Fixed internal bounds of the asynchronous prompt-cache spill queue: at most this many outstanding jobs
+/// (reserved, queued, active or completed-unpolled) and this many payload bytes in total.
+const SPILL_QUEUE_MAX_JOBS: usize = 4;
+const SPILL_QUEUE_MAX_BYTES: usize = 4 << 30;
+
+#[derive(Default)]
+struct SpillQueueState {
+    next_id: u64,
+    /// Payload bytes held per outstanding job id (from reserve until poll/release).
+    credits: BTreeMap<u64, usize>,
+    used_bytes: usize,
+    /// Reservations not yet submitted: job id -> reserved bytes.
+    reservations: BTreeMap<u64, usize>,
+    queue: std::collections::VecDeque<SpillJobEntry>,
+    results: std::collections::VecDeque<SpillCompletion>,
+    active_job: Option<u64>,
+    stopped: bool,
+}
+
+struct SpillJobEntry {
+    job_id: u64,
+    job: ParkedSpillJob,
+}
+
+struct SpillQueueInner {
+    archive: ArchiveHandle,
+    max_jobs: usize,
+    max_bytes: usize,
+    state: std::sync::Mutex<SpillQueueState>,
+    cv: std::sync::Condvar,
+    cancel_active: std::sync::atomic::AtomicBool,
+    /// Serializes a worker starting a spill writer against the shutdown/model-loop cutoff, so no writer is
+    /// created after `stop`/`drain_cancel` sets the cutoff flag. Never taken by reserve/try_submit.
+    start_gate: std::sync::Mutex<()>,
+    #[cfg(test)]
+    before_start: std::sync::Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    #[cfg(test)]
+    after_start: std::sync::Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+}
+
+/// Bounded asynchronous spill queue + single writer worker. Model/request threads only take its short state
+/// mutex and never wait for disk or the archive writer; the worker owns the archive writer and host-only
+/// serialization. Credits stay charged until the model thread polls the completion, so the queue and result list
+/// are both bounded by `max_jobs`/`max_bytes`.
+struct SpillQueue {
+    inner: Arc<SpillQueueInner>,
+    worker: std::sync::Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+impl SpillQueue {
+    fn start(archive: ArchiveHandle) -> Arc<SpillQueue> {
+        Self::start_with_limits(archive, SPILL_QUEUE_MAX_JOBS, SPILL_QUEUE_MAX_BYTES)
+    }
+
+    fn start_with_limits(archive: ArchiveHandle, max_jobs: usize, max_bytes: usize) -> Arc<SpillQueue> {
+        let inner = Arc::new(SpillQueueInner {
+            archive,
+            max_jobs: max_jobs.max(1),
+            max_bytes,
+            state: std::sync::Mutex::new(SpillQueueState::default()),
+            cv: std::sync::Condvar::new(),
+            cancel_active: std::sync::atomic::AtomicBool::new(false),
+            start_gate: std::sync::Mutex::new(()),
+            #[cfg(test)]
+            before_start: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            after_start: std::sync::Mutex::new(None),
+        });
+        let worker_inner = Arc::clone(&inner);
+        let handle = std::thread::Builder::new()
+            .name("parked-spill".into())
+            .spawn(move || spill_worker(worker_inner))
+            .expect("spawn the parked-cache spill worker");
+        Arc::new(SpillQueue { inner, worker: std::sync::Mutex::new(Some(handle)) })
+    }
+
+    #[cfg(test)]
+    fn start_with_hooks(
+        archive: ArchiveHandle, max_jobs: usize, max_bytes: usize,
+        before_start: Option<Arc<dyn Fn() + Send + Sync>>,
+        after_start: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) -> Arc<SpillQueue> {
+        let q = Self::start_with_limits(archive, max_jobs, max_bytes);
+        *q.inner.before_start.lock().unwrap() = before_start;
+        *q.inner.after_start.lock().unwrap() = after_start;
+        q
+    }
+
+    fn join_worker(&self) {
+        let Some(handle) = self.worker.lock().unwrap_or_else(|p| p.into_inner()).take() else { return };
+        if handle.join().is_err() { say!("park spill: worker thread panicked"); }
+    }
+
+    fn stop_impl(&self) {
+        let _gate = self.inner.start_gate.lock().unwrap_or_else(|p| p.into_inner());
+        let mut st = self.inner.state.lock().unwrap_or_else(|p| p.into_inner());
+        if !st.stopped {
+            st.stopped = true;
+            self.inner.cancel_active.store(true, Relaxed);
+            spill_cancel_queued(&mut st, "spill cancelled at shutdown");
+        }
+        self.inner.cv.notify_all();
+    }
+
+    /// Permanently stop admission, cancel queued work, cancel/drain the active spill and join its writer.
+    fn stop_and_join(&self) {
+        self.stop_impl();
+        self.join_worker();
+    }
+
+    /// Cancel queued jobs and the active spill, wait for the worker to finish cleanup, then release the completions
+    /// so the queue can be reused by the next loaded model. Used when a serving loop ends without process stop.
+    fn drain_cancel(&self) {
+        {
+            let _gate = self.inner.start_gate.lock().unwrap_or_else(|p| p.into_inner());
+            let mut st = self.inner.state.lock().unwrap_or_else(|p| p.into_inner());
+            spill_cancel_queued(&mut st, "spill cancelled at model loop end");
+            self.inner.cancel_active.store(true, Relaxed);
+            self.inner.cv.notify_all();
+        }
+        {
+            let mut st = self.inner.state.lock().unwrap_or_else(|p| p.into_inner());
+            while st.active_job.is_some() {
+                st = self.inner.cv.wait(st).unwrap_or_else(|p| p.into_inner());
+            }
+            self.inner.cancel_active.store(false, Relaxed);
+        }
+        let _ = self.poll_completions();
+    }
+
+    #[cfg(test)]
+    fn outstanding(&self) -> (usize, usize, usize, usize) {
+        let st = self.inner.state.lock().unwrap_or_else(|p| p.into_inner());
+        (st.credits.len(), st.used_bytes, st.queue.len(), st.results.len())
+    }
+}
+
+impl Drop for SpillQueue {
+    fn drop(&mut self) {
+        self.stop_and_join();
+    }
+}
+
+fn spill_cancel_queued(st: &mut SpillQueueState, reason: &str) {
+    while let Some(entry) = st.queue.pop_front() {
+        st.results.push_back(SpillCompletion {
+            job_id: entry.job_id,
+            handle: entry.job.handle(),
+            ok: false,
+            error: Some(reason.to_string()),
+        });
+    }
+    let reservations: Vec<u64> = st.reservations.keys().copied().collect();
+    for id in reservations {
+        st.reservations.remove(&id);
+        if let Some(bytes) = st.credits.remove(&id) {
+            st.used_bytes = st.used_bytes.saturating_sub(bytes);
+        }
+    }
+}
+
+impl ParkedSpillSink for SpillQueue {
+    fn accepting(&self) -> bool {
+        let st = self.inner.state.lock().unwrap_or_else(|p| p.into_inner());
+        !st.stopped
+    }
+
+    fn reserve(&self, bytes: usize) -> Option<u64> {
+        let mut st = self.inner.state.lock().unwrap_or_else(|p| p.into_inner());
+        if st.stopped || st.credits.len() >= self.inner.max_jobs
+            || st.used_bytes.saturating_add(bytes) > self.inner.max_bytes
+        {
+            return None;
+        }
+        let id = st.next_id;
+        st.next_id = st.next_id.wrapping_add(1);
+        st.credits.insert(id, bytes);
+        st.reservations.insert(id, bytes);
+        st.used_bytes = st.used_bytes.saturating_add(bytes);
+        Some(id)
+    }
+
+    fn release(&self, reservation: u64) {
+        let mut st = self.inner.state.lock().unwrap_or_else(|p| p.into_inner());
+        st.reservations.remove(&reservation);
+        if let Some(bytes) = st.credits.remove(&reservation) {
+            st.used_bytes = st.used_bytes.saturating_sub(bytes);
+        }
+    }
+
+    fn try_submit(&self, job: ParkedSpillJob, reservation: u64) -> bool {
+        let mut st = self.inner.state.lock().unwrap_or_else(|p| p.into_inner());
+        let ok = !st.stopped && st.reservations.get(&reservation).copied() == Some(job.bytes());
+        if !ok {
+            st.reservations.remove(&reservation);
+            if let Some(bytes) = st.credits.remove(&reservation) {
+                st.used_bytes = st.used_bytes.saturating_sub(bytes);
+            }
+            return false;
+        }
+        st.reservations.remove(&reservation);
+        st.queue.push_back(SpillJobEntry { job_id: reservation, job });
+        self.inner.cv.notify_one();
+        true
+    }
+
+    fn poll_completions(&self) -> Vec<SpillCompletion> {
+        let mut st = self.inner.state.lock().unwrap_or_else(|p| p.into_inner());
+        let results: Vec<_> = st.results.drain(..).collect();
+        for c in &results {
+            if let Some(bytes) = st.credits.remove(&c.job_id) {
+                st.used_bytes = st.used_bytes.saturating_sub(bytes);
+            }
+        }
+        results
+    }
+
+    fn stop(&self) {
+        self.stop_impl();
+    }
+}
+
+fn spill_worker(inner: Arc<SpillQueueInner>) {
+    loop {
+        let entry = {
+            let mut st = inner.state.lock().unwrap_or_else(|p| p.into_inner());
+            loop {
+                if let Some(entry) = st.queue.pop_front() {
+                    st.active_job = Some(entry.job_id);
+                    inner.cv.notify_all();
+                    break Some(entry);
+                }
+                if st.stopped { break None; }
+                st = inner.cv.wait(st).unwrap_or_else(|p| p.into_inner());
+            }
+        };
+        let Some(entry) = entry else { break };
+        #[cfg(test)]
+        {
+            let hook = inner.before_start.lock().unwrap().clone();
+            if let Some(h) = hook { h(); }
+        }
+        // Hold `start_gate` across the cutoff check and writer creation: `stop`/`drain_cancel` acquire the same
+        // gate before setting the cutoff flag, so a writer can never be started after the cutoff linearizes.
+        let gate = inner.start_gate.lock().unwrap_or_else(|p| p.into_inner());
+        let cancelled_before_start = inner.cancel_active.load(Relaxed)
+            || inner.state.lock().unwrap_or_else(|p| p.into_inner()).stopped;
+        let started = if cancelled_before_start {
+            Err(anyhow::anyhow!("spill cancelled before start"))
+        } else {
+            start_spill_writer(&inner.archive, &entry.job)
+        };
+        drop(gate);
+        #[cfg(test)]
+        if started.is_ok() {
+            let hook = inner.after_start.lock().unwrap().clone();
+            if let Some(h) = hook { h(); }
+        }
+        let outcome = match started {
+            Ok((sink, writer)) => finish_spill_writer(&entry.job, sink, writer, &inner.cancel_active),
+            Err(e) => Err(e),
+        };
+        let completion = match outcome {
+            Ok(()) => SpillCompletion { job_id: entry.job_id, handle: entry.job.handle(), ok: true, error: None },
+            Err(e) => {
+                let msg = format!("{e:#}");
+                say!("park spill: state {} not archived: {msg}", entry.job.handle().map_or_else(|| "oversized".to_string(), |h| h.to_string()));
+                SpillCompletion { job_id: entry.job_id, handle: entry.job.handle(), ok: false, error: Some(msg) }
+            }
+        };
+        let stopped = {
+            let mut st = inner.state.lock().unwrap_or_else(|p| p.into_inner());
+            st.active_job = None;
+            st.results.push_back(completion);
+            inner.cv.notify_all();
+            st.stopped
+        };
+        if stopped && inner.state.lock().unwrap_or_else(|p| p.into_inner()).queue.is_empty() {
+            break;
+        }
+    }
+}
+
+fn start_spill_writer(archive: &ArchiveHandle, job: &ParkedSpillJob)
+    -> anyhow::Result<(ChannelSegmentSink, slot_archive::AsyncSegmentedSave)>
+{
+    let bound = job.archive_upper_bound()?;
+    slot_archive::start_async_segmented_spill_save(
+        archive.clone(), job.owner(), job.conversation(), "spill",
+        job.tokens(), job.fingerprint(), job.rope_offset(), bound,
+    )
+}
+
+fn finish_spill_writer(job: &ParkedSpillJob, mut sink: ChannelSegmentSink,
+                       writer: slot_archive::AsyncSegmentedSave,
+                       cancel: &std::sync::atomic::AtomicBool) -> anyhow::Result<()> {
+    let cancelled = || cancel.load(Relaxed);
+    let written = write_parked_spill(job, &mut sink, &cancelled);
+    drop(sink);
+    let joined = writer.join();
+    match (written, joined) {
+        (Ok(()), Ok(entry)) => {
+            say!("park spill: archived parked state {} n={} bytes={} format=2",
+                job.handle().map_or_else(|| "oversized".to_string(), |h| h.to_string()), entry.n_tokens, entry.bytes);
+            Ok(())
+        }
+        (Err(e), _) => Err(e),
+        (Ok(()), Err(e)) => Err(e),
     }
 }
 
@@ -7781,6 +8114,7 @@ impl Serving {
                 conversation: vec![None; n], pinned: vec![false; n], archive: self.archive.clone(), ..Default::default() });
             let mut open = true;
             loop {
+                g.poll_spill_completions();
                 while open && wake.is_none() && next.lock().unwrap().is_none() {
                     let parked = self.parked.lock().unwrap().take();
                     match parked.map_or_else(|| rx.try_recv(), Ok) {
@@ -8200,9 +8534,13 @@ impl Serving {
             (None, None) if idle => Next::Idle,
             _ => Next::Stop,
         };
-        // A graceful stop: all request threads have ended, so checkpoint the resident slots in the scheduler's
-        // most-recently-used order before the model is dropped.
-        if matches!(&next, Next::Stop) { self.checkpoint_on_shutdown(g, &recency, &conversations, |line| say!("{line}")); }
+        // A graceful stop: all request threads have ended, so stop spill/GC and apply spill outcomes before the
+        // shutdown deadline starts, then checkpoint the resident slots in the scheduler's most-recently-used order.
+        if matches!(&next, Next::Stop) {
+            self.stop_archive_background();
+            g.poll_spill_completions();
+            self.checkpoint_on_shutdown(g, &recency, &conversations, |line| say!("{line}"));
+        }
         next
     }
 }
@@ -8411,7 +8749,11 @@ fn serve_model(model: &Path, mut engine: Engine, s: &Serving, w: &mut Option<Tcp
         engine.runner(&m, model)?
     };
     // Serving decodes one reply after a (usually cached) prompt: follow the reply's routing, not the prompt's.
-    if let Runner::Gpu(g) = &mut r { g.set_decode_only(true); }
+    if let Runner::Gpu(g) = &mut r {
+        g.set_decode_only(true);
+        let sink = s.spill.as_ref().map(|q| q.clone() as Arc<dyn ParkedSpillSink>);
+        g.set_parked_spill_sink(sink);
+    }
     if r.expert_bytes_per_token() > 0 {
         rusting_strata::serve::warm_up(&tok, |ids| if let Err(e) = r.prefill(ids).and_then(|_| r.reset()) { say!("warm-up: {e:#}") })?;
     }
@@ -8455,9 +8797,12 @@ fn serve_model(model: &Path, mut engine: Engine, s: &Serving, w: &mut Option<Tcp
     };
     // A graceful stop (SIGTERM/stopped): the accepted requests have drained, so checkpoint the resident slots before
     // the expert-profile save and the model drop. The `--parallel` path does this in `serve_slots`, where the
-    // scheduler's recency order is still available.
+    // scheduler's recency order is still available. Stop spill/GC and apply pending spill outcomes before the
+    // shutdown deadline starts.
     if matches!(&next, Next::Stop) && !matches!(&l.r, Runner::Gpu(g) if g.slots() > 1)
         && let Runner::Gpu(g) = &mut l.r {
+        s.stop_archive_background();
+        g.poll_spill_completions();
         s.checkpoint_on_shutdown(g, &[], &[], |line| say!("{line}"));
     }
     if let Some((kind, (proposed, accepted))) = own_drafts && proposed > 0 {
@@ -11794,7 +12139,7 @@ mod archive_shutdown_tests {
             usage: None, max_tokens: usize::MAX, dir: dir.clone(), model: None, alias: None,
             extra: Default::default(), dl: Default::default(), stats: Default::default(),
             opts: Default::default(), idle: Default::default(), slot_dir: None,
-            archive: Some(archive.clone()), shutdown_checkpoint: Some(Duration::from_millis(20)), _gc: None,
+            archive: Some(archive.clone()), spill: None, shutdown_checkpoint: Some(Duration::from_millis(20)), _gc: None,
             asleep: Default::default(), parked: Default::default(), pending: Default::default(), routed: Default::default(),
             base: {
                 use clap::Parser;
@@ -13433,5 +13778,206 @@ mod reply_cache_tests {
         assert_eq!(think_close_str(true, "hello\n"), "</think>\n\n");
         assert!(!Template::Qwen4 { effort: None }.think_close_newlines());
         assert!(Template::Xml.think_close_newlines());
+    }
+}
+
+#[cfg(test)]
+mod spill_queue_tests {
+    use super::*;
+    use rusting_strata::slot_archive::{Archive, ArchiveConfig, IoDelay, RESERVE_BYTES};
+
+    struct TempDir(PathBuf);
+    impl TempDir {
+        fn new(name: &str) -> Self {
+            let nanos = SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+            let p = std::env::temp_dir().join(format!("strata-spillq-{name}-{}-{nanos}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&p);
+            TempDir(p)
+        }
+        fn path(&self) -> &Path { &self.0 }
+    }
+    impl Drop for TempDir {
+        fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+    }
+
+    fn archive_handle(dir: &Path, io: IoDelay) -> ArchiveHandle {
+        let cfg = ArchiveConfig {
+            dir: dir.to_path_buf(), budget_bytes: RESERVE_BYTES + (32 << 20),
+            min_tokens: 1, min_delta: 0, versions: 1,
+        };
+        Arc::new(std::sync::Mutex::new(Archive::open_with_io_delay(cfg, io).unwrap()))
+    }
+
+    fn job(tokens: Vec<u32>, fp: u64, handle: Option<usize>) -> ParkedSpillJob {
+        ParkedSpillJob::synthetic(tokens, 7, Some("conv"), fp, handle,
+            vec![vec![0x11u8; 8]], vec![2])
+    }
+
+    /// Wait on the queue's condition variable (not a sleep race) until `pred` holds on its state.
+    fn wait_state<F: Fn(&SpillQueueState) -> bool>(q: &SpillQueue, pred: F) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut st = q.inner.state.lock().unwrap_or_else(|p| p.into_inner());
+        while !pred(&st) {
+            let left = deadline.saturating_duration_since(Instant::now());
+            assert!(!left.is_zero(), "timed out waiting for spill queue state");
+            let (next, timeout) = q.inner.cv.wait_timeout(st, left).unwrap_or_else(|p| p.into_inner());
+            st = next;
+            assert!(!timeout.timed_out(), "timed out waiting for spill queue state");
+        }
+    }
+
+    /// Queue count and byte bounds reject without blocking; reservations release cleanly; a successful job
+    /// commits through the existing archive writer and leaves the queue drained with no live task.
+    #[test]
+    fn spill_queue_count_and_byte_bounds_are_nonblocking_and_drain_on_success() {
+        let tmp = TempDir::new("bounds");
+        let archive = archive_handle(tmp.path(), IoDelay::ZERO);
+        // Job count bound = 2.
+        let q = SpillQueue::start_with_limits(archive.clone(), 2, 1 << 20);
+        let id1 = q.reserve(24).expect("first reservation");
+        let id2 = q.reserve(24).expect("second reservation");
+        assert_eq!(q.reserve(24), None, "job count bound rejects immediately");
+        q.release(id1);
+        let id3 = q.reserve(24).expect("released credit is reusable");
+        assert_eq!(q.outstanding(), (2, 48, 0, 0), "credits stay bounded through reservation");
+        assert!(!q.try_submit(job(vec![9, 9, 9, 9, 9, 9, 9, 9], 0x2222, Some(2)), 999),
+            "submitting without its reservation is rejected");
+        q.release(id2);
+        q.release(id3);
+        assert_eq!(q.outstanding(), (0, 0, 0, 0));
+        q.stop_and_join();
+
+        // Byte bound = 40 with room for 4 jobs: two 24-byte jobs do not fit together.
+        let q = SpillQueue::start_with_limits(archive.clone(), 4, 40);
+        let r1 = q.reserve(24).expect("first 24 bytes");
+        assert_eq!(q.reserve(24), None, "byte bound rejects immediately");
+        q.release(r1);
+        let r2 = q.reserve(24).expect("credit freed by release");
+        let tokens: Vec<u32> = vec![10, 11, 12, 13, 14, 15, 16, 17];
+        let fp = 0x5151_0000_0000_0042;
+        assert!(q.try_submit(job(tokens.clone(), fp, Some(7)), r2), "submission is non-blocking");
+        wait_state(&q, |st| st.results.len() == 1 && st.active_job.is_none());
+        let results = q.poll_completions();
+        assert_eq!(results.len(), 1);
+        assert!(results[0].ok, "valid spill commits: {:?}", results[0].error);
+        assert_eq!(results[0].handle, Some(7));
+        assert_eq!(q.outstanding(), (0, 0, 0, 0), "credit released on poll");
+        {
+            let mut a = archive.lock().unwrap();
+            assert!(a.lookup_leased_conv(7, Some("conv"), &tokens, tokens.len(), fp, 1024).unwrap().is_some());
+            assert!(a.lookup_leased_conv(7, Some("other"), &tokens, tokens.len(), fp, 1024).unwrap().is_none());
+        }
+        assert!(q.inner.state.lock().unwrap().reservations.is_empty());
+        q.stop_and_join();
+        assert!(q.worker.lock().unwrap().is_none(), "worker joined");
+    }
+
+    /// Shutdown cutoff: queued jobs are cancelled and never start; the active writer is aborted/joined before stop
+    /// returns; no new admission is accepted after the cutoff; successful completion and cancellation both leave
+    /// the queue drained with no live writer. Barriers synchronize both races (no sleeps).
+    #[test]
+    fn spill_queue_stop_cancels_queued_and_leaves_no_live_writer() {
+        use std::sync::Barrier;
+        let tmp = TempDir::new("cutoff");
+        let archive = archive_handle(tmp.path(), IoDelay::ZERO);
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let hook = {
+            let (e, r) = (entered.clone(), release.clone());
+            Arc::new(move || { e.wait(); r.wait(); }) as Arc<dyn Fn() + Send + Sync>
+        };
+        let q = SpillQueue::start_with_hooks(archive.clone(), 4, 1 << 20, None, Some(hook));
+        let t1: Vec<u32> = vec![21, 22, 23, 24, 25, 26, 27, 28];
+        let t2: Vec<u32> = vec![31, 32, 33, 34, 35, 36, 37, 38];
+        let fp = 0x5151_0000_0000_0011;
+        let r1 = q.reserve(job(t1.clone(), fp, Some(1)).bytes()).unwrap();
+        assert!(q.try_submit(job(t1.clone(), fp, Some(1)), r1));
+        entered.wait(); // job 1 has an active writer, paused before it starts serializing
+        let r2 = q.reserve(job(t2.clone(), fp, Some(2)).bytes()).unwrap();
+        assert!(q.try_submit(job(t2.clone(), fp, Some(2)), r2));
+        assert_eq!(q.outstanding().2, 1, "second job queued while first is active");
+        q.stop();
+        assert!(!q.accepting());
+        assert_eq!(q.reserve(8), None, "no admission after shutdown cutoff");
+        {
+            let st = q.inner.state.lock().unwrap();
+            assert!(st.stopped);
+            assert!(st.queue.is_empty(), "queued job cancelled at cutoff");
+            let cancelled = st.results.iter().find(|c| c.handle == Some(2)).expect("queued job completion");
+            assert!(!cancelled.ok && cancelled.error.as_deref().unwrap_or("").contains("cancelled"));
+        }
+        release.wait(); // let the active writer observe the cutoff and abort
+        q.stop_and_join();
+        assert!(q.worker.lock().unwrap().is_none(), "worker and writer joined before stop returned");
+        assert_eq!(q.inner.state.lock().unwrap().active_job, None);
+        let results = q.poll_completions();
+        assert_eq!(results.len(), 2, "both jobs have outcomes: {results:?}");
+        assert!(results.iter().all(|c| !c.ok), "canceled jobs never commit: {results:?}");
+        assert_eq!(q.outstanding(), (0, 0, 0, 0), "queue drained after poll");
+        let mut a = archive.lock().unwrap();
+        assert!(a.lookup_leased_conv(7, Some("conv"), &t1, t1.len(), fp, 1024).unwrap().is_none(),
+            "active writer aborted without a durable entry");
+        assert!(a.lookup_leased_conv(7, Some("conv"), &t2, t2.len(), fp, 1024).unwrap().is_none(),
+            "cancelled queued job left no durable entry");
+        assert!(a.spill_reservations_len() == 0, "no spill reservation survives shutdown");
+    }
+
+    /// The production shutdown helper stops the spill queue and GC timer before the checkpoint deadline starts:
+    /// admission is closed, a job paused before start never creates a writer, queued work is cancelled and GC is
+    /// stopped/joined. The cutoff is barrier-synchronized (no sleeps).
+    #[test]
+    fn serving_stop_archive_background_stops_spill_and_gc_before_checkpoint() {
+        use std::sync::Barrier;
+        let tmp = TempDir::new("serving-stop");
+        let archive = archive_handle(tmp.path(), IoDelay::ZERO);
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let hook = {
+            let (e, r) = (entered.clone(), release.clone());
+            Arc::new(move || { e.wait(); r.wait(); }) as Arc<dyn Fn() + Send + Sync>
+        };
+        let q = SpillQueue::start_with_hooks(archive.clone(), 4, 1 << 20, Some(hook), None);
+        let fp = 0x5151_0000_0000_0022;
+        let t1: Vec<u32> = vec![41, 42, 43, 44, 45, 46, 47, 48];
+        let t2: Vec<u32> = vec![51, 52, 53, 54, 55, 56, 57, 58];
+        let r1 = q.reserve(job(t1.clone(), fp, Some(1)).bytes()).unwrap();
+        assert!(q.try_submit(job(t1.clone(), fp, Some(1)), r1));
+        entered.wait(); // worker popped job 1 and is paused before the cutoff check/writer creation
+        let r2 = q.reserve(job(t2.clone(), fp, Some(2)).bytes()).unwrap();
+        assert!(q.try_submit(job(t2.clone(), fp, Some(2)), r2));
+        assert_eq!(q.outstanding().2, 1, "second job queued behind the paused first");
+        let serving = Serving {
+            rx: std::sync::Mutex::new(std::sync::mpsc::channel().1),
+            waiting: Arc::new(AtomicUsize::new(0)), stop: on_sigterm(),
+            addr: String::new(), allowed_hosts: Vec::new(),
+            keys: Arc::new(std::sync::RwLock::new(serve::Keys::default())),
+            usage: None, max_tokens: usize::MAX, dir: tmp.path().to_path_buf(), model: None, alias: None,
+            extra: Default::default(), dl: Default::default(), stats: Default::default(),
+            opts: Default::default(), idle: Default::default(), slot_dir: None,
+            archive: Some(archive.clone()), spill: Some(q.clone()), shutdown_checkpoint: Some(Duration::from_millis(50)),
+            _gc: Some(GcTimer::start(archive.clone(), Duration::from_secs(3600))),
+            asleep: Default::default(), parked: Default::default(), pending: Default::default(), routed: Default::default(),
+            base: {
+                use clap::Parser;
+                let Some(Cmd::Chat { engine, .. }) = Cli::try_parse_from(["rustingstrata", "chat", "--model", "m.gguf"]).unwrap().cmd else { panic!("chat expected") };
+                engine
+            },
+        };
+        q.stop(); // the cutoff: neither job has created a writer yet
+        assert!(!q.accepting(), "spill admission closed at cutoff");
+        release.wait(); // unpause the worker; it must observe the cutoff instead of starting job 1
+        let start = Instant::now();
+        serving.stop_archive_background();
+        assert!(start.elapsed() < Duration::from_secs(5), "background stop must finish promptly");
+        assert!(q.worker.lock().unwrap().is_none(), "no live spill worker/writer after stop");
+        assert!(serving._gc.as_ref().unwrap().handle.lock().unwrap().is_none(), "GC timer joined/stopped");
+        let results = q.poll_completions();
+        assert_eq!(results.len(), 2, "both jobs have cancelled outcomes: {results:?}");
+        assert!(results.iter().all(|c| !c.ok), "no spill starts after the cutoff: {results:?}");
+        assert_eq!(q.outstanding(), (0, 0, 0, 0));
+        let mut a = archive.lock().unwrap();
+        assert!(a.lookup_leased_conv(7, Some("conv"), &t1, t1.len(), fp, 1024).unwrap().is_none());
+        assert!(a.lookup_leased_conv(7, Some("conv"), &t2, t2.len(), fp, 1024).unwrap().is_none());
+        assert!(a.spill_reservations_len() == 0);
     }
 }

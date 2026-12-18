@@ -2194,6 +2194,193 @@ fn unified_park_reuses_a_diverged_prefix() {
     }
 }
 
+/// S5c GPU round-trip: a parked A prefix evicted from the bounded RAM pool is spilled asynchronously into the
+/// slot archive through the host-only v2 serializer, restored from L3 through the existing bounded async
+/// segmented reader, and produces the same next-token logits and greedy continuation as fresh A. Foreign-scope
+/// lookups (other owner, other/empty conversation) miss.
+#[test]
+fn unified_park_archive_spill_round_trip() {
+    use rusting_strata::gpu_model::{ParkedSpillJob, ParkedSpillSink, SpillCompletion, write_parked_spill};
+    use rusting_strata::slot_archive::{Archive, ArchiveConfig, RESERVE_BYTES, start_async_segmented_restore, start_async_segmented_spill_save};
+    use std::sync::{Arc, Condvar, Mutex};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    let _gpu = common::gpu_lock();
+    let Some(p) = common::model_path() else { return };
+    let g = Gguf::open(&p).unwrap();
+    let m = Model::load(&g).unwrap();
+    let tok = Tokenizer::from_gguf(&g).unwrap();
+    let a_ids = tok.encode(&"The quick brown fox jumps over the lazy dog. ".repeat(60)).unwrap();
+    let b_ids = tok.encode(&"Rivers and mountains shape the weather of a valley. ".repeat(60)).unwrap();
+    if a_ids.len() < 400 || b_ids.len() < 400 { eprintln!("SKIP: {} / {} tokens", a_ids.len(), b_ids.len()); return }
+    let (a, b) = (&a_ids[..400], &b_ids[..400]);
+    let (ka, kb, owner) = (300usize, 300usize, 7u64);
+    let base = std::env::temp_dir().join(format!("strata-spill-gpu-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+
+    struct TestSpillSink {
+        archive: Arc<Mutex<Archive>>,
+        next: AtomicU64,
+        shared: Arc<(Mutex<Vec<SpillCompletion>>, Condvar)>,
+    }
+    impl ParkedSpillSink for TestSpillSink {
+        fn accepting(&self) -> bool { true }
+        fn reserve(&self, _bytes: usize) -> Option<u64> {
+            Some(self.next.fetch_add(1, Ordering::Relaxed) + 1)
+        }
+        fn release(&self, _reservation: u64) {}
+        fn try_submit(&self, job: ParkedSpillJob, reservation: u64) -> bool {
+            let archive = self.archive.clone();
+            let shared = self.shared.clone();
+            let handle = job.handle();
+            std::thread::spawn(move || {
+                let outcome = (|| -> anyhow::Result<()> {
+                    let bound = job.archive_upper_bound()?;
+                    let (mut sink, writer) = start_async_segmented_spill_save(
+                        archive.clone(), job.owner(), job.conversation(), "spill",
+                        job.tokens(), job.fingerprint(), job.rope_offset(), bound,
+                    )?;
+                    let written = write_parked_spill(&job, &mut sink, &|| false);
+                    drop(sink);
+                    let joined = writer.join();
+                    match (written, joined) {
+                        (Ok(()), Ok(_)) => Ok(()),
+                        (Err(e), _) => Err(e),
+                        (Ok(()), Err(e)) => Err(e),
+                    }
+                })();
+                let (lock, cv) = &*shared;
+                lock.lock().unwrap().push(SpillCompletion {
+                    job_id: reservation, handle, ok: outcome.is_ok(),
+                    error: outcome.err().map(|e| format!("{e:#}")),
+                });
+                cv.notify_all();
+            });
+            true
+        }
+        fn poll_completions(&self) -> Vec<SpillCompletion> {
+            std::mem::take(&mut self.shared.0.lock().unwrap())
+        }
+    }
+    impl TestSpillSink {
+        fn wait_results(&self) -> Vec<SpillCompletion> {
+            let (lock, cv) = &*self.shared;
+            let mut results = lock.lock().unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+            while results.is_empty() {
+                let left = deadline.saturating_duration_since(std::time::Instant::now());
+                assert!(!left.is_zero(), "timed out waiting for the spilled A archive commit");
+                let (next, timeout) = cv.wait_timeout(results, left).unwrap();
+                results = next;
+                assert!(!timeout.timed_out(), "timed out waiting for the spilled A archive commit");
+            }
+            results.clone()
+        }
+    }
+
+    for (bk, gpu) in common::backends() {
+        eprintln!("backend {bk}");
+        let dir = base.join(bk);
+        let archive = Arc::new(Mutex::new(Archive::open(ArchiveConfig {
+            dir, budget_bytes: RESERVE_BYTES + (64 << 30), min_tokens: 1, min_delta: 0, versions: 1,
+        }).unwrap()));
+        // Two slots at 2048 unified tokens: slot 0 runs A/B, an empty slot 1 accepts the L3 restore.
+        let mut gm = GpuModel::load_slots_kv(&m, gpu, 2048, 64, 512 << 20, 2, true).unwrap();
+        gm.adapt_every = 0;
+        gm.cache_ram = 4 << 30;
+        gm.owner = owner;
+        gm.conversation = None;
+        gm.use_slot(0);
+        // Fresh A: save its keep prefix and record the first 8 greedy tokens from the returned logits.
+        let (l0, r0) = gm.prefill_cached(a, 0, ka).unwrap();
+        assert_eq!(r0, 0, "{bk}: A starts from scratch");
+        let mut want = Vec::new();
+        let mut logits = l0.clone();
+        for _ in 0..8 {
+            let t = ops::argmax(&logits) as u32;
+            want.push(t);
+            logits = gm.step(t).unwrap();
+        }
+        // Divergence to B parks A's saved prefix in L1.
+        let (_, rb) = gm.prefill_cached(b, 0, kb).unwrap();
+        assert!(rb < ka, "{bk}: B must diverge from A");
+        let parked = gm.parked_cache_snapshot();
+        assert_eq!(parked.entries, 1, "{bk}: A must be parked in RAM");
+        let a_bytes = parked.bytes as usize;
+        assert!(a_bytes > 0);
+        // Force the LRU spill on the next insertion: only one entry fits in cache_ram.
+        gm.cache_ram = a_bytes;
+        let sink = Arc::new(TestSpillSink { archive: archive.clone(), next: AtomicU64::new(0), shared: Arc::new((Mutex::new(Vec::new()), Condvar::new())) });
+        gm.set_parked_spill_sink(Some(sink.clone() as Arc<dyn ParkedSpillSink>));
+        let before = gm.parked_cache_snapshot();
+        assert!(gm.park_slot_ram(0).unwrap(), "{bk}: parking B inserts it and offers evicted A");
+        let results = sink.wait_results();
+        assert_eq!(results.len(), 1, "{bk}: one spilled job");
+        assert!(results[0].ok, "{bk}: spill commit failed: {:?}", results[0].error);
+        assert_eq!(results[0].handle, Some(0), "{bk}: spilled from L1 handle");
+        gm.poll_spill_completions();
+        let after = gm.parked_cache_snapshot();
+        assert_eq!(gm.parked_cache_snapshot().entries, 1, "{bk}: only B stays in L1");
+        assert_eq!((after.hits, after.restores), (before.hits, before.restores),
+            "{bk}: spill commit and L3 restore are not RAM hit/restore counters");
+
+        // Exact archive scope/fingerprint lookup; foreign scopes miss.
+        let fp = gm.slot_fingerprint();
+        let ctx = gm.ctx();
+        let (entry, lease) = {
+            let mut ar = archive.lock().unwrap();
+            assert!(ar.lookup_leased_conv(owner + 1, None, a, ka, fp, ctx).unwrap().is_none(),
+                "{bk}: another owner must miss the spilled A");
+            assert!(ar.lookup_leased_conv(owner, Some(""), a, ka, fp, ctx).unwrap().is_none(),
+                "{bk}: an empty conversation must miss unscoped A");
+            assert!(ar.lookup_leased_conv(owner, Some("other"), a, ka, fp, ctx).unwrap().is_none(),
+                "{bk}: another conversation must miss unscoped A");
+            ar.lookup_leased_conv(owner, None, a, ka, fp, ctx).unwrap()
+                .expect("the spilled A must be visible in the archive after commit")
+        };
+        assert_eq!(entry.n_tokens, ka);
+        assert_eq!(entry.conversation, None);
+        assert_eq!(entry.owner, owner);
+        assert_eq!(entry.fingerprint, fp);
+
+        // Restore A from L3 through the existing bounded async segmented reader into slot 1.
+        let (plan, mut source, reader) = start_async_segmented_restore(archive.clone(), entry.clone(), Some(lease)).unwrap();
+        assert_eq!(plan.tokens, a[..ka]);
+        assert_eq!(plan.owner, owner);
+        assert_eq!(plan.conversation, None);
+        let mut between = |_g: &mut GpuModel| Ok(());
+        gm.restore_segmented_from(1, &plan.tokens, plan.owner, plan.conversation.as_deref(),
+            plan.rope_offset, &mut source, &mut between).unwrap();
+        drop(source);
+        reader.join().unwrap();
+        assert_eq!(gm.slot_tokens(1), &a[..ka], "{bk}: restored L3 history");
+
+        // Returning to A continues from the restored 300-token prefix; compare logits/greedy with fresh A.
+        gm.use_slot(1);
+        gm.owner = owner;
+        gm.conversation = None;
+        let (l1, r1) = gm.prefill_cached(a, 0, ka).unwrap();
+        assert_eq!(r1, ka, "{bk}: the archive-restored A prefix must be reused");
+        let mut got = Vec::new();
+        let mut logits = l1.clone();
+        for _ in 0..8 {
+            let t = ops::argmax(&logits) as u32;
+            got.push(t);
+            logits = gm.step(t).unwrap();
+        }
+        assert_eq!(got, want, "{bk}: restored state must produce the same greedy tokens as fresh A");
+        let diff = max_diff(&l0, &l1);
+        let range = l0.iter().copied().fold(f32::MIN, f32::max) - l0.iter().copied().fold(f32::MAX, f32::min);
+        eprintln!("{bk} A spill/L3 restore: max |dlogit| {diff} (range {range})");
+        assert!(diff <= 0.02 * range, "{bk}: restored logits differ from fresh A by {diff}");
+        let counters = gm.parked_cache_snapshot();
+        assert_eq!((counters.hits, counters.restores), (before.hits, before.restores),
+            "{bk}: L3 restore must not increment RAM hit/restore counters");
+        gm.reset().unwrap();
+    }
+    let _ = std::fs::remove_dir_all(&base);
+}
+
 /// A prompt that continues only a prefix of the slot's live sequence (the client lost the reply's last token, e.g.
 /// a reply cut mid-token by `max_tokens`) reuses the common prefix: the write cursor moves back when the model can
 /// rewind.
