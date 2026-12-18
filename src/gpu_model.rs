@@ -536,6 +536,16 @@ impl ParkedPool {
             .map(|p| (p.ids.len(), p.handle))
     }
 
+    /// Exact-scope, exact-token entry in the **active** L2 map only (never an evicted/spill-pending entry) whose
+    /// buffers pass `fits`. Ties prefer the most recently used entry, then the newest handle.
+    fn exact_active<F>(&self, scope: &Scope, ids: &[u32], fits: F) -> Option<usize>
+    where F: Fn(&Parked) -> bool {
+        self.entries.iter()
+            .filter(|p| p.scope == *scope && p.ids == ids && fits(p))
+            .max_by_key(|p| (p.last_used, p.handle))
+            .map(|p| p.handle)
+    }
+
     /// Entries sorted by recency (most recent first) with the stable handle as tie-break.
     fn recent(&self, n: usize) -> Vec<&Parked> {
         let mut v: Vec<&Parked> = self.entries.iter().collect();
@@ -557,11 +567,17 @@ impl ParkedPool {
 
     /// [`Self::insert`], also returning the LRU victims in eviction order with their stable handles so the caller
     /// can offer them to the asynchronous archive spill before they are dropped.
-    fn insert_with_evictions(&mut self, mut entry: Parked, cap: usize) -> (bool, Vec<Parked>) {
+    fn insert_with_evictions(&mut self, entry: Parked, cap: usize) -> (bool, Vec<Parked>) {
+        let (accepted, evicted, _) = self.insert_with_evictions_handle(entry, cap);
+        (accepted, evicted)
+    }
+
+    /// [`Self::insert_with_evictions`], also returning the accepted entry's stable handle.
+    fn insert_with_evictions_handle(&mut self, mut entry: Parked, cap: usize) -> (bool, Vec<Parked>, Option<usize>) {
         if entry.bytes > cap {
             crate::detail!("park: a {}-token state needs {} B, cache_ram is {cap} B: not parked",
                 entry.ids.len(), entry.bytes);
-            return (false, Vec::new())
+            return (false, Vec::new(), None)
         }
         // A system-prompt state stays when a longer conversation that starts with it is parked. The scope keeps it
         // within the API-key owner and the conversation that created it. Only a state of the same shape is replaced
@@ -575,13 +591,13 @@ impl ParkedPool {
             && old.ids == entry.ids && old.same_shape(&entry))
         {
             crate::detail!("park: the matching state is pinned by an in-flight restore; not parked");
-            return (false, Vec::new())
+            return (false, Vec::new(), None)
         }
         let pinned_bytes: usize = self.entries.iter().filter(|p| p.pinned).map(|p| p.bytes).sum();
         if pinned_bytes.saturating_add(entry.bytes) > cap {
             crate::detail!("park: {} B does not fit beside {pinned_bytes} B pinned in cache_ram {cap} B: not parked",
                 entry.bytes);
-            return (false, Vec::new())
+            return (false, Vec::new(), None)
         }
         let mut removed_bytes = 0usize;
         self.entries.retain(|old| {
@@ -618,7 +634,7 @@ impl ParkedPool {
             evicted.push(removed);
         }
         crate::detail!("park: {} states, {} of {cap} B, {dropped} evicted", self.entries.len(), self.total_bytes);
-        (true, evicted)
+        (true, evicted, Some(handle))
     }
 
     /// Return a failed/cancelled spill candidate to the active pool with its original stable handle and recency, if
@@ -3045,6 +3061,12 @@ impl<'a> GpuModel<'a> {
         Ok(())
     }
 
+    /// Whether any linked model part marks slot `s` as poisoned by a failed resize.
+    fn slot_invalid_chain(&self, s: usize) -> bool {
+        self.kv_invalid.get(s).copied().unwrap_or(false)
+            || self.next.as_ref().is_some_and(|n| n.slot_invalid_chain(s))
+    }
+
     /// Repair a unified-KV slot poisoned by a failed resize before anything uses its caches. `kv_need_plan` refuses an
     /// invalid slot (recursing into `next` before checking the current part), and its parked/restore paths reach it
     /// before the divergence branch that calls `reset()`. `reset()` already rebuilds every invalid linked part at its
@@ -3052,11 +3074,7 @@ impl<'a> GpuModel<'a> {
     /// call at a common prefill boundary repairs the whole chain. The parked RAM pool is global and untouched, so a
     /// matching candidate can still be restored after the rebuild. A healthy slot is a no-op.
     fn recover_invalid_slot(&mut self, s: usize) -> anyhow::Result<()> {
-        fn invalid(m: &GpuModel<'_>, s: usize) -> bool {
-            m.kv_invalid.get(s).copied().unwrap_or(false)
-                || m.next.as_ref().is_some_and(|n| invalid(n.as_ref(), s))
-        }
-        if !invalid(self, s) { return Ok(()); }
+        if !self.slot_invalid_chain(s) { return Ok(()); }
         let cur = self.cur;
         if s != cur { self.use_slot(s); }
         let rebuilt = self.reset();
@@ -3438,6 +3456,11 @@ impl<'a> GpuModel<'a> {
         if s == self.cur { (&self.saved_ids, self.saved_scope.owner) } else { (&self.seqs[s].saved_ids, self.seqs[s].saved_scope.owner) }
     }
 
+    /// Current saved-state position of slot `s` (equal to the saved token length for a stable snapshot).
+    fn slot_saved_pos(&self, s: usize) -> usize {
+        if s == self.cur { self.saved_pos } else { self.seqs[s].saved_pos }
+    }
+
     /// The recorded scope of slot `s`'s saved prefix.
     pub fn slot_saved_scope(&self, s: usize) -> &Scope {
         if s == self.cur { &self.saved_scope } else { &self.seqs[s].saved_scope }
@@ -3662,6 +3685,20 @@ impl<'a> GpuModel<'a> {
     /// `kv_need` with an already computed unified plan (the restore path checks its victims before mutating and then
     /// applies exactly that plan).
     fn kv_need_plan(&mut self, s: usize, upto: usize, plan: Option<&KvPlan>) -> anyhow::Result<()> {
+        self.kv_need_plan_mode(s, upto, plan, true)
+    }
+
+    /// Manual explicit restore (`?action=restore&force=1`) keeps its documented best-effort eviction contract: the
+    /// planner already excludes active/protected slots, victims are parked best-effort rather than required in L2,
+    /// and a victim shrink failure keeps the old immediate error (the slot is rebuilt by the next reset). This path
+    /// is deliberately outside the automatic S5b save-first rule (manual restore semantics unchanged).
+    fn kv_need_plan_manual_restore(&mut self, s: usize, upto: usize, plan: Option<&KvPlan>) -> anyhow::Result<()> {
+        self.kv_need_plan_mode(s, upto, plan, false)
+    }
+
+    fn kv_need_plan_mode(&mut self, s: usize, upto: usize, plan: Option<&KvPlan>, require_saved: bool)
+        -> anyhow::Result<()>
+    {
         if let Some(n) = self.next.as_mut() { n.kv_need(s, upto)?; }
         if self.kv_invalid.get(s).copied().unwrap_or(false) {
             anyhow::bail!("slot {s}: KV cache was invalidated by a failed resize; reset the slot and retry");
@@ -3706,19 +3743,19 @@ impl<'a> GpuModel<'a> {
             let plan = match plan {
                 Some(p) => p.clone(),
                 None => {
-                    // A fresh plan can name a victim the scheduler never preflighted or parked. Retain every
-                    // victim in the bounded RAM pool before a shrink can drop it (#189); a full pool is a cache
-                    // miss, not a reason to discard an uncached prefix.
-                    let plan = self.kv_plan(s, upto)?;
-                    for &v in &plan.victims {
-                        if v != s { let _ = self.park_slot_ram(v); }
-                    }
-                    plan
+                    // A fresh plan can name a victim the scheduler never preflighted: `kv_grow_unified` saves and
+                    // verifies a pinned exact-scope L2 copy of every non-empty victim before any shrink (S5b); a
+                    // miss is a clean error, not a reason to discard an uncached prefix.
+                    self.kv_plan(s, upto)?
                 }
             };
             if plan.target <= cap { return Ok(()); }
             crate::say!("unified KV: slot {s} at {upto} of {cap} (growing to {})", plan.target);
-            self.kv_grow_unified(s, &plan)
+            if require_saved {
+                self.kv_grow_unified(s, &plan)
+            } else {
+                self.kv_grow_unified_manual_restore(s, &plan)
+            }
         } else {
             // A windowed slot asked for a shorter prompt (`prefill_slots` before `cache_begin` resets it) needs no rows.
             let rows = upto.saturating_sub(self.kv_drop.get(s).copied().unwrap_or(0));
@@ -3916,17 +3953,18 @@ impl<'a> GpuModel<'a> {
         Ok(bytes)
     }
 
-    /// Apply the whole-prompt reservation retained for slot `s` exactly once (no-op when none). `victims_parked`
-    /// says the caller already copied the planned victims into the host-RAM pool; otherwise they are parked here
-    /// before any shrink. If the live state changed since admission, the plan is revalidated/recomputed for the
-    /// same full prompt length and any new victims are parked before growing; never a shorter phase length.
-    pub fn kv_apply_request(&mut self, s: usize, victims_parked: bool) -> anyhow::Result<()> {
-        let r = self.kv_apply_request_inner(s, victims_parked);
+    /// Apply the whole-prompt reservation retained for slot `s` exactly once (no-op when none). In S5b the model
+    /// always saves and pins the exact-scope L2 copy of every non-empty planned victim before shrinking it, so the
+    /// legacy `victims_parked` hint no longer authorizes a shrink: the parameter is kept for API compatibility and
+    /// ignored. If the live state changed since admission, the plan is revalidated/recomputed for the same full
+    /// prompt length and the fresh plan's victims are saved before growing; never a shorter phase length.
+    pub fn kv_apply_request(&mut self, s: usize, _victims_parked: bool) -> anyhow::Result<()> {
+        let r = self.kv_apply_request_inner(s);
         if r.is_err() { self.kv_clear_request(s); }
         r
     }
 
-    fn kv_apply_request_inner(&mut self, s: usize, victims_parked: bool) -> anyhow::Result<()> {
+    fn kv_apply_request_inner(&mut self, s: usize) -> anyhow::Result<()> {
         let Some(mut res) = self.kv_request.get(s).and_then(Clone::clone) else { return Ok(()) };
         let cap = self.kv_cap.get(s).copied().unwrap_or(0);
         if cap >= res.needed { return Ok(()); }
@@ -3935,13 +3973,10 @@ impl<'a> GpuModel<'a> {
         let plan = if res.plan.target > cap && res.plan.target == res.needed
             && res.plan.victims.iter().all(|&v| victim_ok(v))
         {
-            if !victims_parked {
-                for &v in &res.plan.victims { if v != s { let _ = self.park_slot_ram(v); } }
-            }
             res.plan.clone()
         } else {
             // State changed during cache setup: replan for the same full prompt (never the phase length), replace the
-            // reservation's quota claim, and park every fresh victim before a shrink can drop its prefix.
+            // reservation's quota claim; `kv_grow_unified` saves every fresh non-empty victim before any shrink.
             let fresh = self.kv_plan_exact(s, res.prompt)?;
             if fresh.target <= cap {
                 self.gpu.kv_plan_clear(s);
@@ -3956,7 +3991,6 @@ impl<'a> GpuModel<'a> {
             res.needed = fresh.target;
             res.claim = claim;
             self.kv_request[s] = Some(res.clone());
-            for &v in &fresh.victims { if v != s { let _ = self.park_slot_ram(v); } }
             fresh
         };
         if plan.target <= cap {
@@ -3979,6 +4013,16 @@ impl<'a> GpuModel<'a> {
         self.kv_grow_unified(s, &plan)
     }
 
+    /// Apply an already computed unified exact plan without a stored whole-prompt reservation (automatic archive
+    /// restore on the single-slot path). Applies only if the target needs growth; `kv_grow_unified` revalidates the
+    /// plan/victim predicate and saves/pins every non-empty victim's exact L2 copy before any shrink.
+    pub fn kv_apply_exact_plan(&mut self, s: usize, plan: &KvPlan) -> anyhow::Result<()> {
+        anyhow::ensure!(self.kv_budget > 0, "unified KV is off");
+        anyhow::ensure!(s < self.kv_cap.len(), "slot {s} of {}", self.kv_cap.len());
+        if plan.target <= self.kv_cap[s] { return Ok(()); }
+        self.kv_grow_unified(s, plan)
+    }
+
     /// Drop any whole-prompt reservation for slot `s` on every part (completion/error path before decode).
     pub fn kv_clear_request(&mut self, s: usize) {
         let had_claim = self.kv_request.get(s).and_then(Option::as_ref)
@@ -3997,17 +4041,37 @@ impl<'a> GpuModel<'a> {
 
     /// Grow slot `s` within the total budget, reclaiming exactly the planned inactive slots (largest first) down to
     /// one token. Feasibility was checked by [`Self::kv_plan`] before this call, so no victim is touched for a growth
-    /// that still cannot fit.
+    /// that still cannot fit. Before any victim shrinks, S5b saves and pins an exact-scope L2 copy of every non-empty
+    /// victim: a missing copy fails closed without mutation.
     fn kv_grow_unified(&mut self, s: usize, plan: &KvPlan) -> anyhow::Result<()> {
-        let r = self.kv_grow_unified_inner(s, plan);
+        self.kv_grow_unified_mode(s, plan, true)
+    }
+
+    /// Manual explicit `force=1` restore keeps the legacy best-effort eviction (see
+    /// [`Self::kv_need_plan_manual_restore`]).
+    fn kv_grow_unified_manual_restore(&mut self, s: usize, plan: &KvPlan) -> anyhow::Result<()> {
+        self.kv_grow_unified_mode(s, plan, false)
+    }
+
+    fn kv_grow_unified_mode(&mut self, s: usize, plan: &KvPlan, require_saved: bool) -> anyhow::Result<()> {
+        let r = self.kv_grow_unified_inner(s, plan, require_saved);
         if r.is_err() && self.kv_budget > 0 { self.kv_clear_request(s); }
         r
     }
 
-    fn kv_grow_unified_inner(&mut self, s: usize, plan: &KvPlan) -> anyhow::Result<()> {
+    fn kv_grow_unified_inner(&mut self, s: usize, plan: &KvPlan, require_saved: bool) -> anyhow::Result<()> {
         let budget = self.kv_budget;
         let new = plan.target;
         anyhow::ensure!(new > self.kv_cap[s], "unified KV: slot {s} does not need growth");
+        // Revalidate the exact plan and the model-side idle predicate before touching any buffer or the L2 pool.
+        // The caller may only apply the plan it received: no duplicate/out-of-range/target victim, no active or
+        // pending slot, coherent buffers, above the one-row floor, and not invalid.
+        let mut seen = std::collections::HashSet::new();
+        for &v in &plan.victims {
+            anyhow::ensure!(seen.insert(v), "unified KV: slot {s} plan names victim {v} more than once");
+            anyhow::ensure!(self.kv_victim_idle_model(v, s),
+                "unified KV: slot {s} plan victim {v} is not an idle, coherent, unclaimed slot");
+        }
         // Revalidate physical headroom for exactly this plan before touching a victim or any buffer. The snapshot
         // used to plan may have moved; never add a victim here, because a slot nominated after parking would lose
         // its prefix. A snapshot that no longer fits fails cleanly instead of OOM-ing mid-resize.
@@ -4026,15 +4090,54 @@ impl<'a> GpuModel<'a> {
         for &i in &plan.victims { after[i] = 1; }
         anyhow::ensure!(fits(&after),
             "unified KV budget exhausted: slot {s} needs {new} tokens, {} of {budget} are in use", self.kv_used());
-        for &i in &plan.victims {
-            // Drop the victim's history only after its caches really shrank: a failed shrink keeps the old rows.
-            self.kv_resize(i, 1, false)?;
-            self.drop_slot_cache(i);
-        }
-        anyhow::ensure!(fits(&self.kv_cap),
-            "unified KV budget exhausted: slot {s} needs {new} tokens, {} of {budget} are in use", self.kv_used());
-        crate::say!("unified KV: slot {s} grows to {new} tokens ({} of {budget} in use before the copy)", self.kv_used());
-        self.kv_resize(s, new, true)
+        let mut pins: Vec<usize> = Vec::new();
+        let outcome = (|| -> anyhow::Result<()> {
+            if require_saved {
+                // Save-before-shrink: every non-empty victim needs a confirmed, pinned exact-scope L2 handle. A
+                // handle-less S5c spill or an L2 miss returns None here and the grow aborts before any shrink or
+                // capacity change.
+                for &v in &plan.victims {
+                    if self.kv_slot_empty_for_reclaim(v) { continue; }
+                    let Some(handle) = self.kv_pin_saved_state(v)? else {
+                        anyhow::bail!(
+                            "unified KV: slot {v} has no pinned exact-scope L2 copy under --cache-ram; \
+                             refusing to reclaim its state");
+                    };
+                    pins.push(handle);
+                }
+            } else {
+                // Manual force=1 contract: keep the legacy best-effort parking before the planned eviction.
+                for &v in &plan.victims {
+                    if v != s { let _ = self.park_slot_ram(v); }
+                }
+            }
+            for &i in &plan.victims {
+                // Drop the victim's history only after its caches really shrank: a failed shrink keeps the old rows.
+                if let Err(e) = self.kv_resize(i, 1, false) {
+                    if !require_saved { return Err(e); }
+                    // A post-release shrink failure poisons the victim; immediately try the existing baseline
+                    // recovery while the saved L2 handle stays pinned. Pre-release failures keep the old caches.
+                    let was_invalid = self.slot_invalid_chain(i);
+                    let recovered = self.recover_invalid_slot(i);
+                    if was_invalid && recovered.is_ok() {
+                        return Err(e.context(format!(
+                            "unified KV: reclaiming idle slot {i} failed; slot {i} was rebuilt at its base capacity")));
+                    }
+                    if let Err(rec) = recovered {
+                        return Err(e.context(format!(
+                            "unified KV: reclaiming idle slot {i} failed and baseline recovery failed: {rec:#}")));
+                    }
+                    return Err(e);
+                }
+                self.drop_slot_cache(i);
+            }
+            anyhow::ensure!(fits(&self.kv_cap),
+                "unified KV budget exhausted: slot {s} needs {new} tokens, {} of {budget} are in use", self.kv_used());
+            crate::say!("unified KV: slot {s} grows to {new} tokens ({} of {budget} in use before the copy)", self.kv_used());
+            self.kv_resize(s, new, true)
+        })();
+        for h in pins { self.parked.unpin(h); }
+        outcome
     }
 
     /// The nextn MTP head whether loaded or temporarily set aside for an image prompt (`drafts_off`). Its KV
@@ -4126,26 +4229,39 @@ impl<'a> GpuModel<'a> {
     }
 
     /// One bounded emergency reclaim pass for an invalid slot whose base rebuild failed: reclaim only coherent
-    /// inactive KV slots, largest capacity first, parking each slot's reusable state in the RAM pool before shrinking
-    /// it to its one-row floor. Never touches the target, an active or pending-reservation slot, model/expert weights
-    /// or an invalid slot, and never recurses (guarded by `kv_recovering`). Returns the number of slots reclaimed.
+    /// inactive KV slots, largest capacity first, saving and pinning each slot's exact-scope L2 state before shrinking
+    /// it to its one-row floor. Never touches the target, an active or pending-reservation slot, model/expert weights,
+    /// an invalid/coherent-broken slot or a slot without a pinned L2 copy, and never recurses (guarded by
+    /// `kv_recovering`). Returns the number of slots reclaimed.
     fn kv_reclaim_idle_for_baseline(&mut self, s: usize) -> usize {
         let _ = self.gpu.graph_clear();
         let n = self.kv_cap.len();
         let mut victims: Vec<usize> = (0..n)
-            .filter(|&i| i != s
-                && self.kv_cap[i] > 1
-                && !self.active.get(i).copied().unwrap_or(false)
-                && !self.kv_invalid.get(i).copied().unwrap_or(false)
-                && self.kv_request.get(i).and_then(Option::as_ref).is_none()
-                && self.kv_cap_matches_buffers(i))
+            .filter(|&i| i != s && self.kv_victim_idle_model(i, s))
             .collect();
         victims.sort_by_key(|&i| std::cmp::Reverse(self.kv_cap[i]));
         let mut reclaimed = 0usize;
         for i in victims {
-            // Preserve the idle slot's reusable prefix before its rows are dropped (issue #190/#191).
-            let _ = self.park_slot_ram(i);
-            match self.kv_resize(i, 1, false) {
+            // Preserve the idle slot's reusable prefix in a pinned exact L2 copy before its rows are dropped
+            // (issue #190/#191; S5b fail-closed: without a pinned copy the victim is not reclaimed).
+            let pin = if self.kv_slot_empty_for_reclaim(i) {
+                None
+            } else {
+                match self.kv_pin_saved_state(i) {
+                    Ok(Some(h)) => Some(h),
+                    Ok(None) => {
+                        crate::say!("unified KV recovery: idle slot {i} has no pinned L2 copy; not reclaimed");
+                        continue;
+                    }
+                    Err(e) => {
+                        crate::say!("unified KV recovery: preserving idle slot {i} failed: {e:#}");
+                        continue;
+                    }
+                }
+            };
+            let r = self.kv_resize(i, 1, false);
+            if let Some(h) = pin { self.parked.unpin(h); }
+            match r {
                 Ok(()) => {
                     self.drop_slot_cache(i);
                     reclaimed += 1;
@@ -5641,6 +5757,139 @@ impl<'a> GpuModel<'a> {
         r
     }
 
+    /// Whether slot `s` holds no reusable state at all (neither live history nor a saved boundary). Empty slots need
+    /// no L2 copy before a shrink; any other slot must have one.
+    pub fn kv_slot_empty_for_reclaim(&self, s: usize) -> bool {
+        s < self.seqs.len() && self.slot_tokens(s).is_empty() && self.slot_saved(s).0.is_empty()
+    }
+
+    /// Published capacity of slot `s` matches every installed slot-capacity buffer on this part (fail-closed for
+    /// out-of-range slots).
+    pub fn kv_slot_capacity_coherent(&self, s: usize) -> bool {
+        s < self.kv_cap.len() && self.kv_cap_matches_buffers(s)
+    }
+
+    /// Whether the model (any linked part) marks slot `s` invalid after a failed resize.
+    pub fn kv_slot_invalid_flag(&self, s: usize) -> bool {
+        self.slot_invalid_chain(s)
+    }
+
+    /// Model-side capacity/shape half of the S5b idle-victim predicate: above the one-row floor, coherent published
+    /// rows, not invalid, and not active in the model's fresh active snapshot.
+    pub fn kv_slot_reclaim_shape_ok(&self, s: usize) -> bool {
+        self.kv_budget > 0
+            && s < self.kv_cap.len()
+            && self.kv_cap[s] > 1
+            && !self.slot_invalid_chain(s)
+            && self.kv_cap_matches_buffers(s)
+            && !self.active.get(s).copied().unwrap_or(true)
+    }
+
+    /// Whether slot `s` currently carries a whole-prompt KV reservation (pending target).
+    pub fn kv_slot_has_pending_request(&self, s: usize) -> bool {
+        self.kv_request.get(s).is_some_and(Option::is_some)
+    }
+
+    /// Whether any pending whole-prompt reservation or quota claim other than `target`'s own plan overlaps slot `s`
+    /// (as its own pending target, or as another pending request's victim). Fail-closed on out-of-range slots.
+    pub fn kv_slot_pending_overlap(&self, s: usize, target: usize) -> bool {
+        if s >= self.kv_cap.len() { return true; }
+        if s != target && self.kv_request.get(s).is_some_and(Option::is_some) { return true; }
+        for (i, r) in self.kv_request.iter().enumerate() {
+            if i != target && r.as_ref().is_some_and(|r| r.plan.victims.contains(&s) || i == s) {
+                return true;
+            }
+        }
+        self.gpu.kv_quota().is_some_and(|q| q.claim_overlaps_other(s, target))
+    }
+
+    /// Full model-side narrow idle check for a planned victim `s` of `target` (S5b). Scheduler protections (held,
+    /// prefill, pinned, admitted batch, queued step/spec work) are enforced separately by the scheduler.
+    pub fn kv_victim_idle_model(&self, s: usize, target: usize) -> bool {
+        s != target
+            && self.kv_slot_reclaim_shape_ok(s)
+            && !self.kv_slot_pending_overlap(s, target)
+    }
+
+    /// Whether a coherent, valid slot can receive a target/restore into it (empty or grown capacity allowed).
+    pub fn kv_slot_usable_target(&self, s: usize) -> bool {
+        s < self.kv_cap.len()
+            && self.kv_cap[s] > 0
+            && !self.kv_invalid.get(s).copied().unwrap_or(true)
+            && self.kv_cap_matches_buffers(s)
+    }
+
+    /// Read-only prediction whether an exact-scope L2 copy of slot `s` can be obtained: either an exact active entry
+    /// with the slot's current saved boundary already exists, or the saved state has a stable boundary and fits under
+    /// `--cache-ram` (so snapshotting it will insert an active L2 entry). Empty slots need no copy.
+    pub fn kv_l2_snapshot_available(&mut self, s: usize) -> bool {
+        if s >= self.seqs.len() { return false; }
+        if self.kv_slot_empty_for_reclaim(s) { return true; }
+        let n = self.slot_saved(s).0.len();
+        if n == 0 || self.slot_saved_pos(s) != n || self.windowed(s) || !self.rpc.is_empty() { return false; }
+        let scope = self.slot_saved_scope(s).clone();
+        let ids = self.slot_saved(s).0.to_vec();
+        if self.parked.exact_active(&scope, &ids, |p| self.parked_fits(p)).is_some() { return true; }
+        if self.cache_ram == 0 { return false; }
+        let cur = self.cur;
+        if s != cur { self.use_slot(s); }
+        let size = self.saved_snapshot_size();
+        if s != cur { self.use_slot(cur); }
+        size.is_some_and(|sz| sz > 0 && sz <= self.cache_ram)
+    }
+
+    /// Save slot `s`'s current saved state into the active L2 `ParkedPool` and pin the exact-scope, exact-token
+    /// handle before returning it. The caller must call [`Self::kv_unpin_saved`] on every exit. An oversize state that
+    /// only offers a handle-less asynchronous S5c spill, a disabled/too-small pool, an absent stable saved boundary,
+    /// or a failed insertion returns `None`; no live slot state is changed. Parking/shrinking never touches the
+    /// `strata_parked_cache_*` hit/restore counters.
+    pub fn kv_pin_saved_state(&mut self, s: usize) -> anyhow::Result<Option<usize>> {
+        if s >= self.seqs.len() { return Ok(None); }
+        let cur = self.cur;
+        if s != cur { self.use_slot(s); }
+        let r = (|| -> anyhow::Result<Option<usize>> {
+            let scope = self.saved_scope.clone();
+            let ids = self.saved_ids.clone();
+            // An empty or unstable saved boundary cannot be snapshotted; treat it as an L2 miss.
+            if ids.is_empty() || self.saved_pos != ids.len() || self.windowed(s) || !self.rpc.is_empty() {
+                return Ok(None);
+            }
+            let Some(pk) = self.snapshot_for_ram()? else { return Ok(None) };
+            let Some(handle) = self.insert_parked_pinned(pk, &scope, &ids) else { return Ok(None) };
+            let exact = self.parked.exact_active(&scope, &ids, |p| self.parked_fits(p)) == Some(handle)
+                && self.parked.get(handle).is_some_and(|p| p.pinned);
+            if !exact {
+                self.parked.unpin(handle);
+                return Ok(None);
+            }
+            Ok(Some(handle))
+        })();
+        if s != cur { self.use_slot(cur); }
+        r
+    }
+
+    /// Insert a fresh parked snapshot and pin it immediately after insertion, returning its stable handle. The exact
+    /// scope/token/shape match is verified; a rejected insertion returns `None`.
+    fn insert_parked_pinned(&mut self, pk: Parked, scope: &Scope, ids: &[u32]) -> Option<usize> {
+        self.poll_spill_completions();
+        let (accepted, evicted, handle) = self.parked.insert_with_evictions_handle(pk, self.cache_ram);
+        for victim in evicted {
+            self.offer_parked_spill(victim);
+        }
+        if !accepted { return None; }
+        let handle = handle?;
+        let exact = self.parked.get(handle).is_some_and(|p| p.scope == *scope && p.ids == ids
+            && self.parked_fits(p));
+        if !exact { return None; }
+        self.parked.pin(handle);
+        Some(handle)
+    }
+
+    /// Release a pin returned by [`Self::kv_pin_saved_state`]; the L2 copy itself stays available for reuse.
+    pub fn kv_unpin_saved(&mut self, handle: usize) {
+        self.parked.unpin(handle);
+    }
+
     /// The longest parked state that `tokens[..keep]` continues exactly, for the given scope. The scheduler uses it to
     /// score the global RAM pool against resident states and disk hits, and `cache_begin` uses it to pick a state to
     /// unpark. A hit advances the entry's recency (`last_used`); returns `(tokens, stable handle)`.
@@ -5689,12 +5938,9 @@ impl<'a> GpuModel<'a> {
         if self.reply_on_stash() { self.unstash()?; }
         anyhow::ensure!(self.parked.pin(handle), "unified unpark: parked state {handle} is gone");
         let copied = (|| -> anyhow::Result<()> {
-            // Snapshot the outgoing state and every planned victim while their KV rows are still intact. The
-            // candidate is pinned, so these insertions cannot evict or replace it.
+            // Snapshot the outgoing state while its KV rows are still intact. The candidate is pinned, so this
+            // insertion cannot evict or replace it. Planned victims are saved/pinned by `kv_grow_unified` below.
             let _ = self.park_ram()?;
-            for &v in &plan.victims {
-                if v != target { let _ = self.park_slot_ram(v)?; }
-            }
             self.use_slot(target);
             // Apply exactly the preflighted plan, then copy the owned rows in.
             self.kv_need_plan(target, n, Some(&plan))?;

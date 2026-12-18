@@ -2058,6 +2058,7 @@ mod tests {
         live: std::sync::Arc<AtomicUsize>,
         ceiling: std::sync::Arc<AtomicUsize>,
         fail_min: std::sync::Arc<AtomicUsize>,
+        fail_once_min: std::sync::Arc<std::sync::Mutex<Option<usize>>>,
         mem_free: std::sync::Arc<AtomicUsize>,
         track_live: std::sync::Arc<std::sync::atomic::AtomicBool>,
         base_live: std::sync::Arc<AtomicUsize>,
@@ -2072,7 +2073,13 @@ mod tests {
         /// Fail any allocation of at least `bytes`; `0` disables. The shrink's placeholders are tiny, so a
         /// threshold above them targets only the real replacement buffers allocated after the old set is freed.
         fn arm_fail_min(&self, bytes: usize) { self.fail_min.store(bytes, Ordering::Relaxed); }
-        fn disarm(&self) { self.fail_min.store(0, Ordering::Relaxed); }
+        /// Fail the next allocation of at least `bytes` once, then allow subsequent allocations (models a
+        /// post-release shrink failure followed by a successful baseline rebuild).
+        fn arm_fail_once_min(&self, bytes: usize) { *self.fail_once_min.lock().unwrap() = Some(bytes); }
+        fn disarm(&self) {
+            self.fail_min.store(0, Ordering::Relaxed);
+            *self.fail_once_min.lock().unwrap() = None;
+        }
         /// Device free bytes `mem_info` reports. Set **after** load (load sizes the expert pool from `mem_info`).
         fn set_mem_free(&self, bytes: usize) {
             self.track_live.store(false, Ordering::Relaxed);
@@ -2103,6 +2110,7 @@ mod tests {
         live: std::sync::Arc<AtomicUsize>,
         ceiling: std::sync::Arc<AtomicUsize>,
         fail_min: std::sync::Arc<AtomicUsize>,
+        fail_once_min: std::sync::Arc<std::sync::Mutex<Option<usize>>>,
         mem_free: std::sync::Arc<AtomicUsize>,
         track_live: std::sync::Arc<std::sync::atomic::AtomicBool>,
         base_live: std::sync::Arc<AtomicUsize>,
@@ -2118,6 +2126,7 @@ mod tests {
             let live = std::sync::Arc::new(AtomicUsize::new(0));
             let ceiling = std::sync::Arc::new(AtomicUsize::new(0));
             let fail_min = std::sync::Arc::new(AtomicUsize::new(0));
+            let fail_once_min = std::sync::Arc::new(std::sync::Mutex::new(None));
             let mem_free = std::sync::Arc::new(AtomicUsize::new(4 << 30));
             let track_live = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             let base_live = std::sync::Arc::new(AtomicUsize::new(0));
@@ -2130,6 +2139,7 @@ mod tests {
                 live: std::sync::Arc::clone(&live),
                 ceiling: std::sync::Arc::clone(&ceiling),
                 fail_min: std::sync::Arc::clone(&fail_min),
+                fail_once_min: std::sync::Arc::clone(&fail_once_min),
                 mem_free: std::sync::Arc::clone(&mem_free),
                 track_live: std::sync::Arc::clone(&track_live),
                 base_live: std::sync::Arc::clone(&base_live),
@@ -2138,13 +2148,22 @@ mod tests {
                 dtoh_count: std::sync::Arc::clone(&dtoh_count),
                 quota: std::sync::Arc::clone(&quota),
             });
-            (backend, StubControl { live, ceiling, fail_min, mem_free, track_live, base_live, alloc_log, ops, dtoh_count, quota })
+            (backend, StubControl { live, ceiling, fail_min, fail_once_min, mem_free, track_live, base_live, alloc_log, ops, dtoh_count, quota })
         }
 
         /// The raw allocation path (allocator log, injected failures and the physical ceiling).
         fn raw_alloc(&self, bytes: usize) -> anyhow::Result<Buf> {
             let len = bytes.max(1);
             self.alloc_log.lock().unwrap().push(len);
+            {
+                let mut once = self.fail_once_min.lock().unwrap();
+                if let Some(threshold) = *once {
+                    if len >= threshold {
+                        *once = None;
+                        anyhow::bail!("stub backend injected one-shot allocation failure for {len} bytes");
+                    }
+                }
+            }
             let fail_min = self.fail_min.load(Ordering::Relaxed);
             if fail_min != 0 && len >= fail_min {
                 anyhow::bail!("stub backend injected allocation failure for {len} bytes");
@@ -2978,6 +2997,318 @@ mod tests {
         gm.erase_slot(0).expect("reset rebuilds a poisoned slot at its base capacity");
         assert_eq!(gm.kv_cap[0], base);
         assert!(!gm.kv_invalid[0], "the rebuilt slot is usable again");
+    }
+
+    /// S5b: a non-empty idle victim is saved into a pinned exact-scope L2 handle before its shrink, the target grows
+    /// once, quota/claims settle, S6 hit/restore counters do not move, and the saved prefix is reusable afterwards.
+    #[test]
+    fn unified_kv_save_before_shrink_pins_exact_l2_and_reuses() {
+        use crate::gpu_model::Scope;
+        let path = write_tiny_qwen3_gguf("s5b_save_shrink");
+        let gg = Gguf::open(&path.0).unwrap();
+        let m = Model::load(&gg).unwrap();
+        let (backend, control) = StubBackend::new_with_control();
+        let mut gm = GpuModel::load_slots_kv(&m, backend, 2048, 4, 0, 2, true).unwrap();
+        assert_eq!(gm.kv_caps(), &[1024, 1024]);
+        gm.cache_ram = 8 << 20;
+        gm.owner = 7;
+        gm.conversation = Some("s5b-victim".into());
+        let a = [1u32, 2, 3, 4, 5];
+        gm.use_slot(1);
+        let (_, reused) = gm.prefill_cached(&a, 0, 4).unwrap();
+        assert_eq!(reused, 0);
+        assert_eq!(gm.slot_saved(1).0, &a[..4]);
+        assert_eq!(gm.slot_tokens(1), &a[..]);
+        let before = gm.parked_cache_snapshot();
+        gm.set_active(&[true, false]);
+        gm.use_slot(0);
+        let plan = gm.kv_admit_request(0, 1500).unwrap();
+        assert_eq!(plan.target, 2047);
+        assert_eq!(plan.victims, vec![1]);
+        let installed_before = installed_kv_bytes(&gm);
+        gm.kv_apply_request(0, false).unwrap();
+        assert_eq!(gm.kv_caps(), &[2047, 1], "victim shrank to the floor and target grew");
+        assert!(gm.slot_tokens(1).is_empty() && gm.slot_saved(1).0.is_empty());
+        assert_coherent_slot(&gm, 0, 2047);
+        assert_coherent_slot(&gm, 1, 1);
+        assert!(gm.kv_invalid.iter().all(|&v| !v));
+        let scope = Scope::new(7, Some("s5b-victim".into()));
+        let h = gm.parked.exact_active(&scope, &a[..4], |p| gm.parked_fits(p))
+            .expect("the victim's exact saved state must stay in the active L2 pool");
+        assert_eq!(gm.parked.get(h).unwrap().scope, scope);
+        assert!(!gm.parked.get(h).unwrap().pinned, "temporary pin released after the shrink");
+        assert_eq!(gm.parked.pending_spill_len(), 0);
+        let after = gm.parked_cache_snapshot();
+        assert_eq!((after.hits, after.restores), (before.hits, before.restores),
+            "parking/shrinking must not count as a RAM hit or restore");
+        assert_eq!(installed_kv_bytes(&gm), installed_before, "total K/V bytes stay at the unified budget");
+        let st = control.kv_stats();
+        assert_eq!(st.live, installed_kv_bytes(&gm), "ledger live equals installed buffers");
+        assert_eq!((st.reserved, st.inflight), (0, 0));
+        gm.kv_clear_request(0);
+        assert_quota_clean(&gm, &control);
+
+        // The saved prefix is usable later: reset the target, grow the victim slot and reuse the parked A prefix.
+        gm.use_slot(0);
+        gm.reset().unwrap();
+        assert_eq!(gm.kv_caps(), &[1024, 1]);
+        gm.set_active(&[false, false]);
+        gm.use_slot(1);
+        gm.owner = 7;
+        gm.conversation = Some("s5b-victim".into());
+        let before_reuse = gm.parked_cache_snapshot();
+        let (logits, reused) = gm.prefill_cached(&a, 0, 4).unwrap();
+        assert!(logits.iter().all(|x| x.is_finite()));
+        assert_eq!(reused, 4, "the preserved victim state must be reusable from L2");
+        assert_eq!(gm.slot_tokens(1), &a[..]);
+        let after_reuse = gm.parked_cache_snapshot();
+        assert_eq!((after_reuse.hits - before_reuse.hits, after_reuse.restores - before_reuse.restores), (1, 1));
+        assert!(!gm.parked.iter().any(|p| p.ids == a[..4] && p.scope == scope), "an accepted restore consumes the copy");
+        assert_quota_clean(&gm, &control);
+    }
+
+    /// S5b regression (save-miss): under `--cache-ram 0`, a non-empty victim cannot be saved, so admission must fail
+    /// cleanly before shrinking: capacities, history, installed bytes and quota stay intact, the reservation/claim
+    /// is cleared and no parked copy is invented. On base `212e15a7` the caller ignored `park_slot_ram(false)` and
+    /// this request succeeded with the victim reclaimed.
+    #[test]
+    fn unified_kv_l2_miss_does_not_shrink_or_mutate() {
+        let path = write_tiny_qwen3_gguf("s5b_l2_miss");
+        let gg = Gguf::open(&path.0).unwrap();
+        let m = Model::load(&gg).unwrap();
+        let (backend, control) = StubBackend::new_with_control();
+        let mut gm = GpuModel::load_slots_kv(&m, backend, 2048, 4, 0, 2, true).unwrap();
+        gm.cache_ram = 0;
+        gm.owner = 7;
+        gm.conversation = Some("s5b-miss".into());
+        let a = [1u32, 2, 3, 4, 5];
+        gm.use_slot(1);
+        gm.prefill_cached(&a, 0, 4).unwrap();
+        let caps_before = gm.kv_caps().to_vec();
+        let installed_before = installed_kv_bytes(&gm);
+        let history_before = gm.slot_tokens(1).to_vec();
+        assert!(!gm.kv_l2_snapshot_available(1), "disabled cache_ram has no L2 copy");
+        gm.set_active(&[true, false]);
+        gm.use_slot(0);
+        let plan = gm.kv_admit_request(0, 1500).unwrap();
+        assert_eq!(plan.victims, vec![1]);
+        assert!(gm.kv_request[0].is_some(), "admission retains the pending plan claim");
+        let err = gm.kv_apply_request(0, false).unwrap_err();
+        assert!(format!("{err:#}").contains("exact-scope L2 copy"), "{err:#}");
+        assert_eq!(gm.kv_caps(), &caps_before[..], "a save miss must not shrink any slot");
+        assert_eq!(installed_kv_bytes(&gm), installed_before, "no K/V buffer may change");
+        assert_eq!(gm.slot_tokens(1), &history_before[..], "victim live history is unchanged");
+        assert!(gm.parked.len() == 0 && gm.parked.pending_spill_len() == 0, "no L2 copy may be invented");
+        assert!(gm.kv_request[0].is_none(), "the request claim is cleared on failure");
+        assert_quota_clean(&gm, &control);
+    }
+
+    /// S5b: an oversized state that only has a handle-less asynchronous S5c spill offer is not an L2 copy and does
+    /// not authorize a shrink: capacities/history stay unchanged, the request claim is cleared, and the slot is not
+    /// inserted into the active L2 pool or the spill-pending map.
+    #[test]
+    fn unified_kv_oversized_spill_offer_does_not_authorize_shrink() {
+        use crate::gpu_model::{ParkedSpillJob, ParkedSpillSink, SpillCompletion};
+        struct RecordingSink {
+            submitted: std::sync::Mutex<Vec<Option<usize>>>,
+        }
+        impl ParkedSpillSink for RecordingSink {
+            fn accepting(&self) -> bool { true }
+            fn reserve(&self, _bytes: usize) -> Option<u64> { Some(1) }
+            fn release(&self, _reservation: u64) {}
+            fn try_submit(&self, job: ParkedSpillJob, _reservation: u64) -> bool {
+                self.submitted.lock().unwrap().push(job.handle());
+                true
+            }
+            fn poll_completions(&self) -> Vec<SpillCompletion> { Vec::new() }
+        }
+        let path = write_tiny_qwen3_gguf("s5b_oversized_spill");
+        let gg = Gguf::open(&path.0).unwrap();
+        let m = Model::load(&gg).unwrap();
+        let (backend, control) = StubBackend::new_with_control();
+        let mut gm = GpuModel::load_slots_kv(&m, backend, 2048, 4, 0, 2, true).unwrap();
+        gm.cache_ram = 1; // any snapshot is over-cap: only a handle-less S5c spill is offered
+        gm.owner = 7;
+        gm.conversation = Some("s5b-oversized".into());
+        let a = [1u32, 2, 3, 4, 5];
+        gm.use_slot(1);
+        gm.prefill_cached(&a, 0, 4).unwrap();
+        let sink = std::sync::Arc::new(RecordingSink { submitted: std::sync::Mutex::new(Vec::new()) });
+        gm.set_parked_spill_sink(Some(sink.clone() as std::sync::Arc<dyn ParkedSpillSink>));
+        let caps_before = gm.kv_caps().to_vec();
+        let installed_before = installed_kv_bytes(&gm);
+        gm.set_active(&[true, false]);
+        gm.use_slot(0);
+        let plan = gm.kv_admit_request(0, 1500).unwrap();
+        assert_eq!(plan.victims, vec![1]);
+        let err = gm.kv_apply_request(0, false).unwrap_err();
+        assert!(format!("{err:#}").contains("exact-scope L2 copy"), "{err:#}");
+        assert_eq!(*sink.submitted.lock().unwrap(), vec![None],
+            "an over-cap state offers a handle-less S5c job");
+        assert_eq!(gm.kv_caps(), &caps_before[..]);
+        assert_eq!(installed_kv_bytes(&gm), installed_before);
+        assert_eq!(gm.slot_tokens(1), &a[..]);
+        assert_eq!(gm.parked.len(), 0, "pending/oversized spill alone is not an L2 entry");
+        assert_eq!(gm.parked.pending_spill_len(), 0);
+        assert!(gm.kv_request[0].is_none());
+        assert_quota_clean(&gm, &control);
+    }
+
+    /// S5b: a post-release shrink failure is recovered immediately with the existing baseline rebuild while the
+    /// saved L2 copy stays pinned; the failure returns cleanly, the slot is coherent at base, quota/claims settle,
+    /// and the preserved copy can still be restored/reused afterwards.
+    #[test]
+    fn unified_kv_post_release_shrink_failure_recovers_and_keeps_l2_copy() {
+        use crate::gpu_model::Scope;
+        let path = write_tiny_qwen3_gguf("s5b_shrink_recover");
+        let gg = Gguf::open(&path.0).unwrap();
+        let m = Model::load(&gg).unwrap();
+        let (backend, control) = StubBackend::new_with_control();
+        let mut gm = GpuModel::load_slots_kv(&m, backend, 2048, 4, 0, 2, true).unwrap();
+        gm.cache_ram = 8 << 20;
+        gm.owner = 7;
+        gm.conversation = Some("s5b-recover".into());
+        let a = [1u32, 2, 3, 4, 5];
+        gm.use_slot(1);
+        gm.prefill_cached(&a, 0, 4).unwrap();
+        let before = gm.parked_cache_snapshot();
+        gm.set_active(&[true, false]);
+        gm.use_slot(0);
+        let plan = gm.kv_admit_request(0, 1500).unwrap();
+        assert_eq!(plan.victims, vec![1]);
+        // Placeholders are 1 byte; the victim's real 1-row replacement is 128 bytes per K/V buffer. Fail only the
+        // first real replacement allocation once so the immediate baseline rebuild succeeds afterwards.
+        control.arm_fail_once_min(2);
+        let err = gm.kv_apply_request(0, false).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("rebuilt at its base capacity"), "{msg}");
+        assert_eq!(gm.kv_caps(), &[1024, 1024], "target stayed base; victim rebuilt at base");
+        assert!(gm.kv_invalid.iter().all(|&v| !v), "the failed victim is coherent/usable again");
+        assert_coherent_slot(&gm, 0, 1024);
+        assert_coherent_slot(&gm, 1, 1024);
+        assert!(gm.slot_tokens(1).is_empty(), "the poisoned slot's stale state was dropped");
+        assert!(gm.kv_request[0].is_none(), "the request claim is cleared");
+        assert_quota_clean(&gm, &control);
+        let scope = Scope::new(7, Some("s5b-recover".into()));
+        let h = gm.parked.exact_active(&scope, &a[..4], |p| gm.parked_fits(p))
+            .expect("the saved L2 copy must survive the post-release failure");
+        assert!(!gm.parked.get(h).unwrap().pinned, "temporary pin released after recovery");
+        let after = gm.parked_cache_snapshot();
+        assert_eq!((after.hits, after.restores), (before.hits, before.restores));
+        // The surviving copy is reusable after recovery.
+        gm.set_active(&[false, false]);
+        gm.use_slot(1);
+        gm.owner = 7;
+        gm.conversation = Some("s5b-recover".into());
+        let (logits, reused) = gm.prefill_cached(&a, 0, 4).unwrap();
+        assert!(logits.iter().all(|x| x.is_finite()));
+        assert_eq!(reused, 4, "the preserved copy must be reusable without re-prefill");
+        let reused_snapshot = gm.parked_cache_snapshot();
+        assert_eq!((reused_snapshot.hits - after.hits, reused_snapshot.restores - after.restores), (1, 1));
+        assert_quota_clean(&gm, &control);
+    }
+
+    /// S5b: when a plan has two non-empty victims and the second cannot be saved, the first saved handle is unpinned
+    /// and the whole shrink aborts before mutation; no pin or claim leaks and no history changes.
+    #[test]
+    fn unified_kv_multi_victim_save_failure_releases_prior_pin() {
+        let path = write_tiny_qwen3_gguf("s5b_two_victims");
+        let gg = Gguf::open(&path.0).unwrap();
+        let m = Model::load(&gg).unwrap();
+        let (backend, control) = StubBackend::new_with_control();
+        let mut gm = GpuModel::load_slots_kv(&m, backend, 3072, 4, 0, 3, true).unwrap();
+        assert_eq!(gm.kv_caps(), &[1024, 1024, 1024]);
+        gm.cache_ram = 8 << 20;
+        gm.owner = 7;
+        gm.conversation = Some("s5b-two".into());
+        let a = [1u32, 2, 3, 4, 5];
+        let b = [6u32, 7, 8, 9, 10];
+        gm.use_slot(1);
+        gm.prefill_cached(&a, 0, 4).unwrap(); // savable saved boundary
+        gm.use_slot(2);
+        gm.prefill(&b).unwrap(); // non-empty history but no saved boundary: unsavable
+        assert!(gm.slot_saved(2).0.is_empty());
+        gm.set_active(&[true, false, false]);
+        gm.use_slot(0);
+        let plan = gm.kv_admit_request(0, 2500).unwrap();
+        assert_eq!(plan.victims, vec![1, 2]);
+        let caps_before = gm.kv_caps().to_vec();
+        let installed_before = installed_kv_bytes(&gm);
+        let err = gm.kv_apply_request(0, false).unwrap_err();
+        assert!(format!("{err:#}").contains("exact-scope L2 copy"), "{err:#}");
+        assert_eq!(gm.kv_caps(), &caps_before[..]);
+        assert_eq!(installed_kv_bytes(&gm), installed_before);
+        assert_eq!(gm.slot_tokens(1), &a[..]);
+        assert_eq!(gm.slot_tokens(2), &b[..]);
+        assert!(gm.parked.iter().all(|p| !p.pinned), "the first victim's pin must be released");
+        assert!(gm.parked.iter().any(|p| p.ids == a[..4]), "its saved copy may remain available in L2");
+        assert!(gm.kv_request[0].is_none());
+        assert_quota_clean(&gm, &control);
+    }
+
+    /// S5b: the save/pin API keeps an exact-scope L2 entry pinned while in flight, refuses to replace/duplicate a
+    /// pinned entry (fail-closed), leaves S6 counters untouched, and unpins to a still-available copy.
+    #[test]
+    fn unified_kv_pin_saved_state_is_exact_and_releasable() {
+        use crate::gpu_model::Scope;
+        let path = write_tiny_qwen3_gguf("s5b_pin_api");
+        let gg = Gguf::open(&path.0).unwrap();
+        let m = Model::load(&gg).unwrap();
+        let mut gm = GpuModel::load_slots_kv(&m, StubBackend::new(), 2048, 4, 0, 2, true).unwrap();
+        gm.cache_ram = 8 << 20;
+        gm.owner = 7;
+        gm.conversation = Some("s5b-pin".into());
+        let a = [1u32, 2, 3, 4, 5];
+        gm.use_slot(1);
+        gm.prefill_cached(&a, 0, 4).unwrap();
+        let counters = gm.parked_cache_snapshot();
+        let h = gm.kv_pin_saved_state(1).unwrap().expect("saved state must be pinned");
+        let scope = Scope::new(7, Some("s5b-pin".into()));
+        let entry = gm.parked.get(h).unwrap();
+        assert!(entry.pinned && entry.ids == a[..4] && entry.scope == scope);
+        assert!(gm.kv_pin_saved_state(1).unwrap().is_none(),
+            "a pinned exact copy cannot be replaced while in flight");
+        assert!(gm.parked.get(h).unwrap().pinned && gm.parked.len() == 1);
+        let mid = gm.parked_cache_snapshot();
+        assert_eq!((mid.hits, mid.restores), (counters.hits, counters.restores));
+        gm.kv_unpin_saved(h);
+        assert!(!gm.parked.get(h).unwrap().pinned);
+        assert!(gm.parked.get(h).is_some(), "unpin retains the saved copy");
+        let h2 = gm.kv_pin_saved_state(1).unwrap().expect("a fresh copy can be pinned after unpin");
+        assert!(gm.parked.get(h2).unwrap().pinned && gm.parked.get(h2).unwrap().ids == a[..4]);
+        gm.kv_unpin_saved(h2);
+        assert!(!gm.parked.get(h2).unwrap().pinned);
+        let end = gm.parked_cache_snapshot();
+        assert_eq!((end.hits, end.restores), (counters.hits, counters.restores));
+    }
+
+    /// S5b preserves the explicit manual restore contract: without `force` a non-empty victim is refused with the
+    /// typed conflict before mutation; with `force=1` the idle non-empty victim is still evicted best-effort even
+    /// with no L2 cache (`cache_ram = 0`), exactly as before S5b.
+    #[test]
+    fn manual_restore_force_keeps_its_eviction_contract() {
+        let path = write_tiny_qwen3_gguf("s5b_manual_restore");
+        let gg = Gguf::open(&path.0).unwrap();
+        let m = Model::load(&gg).unwrap();
+        let mut gm = GpuModel::load_slots_kv(&m, StubBackend::new(), 2048, 4, 0, 2, true).unwrap();
+        gm.cache_ram = 0;
+        let victim = [1u32, 2, 3, 4, 5];
+        gm.use_slot(1);
+        gm.prefill(&victim).unwrap();
+        assert!(!gm.slot_tokens(1).is_empty());
+        gm.use_slot(0);
+        let caps_before = gm.kv_caps().to_vec();
+        let err = gm.prepare_segmented_restore(0, 1500, false).unwrap_err();
+        assert!(err.chain().any(|e| e.downcast_ref::<crate::gpu_model::EvictionConflict>().is_some()),
+            "force=0 must refuse a non-empty victim: {err:#}");
+        assert_eq!(gm.kv_caps(), &caps_before[..]);
+        assert_eq!(gm.slot_tokens(1), &victim[..]);
+        gm.set_active(&[true, false]);
+        gm.prepare_segmented_restore(0, 1500, true)
+            .expect("manual force=1 keeps its best-effort eviction contract");
+        assert_eq!(gm.kv_caps(), &[2047, 1]);
+        assert!(gm.slot_tokens(1).is_empty(), "manual force=1 evicted the idle victim");
+        assert!(gm.kv_invalid.iter().all(|&v| !v));
     }
 
     /// Issue #194: a unified slot can advertise `kv_cap = 1` while its K/V buffers still hold thousands of rows.

@@ -395,12 +395,14 @@ idle. With `--parallel N` the other slots keep their conversations and resume af
 while the file streams, so every stream pauses for its length. `GET /slots` shows `is_processing`, `pinned` and
 `n_past`, which helps find the slot worth saving.
 
-**`--kv-unified`.** A restore grows the target slot and reclaims only inactive slots. If the growth would take a
-non-empty slot, the restore answers `409`; `?force=1` lets it erase those idle victims, but only after the
-snapshot's header/footer preflight passes. The preflight bounds the file by `--ctx`, not by the target's current
-per-slot capacity, so a valid snapshot that needs growth is restored normally. A rejected file never evicts
-anyone. A restored slot is pinned until a request uses it or `action=erase` clears it, so another slot's growth
-cannot take the restored KV. Use `force=1` deliberately: it discards the victims' conversations.
+**`--kv-unified`.** A manual explicit restore grows the target slot and reclaims only inactive slots. If the
+growth would take a non-empty slot, the restore answers `409`; `?force=1` lets it erase those idle victims, but
+only after the snapshot's header/footer preflight passes. The preflight bounds the file by `--ctx`, not by the
+target's current per-slot capacity, so a valid snapshot that needs growth is restored normally. A rejected file
+never evicts anyone. A restored slot is pinned until a request uses it or `action=erase` clears it, so another
+slot's growth cannot take the restored KV. Use `force=1` deliberately: it discards the victims' conversations.
+This manual `action=restore` contract is unchanged by the automatic archive policy below, which never uses
+`force=1`.
 
 **Security and backups.** The files are plaintext: the full token history (prompt, system prompt, tools and
 generated tokens) and the KV/recurrent state. Treat a file as a copy of the conversation: keep the directory `0700`,
@@ -515,11 +517,19 @@ nondeterministic GPU run produces different KV for an already stored segment id,
 existing segment; the checkpoint falls back to a v1 full snapshot for that entry and logs the fallback. The entry
 is restorable, but it does not share the v2 segments of the earlier entries.
 
-**Restore behavior.** Automatic restore uses a free slot only and never takes a slot a request holds. It never
-uses the `force=1` of the explicit route. If the chosen free slot holds another conversation, the server
-checkpoints it before the restore overwrites it. If no slot is free the request queues as usual and then
-prefills; if a unified hit would need a non-empty reclaim victim, the hit is skipped and the prompt is prefilled
-normally. A corrupt, foreign or owner-mismatched entry is a cache miss, not a failed request. A restored slot is
+**Restore behavior.** Automatic restore uses an idle slot only and never takes a slot a request holds or protects.
+An idle target/victim must not be held, prefilling, pinned, admitted in the batch, active in the model, or carrying
+queued step/spec work or a conflicting pending KV/quota claim. It never uses the `force=1` of the explicit route.
+If the chosen slot holds another conversation, the server preserves it before the restore overwrites it; under
+`--kv-unified` that means a confirmed, pinned exact-scope host-RAM L2 copy (`--cache-ram`), while outside unified it
+is the existing archive checkpoint. Under `--kv-unified`, a non-empty idle reclaim victim is allowed only after
+its exact-scope state is likewise saved in a pinned L2 copy before any shrink; a handle-less/uncommitted
+asynchronous spill is not enough. If the target state cannot be preserved, the L2 copy is unavailable (including
+an oversized state), or any victim fails the narrow idle rule, the hit is skipped, the archive lease is dropped and
+the prompt is prefilled normally (or returns its own clean admission error if prefill cannot fit). If no slot is
+free the request queues as usual and then prefills. A corrupt, foreign or owner-mismatched entry is a cache miss,
+not a failed request. Automatic restore never returns `409` and never mutates a protected slot; the explicit
+`POST /slots/{id}?action=restore` route keeps its documented `force=1` contract unchanged. A restored slot is
 pinned until the request is admitted or `action=erase` clears it, so a reclaim cannot take it between restore and
 admission. The restored prefix is reported as `usage.prompt_tokens_details.cached_tokens`.
 
@@ -562,7 +572,8 @@ YaRN/RoPE flags and split, because the fingerprint is checked first.
   A corrupt or foreign archive entry is not a `400` for a chat; it falls back to prefill.
 - `403`: a customer key on any archive route; those routes are admin-only.
 - `409`: a pin that would exceed `--slot-archive-pin-gb`, or `DELETE` of an entry leased by an in-flight restore
-  (retry after it completes). Automatic restore itself never returns it. An explicit
+  (retry after it completes). Automatic archive restore itself never returns it and never forces: it skips the hit
+  and prefills when it cannot preserve an idle victim/target in pinned L2 RAM. An explicit
   `POST /slots/{id}?action=restore` through `--slot-save-path` keeps its existing `409` when `--kv-unified` would
   evict a non-empty slot; retry with `?force=1` only if that is intended.
 - `404`: `pin`/`unpin` of an id that is no longer in the manifest, for example after a TTL GC.

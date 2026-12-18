@@ -2241,7 +2241,13 @@ impl GpuModel<'_> {
                 if slot < active.len() { active[slot] = true; }
                 self.set_active(&active);
                 // Apply exactly the plan the preflight inspected (the other parts grow on the same capacities).
-                return self.kv_need_plan(slot, n, Some(&plan));
+                // Automatic restore (`allow_evict=false`) uses the S5b save-first path; manual force=1 keeps its
+                // documented best-effort eviction contract.
+                return if allow_evict {
+                    self.kv_need_plan_manual_restore(slot, n, Some(&plan))
+                } else {
+                    self.kv_need_plan(slot, n, Some(&plan))
+                };
             }
             return Ok(());
         }

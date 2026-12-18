@@ -392,6 +392,13 @@ impl KvQuota {
 
     /// Release the pending reservation of slot `slot`.
     pub fn clear_plan_claim(&self, slot: usize) { self.lock().claims.remove(&slot); }
+
+    /// Read-only guard for S5b: whether a pending plan claim owned by any slot other than `owner` reserves `slot` as
+    /// its target or as one of its victims. It never changes accounting.
+    pub fn claim_overlaps_other(&self, slot: usize, owner: usize) -> bool {
+        let s = self.lock();
+        s.claims.iter().any(|(&k, c)| k != owner && (k == slot || c.victims.contains(&slot)))
+    }
 }
 
 /// Per-device quota registry: separate backend handles opened on the same device (the main model, a vision encoder
