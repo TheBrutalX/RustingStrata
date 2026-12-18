@@ -2386,6 +2386,156 @@ fn unified_park_archive_spill_round_trip() {
     let _ = std::fs::remove_dir_all(&base);
 }
 
+/// Issue #229 GPU parity (written, pending an authorised GPU window): two same-owner unscoped contexts A/B
+/// alternate A→B→A under unified slot pressure with no L2 copy (`cache_ram=0`). Returning A must reclaim the
+/// non-empty idle B slot through an exact committed format-2 L3 lease, restore A's exact L3 prefix, and continue
+/// with fresh-prefill logits/greedy parity, exact scope isolation and zero leaked archive leases/quota claims.
+#[test]
+fn unified_l3_backup_preserves_victim_and_restores_aba_parity() {
+    use rusting_strata::gpu_model::SavedStateProof;
+    use rusting_strata::slot_archive::{Archive, ArchiveConfig, RESERVE_BYTES, start_async_segmented_restore};
+    use std::sync::{Arc, Mutex};
+    let _gpu = common::gpu_lock();
+    let Some(p) = common::model_path() else { return };
+    let g = Gguf::open(&p).unwrap();
+    let m = Model::load(&g).unwrap();
+    let tok = Tokenizer::from_gguf(&g).unwrap();
+    let a_ids = tok.encode(&"The quick brown fox jumps over the lazy dog. ".repeat(60)).unwrap();
+    let b_ids = tok.encode(&"Rivers and mountains shape the weather of a valley. ".repeat(60)).unwrap();
+    if a_ids.len() < 400 || b_ids.len() < 400 { eprintln!("SKIP: {} / {} tokens", a_ids.len(), b_ids.len()); return }
+    let (a, b) = (&a_ids[..400], &b_ids[..400]);
+    let (ka, kb, owner) = (300usize, 300usize, 7u64);
+    let base = std::env::temp_dir().join(format!("strata-l3-aba-gpu-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    for (bk, gpu) in common::backends() {
+        eprintln!("backend {bk}");
+        let dir = base.join(bk);
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let archive = Arc::new(Mutex::new(Archive::open(ArchiveConfig {
+            dir, budget_bytes: RESERVE_BYTES + (64 << 30), min_tokens: 1, min_delta: 0, versions: 1,
+        }).unwrap()));
+        // Three slots at 768 unified tokens (base share 256): a 300-token prefix needs 766 rows and forces
+        // another slot to its one-row floor, exercising both slot and pool pressure.
+        let mut gm = GpuModel::load_slots_kv(&m, gpu, 768, 64, 512 << 20, 3, true).unwrap();
+        gm.adapt_every = 0;
+        gm.cache_ram = 0; // no L2 copy: only committed exact L3 entries can preserve non-empty slots
+        gm.owner = owner;
+        gm.conversation = None;
+        // Commit the exact saved boundaries as real format-2 archive entries (the S5c spill shape).
+        gm.use_slot(0);
+        gm.prefill(&a[..ka]).unwrap();
+        let a_entry = archive.lock().unwrap().save_segmented_conv(&mut gm, 0, owner, None, "spill").unwrap();
+        gm.use_slot(0);
+        gm.reset().unwrap();
+        gm.prefill(&b[..kb]).unwrap();
+        let b_entry = archive.lock().unwrap().save_segmented_conv(&mut gm, 0, owner, None, "spill").unwrap();
+        gm.use_slot(0);
+        gm.reset().unwrap();
+        assert_ne!(a_entry.id, b_entry.id);
+
+        // Fresh A baseline: save its keep prefix, prefill the suffix and record its greedy continuation.
+        gm.use_slot(0);
+        gm.owner = owner;
+        gm.conversation = None;
+        let (l0, r0) = gm.prefill_cached(a, 0, ka).unwrap();
+        assert_eq!(r0, 0, "{bk}: A starts from scratch");
+        let mut want = Vec::new();
+        let mut logits = l0.clone();
+        for _ in 0..8 {
+            let t = ops::argmax(&logits) as u32;
+            want.push(t);
+            logits = gm.step(t).unwrap();
+        }
+        // L1/pool eviction: A only exists in its committed L3 entry; B fills slot 1 and grows past the base share.
+        gm.use_slot(0);
+        gm.reset().unwrap();
+        gm.use_slot(1);
+        gm.owner = owner;
+        gm.conversation = None;
+        let (_, rb) = gm.prefill_cached(b, 0, kb).unwrap();
+        assert_eq!(rb, 0, "{bk}: B starts from scratch");
+        assert_eq!(gm.kv_caps()[1], 766, "{bk}: B grows slot 1: {:?}", gm.kv_caps());
+        assert_eq!(gm.kv_caps()[0], 1, "{bk}: the empty slot 0 is at its floor");
+
+        // Returning A: exact committed L3 lease of idle non-empty B authorizes reclaiming slot 1 while target 0
+        // grows; the lease stays live through the seam, then the async reader restores A's prefix into slot 0.
+        let b_tokens = gm.slot_saved(1).0.to_vec();
+        let b_scope = gm.slot_saved_scope(1).clone();
+        let fp = gm.slot_fingerprint();
+        let (b_hit, b_lease) = archive.lock().unwrap()
+            .lookup_exact_leased_conv(owner, None, &b[..kb], fp).unwrap()
+            .expect("B's committed exact L3 entry");
+        assert_eq!(b_hit.id, b_entry.id);
+        assert_eq!(b_tokens, b[..kb]);
+        let plan = gm.kv_admit_request(0, a.len()).unwrap();
+        assert_eq!(plan.target, 766, "{bk}: restore plan target");
+        assert_eq!(plan.victims, vec![1], "{bk}: restore plan victim");
+        let proof = [SavedStateProof::L3 {
+            slot: 1, lease: &b_lease, scope: &b_scope, tokens: &b_tokens, fingerprint: fp,
+        }];
+        gm.set_active(&[false, false, false]);
+        gm.kv_apply_archive_restore_plan(0, &plan, &proof).unwrap();
+        assert_eq!(gm.kv_caps(), &[766, 1, 1], "{bk}: target grew and victim reclaimed");
+        assert!(gm.slot_tokens(1).is_empty() && gm.slot_saved(1).0.is_empty());
+        assert!(b_lease.is_live(), "{bk}: caller L3 lease stays alive through shrink");
+        let (a_hit, a_lease) = archive.lock().unwrap()
+            .lookup_leased_conv(owner, None, a, ka, fp, gm.ctx()).unwrap()
+            .expect("A's committed archive prefix");
+        assert_eq!(a_hit.id, a_entry.id);
+        let (rplan, mut source, reader) =
+            start_async_segmented_restore(archive.clone(), a_hit.clone(), Some(a_lease)).unwrap();
+        let mut between = |_g: &mut GpuModel| Ok(());
+        gm.restore_segmented_from(0, &rplan.tokens, rplan.owner, rplan.conversation.as_deref(),
+            rplan.rope_offset, &mut source, &mut between).unwrap();
+        drop(source);
+        reader.join().unwrap();
+        drop(b_lease);
+        assert_eq!(gm.slot_tokens(0), &a[..ka], "{bk}: restored A history");
+        {
+            let mut ar = archive.lock().unwrap();
+            assert_eq!((ar.leases(&a_entry.id), ar.leases(&b_entry.id)), (0, 0), "{bk}: no leaked archive leases");
+            assert!(ar.lookup_exact_leased_conv(owner + 1, None, &b[..kb], fp).unwrap().is_none(),
+                "{bk}: another owner must not get B's exact L3 backup");
+            assert!(ar.lookup_exact_leased_conv(owner, Some("other"), &b[..kb], fp).unwrap().is_none(),
+                "{bk}: another conversation must not get B's exact L3 backup");
+            assert!(ar.lookup_exact_leased_conv(owner, Some(""), &b[..kb], fp).unwrap().is_none(),
+                "{bk}: an empty conversation is not the unscoped bucket");
+        }
+        // Continuation from the restored prefix reports cached=ka and matches fresh-prefill logits/greedy tokens.
+        gm.use_slot(0);
+        gm.owner = owner;
+        gm.conversation = None;
+        let (l1, r1) = gm.prefill_cached(a, 0, ka).unwrap();
+        assert_eq!(r1, ka, "{bk}: restored A prefix must be reused");
+        let mut got = Vec::new();
+        let mut logits = l1.clone();
+        for _ in 0..8 {
+            let t = ops::argmax(&logits) as u32;
+            got.push(t);
+            logits = gm.step(t).unwrap();
+        }
+        assert_eq!(got, want, "{bk}: restored continuation greedy tokens differ from fresh A");
+        let diff = max_diff(&l0, &l1);
+        let range = l0.iter().copied().fold(f32::MIN, f32::max) - l0.iter().copied().fold(f32::MAX, f32::min);
+        eprintln!("{bk} L3 A/B/A restore: max |dlogit| {diff} (range {range})");
+        assert!(diff <= 0.02 * range, "{bk}: restored logits differ from fresh A by {diff}");
+        // B's saved state was not dropped: its exact L3 entry remains restorable and no quota claim leaked.
+        let (hit_b, lease_b) = archive.lock().unwrap()
+            .lookup_exact_leased_conv(owner, None, &b[..kb], fp).unwrap()
+            .expect("B's saved state must survive the reclaim");
+        assert_eq!(hit_b.id, b_entry.id);
+        drop(lease_b);
+        if let Some(d) = gm.kv_quota_diagnostics() {
+            assert_eq!(d["reserved_bytes"].as_u64(), Some(0), "{bk}: leaked KV quota reservation: {d}");
+            assert_eq!(d["inflight_bytes"].as_u64(), Some(0), "{bk}: leaked KV resize transaction: {d}");
+        }
+        gm.reset().unwrap();
+    }
+    let _ = std::fs::remove_dir_all(&base);
+}
+
 /// A prompt that continues only a prefix of the slot's live sequence (the client lost the reply's last token, e.g.
 /// a reply cut mid-token by `max_tokens`) reuses the common prefix: the write cursor moves back when the model can
 /// rewind.

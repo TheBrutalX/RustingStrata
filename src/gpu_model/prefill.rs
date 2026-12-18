@@ -3241,6 +3241,275 @@ mod tests {
         assert_quota_clean(&gm, &control);
     }
 
+    /// Build a committed synthetic format-2 entry. The model seam only validates the caller's live archive lease
+    /// and exact saved-state identity; it never reads the payload itself.
+    fn v2_archive_entry(
+        archive: &mut crate::slot_archive::Archive,
+        owner: u64,
+        conversation: Option<&str>,
+        tokens: &[u32],
+        fingerprint: u64,
+    ) -> crate::slot_archive::ArchiveEntry {
+        let mut save = archive
+            .begin_segmented_conv(tokens, owner, conversation, fingerprint, 0, "test")
+            .unwrap();
+        let mut parent = save.parent().map(str::to_string);
+        for chunk in tokens.chunks(4) {
+            let payload: Vec<u8> = chunk.iter().flat_map(|t| t.to_le_bytes()).collect();
+            parent = Some(archive.put_segment(&mut save, parent.as_deref(), chunk, &payload).unwrap());
+        }
+        archive.put_state(&mut save, tokens, b"test-state").unwrap();
+        archive.finish_segmented(&mut save).unwrap()
+    }
+
+    /// #229 restore-only seam: an exact L3-backed non-empty idle victim with **no L2 copy** authorizes the unified
+    /// exact plan only through the caller's live archive lease; normal `kv_apply_request` stays L2-only. Caps/history
+    /// are unchanged on every rejected proof/plan/protection path and quota/claim accounting settles cleanly; the
+    /// exact archive lease survives the shrink and is released by its owner.
+    #[test]
+    fn unified_archive_restore_seam_accepts_exact_l3_backup_without_l2() {
+        use crate::gpu_model::{KvPlan, SavedStateProof, Scope};
+        use crate::slot_archive::{Archive, ArchiveConfig, RESERVE_BYTES};
+        use std::sync::{Arc, Mutex};
+        let path = write_tiny_qwen3_gguf("l3_seam_accept");
+        let gg = Gguf::open(&path.0).unwrap();
+        let m = Model::load(&gg).unwrap();
+        let (backend, control) = StubBackend::new_with_control();
+        let mut gm = GpuModel::load_slots_kv(&m, backend, 2048, 4, 0, 2, true).unwrap();
+        gm.cache_ram = 0; // no L2 pool: only an exact committed L3 copy can preserve the victim
+        gm.owner = 7;
+        gm.conversation = Some("l3-restore".into());
+        let a = [1u32, 2, 3, 4, 5];
+        gm.use_slot(1);
+        gm.prefill_cached(&a, 0, 4).unwrap();
+        let tokens = gm.slot_saved(1).0.to_vec();
+        let scope = gm.slot_saved_scope(1).clone();
+        let fp = gm.slot_fingerprint();
+        assert_eq!(tokens, a[..4]);
+        assert_eq!(scope, Scope::new(7, Some("l3-restore".into())));
+        assert!(!gm.kv_l2_snapshot_available(1), "cache_ram 0 must have no L2 copy");
+        assert!(gm.kv_slot_l3_backup_ready(1));
+
+        let dir = std::env::temp_dir().join(format!("strata-l3-seam-accept-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let archive = Arc::new(Mutex::new(Archive::open(ArchiveConfig {
+            dir: dir.clone(), budget_bytes: RESERVE_BYTES + (16 << 20), min_tokens: 1, min_delta: 0, versions: 1,
+        }).unwrap()));
+        let entry = v2_archive_entry(&mut archive.lock().unwrap(), 7, Some("l3-restore"), &tokens, fp);
+        let (_, lease) = archive.lock().unwrap()
+            .lookup_exact_leased_conv(7, Some("l3-restore"), &tokens, fp).unwrap()
+            .expect("committed exact entry");
+        assert_eq!(lease.id(), entry.id);
+        assert!(lease.is_live());
+
+        let caps_before = gm.kv_caps().to_vec();
+        let installed_before = installed_kv_bytes(&gm);
+        let history_before = gm.slot_tokens(1).to_vec();
+        let saved_before = gm.slot_saved(1).0.to_vec();
+
+        // 1. Normal admission remains L2-only: the same plan is refused without an L2 copy and nothing changes.
+        gm.set_active(&[true, false]);
+        gm.use_slot(0);
+        let plan = gm.kv_admit_request(0, 1500).unwrap();
+        assert_eq!(plan.victims, vec![1]);
+        let err = gm.kv_apply_request(0, false).unwrap_err();
+        assert!(format!("{err:#}").contains("exact-scope L2 copy"), "{err:#}");
+        assert_eq!(gm.kv_caps(), &caps_before[..]);
+        assert_eq!(installed_kv_bytes(&gm), installed_before);
+        assert_eq!(gm.slot_tokens(1), &history_before[..]);
+        assert_eq!(gm.slot_saved(1).0, &saved_before[..]);
+        assert_eq!(gm.parked.len(), 0);
+        assert!(gm.kv_request[0].is_none(), "L2-only refusal clears its request claim");
+        assert_quota_clean(&gm, &control);
+        assert!(lease.is_live());
+
+        // 2. The restore seam refuses missing or mismatched proofs before any shrink.
+        let proofs = [SavedStateProof::L3 {
+            slot: 1, lease: &lease, scope: &scope, tokens: &tokens, fingerprint: fp,
+        }];
+        let plan = gm.kv_admit_request(0, 1500).unwrap();
+        assert!(gm.kv_apply_archive_restore_plan(0, &plan, &[]).is_err());
+        assert_eq!(gm.kv_caps(), &caps_before[..]);
+        assert_eq!(gm.slot_tokens(1), &history_before[..]);
+        assert_eq!(installed_kv_bytes(&gm), installed_before);
+        assert!(gm.kv_request[0].is_none());
+        assert_quota_clean(&gm, &control);
+
+        let mut wrong_tokens = tokens.clone();
+        wrong_tokens[0] = 99;
+        let wrong_scope = Scope::new(7, Some("other".into()));
+        let bad_proofs = [
+            SavedStateProof::L3 { slot: 1, lease: &lease, scope: &scope, tokens: &wrong_tokens, fingerprint: fp },
+            SavedStateProof::L3 { slot: 1, lease: &lease, scope: &wrong_scope, tokens: &tokens, fingerprint: fp },
+            SavedStateProof::L3 { slot: 1, lease: &lease, scope: &scope, tokens: &tokens, fingerprint: fp ^ 1 },
+            SavedStateProof::L3 { slot: 0, lease: &lease, scope: &scope, tokens: &tokens, fingerprint: fp },
+        ];
+        for bad in &bad_proofs {
+            let plan = gm.kv_admit_request(0, 1500).unwrap();
+            let err = gm.kv_apply_archive_restore_plan(0, &plan, std::slice::from_ref(bad)).unwrap_err();
+            assert!(format!("{err:#}").contains("unified KV archive restore"), "{err:#}");
+            assert_eq!(gm.kv_caps(), &caps_before[..], "a rejected proof must not shrink");
+            assert_eq!(gm.slot_tokens(1), &history_before[..]);
+            assert_eq!(installed_kv_bytes(&gm), installed_before);
+            assert!(gm.kv_request[0].is_none());
+            assert_quota_clean(&gm, &control);
+        }
+
+        // 3. Protected/active victim, changed exact plan and shifted state all fail closed before mutation.
+        let plan = gm.kv_admit_request(0, 1500).unwrap();
+        gm.set_active(&[true, true]);
+        let err = gm.kv_apply_archive_restore_plan(0, &plan, &proofs).unwrap_err();
+        assert!(format!("{err:#}").contains("not an idle, coherent, unclaimed slot"), "{err:#}");
+        assert_eq!(gm.kv_caps(), &caps_before[..]);
+        assert_eq!(gm.slot_tokens(1), &history_before[..]);
+        assert!(gm.kv_request[0].is_none());
+        assert_quota_clean(&gm, &control);
+
+        gm.set_active(&[true, false]);
+        let plan = gm.kv_admit_request(0, 1500).unwrap();
+        let changed = KvPlan { target: plan.target + 1024, victims: vec![1] };
+        let err = gm.kv_apply_archive_restore_plan(0, &changed, &proofs).unwrap_err();
+        assert!(format!("{err:#}").contains("exact plan changed"), "{err:#}");
+        assert_eq!(gm.kv_caps(), &caps_before[..]);
+        assert_eq!(gm.slot_tokens(1), &history_before[..]);
+        assert!(gm.kv_request[0].is_none());
+        assert_quota_clean(&gm, &control);
+
+        gm.use_slot(1);
+        gm.rope_offset = 5;
+        gm.use_slot(0);
+        assert!(!gm.kv_slot_l3_backup_ready(1), "a rope-shifted saved state is not L3-preservable");
+        let plan = gm.kv_admit_request(0, 1500).unwrap();
+        let err = gm.kv_apply_archive_restore_plan(0, &plan, &proofs).unwrap_err();
+        assert!(format!("{err:#}").contains("stable, unshifted saved boundary"), "{err:#}");
+        assert_eq!(gm.kv_caps(), &caps_before[..]);
+        assert!(gm.kv_request[0].is_none());
+        assert_quota_clean(&gm, &control);
+        gm.use_slot(1);
+        gm.rope_offset = 0;
+        gm.use_slot(0);
+        assert!(gm.kv_slot_l3_backup_ready(1));
+
+        // 4. With the caller's live lease and exact proof, the exact plan shrinks the idle victim and grows target 0.
+        let plan = gm.kv_admit_request(0, 1500).unwrap();
+        gm.kv_apply_archive_restore_plan(0, &plan, &proofs).unwrap();
+        assert_eq!(gm.kv_caps(), &[2047, 1], "victim shrank to floor, target grew");
+        assert!(gm.slot_tokens(1).is_empty() && gm.slot_saved(1).0.is_empty());
+        assert_coherent_slot(&gm, 0, 2047);
+        assert_coherent_slot(&gm, 1, 1);
+        assert!(gm.kv_invalid.iter().all(|&v| !v));
+        assert_eq!(gm.parked.len(), 0, "the seam never invents an L2 copy");
+        assert_eq!(gm.kv_request[0].as_ref().unwrap().claim, 0, "pending claim moved to the resize transaction");
+        assert_quota_clean(&gm, &control);
+        assert!(lease.is_live());
+        assert_eq!(archive.lock().unwrap().leases(&entry.id), 1, "the caller's lease stays alive through the shrink");
+        gm.kv_clear_request(0);
+        assert_quota_clean(&gm, &control);
+        drop(lease);
+        assert_eq!(archive.lock().unwrap().leases(&entry.id), 0, "dropping the lease releases it");
+        assert!(archive.lock().unwrap()
+            .lookup_exact_leased_conv(7, Some("l3-restore"), &tokens, fp).unwrap().is_some(),
+            "the committed L3 backup is still usable after the lease is released");
+        drop(gm);
+        drop(archive);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #229 restore seam L2 proofs and failure cleanup: a caller-pinned L2 handle is accepted and remains pinned
+    /// until the caller unpins it, a stale handle is rejected, and a post-release shrink failure runs the existing
+    /// baseline recovery while the caller's live L3 lease stays alive with clean quota/request accounting.
+    #[test]
+    fn unified_archive_restore_seam_proofs_l2_and_recovery() {
+        use crate::gpu_model::{SavedStateProof, Scope};
+        use crate::slot_archive::{Archive, ArchiveConfig, RESERVE_BYTES};
+        use std::sync::{Arc, Mutex};
+        let path = write_tiny_qwen3_gguf("l3_seam_l2_recover");
+        let gg = Gguf::open(&path.0).unwrap();
+        let m = Model::load(&gg).unwrap();
+        let (backend, control) = StubBackend::new_with_control();
+        let mut gm = GpuModel::load_slots_kv(&m, backend, 2048, 4, 0, 2, true).unwrap();
+        gm.cache_ram = 8 << 20;
+        gm.owner = 7;
+        gm.conversation = Some("l2-seam".into());
+        let a = [1u32, 2, 3, 4, 5];
+        gm.use_slot(1);
+        gm.prefill_cached(&a, 0, 4).unwrap();
+        gm.set_active(&[true, false]);
+        gm.use_slot(0);
+        let plan = gm.kv_admit_request(0, 1500).unwrap();
+        assert_eq!(plan.victims, vec![1]);
+        // An L2 proof with a handle that is not the pinned exact copy is rejected.
+        let err = gm.kv_apply_archive_restore_plan(0, &plan, &[SavedStateProof::L2 { slot: 1, handle: 999 }]).unwrap_err();
+        assert!(format!("{err:#}").contains("pinned exact-scope L2 copy"), "{err:#}");
+        assert!(gm.kv_request[0].is_none());
+        assert_eq!(gm.kv_caps(), &[1024, 1024]);
+        assert_eq!(gm.slot_tokens(1), &a[..]);
+        assert_quota_clean(&gm, &control);
+
+        // A caller-pinned exact-scope L2 handle authorizes the seam; the seam does not unpin it.
+        let plan = gm.kv_admit_request(0, 1500).unwrap();
+        let h = gm.kv_pin_saved_state(1).unwrap().expect("pin exact L2 copy");
+        gm.kv_apply_archive_restore_plan(0, &plan, &[SavedStateProof::L2 { slot: 1, handle: h }]).unwrap();
+        assert_eq!(gm.kv_caps(), &[2047, 1]);
+        assert!(gm.parked.get(h).is_some_and(|p| p.pinned), "caller-owned pin stays held after the seam");
+        gm.kv_unpin_saved(h);
+        assert!(!gm.parked.get(h).unwrap().pinned);
+        gm.kv_clear_request(0);
+        assert_quota_clean(&gm, &control);
+        let scope = Scope::new(7, Some("l2-seam".into()));
+        assert!(gm.parked.exact_active(&scope, &a[..4], |p| gm.parked_fits(p)).is_some(),
+            "the preserved L2 copy remains reusable after the temporary pin is released");
+
+        // Fresh model for a post-release shrink failure under an L3 proof: baseline recovery runs and settles all
+        // accounting while the caller's lease stays live.
+        let (backend2, control2) = StubBackend::new_with_control();
+        let mut gm2 = GpuModel::load_slots_kv(&m, backend2, 2048, 4, 0, 2, true).unwrap();
+        gm2.cache_ram = 0;
+        gm2.owner = 7;
+        gm2.conversation = Some("l3-recover".into());
+        gm2.use_slot(1);
+        gm2.prefill_cached(&a, 0, 4).unwrap();
+        let tokens = gm2.slot_saved(1).0.to_vec();
+        let scope2 = gm2.slot_saved_scope(1).clone();
+        let fp2 = gm2.slot_fingerprint();
+        let dir = std::env::temp_dir().join(format!("strata-l3-seam-recover-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let archive = Arc::new(Mutex::new(Archive::open(ArchiveConfig {
+            dir: dir.clone(), budget_bytes: RESERVE_BYTES + (16 << 20), min_tokens: 1, min_delta: 0, versions: 1,
+        }).unwrap()));
+        let entry = v2_archive_entry(&mut archive.lock().unwrap(), 7, Some("l3-recover"), &tokens, fp2);
+        let (_, lease) = archive.lock().unwrap()
+            .lookup_exact_leased_conv(7, Some("l3-recover"), &tokens, fp2).unwrap().unwrap();
+        gm2.set_active(&[true, false]);
+        gm2.use_slot(0);
+        let plan = gm2.kv_admit_request(0, 1500).unwrap();
+        let proof = [SavedStateProof::L3 {
+            slot: 1, lease: &lease, scope: &scope2, tokens: &tokens, fingerprint: fp2,
+        }];
+        // Placeholders are 1 byte; fail only the first real replacement allocation (>= 2 bytes) once.
+        control2.arm_fail_once_min(2);
+        let err = gm2.kv_apply_archive_restore_plan(0, &plan, &proof).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("rebuilt at its base capacity"), "{msg}");
+        assert_eq!(gm2.kv_caps(), &[1024, 1024], "target stayed base; victim rebuilt at base");
+        assert!(gm2.kv_invalid.iter().all(|&v| !v));
+        assert_coherent_slot(&gm2, 0, 1024);
+        assert_coherent_slot(&gm2, 1, 1024);
+        assert!(gm2.slot_tokens(1).is_empty());
+        assert!(gm2.kv_request[0].is_none());
+        assert!(lease.is_live(), "the caller's archive lease stays alive through failure cleanup");
+        assert_eq!(archive.lock().unwrap().leases(&entry.id), 1);
+        assert_quota_clean(&gm2, &control2);
+        drop(lease);
+        assert_eq!(archive.lock().unwrap().leases(&entry.id), 0);
+        drop(gm);
+        drop(gm2);
+        drop(archive);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// S5b: a post-release shrink failure is recovered immediately with the existing baseline rebuild while the
     /// saved L2 copy stays pinned; the failure returns cleanly, the slot is coherent at base, quota/claims settle,
     /// and the preserved copy can still be restored/reused afterwards.
