@@ -652,6 +652,7 @@ impl GpuModel<'_> {
     /// The start of `prefill_cached`: return to the longest state (saved, stashed or parked) that `tokens[..keep]`
     /// continues, and return its length.
     pub(super) fn cache_begin(&mut self, tokens: &[u32], keep: usize) -> anyhow::Result<usize> {
+        self.poll_spill_completions();
         // The live sequence (the prompt plus the reply it generated) is the longest state the slot still holds.
         // Reuse it, cutting it back to the common prefix when the client's history is shorter or diverges at the
         // tail (a reply cut mid-token, an edited message). llama.cpp's slot cache reuses the common prefix the same
@@ -2062,6 +2063,7 @@ mod tests {
         base_live: std::sync::Arc<AtomicUsize>,
         alloc_log: std::sync::Arc<std::sync::Mutex<Vec<usize>>>,
         ops: std::sync::Arc<AtomicUsize>,
+        dtoh_count: std::sync::Arc<AtomicUsize>,
         quota: std::sync::Arc<KvQuota>,
     }
     impl StubControl {
@@ -2092,6 +2094,8 @@ mod tests {
         fn ops(&self) -> usize { self.ops.load(Ordering::Relaxed) }
         /// Unified-KV quota ledger snapshot of the stub backend.
         fn kv_stats(&self) -> KvQuotaStats { self.quota.stats() }
+        /// Device→host copies recorded by the stub (proves over-cap preflight avoids copying).
+        fn dtoh_count(&self) -> usize { self.dtoh_count.load(Ordering::Relaxed) }
     }
 
     struct StubBackend {
@@ -2104,6 +2108,7 @@ mod tests {
         base_live: std::sync::Arc<AtomicUsize>,
         alloc_log: std::sync::Arc<std::sync::Mutex<Vec<usize>>>,
         ops: std::sync::Arc<AtomicUsize>,
+        dtoh_count: std::sync::Arc<AtomicUsize>,
         quota: std::sync::Arc<KvQuota>,
     }
 
@@ -2118,6 +2123,7 @@ mod tests {
             let base_live = std::sync::Arc::new(AtomicUsize::new(0));
             let alloc_log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
             let ops = std::sync::Arc::new(AtomicUsize::new(0));
+            let dtoh_count = std::sync::Arc::new(AtomicUsize::new(0));
             let quota = std::sync::Arc::new(KvQuota::default());
             let backend = Box::new(StubBackend {
                 next_addr: AtomicU64::new(0x1000),
@@ -2129,9 +2135,10 @@ mod tests {
                 base_live: std::sync::Arc::clone(&base_live),
                 alloc_log: std::sync::Arc::clone(&alloc_log),
                 ops: std::sync::Arc::clone(&ops),
+                dtoh_count: std::sync::Arc::clone(&dtoh_count),
                 quota: std::sync::Arc::clone(&quota),
             });
-            (backend, StubControl { live, ceiling, fail_min, mem_free, track_live, base_live, alloc_log, ops, quota })
+            (backend, StubControl { live, ceiling, fail_min, mem_free, track_live, base_live, alloc_log, ops, dtoh_count, quota })
         }
 
         /// The raw allocation path (allocator log, injected failures and the physical ceiling).
@@ -2181,7 +2188,10 @@ mod tests {
         }
         fn kv_quota(&self) -> Option<&KvQuota> { Some(&self.quota) }
         fn htod(&self, _src: &[u8], _dst: &Buf, _off: usize) -> anyhow::Result<()> { Ok(()) }
-        fn dtoh(&self, _src: &Buf, _off: usize, dst: &mut [u8]) -> anyhow::Result<()> { dst.fill(0); Ok(()) }
+        fn dtoh(&self, _src: &Buf, _off: usize, dst: &mut [u8]) -> anyhow::Result<()> {
+            self.dtoh_count.fetch_add(1, Ordering::Relaxed);
+            dst.fill(0); Ok(())
+        }
         fn dtod(&self, src: &Buf, src_off: usize, dst: &Buf, dst_off: usize, bytes: usize) -> anyhow::Result<()> {
             anyhow::ensure!(bytes > 0, "dtod: zero bytes");
             anyhow::ensure!(src_off + bytes <= src.len() && dst_off + bytes <= dst.len(), "dtod: {bytes} bytes out of range");
@@ -4940,5 +4950,266 @@ mod tests {
         let e = gm.save_segmented_to(0, 0, &mut NoopSink, &mut |_| Ok(())).unwrap_err().to_string();
         assert!(e.contains("saving a slot does not work with --rpc"), "{e}");
         held.join().unwrap();
+    }
+
+    /// Controllable in-memory [`crate::gpu_model::ParkedSpillSink`] for the model-thread spill seam: records
+    /// reservations/releases/jobs and lets a test deliver completions deterministically without any disk or sleeps.
+    struct MockSpill {
+        state: std::sync::Mutex<MockSpillState>,
+    }
+    #[derive(Default)]
+    struct MockSpillState {
+        next_id: u64,
+        reserve_ok: bool,
+        submit_ok: bool,
+        stopped: bool,
+        reserves: Vec<usize>,
+        releases: Vec<u64>,
+        reservations: std::collections::BTreeMap<u64, usize>,
+        jobs: Vec<(u64, crate::gpu_model::ParkedSpillJob)>,
+        completions: Vec<crate::gpu_model::SpillCompletion>,
+    }
+    impl MockSpill {
+        fn new(reserve_ok: bool, submit_ok: bool) -> std::sync::Arc<Self> {
+            std::sync::Arc::new(MockSpill { state: std::sync::Mutex::new(MockSpillState {
+                reserve_ok, submit_ok, ..Default::default()
+            }) })
+        }
+        fn reserve_calls(&self) -> Vec<usize> {
+            self.state.lock().unwrap().reserves.clone()
+        }
+        fn release_calls(&self) -> Vec<u64> {
+            self.state.lock().unwrap().releases.clone()
+        }
+        fn jobs(&self) -> Vec<(u64, crate::gpu_model::ParkedSpillJob)> {
+            self.state.lock().unwrap().jobs.clone()
+        }
+        fn completion(&self, job_id: u64, handle: Option<usize>, ok: bool) {
+            self.state.lock().unwrap().completions.push(crate::gpu_model::SpillCompletion {
+                job_id, handle, ok, error: (!ok).then(|| "injected spill failure".to_string()),
+            });
+        }
+    }
+    impl crate::gpu_model::ParkedSpillSink for MockSpill {
+        fn accepting(&self) -> bool { !self.state.lock().unwrap().stopped }
+        fn reserve(&self, bytes: usize) -> Option<u64> {
+            let mut st = self.state.lock().unwrap();
+            st.reserves.push(bytes);
+            if !st.reserve_ok || st.stopped { return None; }
+            st.next_id += 1;
+            let id = st.next_id;
+            st.reservations.insert(id, bytes);
+            Some(id)
+        }
+        fn release(&self, reservation: u64) {
+            let mut st = self.state.lock().unwrap();
+            st.releases.push(reservation);
+            st.reservations.remove(&reservation);
+        }
+        fn try_submit(&self, job: crate::gpu_model::ParkedSpillJob, reservation: u64) -> bool {
+            let mut st = self.state.lock().unwrap();
+            let ok = st.submit_ok && !st.stopped
+                && st.reservations.get(&reservation).copied() == Some(job.bytes());
+            if ok {
+                st.reservations.remove(&reservation);
+                st.jobs.push((reservation, job));
+            } else {
+                st.reservations.remove(&reservation);
+            }
+            ok
+        }
+        fn poll_completions(&self) -> Vec<crate::gpu_model::SpillCompletion> {
+            std::mem::take(&mut self.state.lock().unwrap().completions)
+        }
+        fn stop(&self) { self.state.lock().unwrap().stopped = true; }
+    }
+
+    /// Stable-handle spill offer around the LRU eviction: the evicted L1 entry stays available under its handle
+    /// while the job is in flight, a stale/mismatched completion cannot consume it, and only the matching durable
+    /// success consumes that handle; the RAM hit/restore counters stay untouched by spill bookkeeping.
+    #[test]
+    fn parked_spill_offers_stable_lru_victim_and_consumes_only_matching_success() {
+        use crate::gpu_model::Scope;
+        let path = write_tiny_qwen3_gguf("parked_spill_lru");
+        let gg = Gguf::open(&path.0).unwrap();
+        let m = Model::load(&gg).unwrap();
+        let mut gm = GpuModel::load(&m, StubBackend::new(), 64, 4, 0, 0).unwrap();
+        gm.cache_ram = 8 << 20;
+        gm.owner = 0;
+        gm.conversation = None;
+        let a = [1u32, 2, 3, 4, 5];
+        let b = [9u32, 8, 7, 6, 5];
+        let c = [11u32, 12, 13, 14, 15];
+        gm.prefill_cached(&a, 0, 4).unwrap();
+        gm.prefill_cached(&b, 0, 4).unwrap();
+        gm.park().unwrap();
+        assert_eq!(gm.parked.len(), 2);
+        let entry_bytes = gm.parked.iter().next().unwrap().bytes();
+        gm.cache_ram = 2 * entry_bytes;
+        // Touch A so B is the deterministic LRU victim of the next insertion.
+        assert_eq!(gm.best_parked_prefix(0, None, &a, 4).map(|x| x.0), Some(4));
+        let victim = gm.parked.iter().find(|p| p.ids == b[..4]).unwrap().clone();
+        let (victim_handle, victim_ids) = (victim.handle, victim.ids.clone());
+        let sink = MockSpill::new(true, true);
+        gm.set_parked_spill_sink(Some(sink.clone()));
+        let before = gm.parked_cache_snapshot();
+        gm.saved_ids = c[..4].to_vec();
+        gm.saved_pos = 4;
+        gm.saved_scope = Scope::new(0, None);
+        gm.park().unwrap();
+
+        assert_eq!(gm.parked.len(), 2, "active pool stays within cap");
+        assert_eq!(gm.parked.pending_spill_len(), 1, "evicted entry remains pending until commit");
+        assert!(gm.parked.get(victim_handle).is_some(), "L1 entry available under its stable handle");
+        assert_eq!(gm.best_parked_prefix(0, None, &b, 4).map(|x| x.1), Some(victim_handle),
+            "the pending L1 entry is still reusable from RAM");
+        let jobs = sink.jobs();
+        assert_eq!(jobs.len(), 1);
+        let (job_id, job) = &jobs[0];
+        assert_eq!(job.handle(), Some(victim_handle), "same stable handle is offered");
+        assert_eq!(job.tokens(), &victim_ids[..]);
+        assert_eq!((job.owner(), job.conversation(), job.fingerprint(), job.rope_offset()),
+            (0, None, gm.slot_fingerprint(), 0));
+        let during = gm.parked_cache_snapshot();
+        assert_eq!((during.hits, during.restores), (before.hits, before.restores),
+            "spill bookkeeping is not a RAM hit/restore");
+        assert_eq!((during.entries, during.bytes), (2, 2 * entry_bytes as u64),
+            "pending spill entry is not counted in L1 gauges");
+
+        // A mismatched job id (even with the right handle) must not consume the L1 entry.
+        sink.completion(*job_id + 999, Some(victim_handle), true);
+        gm.poll_spill_completions();
+        assert_eq!(gm.parked.pending_spill_len(), 1, "mismatched completion ignored");
+        assert!(gm.parked.get(victim_handle).is_some());
+
+        // The matching durable success consumes exactly that handle.
+        sink.completion(*job_id, Some(victim_handle), true);
+        gm.poll_spill_completions();
+        assert_eq!(gm.parked.pending_spill_len(), 0);
+        assert!(gm.parked.get(victim_handle).is_none(), "success consumes matching handle");
+        assert_eq!(gm.parked.len(), 2);
+        let after = gm.parked_cache_snapshot();
+        assert_eq!((after.hits, after.restores), (before.hits, before.restores));
+        let _ = sink.release_calls();
+    }
+
+    /// A failed/cancelled spill leaves the L1 state retryable (restored with its original handle) and releases its
+    /// pending marker; a full queue is a plain RAM miss. RAM hit/restore counters only change on actual reuse.
+    #[test]
+    fn parked_spill_failure_restores_l1_and_queue_rejection_is_a_miss() {
+        use crate::gpu_model::Scope;
+        let path = write_tiny_qwen3_gguf("parked_spill_fail");
+        let gg = Gguf::open(&path.0).unwrap();
+        let m = Model::load(&gg).unwrap();
+        let mut gm = GpuModel::load(&m, StubBackend::new(), 64, 4, 0, 0).unwrap();
+        gm.cache_ram = 8 << 20;
+        gm.owner = 0;
+        gm.conversation = None;
+        let a = [1u32, 2, 3, 4, 5];
+        let b = [9u32, 8, 7, 6, 5];
+        let c = [11u32, 12, 13, 14, 15];
+        gm.prefill_cached(&a, 0, 4).unwrap();
+        gm.prefill_cached(&b, 0, 4).unwrap();
+        gm.park().unwrap();
+        let entry_bytes = gm.parked.iter().next().unwrap().bytes();
+        gm.cache_ram = 2 * entry_bytes;
+        gm.best_parked_prefix(0, None, &a, 4);
+        let victim = gm.parked.iter().find(|p| p.ids == b[..4]).unwrap().clone();
+        let victim_handle = victim.handle;
+        let sink = MockSpill::new(true, true);
+        gm.set_parked_spill_sink(Some(sink.clone()));
+        gm.saved_ids = c[..4].to_vec();
+        gm.saved_pos = 4;
+        gm.saved_scope = Scope::new(0, None);
+        gm.park().unwrap();
+        let (job_id, _) = sink.jobs()[0].clone();
+        let before = gm.parked_cache_snapshot();
+        sink.completion(job_id, Some(victim_handle), false);
+        gm.poll_spill_completions();
+        let failed = gm.parked_cache_snapshot();
+        assert_eq!(gm.parked.pending_spill_len(), 0, "pending marker released on failure");
+        assert!(gm.parked.iter().any(|p| p.handle == victim_handle && p.ids == b[..4]),
+            "the failed spill candidate is back in L1 with its stable handle");
+        assert!(gm.parked.iter().any(|p| p.handle == victim_handle), "retryable handle preserved");
+        assert_eq!(gm.parked.iter().map(|p| p.bytes()).sum::<usize>(), gm.parked.total_bytes());
+        assert!(gm.parked.total_bytes() <= gm.cache_ram);
+        assert_eq!((failed.hits, failed.restores), (before.hits, before.restores),
+            "a failed spill is not a RAM hit or a successful restore");
+        assert!(failed.restores == 0 || gm.parked.iter().any(|p| p.ids == a[..4] || p.ids == c[..4]));
+
+        // Queue rejection: no reservation credit, no pending entry, plain cache miss.
+        let mut gm = GpuModel::load(&m, StubBackend::new(), 64, 4, 0, 0).unwrap();
+        gm.cache_ram = 8 << 20;
+        gm.owner = 0;
+        gm.conversation = None;
+        gm.prefill_cached(&a, 0, 4).unwrap();
+        gm.prefill_cached(&b, 0, 4).unwrap();
+        gm.park().unwrap();
+        let entry_bytes = gm.parked.iter().next().unwrap().bytes();
+        gm.cache_ram = 2 * entry_bytes;
+        gm.best_parked_prefix(0, None, &a, 4);
+        let denied = MockSpill::new(false, true);
+        gm.set_parked_spill_sink(Some(denied.clone()));
+        let before = gm.parked_cache_snapshot();
+        gm.saved_ids = c[..4].to_vec();
+        gm.saved_pos = 4;
+        gm.saved_scope = Scope::new(0, None);
+        gm.park().unwrap();
+        assert_eq!(gm.parked.pending_spill_len(), 0, "rejected spill leaves no pending entry");
+        assert!(denied.jobs().is_empty());
+        assert_eq!(denied.reserve_calls(), vec![entry_bytes], "queue byte credit checked");
+        assert!(denied.release_calls().is_empty(), "a denied reserve takes no credit");
+        assert_eq!(gm.parked.len(), 2, "victim evicted as an ordinary RAM miss");
+        let after = gm.parked_cache_snapshot();
+        assert_eq!((after.hits, after.restores), (before.hits, before.restores));
+    }
+
+    /// Over-cap preflight: the queue byte credit is reserved before any GPU→host copy; without credit the state is
+    /// a RAM miss with zero copies, with credit exactly one direct-spill job (no L1 handle) is submitted.
+    #[test]
+    fn parked_spill_oversized_reserves_credit_before_copying() {
+        let path = write_tiny_qwen3_gguf("parked_spill_oversized");
+        let gg = Gguf::open(&path.0).unwrap();
+        let m = Model::load(&gg).unwrap();
+        let (backend, control) = StubBackend::new_with_control();
+        let mut gm = GpuModel::load(&m, backend, 64, 4, 0, 0).unwrap();
+        gm.cache_ram = 8 << 20;
+        gm.owner = 0;
+        gm.conversation = None;
+        let a = [1u32, 2, 3, 4, 5];
+        gm.prefill_cached(&a, 0, 4).unwrap();
+        assert_eq!(gm.saved_ids, a[..4]);
+        let size = gm.saved_snapshot_size().expect("saved state size is computable without copying");
+        gm.cache_ram = 1; // state is over the RAM cap
+        assert!(size > gm.cache_ram);
+
+        let denied = MockSpill::new(false, true);
+        gm.set_parked_spill_sink(Some(denied.clone()));
+        let copies = control.dtoh_count();
+        gm.park().unwrap();
+        assert_eq!(control.dtoh_count(), copies, "denied credit must reject before any payload copy");
+        assert_eq!(denied.reserve_calls(), vec![size], "over-cap size reserved before snapshotting");
+        assert!(denied.jobs().is_empty());
+        assert_eq!(gm.parked.len(), 0, "over-cap state is not put in L1");
+        assert_eq!(gm.parked.pending_spill_len(), 0);
+
+        let accepted = MockSpill::new(true, true);
+        gm.set_parked_spill_sink(Some(accepted.clone()));
+        gm.park().unwrap();
+        assert!(control.dtoh_count() > copies, "accepted credit allows the snapshot copy");
+        assert_eq!(accepted.reserve_calls(), vec![size]);
+        let jobs = accepted.jobs();
+        assert_eq!(jobs.len(), 1);
+        let (_, job) = &jobs[0];
+        assert_eq!(job.handle(), None, "an over-cap state was never an L1 handle");
+        assert_eq!(job.bytes(), size);
+        assert_eq!(job.tokens(), &a[..4]);
+        assert_eq!((job.owner(), job.conversation(), job.fingerprint(), job.rope_offset()),
+            (0, None, gm.slot_fingerprint(), 0));
+        assert_eq!(gm.parked.len(), 0);
+        assert_eq!(gm.parked.pending_spill_len(), 0);
+        let snap = gm.parked_cache_snapshot();
+        assert_eq!((snap.entries, snap.bytes, snap.hits, snap.restores), (0, 0, 0, 0));
+        let _ = accepted.release_calls();
     }
 }

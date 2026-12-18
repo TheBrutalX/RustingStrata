@@ -239,6 +239,9 @@ pub struct Archive {
     manifest_bytes: u64,
     /// When the pending touches were last flushed.
     last_touch_flush_ms: u64,
+    /// In-flight asynchronous spill reservations, keyed by entry id. Each one protects its id from GC/DELETE
+    /// and reserves its logical byte upper bound against competing saves; released on commit, abort and drop.
+    spill_reservations: BTreeMap<String, SpillReservation>,
     /// Test-only deterministic I/O latency; `IoDelay::ZERO` for every production archive.
     io_delay: IoDelay,
     /// Test-only barrier inside the commit, armed by the deferred-finish visibility test. `None` for every
@@ -849,8 +852,19 @@ pub struct SegmentedSave {
     /// it; a successful commit removes only its `.slot` file (the v2 Add record supersedes the old manifest row).
     replaced_v1: Option<ArchiveEntry>,
     state_path: Option<PathBuf>,
+    /// True when this save holds a spill-side reservation (`begin_spill_segmented_conv`). Its commit checks
+    /// proven headroom without evicting archive rows and must fit the reserved byte upper bound.
+    spill_reserved: bool,
     finished: bool,
     aborted: bool,
+}
+
+/// An in-flight spill-side archive reservation: the target entry id and its reserved logical-byte upper bound.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SpillReservation {
+    pub id: String,
+    pub owner: u64,
+    pub bytes: u64,
 }
 
 impl SegmentedSave {
@@ -1002,6 +1016,7 @@ impl Archive {
             journal_records,
             manifest_bytes,
             last_touch_flush_ms: now_ms(),
+            spill_reservations: BTreeMap::new(),
             io_delay,
             #[cfg(test)]
             commit_gate: None,
@@ -1231,9 +1246,13 @@ impl Archive {
         if id != expected {
             bail!("slot archive: entry id {id} does not match its content ({expected})");
         }
+        if self.spill_reservations.contains_key(id) {
+            let _ = fs::remove_file(path);
+            bail!("slot archive: entry {id} has an in-flight spill reservation; retry after it completes");
+        }
 
         let bytes = meta.len();
-        if let Err(err) = self.reserve_budget(id, owner, bytes, fingerprint) {
+        if let Err(err) = self.reserve_budget(id, owner, bytes, fingerprint, false) {
             let _ = fs::remove_file(path);
             return Err(err);
         }
@@ -1282,11 +1301,166 @@ impl Archive {
         Ok(entry)
     }
 
+    /// Reserve the spill-side entry id and logical-byte budget for a v2 spill save of `tokens`.
+    ///
+    /// `bytes` is a caller-computed upper bound on the committed entry's state file plus new segment files.
+    /// This never evicts an archive row: when the global budget or the per-owner quota has no proven headroom for
+    /// `bytes` on top of existing in-flight reservations, the spill is declined as a cache miss. The reservation
+    /// protects `id` from GC/DELETE and is released by the spill writer on commit, abort and drop.
+    pub fn reserve_spill(
+        &mut self,
+        tokens: &[u32],
+        owner: u64,
+        conversation: Option<&str>,
+        fingerprint: u64,
+        rope_offset: i32,
+        bytes: u64,
+    ) -> Result<SpillReservation> {
+        if tokens.is_empty() {
+            bail!("slot archive: a spill reservation has no token history");
+        }
+        if tokens.len() < self.cfg.min_tokens {
+            bail!(
+                "slot archive: spill history of {} tokens is below the min_tokens limit {}",
+                tokens.len(),
+                self.cfg.min_tokens
+            );
+        }
+        let prefix_hash = prefix_hash(tokens);
+        let id = id_for_conv(fingerprint, owner, tokens.len(), prefix_hash, conversation);
+        if self.spill_reservations.contains_key(&id) {
+            bail!("slot archive: entry {id} already has an in-flight spill reservation");
+        }
+        let existing = self.entries.get(&id).cloned();
+        let reusable = match &existing {
+            Some(entry) => {
+                let matches = conversation_matches(entry, conversation)
+                    && entry.format == 2
+                    && entry.n_tokens == tokens.len()
+                    && self.entry_data_present(entry)?
+                    && entry.state_file.as_deref().is_some_and(|path| {
+                        read_state_header(path).is_ok_and(|(header, saved)| {
+                            header.fingerprint == fingerprint
+                                && header.owner == owner
+                                && header.n_tokens == tokens.len()
+                                && header.conversation.as_deref() == conversation
+                                && saved == tokens
+                        })
+                    });
+                if matches {
+                    // `begin_segmented_conv` touches a reusable entry without rewriting it. A state with a
+                    // different rope offset is a different state for our caller: decline rather than reuse it.
+                    let same_rope = entry.state_file.as_deref().is_some_and(|path| {
+                        read_state_header(path).is_ok_and(|(header, _)| header.rope_offset == rope_offset)
+                    });
+                    if !same_rope {
+                        bail!("slot archive: entry {id} is reusable with a different rope offset; refusing spill");
+                    }
+                    true
+                } else {
+                    if self.leases(&id) > 0 {
+                        bail!("slot archive: entry {id} is leased; cannot reserve a spill replacement");
+                    }
+                    false
+                }
+            }
+            None => false,
+        };
+        let needed = if reusable { 0 } else { bytes };
+        let limit = self.cfg.budget_bytes.saturating_sub(RESERVE_BYTES);
+        if needed > limit {
+            bail!(
+                "slot archive: spill of {needed} bytes does not fit in the {limit}-byte budget ({} bytes reserved)",
+                RESERVE_BYTES
+            );
+        }
+        let other_global: u64 = self
+            .spill_reservations
+            .values()
+            .filter(|r| r.id != id)
+            .map(|r| r.bytes)
+            .sum();
+        if self.used_bytes().saturating_add(other_global).saturating_add(needed) > limit {
+            bail!(
+                "slot archive: no spill headroom for {needed} bytes without evicting archive entries \
+                 ({} used, {other_global} reserved, limit {limit})",
+                self.used_bytes()
+            );
+        }
+        if self.per_key_bytes > 0 {
+            if needed > self.per_key_bytes {
+                bail!(
+                    "slot archive: a {needed}-byte spill exceeds the {}-byte per-owner quota",
+                    self.per_key_bytes
+                );
+            }
+            let owner_used: u64 = self
+                .entries
+                .values()
+                .filter(|e| e.owner == owner && e.id != id)
+                .map(|e| e.bytes)
+                .sum::<u64>()
+                .saturating_add(
+                    self.spill_reservations
+                        .values()
+                        .filter(|r| r.owner == owner && r.id != id)
+                        .map(|r| r.bytes)
+                        .sum::<u64>(),
+                );
+            if owner_used.saturating_add(needed) > self.per_key_bytes {
+                bail!(
+                    "slot archive: owner {owner} has no spill headroom for {needed} bytes \
+                     ({owner_used} used of {} without evicting)",
+                    self.per_key_bytes
+                );
+            }
+        }
+        let reservation = SpillReservation { id: id.clone(), owner, bytes: needed };
+        self.spill_reservations.insert(id, reservation.clone());
+        Ok(reservation)
+    }
+
+    /// Release an in-flight spill reservation by entry id. Idempotent.
+    pub fn release_spill(&mut self, id: &str) -> bool {
+        self.spill_reservations.remove(id).is_some()
+    }
+
+    /// Number of in-flight spill reservations (for tests and diagnostics).
+    pub fn spill_reservations_len(&self) -> usize {
+        self.spill_reservations.len()
+    }
+
+    /// Sum of reserved spill bytes for owners other than `owner` and entry ids other than `id`.
+    fn spill_reserved_by_owner_other(&self, id: &str, owner: u64) -> u64 {
+        self.spill_reservations
+            .values()
+            .filter(|r| r.id != id && r.owner == owner)
+            .map(|r| r.bytes)
+            .sum()
+    }
+
+    /// Sum of reserved spill bytes for entry ids other than `id`.
+    fn spill_reserved_other(&self, id: &str) -> u64 {
+        self.spill_reservations
+            .values()
+            .filter(|r| r.id != id)
+            .map(|r| r.bytes)
+            .sum()
+    }
+
     /// Enforce the per-owner quota and the global budget for a new entry of `bytes`.
     ///
-    /// The caller owns the data cleanup (remove the state file, release the segments); this only decides whether the
-    /// entry fits and evicts other entries as the policy allows.
-    fn reserve_budget(&mut self, id: &str, owner: u64, bytes: u64, fingerprint: u64) -> Result<()> {
+    /// Spill commits (`spill = true`) only proceed under proven no-eviction headroom and never remove another row.
+    /// Automatic saves keep their existing eviction policy, but account for in-flight spill reservations and never
+    /// evict a reserved entry.
+    fn reserve_budget(
+        &mut self,
+        id: &str,
+        owner: u64,
+        bytes: u64,
+        fingerprint: u64,
+        spill: bool,
+    ) -> Result<()> {
         let limit = self.cfg.budget_bytes.saturating_sub(RESERVE_BYTES);
         if bytes > limit {
             bail!(
@@ -1294,9 +1468,58 @@ impl Archive {
                 RESERVE_BYTES
             );
         }
+        let other_reserved = self.spill_reserved_other(id);
+        let other_owner_reserved = self.spill_reserved_by_owner_other(id, owner);
+        if spill {
+            let Some(reserved) = self.spill_reservations.get(id) else {
+                bail!("slot archive: spill save {id} has no budget reservation");
+            };
+            if reserved.owner != owner {
+                bail!(
+                    "slot archive: spill save {id} owner {owner} does not match reservation owner {}",
+                    reserved.owner
+                );
+            }
+            if bytes > reserved.bytes {
+                bail!(
+                    "slot archive: spill save {id} needs {bytes} bytes, exceeding its {}-byte reservation",
+                    reserved.bytes
+                );
+            }
+            if self.per_key_bytes > 0 {
+                if bytes > self.per_key_bytes {
+                    bail!(
+                        "slot archive: a {bytes}-byte entry exceeds the {}-byte per-owner quota",
+                        self.per_key_bytes
+                    );
+                }
+                let owner_used: u64 = self
+                    .entries
+                    .values()
+                    .filter(|e| e.owner == owner && e.id != id)
+                    .map(|e| e.bytes)
+                    .sum::<u64>()
+                    .saturating_add(other_owner_reserved);
+                if owner_used.saturating_add(bytes) > self.per_key_bytes {
+                    bail!(
+                        "slot archive: spill save {id} does not fit owner {owner}'s {}-byte quota without eviction",
+                        self.per_key_bytes
+                    );
+                }
+            }
+            let used = self.used_bytes().saturating_add(other_reserved);
+            if used.saturating_add(bytes) > limit {
+                bail!(
+                    "slot archive: spill save {id} does not fit the {limit}-byte budget without eviction \
+                     ({used} used/reserved incl. {other_reserved} other in-flight)"
+                );
+            }
+            return Ok(());
+        }
 
         // Per-key quota: evict this owner's own LRU entries first so one conversation cannot crowd every
-        // other owner out. Pinned and leased entries are protected, and another owner is never touched here.
+        // other owner out. Pinned, leased and spill-reserved entries are protected, and another owner is never
+        // touched here.
         if self.per_key_bytes > 0 {
             if bytes > self.per_key_bytes {
                 bail!(
@@ -1309,12 +1532,14 @@ impl Archive {
                 .values()
                 .filter(|e| e.owner == owner && e.id != id)
                 .map(|e| e.bytes)
-                .sum();
+                .sum::<u64>()
+                .saturating_add(other_owner_reserved);
             if owner_used.saturating_add(bytes) > self.per_key_bytes {
                 let mut candidates: Vec<(u64, String)> = self
                     .entries
                     .values()
-                    .filter(|e| e.owner == owner && e.id != id && !e.pinned)
+                    .filter(|e| e.owner == owner && e.id != id && !e.pinned
+                        && !self.spill_reservations.contains_key(&e.id))
                     .map(|e| (e.last_used_ms, e.id.clone()))
                     .collect();
                 candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
@@ -1337,17 +1562,17 @@ impl Archive {
         }
 
         // Global budget: evict foreign (unusable for this fingerprint) files first, then expired entries,
-        // then the oldest unpinned entries.
-        let mut used = self.used_bytes();
+        // then the oldest unpinned entries. In-flight spill reservations count against the headroom.
+        let mut used = self.used_bytes().saturating_add(other_reserved);
         if used.saturating_add(bytes) > limit {
             // Only under pressure: apply the `versions` policy before the LRU pass.
             self.prune_all_lineages();
             let now = now_ms();
-            used = self.used_bytes();
+            used = self.used_bytes().saturating_add(other_reserved);
             let mut candidates: Vec<(u8, u64, String)> = self
                 .entries
                 .values()
-                .filter(|e| !e.pinned && e.id != id)
+                .filter(|e| !e.pinned && e.id != id && !self.spill_reservations.contains_key(&e.id))
                 .map(|e| {
                     let rank = if e.fingerprint != fingerprint {
                         0
@@ -1430,6 +1655,9 @@ impl Archive {
         }
         let prefix_hash = prefix_hash(tokens);
         let id = id_for_conv(fingerprint, owner, tokens.len(), prefix_hash, conversation);
+        if self.spill_reservations.contains_key(&id) {
+            bail!("slot archive: entry {id} has an in-flight spill reservation; retry after it completes");
+        }
         let mut save = SegmentedSave {
             id: id.clone(),
             tokens: tokens.to_vec(),
@@ -1447,6 +1675,7 @@ impl Archive {
             reusable: None,
             replaced_v1: None,
             state_path: None,
+            spill_reserved: false,
             finished: false,
             aborted: false,
         };
@@ -1493,6 +1722,40 @@ impl Archive {
                 self.delete(&id)?;
             }
         }
+        Ok(save)
+    }
+
+    /// Spill-side variant of [`Archive::begin_segmented_conv`]: requires an active reservation for the resolved
+    /// entry id and marks the save so its commit uses the no-eviction reserved-budget path.
+    pub fn begin_spill_segmented_conv(
+        &mut self,
+        tokens: &[u32],
+        owner: u64,
+        conversation: Option<&str>,
+        fingerprint: u64,
+        rope_offset: i32,
+        reason: &str,
+    ) -> Result<SegmentedSave> {
+        if tokens.is_empty() {
+            bail!("slot archive: a segmented save has no token history");
+        }
+        if tokens.len() < self.cfg.min_tokens {
+            bail!(
+                "slot archive: history of {} tokens is below the min_tokens limit {}",
+                tokens.len(),
+                self.cfg.min_tokens
+            );
+        }
+        let id = id_for_conv(fingerprint, owner, tokens.len(), prefix_hash(tokens), conversation);
+        // Temporarily hide our own reservation so `begin_segmented_conv` may replace a stale/v1 same-id row;
+        // the archive mutex is held for the whole call, so no other operation can interleave.
+        let Some(reservation) = self.spill_reservations.remove(&id) else {
+            bail!("slot archive: spill save {id} has no active reservation");
+        };
+        let result = self.begin_segmented_conv(tokens, owner, conversation, fingerprint, rope_offset, reason);
+        self.spill_reservations.insert(id, reservation);
+        let mut save = result?;
+        save.spill_reserved = true;
         Ok(save)
     }
 
@@ -1654,6 +1917,7 @@ impl Archive {
         }
         if let Some(entry) = save.reusable.take() {
             save.finished = true;
+            if save.spill_reserved { self.release_spill(&save.id); }
             return self
                 .entries
                 .get(&entry.id)
@@ -1703,7 +1967,7 @@ impl Archive {
         if let Some(old) = &save.replaced_v1 {
             self.entries.remove(&old.id);
         }
-        let reserved = self.reserve_budget(&save.id, save.owner, bytes, save.fingerprint);
+        let reserved = self.reserve_budget(&save.id, save.owner, bytes, save.fingerprint, save.spill_reserved);
         if let Some(old) = &save.replaced_v1 {
             if old.file.exists() {
                 self.entries.insert(old.id.clone(), old.clone());
@@ -1768,6 +2032,7 @@ impl Archive {
         save.finished = true;
         save.taken.clear();
         save.state_path = None;
+        if save.spill_reserved { self.release_spill(&save.id); }
         Ok(entry)
     }
 
@@ -1780,6 +2045,7 @@ impl Archive {
             return;
         }
         save.aborted = true;
+        if save.spill_reserved { self.release_spill(&save.id); }
         if let Some(path) = save.state_path.take() {
             let _ = fs::remove_file(path);
         }
@@ -2308,6 +2574,9 @@ impl Archive {
                 "slot archive: entry {id} is leased by {held} in-flight operation(s); retry after it completes"
             );
         }
+        if self.spill_reservations.contains_key(id) {
+            bail!("slot archive: entry {id} has an in-flight spill reservation; retry after it completes");
+        }
         self.remove_entry_data(&entry, true)?;
         let record = JournalOp::Delete { v: JOURNAL_VERSION, id: id.to_string() };
         if let Err(err) = self.append_journal(&record) {
@@ -2435,7 +2704,7 @@ impl Archive {
     /// in-flight restore). Segment reference releases are best effort: an over-counted ref leaks disk but never
     /// leaves an entry pointing at a missing segment.
     fn evict_entry(&mut self, id: &str) -> Option<u64> {
-        if self.leases(id) > 0 {
+        if self.leases(id) > 0 || self.spill_reservations.contains_key(id) {
             return None;
         }
         let entry = self.entries.get(id)?.clone();
@@ -2532,7 +2801,7 @@ impl Archive {
             let Some(parent) = self.entries.get(&parent_id) else { break };
             // A pin protects an entry from every GC path, including lineage pruning. Do not evict a pinned
             // ancestor and do not walk past it into its own ancestors: that would leave its lineage broken.
-            if parent.pinned {
+            if parent.pinned || self.spill_reservations.contains_key(&parent_id) {
                 break;
             }
             next = parent.parent.clone();
@@ -3264,6 +3533,17 @@ fn start_async_segmented_save_inner(
     reason: &str,
     profile: SharedProfile,
 ) -> Result<(ChannelSegmentSink, AsyncSegmentedSave)> {
+    start_async_segmented_save_with_profile(archive, owner, conversation, reason, profile, None)
+}
+
+fn start_async_segmented_save_with_profile(
+    archive: Arc<Mutex<Archive>>,
+    owner: u64,
+    conversation: Option<&str>,
+    reason: &str,
+    profile: SharedProfile,
+    spill: Option<SpillReservationGuard>,
+) -> Result<(ChannelSegmentSink, AsyncSegmentedSave)> {
     let (tx, rx) = sync_channel(ASYNC_SEGMENT_RING);
     let shared: SharedError = Arc::new(Mutex::new(None));
     let abort = Arc::new(AtomicBool::new(false));
@@ -3280,9 +3560,64 @@ fn start_async_segmented_save_inner(
     let conversation = conversation.map(str::to_string);
     let handle = std::thread::Builder::new()
         .name("slot-archive-seg-save".into())
-        .spawn(move || async_segmented_writer(archive, owner, conversation, reason, rx, shared, abort, profile))
+        .spawn(move || async_segmented_writer(archive, owner, conversation, reason, rx, shared, abort, profile, spill))
         .context("spawning the segmented archive writer")?;
     Ok((sink, AsyncSegmentedSave { handle: Some(handle) }))
+}
+
+/// Drop guard for a spill-side budget reservation. Closure runs under the archive mutex on commit, abort, writer
+/// error or unwind; releasing an already absent reservation is harmless.
+struct SpillReservationGuard {
+    archive: Arc<Mutex<Archive>>,
+    id: String,
+    released: bool,
+}
+
+impl SpillReservationGuard {
+    fn release(mut self) { self.release_now(); }
+    fn release_now(&mut self) {
+        if self.released { return; }
+        self.released = true;
+        let mut a = lock_archive(&self.archive);
+        a.release_spill(&self.id);
+    }
+}
+
+impl Drop for SpillReservationGuard {
+    fn drop(&mut self) { self.release_now(); }
+}
+
+/// Start an asynchronous v2 segmented save for a prompt-cache spill.
+///
+/// The spill-side reservation ([`Archive::reserve_spill`]) is taken before any writer thread or file exists: no
+/// archive headroom means no thread, no writes and no eviction. The writer then uses the same
+/// `begin_spill_segmented_conv` → `put_segment` → `put_state` → `finish_segmented`/`abort_segmented` phases as an
+/// automatic checkpoint, with a no-eviction commit that must fit the reserved byte upper bound. The reservation is
+/// released on commit, abort, writer error and drop; the returned [`AsyncSegmentedSave`] must be joined to observe
+/// the commit outcome.
+pub fn start_async_segmented_spill_save(
+    archive: Arc<Mutex<Archive>>,
+    owner: u64,
+    conversation: Option<&str>,
+    reason: &str,
+    tokens: &[u32],
+    fingerprint: u64,
+    rope_offset: i32,
+    reserved_bytes: u64,
+) -> Result<(ChannelSegmentSink, AsyncSegmentedSave)> {
+    let reservation = {
+        let mut a = lock_archive(&archive);
+        a.reserve_spill(tokens, owner, conversation, fingerprint, rope_offset, reserved_bytes)?
+    };
+    let guard = SpillReservationGuard {
+        archive: Arc::clone(&archive),
+        id: reservation.id,
+        released: false,
+    };
+    match start_async_segmented_save_with_profile(archive, owner, conversation, reason, None, Some(guard)) {
+        Ok(x) => Ok(x),
+        Err(err) => Err(err),
+    }
 }
 
 fn lock_archive(archive: &Arc<Mutex<Archive>>) -> MutexGuard<'_, Archive> {
@@ -3311,7 +3646,11 @@ fn async_segmented_writer(
     shared: SharedError,
     abort: Arc<AtomicBool>,
     profile: SharedProfile,
+    mut spill: Option<SpillReservationGuard>,
 ) -> Result<ArchiveEntry> {
+    let release = |spill: &mut Option<SpillReservationGuard>| {
+        if let Some(g) = spill.take() { g.release(); }
+    };
     let (tokens, owner, fingerprint, rope_offset, begin_reply) = match rx.recv() {
         Ok(SaveCmd::Begin { tokens, owner, fingerprint, rope_offset, reply }) => {
             if let Some(p) = &profile {
@@ -3322,11 +3661,13 @@ fn async_segmented_writer(
         Ok(_) => {
             let err = anyhow::anyhow!("segmented archive writer received a command before begin");
             set_shared_error(&shared, &err);
+            release(&mut spill);
             return Err(err);
         }
         Err(_) => {
             let err = anyhow::anyhow!("segmented archive writer stopped before begin");
             set_shared_error(&shared, &err);
+            release(&mut spill);
             return Err(err);
         }
     };
@@ -3336,26 +3677,39 @@ fn async_segmented_writer(
         );
         let _ = begin_reply.send(Err(format!("{err:#}")));
         set_shared_error(&shared, &err);
+        release(&mut spill);
         return Err(err);
     }
 
     // `begin` may touch an existing entry; hold the lock only for that phase.
     let mut save = {
         let result = run_phase(&archive, &profile, SavePhase::Begin, |a| {
-            a.begin_segmented_conv(
-                &tokens,
-                owner,
-                conversation.as_deref(),
-                fingerprint,
-                rope_offset,
-                &reason,
-            )
+            if spill.is_some() {
+                a.begin_spill_segmented_conv(
+                    &tokens,
+                    owner,
+                    conversation.as_deref(),
+                    fingerprint,
+                    rope_offset,
+                    &reason,
+                )
+            } else {
+                a.begin_segmented_conv(
+                    &tokens,
+                    owner,
+                    conversation.as_deref(),
+                    fingerprint,
+                    rope_offset,
+                    &reason,
+                )
+            }
         });
         match result {
             Ok(save) => save,
             Err(err) => {
                 set_shared_error(&shared, &err);
                 let _ = begin_reply.send(Err(format!("{err:#}")));
+                release(&mut spill);
                 return Err(err);
             }
         }
@@ -3365,7 +3719,9 @@ fn async_segmented_writer(
     loop {
         if abort.load(Ordering::Relaxed) {
             let err = anyhow::anyhow!("segmented archive save aborted");
-            return Err(abort_segmented_locked(&archive, &mut save, &shared, err, &profile));
+            let err = abort_segmented_locked(&archive, &mut save, &shared, err, &profile);
+            release(&mut spill);
+            return Err(err);
         }
         match rx.recv() {
             Ok(cmd) => {
@@ -3378,7 +3734,9 @@ fn async_segmented_writer(
                             a.put_segment(&mut save, parent.as_deref(), &tokens, &payload)
                         });
                         if let Err(err) = result {
-                            return Err(abort_segmented_locked(&archive, &mut save, &shared, err, &profile));
+                            let err = abort_segmented_locked(&archive, &mut save, &shared, err, &profile);
+                            release(&mut spill);
+                            return Err(err);
                         }
                     }
                     SaveCmd::State { tokens, payload } => {
@@ -3386,7 +3744,9 @@ fn async_segmented_writer(
                             a.put_state(&mut save, &tokens, &payload)
                         });
                         if let Err(err) = result {
-                            return Err(abort_segmented_locked(&archive, &mut save, &shared, err, &profile));
+                            let err = abort_segmented_locked(&archive, &mut save, &shared, err, &profile);
+                            release(&mut spill);
+                            return Err(err);
                         }
                     }
                     SaveCmd::Finish { reply } => {
@@ -3400,10 +3760,12 @@ fn async_segmented_writer(
                                     g.entry_bytes = entry.bytes;
                                     g.entry_segments = entry.segments.len();
                                 }
+                                release(&mut spill);
                                 let _ = reply.send(Ok(()));
                                 return Ok(entry);
                             }
                             Err(err) => {
+                                release(&mut spill);
                                 let _ = reply.send(Err(format!("{err:#}")));
                                 set_shared_error(&shared, &err);
                                 return Err(err);
@@ -3412,17 +3774,23 @@ fn async_segmented_writer(
                     }
                     SaveCmd::Abort => {
                         let err = anyhow::anyhow!("segmented archive save aborted");
-                        return Err(abort_segmented_locked(&archive, &mut save, &shared, err, &profile));
+                        let err = abort_segmented_locked(&archive, &mut save, &shared, err, &profile);
+                        release(&mut spill);
+                        return Err(err);
                     }
                     SaveCmd::Begin { .. } => {
                         let err = anyhow::anyhow!("segmented archive save received a second begin");
-                        return Err(abort_segmented_locked(&archive, &mut save, &shared, err, &profile));
+                        let err = abort_segmented_locked(&archive, &mut save, &shared, err, &profile);
+                        release(&mut spill);
+                        return Err(err);
                     }
                 }
             }
             Err(_) => {
                 let err = anyhow::anyhow!("segmented archive save aborted before it completed");
-                return Err(abort_segmented_locked(&archive, &mut save, &shared, err, &profile));
+                let err = abort_segmented_locked(&archive, &mut save, &shared, err, &profile);
+                release(&mut spill);
+                return Err(err);
             }
         }
     }
@@ -8719,5 +9087,173 @@ mod tests {
             }
             SaveSlot::New { .. } => panic!("the restored prior v1 must be reused by the fallback"),
         }
+    }
+
+    /// The spill-side reservation never evicts archive rows: without proven global/per-owner headroom it is
+    /// declined, and a normal save accounts for reserved bytes without touching the reserved entry.
+    #[test]
+    fn spill_reservation_declines_without_eviction_and_accounts_competitors() {
+        let tmp = TempDir::new("spill-reserve");
+        let dir = tmp.path();
+        let mut archive = Archive::open(config(dir)).unwrap();
+        let existing_tokens: Vec<u32> = (1..=16).collect();
+        let existing = v2_entry_conv(&mut archive, 3, Some("existing"), &existing_tokens, "checkpoint");
+        assert!(archive.set_pinned(&existing.id, true).is_ok());
+        let used = archive.used_bytes();
+        archive.cfg.budget_bytes = RESERVE_BYTES + used + 1_500;
+        let spill_tokens: Vec<u32> = (100..=116).collect();
+        let res = archive.reserve_spill(&spill_tokens, 7, Some("spill"), FP, 0, 1_000).unwrap();
+        assert_eq!(res.bytes, 1_000);
+        assert_eq!(archive.spill_reservations.get(&res.id).map(|r| r.bytes), Some(1_000));
+        let evictions = archive.stats().evictions;
+        // Headroom left after the 1,000-byte reservation is 500 bytes. A 400-byte normal save fits; a 600-byte
+        // save cannot fit without evicting (the only existing row is pinned), so it is refused with no eviction.
+        archive.reserve_budget("small-normal", 3, 400, FP, false).unwrap();
+        assert!(archive.reserve_budget("large-normal", 3, 600, FP, false).is_err());
+        assert_eq!(archive.stats().evictions, evictions, "no eviction for a failed budget check");
+        assert!(archive.entries.contains_key(&existing.id), "existing row untouched");
+        // A second spill reservation beyond the remaining 500 bytes is declined without eviction.
+        assert!(archive.reserve_spill(&(200..=216).collect::<Vec<_>>(), 7, None, FP, 0, 600).is_err());
+        assert_eq!(archive.stats().evictions, evictions);
+        // Releasing the reservation returns the headroom.
+        assert!(archive.release_spill(&res.id));
+        assert!(!archive.release_spill(&res.id), "release is idempotent");
+        archive.reserve_budget("large-after-release", 3, 1_100, FP, false).unwrap();
+    }
+
+    /// A spill with no archive headroom is declined synchronously: no writer starts, no entry or segment is
+    /// created and existing rows are not evicted.
+    #[test]
+    fn async_spill_without_budget_declines_without_evicting() {
+        let tmp = TempDir::new("spill-nobudget");
+        let dir = tmp.path();
+        let mut archive = Archive::open(config(dir)).unwrap();
+        let existing_tokens: Vec<u32> = (1..=16).collect();
+        let existing = v2_entry_conv(&mut archive, 3, Some("existing"), &existing_tokens, "checkpoint");
+        let used = archive.used_bytes();
+        archive.cfg.budget_bytes = RESERVE_BYTES + used + 500;
+        let archive = Arc::new(Mutex::new(archive));
+        let tokens: Vec<u32> = (100..=116).collect();
+        let err = start_async_segmented_spill_save(
+            archive.clone(), 7, Some("spill"), "spill", &tokens, FP, 0, 1_024,
+        ).err().expect("no headroom must decline the spill");
+        assert!(format!("{err:#}").contains("headroom"), "{err:#}");
+        let a = archive.lock().unwrap();
+        assert_eq!(a.list(None, 0).len(), 1, "existing entry only");
+        assert_eq!(a.list(None, 0)[0].id, existing.id);
+        assert_eq!(a.stats().evictions, 0, "no eviction attempted");
+        assert!(a.spill_reservations.is_empty(), "failed reserve leaves no reservation");
+    }
+
+    /// An aborted or never-begun spill releases its reservation, removes its state file and releases every segment
+    /// reference: no logical entry and no ref leak remain.
+    #[test]
+    fn aborted_spill_releases_reservation_state_and_segment_refs() {
+        let tmp = TempDir::new("spill-abort");
+        let dir = tmp.path();
+        let archive = Arc::new(Mutex::new(Archive::open(config(dir)).unwrap()));
+        let tokens: Vec<u32> = (400..=415).collect();
+        let expected_id = id_for_conv(FP, 7, tokens.len(), prefix_hash(&tokens), Some("spill"));
+        // Abort after one segment was accepted.
+        let (mut sink, writer) = start_async_segmented_spill_save(
+            archive.clone(), 7, Some("spill"), "spill", &tokens, FP, 0, 8_192,
+        ).unwrap();
+        sink.begin(&tokens, 7, FP, 0).unwrap();
+        let first = &tokens[..4];
+        let payload: Vec<u8> = first.iter().flat_map(|t| t.to_le_bytes()).collect();
+        let seg_id = sink.put(None, first, &payload).unwrap();
+        assert_eq!(seg_id, slot_segments::segment_id(FP, None, first));
+        drop(sink);
+        assert!(writer.join().is_err(), "an unfinished spill must not commit");
+        let mut a = archive.lock().unwrap();
+        assert!(a.list(None, 0).is_empty(), "no durable entry");
+        assert!(a.spill_reservations.is_empty(), "reservation released on abort");
+        assert!(!a.release_spill(&expected_id), "reservation was already released");
+        assert!(a.segments.segment(&seg_id).is_none(), "segment ref released and file removed");
+        assert!(find_temp_files(dir).is_empty(), "abort leaked temp files: {:?}", find_temp_files(dir));
+        drop(a);
+
+        // Dropping a sink before begin aborts the waiting writer and releases its reservation too.
+        let (sink, writer) = start_async_segmented_spill_save(
+            archive.clone(), 7, Some("spill"), "spill", &tokens, FP, 0, 8_192,
+        ).unwrap();
+        drop(sink);
+        assert!(writer.join().is_err());
+        let a = archive.lock().unwrap();
+        assert!(a.spill_reservations.is_empty(), "pre-begin drop released the reservation");
+        assert!(a.list(None, 0).is_empty());
+    }
+
+    fn find_temp_files(dir: &Path) -> Vec<PathBuf> {
+        let mut out = Vec::new();
+        fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
+            for item in fs::read_dir(dir).unwrap() {
+                let path = item.unwrap().path();
+                if path.is_dir() { walk(&path, out); }
+                else if path.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.contains(".tmp")) {
+                    out.push(path);
+                }
+            }
+        }
+        walk(dir, &mut out);
+        out
+    }
+
+    /// A reusable spill commits without evicting an existing row even when only the reserved headroom fits, and
+    /// its reservation is released on commit. GC/delete protect the reserved id while the spill is in flight.
+    #[test]
+    fn spill_reservation_commit_does_not_evict_and_protects_reserved_id() {
+        let tmp = TempDir::new("spill-commit");
+        let dir = tmp.path();
+        let tokens: Vec<u32> = (500..=515).collect();
+        let mut archive = Archive::open(config(dir)).unwrap();
+        let existing_tokens: Vec<u32> = (1..=16).collect();
+        let existing = v2_entry_conv(&mut archive, 3, Some("existing"), &existing_tokens, "checkpoint");
+        let used = archive.used_bytes();
+        // Only the reserved upper bound fits beside the existing row; a commit that ignored the reservation would
+        // have to evict it.
+        let reserved = 8_192u64;
+        archive.cfg.budget_bytes = RESERVE_BYTES + used + reserved + 32;
+        let archive = Arc::new(Mutex::new(archive));
+        let (mut sink, writer) = start_async_segmented_spill_save(
+            archive.clone(), 7, Some("spill"), "spill", &tokens, FP, 0, reserved,
+        ).unwrap();
+        sink.begin(&tokens, 7, FP, 0).unwrap();
+        let mut parent = None;
+        for chunk in tokens.chunks(4) {
+            let payload: Vec<u8> = chunk.iter().flat_map(|t| t.to_le_bytes()).collect();
+            parent = Some(sink.put(parent.as_deref(), chunk, &payload).unwrap());
+        }
+        sink.state(&tokens, b"spill-state").unwrap();
+        sink.finish().unwrap();
+        let entry = writer.join().unwrap();
+        let mut a = archive.lock().unwrap();
+        assert_eq!(a.list(None, 0).len(), 2, "existing row retained beside the new spill entry");
+        assert!(a.entries.contains_key(&existing.id));
+        assert_eq!(a.stats().evictions, 0);
+        assert!(a.spill_reservations.is_empty(), "commit released the reservation");
+        assert!(a.lookup_leased_conv(7, Some("spill"), &tokens, tokens.len(), FP, 4096).unwrap().is_some());
+        drop(a);
+
+        // Reusable existing entry: a 0-byte reservation protects it from delete and GC until released.
+        let mut a = archive.lock().unwrap();
+        a.set_pinned(&entry.id, true).unwrap();
+        let res = a.reserve_spill(&existing_tokens, 3, Some("existing"), FP, 0, 0).unwrap();
+        assert_eq!((res.bytes, res.id.as_str()), (0, existing.id.as_str()));
+        assert!(a.delete(&existing.id).is_err(), "delete refuses a reserved id");
+        let e = match a.begin_segmented_conv(&existing_tokens, 3, Some("existing"), FP, 0, "checkpoint") {
+            Ok(_) => panic!("a competing save must refuse a reserved id"),
+            Err(e) => e.to_string(),
+        };
+        assert!(e.contains("spill reservation"), "competing save refuses a reserved id: {e}");
+        a.cfg.budget_bytes = RESERVE_BYTES; // over target: GC would evict the unpinned existing row
+        let report = a.gc().unwrap();
+        assert_eq!(report.evicted, 0, "GC must not evict a reserved entry");
+        assert!(a.entries.contains_key(&existing.id));
+        assert!(a.release_spill(&res.id));
+        let report = a.gc().unwrap();
+        assert!(report.evicted >= 1, "after release GC evicts normally: {report:?}");
+        assert!(!a.entries.contains_key(&existing.id));
+        let _ = entry;
     }
 }

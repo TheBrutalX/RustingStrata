@@ -96,6 +96,8 @@ mod slot;
 pub use slot::SegmentSource;
 /// The sink trait behind [`GpuModel::save_segmented_to`]; the archive's channel sink implements it.
 pub use slot::SegmentSink;
+/// Host-only serializer of a parked prompt state into the existing v2 segment payloads (no GPU access).
+pub use slot::write_parked_spill;
 /// A unified restore that would reclaim non-empty slots; the `/slots/{id}` route maps it to `409 Conflict`.
 pub use slot::EvictionConflict;
 
@@ -365,6 +367,15 @@ fn parked_miss_log_line(reason: Option<ParkedMissReason>) -> &'static str {
     }
 }
 
+/// Exact model/rope metadata captured at the snapshot boundary. A parked state loaded from a warm-start
+/// `STRATAPC` file has none (the file has no archive fingerprint or slot rope offset), so it is never guessed into
+/// an archive spill.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SpillMeta {
+    fingerprint: u64,
+    rope_offset: i32,
+}
+
 /// One saved conversation state in the bounded host-RAM prompt-cache pool: its tokens, the PLE tokens before it,
 /// the `slot` buffers and the KV rows of its positions in each attention layer, and the copied-payload byte total.
 /// `sys`: the state right after a system prompt (`stash`). It is kept when a conversation that starts with it is parked,
@@ -383,6 +394,9 @@ struct Parked {
     last_used: u64,
     /// In-flight restore protection: pinned entries are never evicted, replaced or shadowed.
     pinned: bool,
+    /// Exact archive/rope metadata captured when the state was snapshotted from the live slot; `None` for states
+    /// read from a warm-start file.
+    spill_meta: Option<SpillMeta>,
 }
 
 /// One part's share of a parked state: its history ring position, logical token rows, saved slot buffers and KV rows.
@@ -392,14 +406,16 @@ struct PartCopy { ple_prev: [i64; 2], rows: usize, slot: Vec<Vec<u8>>, kv: Vec<V
 impl Parked {
     fn new(ids: Vec<u32>, scope: Scope, parts: Vec<PartCopy>, sys: bool) -> Parked {
         let bytes = parts.iter().flat_map(|p| p.slot.iter().chain(&p.kv)).map(Vec::len).sum();
-        Parked { ids, scope, parts, sys, bytes, handle: 0, last_used: 0, pinned: false }
+        Parked { ids, scope, parts, sys, bytes, handle: 0, last_used: 0, pinned: false, spill_meta: None }
     }
 
     fn bytes(&self) -> usize { self.bytes }
 
     /// A payload copy for another pool entry (fresh handle/recency/pin assigned on insertion).
     fn clone_entry(&self) -> Parked {
-        Parked::new(self.ids.clone(), self.scope.clone(), self.parts.clone(), self.sys)
+        let mut pk = Parked::new(self.ids.clone(), self.scope.clone(), self.parts.clone(), self.sys);
+        pk.spill_meta = self.spill_meta;
+        pk
     }
 
     /// Whether two states hold the same buffers. A draft head present or set aside changes which the model has, so a
@@ -433,54 +449,88 @@ struct ParkedPool {
     miss_reasons: [u64; 4],
     evictions: u64,
     restores: u64,
+    /// Entries evicted by the byte cap that are still offered to / in flight on the asynchronous archive spill.
+    /// They keep their stable handle and stay lookup-eligible until a durable commit consumes them; a failed or
+    /// cancelled spill returns them to the active pool when they still fit.
+    pending_spill: std::collections::BTreeMap<usize, Parked>,
 }
 
 impl ParkedPool {
     fn len(&self) -> usize { self.entries.len() }
-    fn is_empty(&self) -> bool { self.entries.is_empty() }
+    fn is_empty(&self) -> bool { self.entries.is_empty() && self.pending_spill.is_empty() }
     #[cfg(test)]
     fn entries(&self) -> &[Parked] { &self.entries }
     #[cfg(test)]
     fn iter(&self) -> std::slice::Iter<'_, Parked> { self.entries.iter() }
     #[cfg(test)]
     fn total_bytes(&self) -> usize { self.total_bytes }
+    #[cfg(test)]
+    fn pending_spill_len(&self) -> usize { self.pending_spill.len() }
     fn index_of(&self, handle: usize) -> Option<usize> { self.entries.iter().position(|p| p.handle == handle) }
     fn get(&self, handle: usize) -> Option<&Parked> {
-        self.index_of(handle).map(|i| &self.entries[i])
+        self.entries.iter().find(|p| p.handle == handle)
+            .or_else(|| self.pending_spill.get(&handle))
+    }
+    fn pending_is_pinned(&self, handle: usize) -> bool {
+        self.pending_spill.get(&handle).is_some_and(|p| p.pinned)
+    }
+    fn pending_spill(&mut self, entry: Parked) {
+        self.pending_spill.insert(entry.handle, entry);
+    }
+    fn remove_pending(&mut self, handle: usize) -> Option<Parked> {
+        self.pending_spill.remove(&handle)
     }
 
     /// Pin an entry so target/victim snapshots during an in-flight restore cannot evict or replace it.
     fn pin(&mut self, handle: usize) -> bool {
-        match self.index_of(handle) {
-            Some(i) => { self.entries[i].pinned = true; true }
-            None => false,
+        if let Some(i) = self.index_of(handle) {
+            self.entries[i].pinned = true;
+            return true;
         }
+        if let Some(p) = self.pending_spill.get_mut(&handle) {
+            p.pinned = true;
+            return true;
+        }
+        false
     }
     fn unpin(&mut self, handle: usize) {
-        if let Some(i) = self.index_of(handle) { self.entries[i].pinned = false; }
+        if let Some(i) = self.index_of(handle) {
+            self.entries[i].pinned = false;
+        } else if let Some(p) = self.pending_spill.get_mut(&handle) {
+            p.pinned = false;
+        }
     }
 
     /// Advance an entry's monotonic access stamp (no wall clock); equal stamps tie-break on the stable handle.
     fn touch(&mut self, handle: usize) -> bool {
-        let Some(i) = self.index_of(handle) else { return false };
-        self.clock += 1;
-        self.entries[i].last_used = self.clock;
-        true
+        if let Some(i) = self.index_of(handle) {
+            self.clock += 1;
+            self.entries[i].last_used = self.clock;
+            return true;
+        }
+        if let Some(p) = self.pending_spill.get_mut(&handle) {
+            self.clock += 1;
+            p.last_used = self.clock;
+            return true;
+        }
+        false
     }
 
     /// Remove an entry by stable handle and return it, updating the exact byte total.
     fn consume(&mut self, handle: usize) -> Option<Parked> {
-        let i = self.index_of(handle)?;
-        let entry = self.entries.remove(i);
-        self.total_bytes -= entry.bytes;
-        Some(entry)
+        if let Some(i) = self.index_of(handle) {
+            let entry = self.entries.remove(i);
+            self.total_bytes -= entry.bytes;
+            return Some(entry);
+        }
+        self.pending_spill.remove(&handle)
     }
 
     /// Longest entry matching the exact `Scope` whose tokens are a prefix of `prefix` and whose buffers pass `fits`.
     /// Returns `(tokens, stable handle)`; ties prefer the most recently used entry, then the newest handle.
     fn best_prefix<F>(&self, scope: &Scope, prefix: &[u32], fits: F) -> Option<(usize, usize)>
     where F: Fn(&Parked) -> bool {
-        self.entries.iter()
+        self.entries.iter().chain(self.pending_spill.values())
             .filter(|p| p.scope == *scope && prefix.starts_with(&p.ids) && fits(p))
             .max_by_key(|p| (p.ids.len(), p.last_used, p.handle))
             .map(|p| (p.ids.len(), p.handle))
@@ -500,11 +550,18 @@ impl ParkedPool {
     /// Insert an entry under `cap`: preserve the `sys` stash bit and same-shape/prefix replacement rules, assign a
     /// stable handle and access stamp, account its cached payload bytes, and evict deterministic LRU entries until
     /// within the cap. An oversized entry or one that cannot fit beside pinned entries is a miss and changes nothing.
-    fn insert(&mut self, mut entry: Parked, cap: usize) -> bool {
+    #[cfg(test)]
+    fn insert(&mut self, entry: Parked, cap: usize) -> bool {
+        self.insert_with_evictions(entry, cap).0
+    }
+
+    /// [`Self::insert`], also returning the LRU victims in eviction order with their stable handles so the caller
+    /// can offer them to the asynchronous archive spill before they are dropped.
+    fn insert_with_evictions(&mut self, mut entry: Parked, cap: usize) -> (bool, Vec<Parked>) {
         if entry.bytes > cap {
             crate::detail!("park: a {}-token state needs {} B, cache_ram is {cap} B: not parked",
                 entry.ids.len(), entry.bytes);
-            return false
+            return (false, Vec::new())
         }
         // A system-prompt state stays when a longer conversation that starts with it is parked. The scope keeps it
         // within the API-key owner and the conversation that created it. Only a state of the same shape is replaced
@@ -518,13 +575,13 @@ impl ParkedPool {
             && old.ids == entry.ids && old.same_shape(&entry))
         {
             crate::detail!("park: the matching state is pinned by an in-flight restore; not parked");
-            return false
+            return (false, Vec::new())
         }
         let pinned_bytes: usize = self.entries.iter().filter(|p| p.pinned).map(|p| p.bytes).sum();
         if pinned_bytes.saturating_add(entry.bytes) > cap {
             crate::detail!("park: {} B does not fit beside {pinned_bytes} B pinned in cache_ram {cap} B: not parked",
                 entry.bytes);
-            return false
+            return (false, Vec::new())
         }
         let mut removed_bytes = 0usize;
         self.entries.retain(|old| {
@@ -547,6 +604,7 @@ impl ParkedPool {
         self.total_bytes += entry.bytes;
         self.entries.push(entry);
         let mut dropped = 0usize;
+        let mut evicted = Vec::new();
         while self.total_bytes > cap {
             let victim = self.entries.iter().enumerate()
                 .filter(|(_, p)| !p.pinned)
@@ -557,8 +615,54 @@ impl ParkedPool {
             self.total_bytes -= removed.bytes;
             self.evictions = self.evictions.saturating_add(1);
             dropped += 1;
+            evicted.push(removed);
         }
         crate::detail!("park: {} states, {} of {cap} B, {dropped} evicted", self.entries.len(), self.total_bytes);
+        (true, evicted)
+    }
+
+    /// Return a failed/cancelled spill candidate to the active pool with its original stable handle and recency, if
+    /// it can fit without exceeding `cap`. The state stays retryable instead of disappearing on a queue failure.
+    fn restore_pending(&mut self, handle: usize, cap: usize) -> bool {
+        let Some(entry) = self.pending_spill.remove(&handle) else { return false };
+        if entry.bytes > cap || self.index_of(handle).is_some() {
+            return false;
+        }
+        if self.entries.iter().any(|old| old.pinned && old.scope == entry.scope
+            && old.ids == entry.ids && old.same_shape(&entry))
+        {
+            return false;
+        }
+        let pinned_bytes: usize = self.entries.iter().filter(|p| p.pinned).map(|p| p.bytes).sum();
+        if pinned_bytes.saturating_add(entry.bytes) > cap {
+            return false;
+        }
+        let shadowed = |old: &Parked| old.scope == entry.scope && old.same_shape(&entry)
+            && (old.ids == entry.ids || (!old.sys && entry.ids.starts_with(&old.ids)));
+        let shadowed_bytes: usize = self.entries.iter()
+            .filter(|old| !old.pinned && shadowed(old)).map(|p| p.bytes).sum();
+        let base = self.total_bytes.saturating_sub(shadowed_bytes).saturating_add(entry.bytes);
+        let need = base.saturating_sub(cap);
+        let mut victim_handles = std::collections::BTreeSet::new();
+        if need > 0 {
+            let mut candidates: Vec<(u64, usize, usize)> = self.entries.iter().enumerate()
+                .filter(|(_, old)| !old.pinned && !shadowed(old))
+                .map(|(i, old)| (old.last_used, old.handle, i))
+                .collect();
+            candidates.sort_by_key(|&(stamp, h, _)| (stamp, h));
+            let mut freed = 0usize;
+            for (_, handle, i) in candidates {
+                if freed >= need { break; }
+                freed += self.entries[i].bytes;
+                victim_handles.insert(handle);
+            }
+            if freed < need { return false; }
+        }
+        self.evictions = self.evictions.saturating_add(victim_handles.len() as u64);
+        self.entries.retain(|old| !(victim_handles.contains(&old.handle)
+            || (!old.pinned && shadowed(old))));
+        self.entries.push(entry);
+        self.total_bytes = self.entries.iter().map(|p| p.bytes).sum();
         true
     }
 
@@ -569,7 +673,7 @@ impl ParkedPool {
         if cap == 0 { return Some(ParkedMissReason::Disabled); }
         if self.entries.is_empty() { return None; }
         let (mut same_scope, mut same_prefix, mut same_fits, mut other_fits) = (false, false, false, false);
-        for p in &self.entries {
+        for p in self.entries.iter().chain(self.pending_spill.values()) {
             let matches = prefix.starts_with(&p.ids);
             if p.scope == *scope {
                 same_scope = true;
@@ -612,6 +716,88 @@ impl ParkedPool {
             restores: self.restores,
         }
     }
+}
+
+/// Host-only immutable snapshot of one parked prompt state offered to the asynchronous archive spill queue.
+/// It carries the exact owner/conversation scope, model fingerprint and rope offset captured at snapshot time;
+/// the worker serializes it with the existing v2 `STRKVSEG`/`STRRSEG` payloads and never touches the GPU.
+#[derive(Clone)]
+pub struct ParkedSpillJob {
+    ids: Vec<u32>,
+    scope: Scope,
+    parts: Vec<PartCopy>,
+    fingerprint: u64,
+    rope_offset: i32,
+    /// Stable L1 handle to consume on durable commit; `None` for an oversized state that was never in L1.
+    handle: Option<usize>,
+    bytes: usize,
+}
+
+impl ParkedSpillJob {
+    pub fn handle(&self) -> Option<usize> { self.handle }
+    pub fn bytes(&self) -> usize { self.bytes }
+    pub fn tokens(&self) -> &[u32] { &self.ids }
+    pub fn owner(&self) -> u64 { self.scope.owner }
+    pub fn conversation(&self) -> Option<&str> { self.scope.conversation.as_deref() }
+    pub fn fingerprint(&self) -> u64 { self.fingerprint }
+    pub fn rope_offset(&self) -> i32 { self.rope_offset }
+    /// Conservative upper bound of the committed archive entry's logical bytes (state file plus every KV segment
+    /// file assuming none is deduplicated). Used by the spill writer to reserve no-eviction headroom before writing.
+    pub fn archive_upper_bound(&self) -> anyhow::Result<u64> { slot::parked_spill_upper_bound(self) }
+
+    /// Minimal single-part host-only job for tests and integrations without a live `GpuModel`. `slot` buffers are
+    /// written as the `STRRSEG` payload; each entry of `kv_row_bytes` becomes one KV buffer with that row width.
+    #[doc(hidden)]
+    pub fn synthetic(
+        tokens: Vec<u32>,
+        owner: u64,
+        conversation: Option<&str>,
+        fingerprint: u64,
+        handle: Option<usize>,
+        slot: Vec<Vec<u8>>,
+        kv_row_bytes: Vec<usize>,
+    ) -> ParkedSpillJob {
+        let rows = tokens.len();
+        let kv = kv_row_bytes.into_iter().map(|row| vec![0u8; row.saturating_mul(rows)]).collect();
+        let parts = vec![PartCopy { ple_prev: [-1, -1], rows, slot, kv }];
+        let bytes = parts.iter().flat_map(|p| p.slot.iter().chain(&p.kv)).map(Vec::len).sum();
+        ParkedSpillJob {
+            ids: tokens,
+            scope: Scope::new(owner, conversation),
+            parts,
+            fingerprint,
+            rope_offset: 0,
+            handle,
+            bytes,
+        }
+    }
+}
+
+/// Outcome of one asynchronous spill job, returned on the model thread once the writer committed or failed.
+#[derive(Clone, Debug)]
+pub struct SpillCompletion {
+    pub job_id: u64,
+    pub handle: Option<usize>,
+    pub ok: bool,
+    pub error: Option<String>,
+}
+
+/// Non-blocking spill seam between the model thread and the server's bounded spill queue/archive worker.
+/// Every method must return promptly: the request/model thread never waits for disk or the archive writer.
+pub trait ParkedSpillSink: Send + Sync {
+    /// Whether new spill work may be admitted right now (archive configured and not shut down).
+    fn accepting(&self) -> bool;
+    /// Reserve one job slot and `bytes` of queue payload credit without blocking. Returns a reservation id.
+    fn reserve(&self, bytes: usize) -> Option<u64>;
+    /// Release a reservation without submitting (snapshot failure, launch failure).
+    fn release(&self, reservation: u64);
+    /// Submit a prepared job using its reservation. Returns false when stopped/full/mismatched; the sink then
+    /// releases the reservation and the caller drops the job. Never blocks on disk.
+    fn try_submit(&self, job: ParkedSpillJob, reservation: u64) -> bool;
+    /// Non-blocking poll of completed jobs. Credits for returned jobs are released by this call.
+    fn poll_completions(&self) -> Vec<SpillCompletion>;
+    /// Stop admission and cancel queued/in-flight work (shutdown cutoff).
+    fn stop(&self) {}
 }
 
 /// Standalone EAGLE3 1-layer GPU weights and scratch buffers.
@@ -1241,6 +1427,11 @@ pub struct GpuModel<'a> {
     sys: Option<Stash>,
     /// Bounded host-RAM prompt cache of saved states that a request with another history replaced (`park`).
     parked: ParkedPool,
+    /// Asynchronous archive spill seam (server-owned queue) and its pending job-id → L1-handle map.
+    spill_sink: Option<std::sync::Arc<dyn ParkedSpillSink>>,
+    pending_spills: std::collections::BTreeMap<u64, usize>,
+    /// Completions deferred because their pending L1 candidate was pinned by an in-flight restore.
+    deferred_spills: Vec<SpillCompletion>,
     /// Whose request `prefill_cached` serves (an API key's number): it reuses only states of the same owner, so one
     /// key cannot learn from the cached-token count or the response time what another key sent.
     pub owner: u64,
@@ -2770,7 +2961,7 @@ impl<'a> GpuModel<'a> {
         let pf_auto = pf.is_some().then_some(PfAuto { min: pf_min, max: pf_max }).filter(|_| auto.is_some() && pf_arena.is_some());
         let _ = &mut ext_draft;
         crate::weights::trim_working_set();
-        let model = GpuModel { m, gpu, layers, output_norm, output_hc, output, ple_ring, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, x, worker, logits, amax, ids, slots, step_buf, rope_buf, rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, snap_start: 0, snap_nt: 0, saved, saved_pos: 0, saved_ids: vec![], history: vec![], reply_base: vec![], reply_mark: 0, reply_kept: false, sys: None, parked: ParkedPool::default(), owner: 0, conversation: None, saved_owner: 0, sys_owner: 0, live_scope: Scope::default(), saved_scope: Scope::default(), sys_scope: Scope::default(), cache_ram: 0, cache, adapt_every, adapt_swaps, keep_decode_set, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, dense_pf, host_exp, hc_defer: Default::default(), hc_pend: Default::default(), hc_cnt, cpu_time: Duration::ZERO, resumed: Default::default(), lora_applied: Default::default(), lora_down, lora_tmp, lora_host, lora_host_deltas: lora_host || std::env::var_os("STRATA_LORA_HOST").is_some(), drafts: (0, 0), split_time: Default::default(), k, nsnap, short: 32, pf, pf_auto, pf_arena, prompt_cache_path: None, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), drafts_off: None, mhc_ones, graph_tag: 0, ngram: None, ngrams: (0..ns).map(|_| None).collect(), ngram_cur: 0, first: range.start, next: None, rpc: Vec::new(), vram_margin, kv_per_row, kv_quota_owned,
+        let model = GpuModel { m, gpu, layers, output_norm, output_hc, output, ple_ring, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, x, worker, logits, amax, ids, slots, step_buf, rope_buf, rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, snap_start: 0, snap_nt: 0, saved, saved_pos: 0, saved_ids: vec![], history: vec![], reply_base: vec![], reply_mark: 0, reply_kept: false, sys: None, parked: ParkedPool::default(), spill_sink: None, pending_spills: Default::default(), deferred_spills: Vec::new(), owner: 0, conversation: None, saved_owner: 0, sys_owner: 0, live_scope: Scope::default(), saved_scope: Scope::default(), sys_scope: Scope::default(), cache_ram: 0, cache, adapt_every, adapt_swaps, keep_decode_set, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, dense_pf, host_exp, hc_defer: Default::default(), hc_pend: Default::default(), hc_cnt, cpu_time: Duration::ZERO, resumed: Default::default(), lora_applied: Default::default(), lora_down, lora_tmp, lora_host, lora_host_deltas: lora_host || std::env::var_os("STRATA_LORA_HOST").is_some(), drafts: (0, 0), split_time: Default::default(), k, nsnap, short: 32, pf, pf_auto, pf_arena, prompt_cache_path: None, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), drafts_off: None, mhc_ones, graph_tag: 0, ngram: None, ngrams: (0..ns).map(|_| None).collect(), ngram_cur: 0, first: range.start, next: None, rpc: Vec::new(), vram_margin, kv_per_row, kv_quota_owned,
                       cur: 0, seqs, kv_cap: if grow { vec![kv0; ns] } else { vec![] },
                       kv_invalid: if grow { vec![false; ns] } else { vec![] }, kv_recovering: false,
                       #[cfg(test)]
@@ -5229,7 +5420,27 @@ impl<'a> GpuModel<'a> {
             .collect()
     }
 
-    /// Snapshot the current saved GPU state into a host-memory `Parked` entry if it fits in `cache_ram`.
+    /// Payload size of the current saved state, or `None` when it cannot be parked (no stable saved boundary,
+    /// windowed slot, or `--rpc`). This never copies GPU bytes, so a spill can reserve a bounded queue credit
+    /// before deciding whether to snapshot an over-cap state.
+    fn saved_snapshot_size(&self) -> Option<usize> {
+        let n = self.saved_ids.len();
+        if n == 0 || self.saved_pos != n || self.windowed(self.cur) || !self.rpc.is_empty() {
+            return None;
+        }
+        let mut size = 0usize;
+        let mut p = Some(self);
+        while let Some(q) = p {
+            size = size.saturating_add(
+                q.kv_bufs().iter().map(|(b, r)| b.len() / r * n).sum::<usize>()
+                    + q.slot().iter().map(|b| b.len()).sum::<usize>(),
+            );
+            p = q.next.as_deref();
+        }
+        Some(size)
+    }
+
+    /// Snapshot the current saved GPU state into a host-memory `Parked` entry if it fits in `cap`.
     fn snapshot_saved(&self, cap: usize) -> anyhow::Result<Option<Parked>> {
         let n = self.saved_ids.len();
         // A window's rows are not the positions of its ids; a worker's state has no host copy.
@@ -5237,12 +5448,7 @@ impl<'a> GpuModel<'a> {
             crate::detail!("park: nothing to park ({} saved ids at position {}, windowed {})", n, self.saved_pos, self.windowed(self.cur));
             return Ok(None)
         }
-        let mut size = 0;
-        let mut p = Some(self);
-        while let Some(q) = p {
-            size += q.kv_bufs().iter().map(|(b, r)| b.len() / r * n).sum::<usize>() + q.slot().iter().map(|b| b.len()).sum::<usize>();
-            p = q.next.as_deref();
-        }
+        let size = self.saved_snapshot_size().unwrap_or(0);
         if size > cap {
             crate::detail!("park: a {n}-token state needs {size} B, cache_ram is {cap} B: not parked");
             return Ok(None)
@@ -5256,20 +5462,169 @@ impl<'a> GpuModel<'a> {
             parts.push(PartCopy { ple_prev: q.saved_ple_prev, rows: n, slot, kv });
             p = q.next.as_deref();
         }
-        let pk = Parked::new(self.saved_ids.clone(), self.saved_scope.clone(), parts, false);
+        let mut pk = Parked::new(self.saved_ids.clone(), self.saved_scope.clone(), parts, false);
+        pk.spill_meta = Some(SpillMeta { fingerprint: self.slot_fingerprint(), rope_offset: self.rope_offset });
         debug_assert_eq!(pk.bytes(), size, "snapshot payload byte accounting");
         Ok(Some(pk))
     }
 
+    /// Snapshot the saved state under `cache_ram`; an over-cap state never copies unless the spill queue reserved
+    /// bounded byte credit for it first. Returns `None` when it was not parked in RAM (including a direct queue).
+    fn snapshot_for_ram(&mut self) -> anyhow::Result<Option<Parked>> {
+        if self.cache_ram == 0 {
+            if self.saved_snapshot_size().is_some() {
+                crate::detail!("park: cache_ram is 0; not parking");
+            }
+            return Ok(None);
+        }
+        let Some(size) = self.saved_snapshot_size() else {
+            crate::detail!("park: nothing to park ({} saved ids at position {}, windowed {})",
+                self.saved_ids.len(), self.saved_pos, self.windowed(self.cur));
+            return Ok(None);
+        };
+        if size > self.cache_ram {
+            self.try_spill_oversized_snapshot(size)?;
+            return Ok(None);
+        }
+        self.snapshot_saved(self.cache_ram)
+    }
+
+    /// Attach or clear the server's asynchronous archive spill queue.
+    pub fn set_parked_spill_sink(&mut self, sink: Option<std::sync::Arc<dyn ParkedSpillSink>>) {
+        self.spill_sink = sink;
+    }
+
+    /// Apply completed spill jobs on the model thread: consume the matching L1 handle only on a durable commit,
+    /// restore a failed/cancelled candidate to the L1 pool, and never touch the `strata_parked_cache_*` counters.
+    pub fn poll_spill_completions(&mut self) {
+        let Some(sink) = self.spill_sink.clone() else {
+            self.deferred_spills.clear();
+            return;
+        };
+        let mut results = sink.poll_completions();
+        if !self.deferred_spills.is_empty() {
+            results.append(&mut self.deferred_spills);
+        }
+        let mut deferred = Vec::new();
+        for c in results {
+            let Some(handle) = c.handle else {
+                if !c.ok {
+                    crate::detail!("park spill: oversized state was not archived: {}", c.error.as_deref().unwrap_or("save failed"));
+                }
+                continue;
+            };
+            if self.parked.pending_is_pinned(handle) {
+                deferred.push(c);
+                continue;
+            }
+            if self.pending_spills.get(&c.job_id).copied() != Some(handle) {
+                continue;
+            }
+            self.pending_spills.remove(&c.job_id);
+            if c.ok {
+                let consumed = self.parked.remove_pending(handle).is_some();
+                crate::detail!("park spill: archived parked state {handle} (consumed L1={consumed})");
+            } else {
+                let restored = self.parked.restore_pending(handle, self.cache_ram);
+                crate::detail!("park spill: state {handle} not archived ({}){}",
+                    c.error.as_deref().unwrap_or("save failed"),
+                    if restored { "; returned to L1 cache_ram pool" } else { "; L1 entry already gone or does not fit" });
+            }
+        }
+        self.deferred_spills = deferred;
+    }
+
+    /// Whether a parked entry has exact metadata/shape that can be represented in the v2 archive without guessing.
+    fn spill_eligible(&self, p: &Parked) -> bool {
+        if self.cache_ram == 0 || p.sys || p.ids.is_empty() || p.ids.len() > self.ctx || p.pinned { return false; }
+        let Some(meta) = p.spill_meta else { return false };
+        if meta.rope_offset != 0 || self.parts().any(|q| q.rope_offset != 0) { return false; }
+        if meta.fingerprint != self.slot_fingerprint() { return false; }
+        if !self.parked_fits(p) { return false; }
+        // The v2 STRRSEG state header holds one PLE token pair for all parts; do not guess if split parts differ.
+        let Some(first) = p.parts.first() else { return false };
+        p.parts.iter().all(|part| part.ple_prev == first.ple_prev && part.rows == p.ids.len()
+            && part.kv.iter().all(|kv| !kv.is_empty() && kv.len() % part.rows == 0))
+    }
+
+    fn spill_job_from(&self, p: &Parked, handle: Option<usize>) -> Option<ParkedSpillJob> {
+        let meta = p.spill_meta?;
+        if !self.spill_eligible(p) { return None; }
+        Some(ParkedSpillJob {
+            ids: p.ids.clone(), scope: p.scope.clone(), parts: p.parts.clone(),
+            fingerprint: meta.fingerprint, rope_offset: meta.rope_offset, handle, bytes: p.bytes,
+        })
+    }
+
+    /// Offer one LRU-evicted L1 entry to the archive spill queue without blocking. On acceptance the victim stays in
+    /// the pool's pending map under its stable handle until commit; rejection drops it as an ordinary RAM eviction.
+    fn offer_parked_spill(&mut self, victim: Parked) {
+        if !self.spill_eligible(&victim) { return; }
+        let Some(sink) = self.spill_sink.clone() else { return; };
+        if !sink.accepting() { return; }
+        let Some(reservation) = sink.reserve(victim.bytes) else {
+            crate::detail!("park spill: queue full or over budget; state evicted as a RAM miss");
+            return;
+        };
+        let Some(job) = self.spill_job_from(&victim, Some(victim.handle)) else {
+            sink.release(reservation);
+            return;
+        };
+        let handle = victim.handle;
+        if sink.try_submit(job, reservation) {
+            self.parked.pending_spill(victim);
+            self.pending_spills.insert(reservation, handle);
+        } else {
+            crate::detail!("park spill: queue rejected the state; evicted as a RAM miss");
+        }
+    }
+
+    /// Try to spill the current saved state without an L1 copy when it is larger than `cache_ram`. The queue byte
+    /// credit is reserved before any GPU→host copy; without credit or exact metadata the state stays a RAM miss.
+    fn try_spill_oversized_snapshot(&mut self, size: usize) -> anyhow::Result<bool> {
+        if self.cache_ram == 0 || self.tail().drafts_off.is_some() || self.rope_offset != 0
+            || self.parts().any(|q| q.rope_offset != 0) || self.saved_ids.is_empty()
+            || self.saved_ids.len() > self.ctx
+        {
+            crate::detail!("park: oversized state is not spill-eligible; RAM miss");
+            return Ok(false);
+        }
+        let Some(sink) = self.spill_sink.clone() else { return Ok(false); };
+        if !sink.accepting() { return Ok(false); }
+        let Some(reservation) = sink.reserve(size) else {
+            crate::detail!("park: oversized state needs {size} B; spill queue full, RAM miss");
+            return Ok(false);
+        };
+        let pk = match self.snapshot_saved(size) {
+            Ok(Some(pk)) => pk,
+            Ok(None) => { sink.release(reservation); return Ok(false); }
+            Err(e) => { sink.release(reservation); return Err(e); }
+        };
+        let Some(job) = self.spill_job_from(&pk, None) else {
+            sink.release(reservation);
+            return Ok(false);
+        };
+        let staged = sink.try_submit(job, reservation);
+        crate::detail!("park: oversized state {} B {} for archive spill", size, if staged { "queued" } else { "rejected (RAM miss);" });
+        Ok(staged)
+    }
+
     fn insert_parked(&mut self, pk: Parked) -> bool {
-        self.parked.insert(pk, self.cache_ram)
+        self.poll_spill_completions();
+        let (accepted, evicted) = self.parked.insert_with_evictions(pk, self.cache_ram);
+        for victim in evicted {
+            self.offer_parked_spill(victim);
+        }
+        accepted
     }
 
     /// Snapshot the current slot's saved state into the bounded RAM pool without any file I/O. `true` when a state
     /// was parked. This is the hot L1 path: a divergence/reclaim under `--kv-unified` copies the outgoing prefix to
-    /// host RAM (fast, bounded by `cache_ram`) and never serialises the pool on the request path.
+    /// host RAM (fast, bounded by `cache_ram`) and never serialises the pool on the request path. An over-cap state
+    /// is only copied after the bounded spill queue reserved its byte credit; otherwise it stays a RAM miss.
     fn park_ram(&mut self) -> anyhow::Result<bool> {
-        if let Some(pk) = self.snapshot_saved(self.cache_ram)? {
+        self.poll_spill_completions();
+        if let Some(pk) = self.snapshot_for_ram()? {
             return Ok(self.insert_parked(pk))
         }
         Ok(false)
@@ -5292,6 +5647,7 @@ impl<'a> GpuModel<'a> {
     /// `conversation_id` is an optional namespace, never a requirement.
     pub fn best_parked_prefix(&mut self, owner: u64, conversation: Option<&str>, tokens: &[u32], keep: usize)
         -> Option<(usize, usize)> {
+        self.poll_spill_completions();
         let scope = Scope::new(owner, conversation);
         let best = self.parked.best_prefix(&scope, &tokens[..keep], |p| self.parked_fits(p));
         if let Some((_, handle)) = best { self.parked.touch(handle); }
@@ -5398,7 +5754,7 @@ impl<'a> GpuModel<'a> {
         {
             return Ok(false);
         }
-        if let Some(pk) = self.snapshot_saved(self.cache_ram)? {
+        if let Some(pk) = self.snapshot_for_ram()? {
             let stash = self.stash_parked(&pk)?;
             let accepted = self.insert_parked(pk);
             if let Some(st) = stash { self.insert_parked(st); }
@@ -5423,7 +5779,7 @@ impl<'a> GpuModel<'a> {
         {
             return Ok(());
         }
-        if let Some(pk) = self.snapshot_saved(self.cache_ram)? {
+        if let Some(pk) = self.snapshot_for_ram()? {
             // A kept reply supersedes the state at the end of its history (`insert_parked` drops a state the new one
             // continues), but a next turn that renders the reply differently (reasoning dropped) continues only that
             // history: in memory the stash serves it, so the file keeps it too, as `save_slot` does. Parked after
@@ -5665,7 +6021,9 @@ impl<'a> GpuModel<'a> {
             parts.push(PartCopy { ple_prev: s.2, rows: n, slot: s.0.clone(), kv });
             p = q.next.as_deref();
         }
-        Ok(Some(Parked::new(s.3.clone(), pk.scope.clone(), parts, false)))
+        let mut st = Parked::new(s.3.clone(), pk.scope.clone(), parts, false);
+        st.spill_meta = pk.spill_meta;
+        Ok(Some(st))
     }
 
     /// Make parked state `handle` the saved state and return to it. The candidate is pinned while the outgoing state
@@ -5683,7 +6041,7 @@ impl<'a> GpuModel<'a> {
             if self.reply_on_stash() { self.unstash()?; }
             // Snapshot the outgoing saved state before mutating; it is inserted after the candidate is consumed, so
             // a tight cap can swap the two states and a failed restore keeps the candidate.
-            let parked_out = self.snapshot_saved(self.cache_ram)?;
+            let parked_out = self.snapshot_for_ram()?;
             self.kv_need(self.cur, n)?;
             // A slot that never saved has no buffers to take the state yet.
             if self.saved.is_empty() { self.save_state()?; }
@@ -8159,6 +8517,23 @@ mod tests {
         assert_eq!(pool3.len(), 1);
         pool.unpin(h);
         assert!(pool.get(h).is_some(), "unpinned candidate remains retryable");
+        // Spill offer around LRU eviction: insert_with_evictions returns the same deterministic victim with the
+        // stable handle it had in L1, in eviction order, so a caller can offer exactly that state to the archive.
+        let mut p = ParkedPool::default();
+        let first = [1u32, 2, 3, 4];
+        let second = [5u32, 6, 7, 8];
+        let third = [9u32, 10, 11, 12];
+        assert!(p.insert(entry(&first, false), 2 * bytes(&first)));
+        let victim_handle = p.entries[0].handle;
+        assert!(p.insert(entry(&second, false), 2 * bytes(&first)));
+        let (accepted, evicted) = p.insert_with_evictions(entry(&third, false), 2 * bytes(&first));
+        assert!(accepted);
+        assert_eq!(evicted.len(), 1, "one LRU victim offered");
+        assert_eq!(evicted[0].ids, first);
+        assert_eq!(evicted[0].handle, victim_handle, "stable victim handle preserved");
+        assert_eq!(evicted[0].bytes(), bytes(&first));
+        assert_eq!((p.len(), p.total_bytes(), p.evictions), (2, 2 * bytes(&first), 1));
+        assert!(p.entries.iter().any(|x| x.ids == second) && p.entries.iter().any(|x| x.ids == third));
     }
 
     /// Equal-length eligible parked prefixes break ties by most recent `last_used`, then stable handle, and scoring
