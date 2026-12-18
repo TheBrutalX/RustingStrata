@@ -3620,6 +3620,7 @@ mod tests {
         // the fork's 3 cuBLASLt helpers.
         assert_eq!(sm80.len(), 601);
         assert_eq!(sm70.len(), 529);
+        assert!(sm70.iter().any(|n| n == "ink_attn_128_q5"));
         assert!(sm70.iter().all(|n| !n.starts_with("gemmi") && !n.starts_with("gemmd")),
             "sm_70 must not load the int8 prefill GEMM: {:?}",
             sm70.iter().filter(|n| n.starts_with("gemmi")).collect::<Vec<_>>());
