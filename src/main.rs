@@ -601,7 +601,7 @@ impl Runner<'_> {
     /// (GPU; `h` is the prompt without the assistant header, `system` its system and tools block, kept for
     /// later requests that rewrite the history). Returns the logits and the number of tokens reused.
     /// `ids`, `h`, `s`: the prompt, the history and the system block, tokenized.
-    fn chat(&mut self, ids: Vec<u32>, h: &[u32], s: &[u32], live: &mut term::Live) -> anyhow::Result<(Vec<u32>, Vec<f32>, usize)> {
+    fn chat(&mut self, ids: Vec<u32>, h: &[u32], s: &[u32], live: &mut term::Live, effort: Option<&'static str>) -> anyhow::Result<(Vec<u32>, Vec<f32>, usize)> {
         let keep = if ids.starts_with(h) { h.len() } else {
             let at = ids.iter().zip(h).position(|(a, b)| a != b).unwrap_or(ids.len().min(h.len()));
             crate::detail!("chat: no history prefix ({} prompt ids, {} history ids, first difference at {at}): nothing is reused or saved", ids.len(), h.len());
@@ -615,7 +615,7 @@ impl Runner<'_> {
         live.prefill_cached(keep);
         let (logits, reused) = match self {
             Runner::Gpu(g) => g.prefill_cached(&ids, sys, keep)?,
-            Runner::Slot(c) => c.chat(&ids, sys, keep)?,
+            Runner::Slot(c) => c.chat(&ids, sys, keep, effort)?,
             _ => { self.reset()?; (self.prefill(&ids)?, 0) }
         };
         live.prefill_cached(reused);
@@ -3778,7 +3778,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                             (ids, logits)
                         }
                         None => {
-                            let (ids, logits, _) = r.chat(tok.encode(&prompt)?, &tok.encode(&tpl.prompt(jinja.as_ref(), &msgs, &[], think, engine.preserve_thinking, false)?)?, &[], &mut _live)?;
+                            let (ids, logits, _) = r.chat(tok.encode(&prompt)?, &tok.encode(&tpl.prompt(jinja.as_ref(), &msgs, &[], think, engine.preserve_thinking, false)?)?, &[], &mut _live, tpl.effort_tag(think))?;
                             (ids, logits)
                         }
                     },
@@ -7347,6 +7347,76 @@ fn sched_slot_idle(s: &Sched, admitted: &[(usize, Job)], i: usize) -> bool {
         && !s.has_queued_work(i)
 }
 
+/// Scheduler-side candidates for S7 reasoning-variant retention: idle slots whose current saved state belongs to
+/// the outgoing `variant` for `(owner, conversation)` and has not already been offered to L2. Pure over the
+/// scheduler arrays so the narrow idle/protection rule is testable without a model.
+fn outgoing_variant_slots(s: &Sched, admitted: &[(usize, Job)], owner: u64, conversation: Option<&str>,
+                          outgoing: &'static str) -> Vec<usize> {
+    (0..s.held.len())
+        .filter(|&i| sched_slot_idle(s, admitted, i)
+            && s.who.get(i).copied() == Some(owner)
+            && s.conversation.get(i).map(|c| c.as_deref()) == Some(conversation)
+            && s.variant.get(i).copied().flatten() == Some(outgoing)
+            && s.variant_parked.get(i).copied().flatten() != Some(outgoing))
+        .collect()
+}
+
+/// S7: on an incoming Qwen4 effort tag for `(owner, conversation)`, detect a real same-scope variant transition
+/// and snapshot the outgoing variant's idle saved prefixes into the existing bounded L2 pool before any prefill
+/// can replace them. Only scheduler-idle slots that match the scope are considered, and on unified KV the model's
+/// S5b narrow idle/coherence/pending facts are checked too; held, prefilling, pinned, queued, admitted, active,
+/// pending or invalid slots are never touched. `target` is the slot this request will use (the existing
+/// same-slot divergence path preserves it). Best-effort: a failed/disabled pool leaves the request unchanged.
+fn retain_outgoing_variant(s: &mut Sched, g: &mut GpuModel, admitted: &[(usize, Job)], target: usize,
+                           owner: u64, conversation: Option<&str>, incoming: Option<&'static str>) {
+    let Some(incoming) = incoming else { return };
+    let key = (owner, conversation.map(str::to_string));
+    let Some(&outgoing) = s.scope_variant.get(&key) else { return };
+    if outgoing == incoming { return; }
+    g.set_active(&s.active());
+    let candidates: Vec<usize> = outgoing_variant_slots(s, admitted, owner, conversation, outgoing)
+        .into_iter()
+        .filter(|&i| {
+            i != target
+                && !g.kv_active().get(i).copied().unwrap_or(true)
+                && g.slot_saved_scope(i).matches(owner, conversation)
+                && !g.kv_slot_empty_for_reclaim(i)
+                && (!g.kv_unified() || (
+                    g.kv_slot_reclaim_shape_ok(i)
+                    && !g.kv_slot_has_pending_request(i)
+                    && !g.kv_slot_pending_overlap(i, usize::MAX)
+                ))
+        })
+        .collect();
+    for i in g.park_variant_prefixes(&candidates) {
+        if let Some(p) = s.variant_parked.get_mut(i) { *p = Some(outgoing); }
+    }
+}
+
+/// Drop scope-variant entries no tagged slot holds any more, keeping the map bounded by the slot count.
+fn prune_scope_variants(s: &mut Sched) {
+    let n = s.held.len();
+    let held: Vec<(u64, Option<String>, bool)> = (0..n).map(|i| (
+        s.who.get(i).copied().unwrap_or(0),
+        s.conversation.get(i).cloned().flatten(),
+        s.variant.get(i).copied().flatten().is_some(),
+    )).collect();
+    s.scope_variant.retain(|(o, c), _| held.iter().any(|(wo, wc, tagged)| *tagged && *wo == *o && *wc == *c));
+}
+
+/// Record the outcome of one admitted chat/image prefill in the slot variant tracker. The scope's last variant is
+/// updated only after a successful tagged prefill, failed/untagged slots carry no variant, and scope entries no
+/// tagged slot represents any more are pruned.
+fn record_slot_variant(s: &mut Sched, slot: usize, owner: u64, conversation: Option<String>,
+                       variant: Option<&'static str>, ok: bool) {
+    if let Some(v) = s.variant.get_mut(slot) { *v = if ok { variant } else { None }; }
+    if let Some(p) = s.variant_parked.get_mut(slot) { *p = None; }
+    if ok && let Some(v) = variant {
+        s.scope_variant.insert((owner, conversation), v);
+    }
+    prune_scope_variants(s);
+}
+
 /// Whether `rs` is an idle restore target (same full idle rule, not `!held` alone). `sl` is the request's fallback
 /// admission slot whose own pending reservation is allowed only when `rs == sl`.
 fn restore_target_ok(s: &Sched, g: &GpuModel, admitted: &[(usize, Job)], rs: usize, sl: usize) -> bool {
@@ -7612,7 +7682,7 @@ fn gguf_file(p: &Path) -> anyhow::Result<()> {
 enum Job {
     /// `prefill_cached` in a free slot; answers the logits, the tokens reused, the slot and when the prefill began.
     /// `gone` is set when the client leaves while the chat waits for a slot; the chat is then dropped.
-    Chat { ids: Vec<u32>, sys: usize, keep: usize, owner: u64, conversation: Option<String>, gone: std::sync::Arc<std::sync::atomic::AtomicBool>, back: std::sync::mpsc::Sender<anyhow::Result<(Vec<f32>, usize, usize, Instant)>> },
+    Chat { ids: Vec<u32>, sys: usize, keep: usize, owner: u64, conversation: Option<String>, effort: Option<&'static str>, gone: std::sync::Arc<std::sync::atomic::AtomicBool>, back: std::sync::mpsc::Sender<anyhow::Result<(Vec<f32>, usize, usize, Instant)>> },
     /// `prefill_image_with` in a free slot, answered as `Chat`.
     Image { p: vision::Prompt, embs: Vec<Vec<Vec<f32>>>, hashes: Vec<u64>, sys: usize, keep: usize, owner: u64, gone: std::sync::Arc<std::sync::atomic::AtomicBool>, back: std::sync::mpsc::Sender<anyhow::Result<(Vec<f32>, usize, usize, Instant)>> },
     /// One decode step in a slot the request holds; answers the greedy next token and the logits if `logits`.
@@ -7676,10 +7746,10 @@ fn slot_action(g: &mut GpuModel, id: usize, action: &str, file: Option<(String, 
 struct Client { tx: std::sync::mpsc::Sender<Job>, slot: Option<usize>, owner: u64, conversation: Option<String>, conn: Option<TcpStream>, started: Option<Instant>, spec: bool, row: usize }
 
 impl Client {
-    fn chat(&mut self, ids: &[u32], sys: usize, keep: usize) -> anyhow::Result<(Vec<f32>, usize)> {
+    fn chat(&mut self, ids: &[u32], sys: usize, keep: usize, effort: Option<&'static str>) -> anyhow::Result<(Vec<f32>, usize)> {
         let ids = ids.to_vec();
         let conversation = self.conversation.clone();
-        self.submit(|owner, gone, back| Job::Chat { ids, sys, keep, owner, conversation, gone, back })
+        self.submit(|owner, gone, back| Job::Chat { ids, sys, keep, owner, conversation, effort, gone, back })
     }
     fn chat_image(&mut self, p: &vision::Prompt, embs: &[Vec<Vec<f32>>], hashes: &[u64], sys: usize, keep: usize) -> anyhow::Result<(Vec<f32>, usize)> {
         let (p, embs, hashes) = (p.clone(), embs.to_vec(), hashes.to_vec());
@@ -7824,6 +7894,13 @@ struct Sched {
     controls: std::collections::VecDeque<Control>,
     /// Restored slots that must not be reclaimed by `kv_grow_unified` while idle.
     pinned: Vec<bool>,
+    /// Canonical Qwen4 reasoning-effort variant of each slot's successfully installed chat state (`None` after a
+    /// failed prefill, an image prompt, erase or an explicit/archive restore).
+    variant: Vec<Option<&'static str>>,
+    /// The variant already snapshotted into L2 for each slot's current resident saved state (park once per state).
+    variant_parked: Vec<Option<&'static str>>,
+    /// Last variant successfully prefilled per `(owner, conversation)` scope, bounded to scopes a slot still holds.
+    scope_variant: std::collections::HashMap<(u64, Option<String>), &'static str>,
     /// `--slot-archive-dir`: shared with the serving loop (None: the archive is off).
     archive: Option<ArchiveHandle>,
 }
@@ -8036,6 +8113,10 @@ impl Sched {
                                     // A v1 file carries only its owner: the restored state is unscoped.
                                     self.who[slot] = g.slot_owner(slot);
                                     self.conversation[slot] = g.slot_conversation(slot).map(str::to_string);
+                                    // A restored file has no reasoning-variant tag; clear the slot's old tracking.
+                                    if let Some(v) = self.variant.get_mut(slot) { *v = None; }
+                                    if let Some(p) = self.variant_parked.get_mut(slot) { *p = None; }
+                                    prune_scope_variants(self);
                                     Ok(json!({
                                         "id_slot": slot,
                                         "filename": path.file_name().and_then(|s| s.to_str()).unwrap_or_default(),
@@ -8056,6 +8137,9 @@ impl Sched {
                             self.pinned[slot] = false;
                             self.who[slot] = 0;
                             self.conversation[slot] = None;
+                            if let Some(v) = self.variant.get_mut(slot) { *v = None; }
+                            if let Some(p) = self.variant_parked.get_mut(slot) { *p = None; }
+                            prune_scope_variants(self);
                             g.set_active(&self.active());
                             Ok(json!({"id_slot": slot, "n_erased": n}))
                         }
@@ -8266,7 +8350,8 @@ impl Serving {
             // Owned here, so that a panic drops the queued jobs' reply channels and the request threads end (the
             // scope then joins them and the panic goes on).
             let (jobs, mut s) = (jobs, Sched { held: vec![false; n], prefill: vec![false; n], freed: vec![0; n], who: vec![0; n],
-                conversation: vec![None; n], pinned: vec![false; n], archive: self.archive.clone(), ..Default::default() });
+                conversation: vec![None; n], pinned: vec![false; n], variant: vec![None; n], variant_parked: vec![None; n],
+                archive: self.archive.clone(), ..Default::default() });
             let mut open = true;
             loop {
                 g.poll_spill_completions();
@@ -8391,8 +8476,11 @@ impl Serving {
                     // Take the job out of the queue so admission/archive/parking can mutate the scheduler and the
                     // model while the job stays available for its reply; a rejected job is answered on `back`.
                     let job = s.chats.remove(j).unwrap();
-                    let Job::Chat { ids, keep, owner, conversation, .. } = &job else { unreachable!() };
-                    let (owner, keep) = (*owner, *keep);
+                    let Job::Chat { ids, keep, owner, conversation, effort, .. } = &job else { unreachable!() };
+                    let (owner, keep, effort) = (*owner, *keep, *effort);
+                    // S7: on a real same-scope reasoning-effort transition, snapshot the outgoing variant's idle
+                    // saved prefixes into L2 before this admission/prefill can replace or reclaim them.
+                    retain_outgoing_variant(&mut s, g, &adm, sl, owner, conversation.as_deref(), effort);
                     // Unified KV: preflight the whole prompt on the selected slot before archive lookup/restore,
                     // victim parking, or adding the job to the admitted prefill set. The plan stays pending until
                     // the restore target is settled (or no restore is attempted).
@@ -8529,6 +8617,11 @@ impl Serving {
                                                 if rs != sl { g.kv_clear_request(sl); }
                                                 admission_plan = restore_plan;
                                             }
+                                            // An archive entry has no reasoning-variant tag; the job's successful
+                                            // prefill records its own variant for this slot below.
+                                            if let Some(v) = s.variant.get_mut(rs) { *v = None; }
+                                            if let Some(p) = s.variant_parked.get_mut(rs) { *p = None; }
+                                            prune_scope_variants(&mut s);
                                             sl = rs;
                                         }
                                         Err(e) => {
@@ -8680,8 +8773,16 @@ impl Serving {
                             Job::Image { .. } => None,
                             _ => unreachable!(),
                         };
+                        let variant = match &c {
+                            Job::Chat { effort, .. } => *effort,
+                            Job::Image { .. } => None,
+                            _ => unreachable!(),
+                        };
                         let (Job::Chat { owner, back, .. } | Job::Image { owner, back, .. }) = c else { unreachable!() };
-                        (s.held[sl], s.who[sl], s.conversation[sl]) = (r.is_ok(), owner, conversation);
+                        let ok = r.is_ok();
+                        (s.held[sl], s.who[sl], s.conversation[sl]) = (ok, owner, conversation.clone());
+                        // S7: update the slot's variant and its scope's last admitted variant only on success.
+                        record_slot_variant(&mut s, sl, owner, conversation, variant, ok);
                         // A client that left during the prefill takes no slot.
                         if back.send(r.map(|(l, u)| (l, u, sl, started))).is_err() && s.held[sl] {
                             s.held[sl] = false;
@@ -9903,6 +10004,9 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, mut l: Option<&mu
             // `prompt_open` (the whole Jinja chat cut at the last message) and the fork's prefix derivation,
             // so both `--chat-template` and `--chat-template-file` reuse cached rows.
             let think = req.think.unwrap_or(e.think_default);
+            // The canonical Qwen4 variant line this request renders with (no tag for other templates); carried to
+            // the parallel scheduler so a same-scope effort switch can retain the outgoing variant's saved prefix.
+            let effort_tag = tpl.effort_tag(think);
             // A template can refuse a conversation (`raise_exception`) at request time: answer 400, never drop it.
             let rendered = render_chat_or_bad_request(tpl, jinja, l.jinja_template.as_deref(), &req, think, preserve,
                 |status, body| send(&mut w, status, body));
@@ -10063,7 +10167,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, mut l: Option<&mu
                         (p.ids.clone(), logits, reused)
                     }
                     None => r.chat(ids.clone(), &hist_ids,
-                                   if system.is_empty() { &[] } else { &sys_ids }, &mut _live)?,
+                                   if system.is_empty() { &[] } else { &sys_ids }, &mut _live, effort_tag)?,
                 }))?;
                 (_, logits, cached) = (chat_ids, chat_logits, chat_cached);
                 _live.prefill_cached(cached);
@@ -12732,7 +12836,7 @@ mod scheduler_admission_tests {
     fn rejected_chat_and_image_jobs_receive_the_original_admission_error() {
         let (back, rx) = std::sync::mpsc::channel();
         let chat = Job::Chat {
-            ids: vec![1, 2, 3], sys: 0, keep: 2, owner: 7, conversation: None,
+            ids: vec![1, 2, 3], sys: 0, keep: 2, owner: 7, conversation: None, effort: None,
             gone: Arc::new(AtomicBool::new(false)), back,
         };
         let res = scheduler_admission_result(&chat, Err(anyhow::anyhow!(
@@ -12759,13 +12863,107 @@ mod scheduler_admission_tests {
     fn accepted_job_returns_the_plan_without_reply() {
         let (back, rx) = std::sync::mpsc::channel();
         let chat = Job::Chat {
-            ids: vec![1, 2, 3], sys: 0, keep: 2, owner: 7, conversation: None,
+            ids: vec![1, 2, 3], sys: 0, keep: 2, owner: 7, conversation: None, effort: None,
             gone: Arc::new(AtomicBool::new(false)), back,
         };
         let plan = KvPlan { target: 5120, victims: vec![1] };
         let got = scheduler_admission_result(&chat, Ok(plan.clone())).expect("accepted plan");
         assert_eq!(got, plan);
         assert!(rx.try_recv().is_err(), "an accepted job must not receive an error reply");
+    }
+}
+
+#[cfg(test)]
+mod variant_retention_tests {
+    use super::{outgoing_variant_slots, prune_scope_variants, record_slot_variant, Job, Sched};
+    use std::sync::mpsc::channel;
+
+    fn variant_sched() -> Sched {
+        Sched {
+            held: vec![false; 4], prefill: vec![false; 4], freed: vec![0; 4], who: vec![7, 7, 7, 8],
+            conversation: vec![Some("c".into()), Some("c".into()), Some("c".into()), Some("c".into())],
+            pinned: vec![false; 4],
+            variant: vec![Some("high"), Some("high"), Some("low"), Some("high")],
+            variant_parked: vec![None, Some("high"), None, None],
+            ..Default::default()
+        }
+    }
+
+    /// S7 retention considers only idle slots of the incoming owner/conversation whose current tracked state is the
+    /// outgoing variant and has not already been parked once. Every S5b/scheduler protection excludes the slot.
+    #[test]
+    fn outgoing_variant_slots_only_idle_same_scope_unparked_slots() {
+        let s = variant_sched();
+        assert_eq!(outgoing_variant_slots(&s, &[], 7, Some("c"), "high"), vec![0]);
+        assert!(outgoing_variant_slots(&s, &[], 7, None, "high").is_empty(), "conversation must match");
+        assert!(outgoing_variant_slots(&s, &[], 9, Some("c"), "high").is_empty(), "owner must match");
+        assert_eq!(outgoing_variant_slots(&s, &[], 8, Some("c"), "high"), vec![3], "scope match is per owner");
+        assert_eq!(outgoing_variant_slots(&s, &[], 7, Some("c"), "low"), vec![2]);
+        assert!(outgoing_variant_slots(&s, &[], 7, Some("c"), "off").is_empty(), "no slot holds off");
+
+        // Already offered to L2 for this resident state: repeated turns in the same variant never re-park it.
+        let mut s = variant_sched();
+        s.variant_parked[0] = Some("high");
+        assert!(outgoing_variant_slots(&s, &[], 7, Some("c"), "high").is_empty());
+        // A parked tag for another state does not block retention of the current variant.
+        s.variant_parked[0] = Some("low");
+        assert_eq!(outgoing_variant_slots(&s, &[], 7, Some("c"), "high"), vec![0]);
+
+        // Untagged/foreign slots are never candidates.
+        let mut s = variant_sched();
+        s.variant[0] = None;
+        assert!(outgoing_variant_slots(&s, &[], 7, Some("c"), "high").is_empty());
+        s.variant[2] = Some("high");
+        s.conversation[2] = Some("other".into());
+        assert!(outgoing_variant_slots(&s, &[], 7, Some("c"), "high").is_empty());
+        assert_eq!(outgoing_variant_slots(&s, &[], 7, Some("other"), "high"), vec![2]);
+
+        // Held, prefilling, pinned, queued, or already admitted slots are never displaced/parked.
+        for clear in ["held", "prefill", "pinned", "queued", "admitted"] {
+            let mut s = variant_sched();
+            let admitted = [(0usize, Job::Done(0))];
+            let (tx, _rx) = channel();
+            match clear {
+                "held" => s.held[0] = true,
+                "prefill" => s.prefill[0] = true,
+                "pinned" => s.pinned[0] = true,
+                "queued" => s.steps.push((0, 1, false, tx)),
+                "admitted" => {}
+                _ => unreachable!(),
+            }
+            let adm: &[(usize, Job)] = if clear == "admitted" { &admitted } else { &[] };
+            assert!(outgoing_variant_slots(&s, adm, 7, Some("c"), "high").is_empty(), "{clear} slot must be excluded");
+        }
+    }
+
+    /// The scope's last variant changes only after a successful tagged prefill; failed slots carry no tag and map
+    /// entries with no tagged slot are pruned, so the tracker stays bounded.
+    #[test]
+    fn variant_scope_tracks_last_successful_prefill_and_prunes() {
+        let mut s = Sched {
+            held: vec![false; 2], prefill: vec![false; 2], freed: vec![0; 2], who: vec![7, 7],
+            conversation: vec![Some("c".into()), Some("c".into())], pinned: vec![false; 2],
+            variant: vec![None; 2], variant_parked: vec![None; 2],
+            ..Default::default()
+        };
+        record_slot_variant(&mut s, 0, 7, Some("c".into()), Some("high"), true);
+        assert_eq!(s.variant[0], Some("high"));
+        assert_eq!(s.scope_variant.get(&(7, Some("c".into()))), Some(&"high"));
+
+        // A failed transition attempt leaves the slot untagged and the scope's last successful variant intact.
+        record_slot_variant(&mut s, 1, 7, Some("c".into()), Some("low"), false);
+        assert_eq!(s.variant[1], None);
+        assert_eq!(s.scope_variant.get(&(7, Some("c".into()))), Some(&"high"));
+
+        record_slot_variant(&mut s, 1, 7, Some("c".into()), Some("low"), true);
+        assert_eq!(s.variant[1], Some("low"));
+        assert_eq!(s.scope_variant.get(&(7, Some("c".into()))), Some(&"low"));
+
+        // Erasing the last tagged slot for a scope prunes its entry.
+        s.who[0] = 0; s.conversation[0] = None; s.variant[0] = None;
+        s.who[1] = 0; s.conversation[1] = None; s.variant[1] = None;
+        prune_scope_variants(&mut s);
+        assert!(s.scope_variant.is_empty(), "entries without a tagged slot must be pruned");
     }
 }
 
@@ -13777,7 +13975,7 @@ mod archive_gap_profile_tests {
         tx.send(p0).unwrap(); tx.send(p2).unwrap(); tx.send(p1).unwrap();
         let (cb, cr) = channel();
         tx.send(Job::Chat {
-            ids: vec![11, 12, 13], sys: 0, keep: 0, owner: 99, conversation: None,
+            ids: vec![11, 12, 13], sys: 0, keep: 0, owner: 99, conversation: None, effort: None,
             gone: Arc::new(AtomicBool::new(false)), back: cb,
         }).unwrap();
 
