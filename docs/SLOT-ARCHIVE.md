@@ -416,7 +416,17 @@ lookup(owner, prompt, keep, fingerprint, ctx):
   header for v1, the `STRSTATE` header for v2, not the KV or segments.
 - The file is opened read-only. `lookup_leased` returns a lease that `DELETE` and GC honor, so an entry cannot
   disappear between lookup and restore. The caller keeps the lease until the restore returns; dropping it early
-  reopens the phase-1 race.
+  reopens the phase-1 race. The request's longest-prefix lookup is unchanged by the preservation gate below.
+- **Exact L3 preservation lookup** (§8.3): automatic-restore preservation uses a separate ignored-by-metrics
+  `lookup_exact_leased_conv(owner, conversation, tokens, fingerprint)` that matches only a committed format-2 entry
+  whose **complete** saved history equals the slot's full saved boundary, with the exact owner, optional
+  `conversation_id` bucket, model fingerprint and zero RoPE offset, after validating the `STRSTATE` header, ordered
+  segment refs, content-addressed chain and segment files/rows (`segmented_restore_plan`). It never exposes an
+  in-flight spill reservation (which is not in `entries`), and a shorter prefix, changed token, non-zero rope,
+  foreign scope, corrupt/truncated state file or missing segment returns a miss. On a hit it touches the entry and
+  returns a `Lease`; request hit/miss counters do not move. The payload bytes themselves are validated by the
+  existing bounded async reader during the actual restore; a failed payload read resets the target slot and falls
+  back to prefill.
 
 ### 8.2 Slot selection and prefill
 
@@ -425,8 +435,9 @@ lookup(owner, prompt, keep, fingerprint, ctx):
    prefilling, pinned, admitted in the batch, active in the model, or carrying queued step/spec work or a conflicting
    pending KV/quota claim. Prefer an empty slot; among non-empty idle slots, the least recently used.
 3. If that slot holds another conversation, preserve it before the restore overwrites it. Outside unified KV this is
-   the existing archive checkpoint; under `--kv-unified` it must first be saved in a pinned exact-scope host-RAM L2
-   copy (`ParkedPool`) — a missing copy skips the restore and falls back to prefill. Then restore the entry. The
+   the existing archive checkpoint; under `--kv-unified` it needs a pinned exact-scope host-RAM L2 copy (`ParkedPool`)
+   or, only on this automatic-restore path, a live lease on a committed exact format-2 L3 copy of its full saved
+   boundary (§8.3). A missing exact backup skips the restore and falls back to prefill. Then restore the entry. The
    existing restore validates fingerprint, counts, lengths, scope and footer before writing GPU rows; on failure it
    resets the slot.
 4. Mark the slot pinned (existing behavior), admit the request, and let `cache_begin` / `cache_begin_unified`
@@ -454,15 +465,31 @@ where that behavior is wanted; its preflight and eviction contract are unchanged
   retries the rebuild once. A target that still cannot fit stays `kv_invalid` with its placeholder bytes accounted
   and a later admissible request retries recovery before planning/unparking. A batched admission/resize failure is
   confined to its job; healthy co-batched jobs and active slot contexts are untouched.
-- Automatic restore may reclaim a non-empty idle victim only after its exact-scope state is saved in a **confirmed,
-  pinned L2 `ParkedPool` handle** before any shrink; the restore target's old non-empty state is preserved the same
-  way before overwrite. Every victim (for both the prefix plan and the whole-prompt plan) must pass the fail-closed
-  narrow idle predicate: not the target, not admitted in this batch, `held`/`prefill`/`pinned` false, no queued
-  step/spec work, fresh `GpuModel::active` false, no pending KV request or overlapping quota claim, above the
-  one-row floor, coherent, not invalid. A handle-less/uncommitted asynchronous spill (S5c) is not durable proof: an
-  L2 miss (including an oversized state) leaves the plan, all capacities and live history unchanged, drops the
-  archive lease and falls back to ordinary prefill (or its existing clean admission error if prefill itself cannot
-  fit). Automatic restore never uses `force` and never mutates a protected slot.
+- Automatic restore may overwrite a non-empty restore target or reclaim a non-empty idle victim only after
+  resolving preservation for the selected target and every victim in **both** the prefix plan and the whole-prompt
+  plan before any mutation. Per non-empty slot the resolver prefers pinning an exact-scope L2 `ParkedPool` handle
+  (`--cache-ram`); when that is unavailable (an L2 miss or an over-cap state), it may instead take a live lease on a
+  committed exact format-2 L3 archive entry matching the slot's **full** saved boundary: exact owner, optional
+  `conversation_id` bucket, current fingerprint, complete saved-token equality (not a shorter prefix), a stable
+  non-empty saved boundary (`saved_pos == saved_tokens.len()`), zero RoPE offset and an unshifted/unwindowed,
+  non-RPC slot state, with its `STRSTATE` header and segment plan validated before the lease is returned. An
+  uncommitted spill reservation, a shifted/image/windowed state, a corrupt/incomplete entry or a changed exact plan
+  cannot authorize a shrink. The L3 lease is tied to the caller (not a boolean flag or the legacy `victims_parked`
+  hint) and stays alive through exact-plan application, victim shrink, the async restore, reader join and failure
+  cleanup; `DELETE` and GC leave it alone until dropped.
+- Model-side restore-only seam: `GpuModel::kv_apply_archive_restore_plan` revalidates the exact stored plan (same
+  target and victims), each caller proof against the slot's current saved boundary and the live archive lease,
+  the narrow idle predicate, physical headroom, budget, quota accounting, shrink recovery and the one-row floor
+  before any shrink; it never invents or re-pins an L2 copy and never replans silently. Regular
+  `kv_apply_request`/`kv_grow_unified` admission remains **L2-only**, manual explicit `POST /slots/{id}?action=restore`
+  keeps its own `force=1` contract unchanged, and normal prefill admission is not widened.
+- Every victim in both plans must still pass the fail-closed narrow idle predicate: not the target, not admitted in
+  this batch, `held`/`prefill`/`pinned` false, no queued step/spec work, fresh `GpuModel::active` false, no pending
+  KV request or overlapping quota claim, above the one-row floor, coherent, not invalid, and not shifted/windowed.
+  A protected/uncertain slot, missing exact backup, uncommitted reservation or changed plan releases every temporary
+  L2 pin, archive lease and KV/quota claim before any shrink and leaves capacities/history untouched; automatic
+  restore drops the incoming archive lease and falls back to ordinary prefill (or its existing clean admission
+  error if prefill itself cannot fit). Automatic restore never uses `force` and never mutates a protected slot.
 - Manual explicit `POST /slots/{id}?action=restore` keeps its own contract: without `force=1` it returns the typed
   `409` conflict for non-empty victims; with `force=1` it may evict idle victims (best-effort parking, not the
   automatic L2 proof requirement). Its preflight rejections still mutate nothing.
@@ -479,8 +506,9 @@ Every failure is best-effort:
   delete it or a manifest rebuild can drop it;
 - fingerprint mismatch: skip, never attempt;
 - owner mismatch: skip, never attempt;
-- L2 preservation or victim eligibility failure: skip the restore before any shrink, release the pin/claim and drop
-  the archive lease, then use the ordinary prefill path (or its clean admission error);
+- L2/L3 preservation or victim eligibility failure: skip the restore before any shrink, release all temporary
+  L2 pins, archive leases and KV/quota claims and leave capacities/history untouched, then use the ordinary
+  prefill path (or its clean admission error);
 - manifest row inconsistent with its file at startup: drop the row and rewrite the manifest;
 - restore I/O error after GPU writes started: the existing restore resets the target slot, and the chat falls back
   to a normal prefill;
@@ -528,11 +556,12 @@ if !extends { archive.checkpoint(slot, "divergence"); }
   aborts the transaction with no shrink: prior pins are released, the request claim is cleared, and admission
   returns its clean error (or automatic restore falls back to prefill). A post-release shrink failure immediately
   runs the existing baseline recovery while the saved L2 handle stays pinned and never consumes the copy. Pins are
-  released on every success/error exit; S6 hit/restore counters do not move for parking/shrinking. The reservation
-  spans `sys`/`keep`/tail phases, short prompts, image rows, RAM unpark and automatic archive restore (which reuses
-  the full target instead of growing only for its shorter prefix); a divergence/draft reset does not shrink below
-  the reserved capacity, a failed restore that erases the target keeps the reservation for the normal-prefill
-  fallback, and the guard is cleared on completion/error before decode.
+  released on every success/error exit; S6 hit/restore counters do not move for parking/shrinking. This save-first
+  admission path remains L2-only: L3 archive preservation is accepted only by the restore-only seam of §8.3. The
+  reservation spans `sys`/`keep`/tail phases, short prompts, image rows, RAM unpark and automatic archive restore
+  (which reuses the full target instead of growing only for its shorter prefix); a divergence/draft reset does not
+  shrink below the reserved capacity, a failed restore that erases the target keeps the reservation for the
+  normal-prefill fallback, and the guard is cleared on completion/error before decode.
   While the reservation covers a position (`upto <= prompt`), `kv_need_plan` does not apply the 90% proactive
   policy. If state changes during cache setup, the same full prompt length is revalidated/recomputed and every
   victim of a fresh plan goes through the same save-first helper before any shrink; if the preflighted plan's
@@ -949,7 +978,9 @@ the reason but never the prompt text.
 6. File and manifest updates are atomic (temp + fsync + rename); a crash leaves the old entry usable.
 7. A failed restore resets the target slot (existing behavior) and falls back to prefill.
 8. Automatic restore never uses `force` and never takes a slot that a request holds. A non-empty free slot is
-   checkpointed before the restore overwrites it.
+   checkpointed before the restore overwrites it; under `--kv-unified` an automatic restore requires either a pinned
+   exact-scope L2 copy or a live lease on a committed exact format-2 L3 copy of each non-empty target/victim's full
+   stable, unshifted saved boundary, validated before any shrink and released on every exit.
 9. The archive and its segments are content-addressed; saving the same state twice does not duplicate the entry,
    and two entries with the same prefix share segment files.
 10. The archive never changes the token stream or the greedy output; it only changes how much is prefilled.
@@ -1069,9 +1100,11 @@ Still open at this revision:
 ## 18. Open decisions
 
 1. **Chosen: 50 GiB default.** 200 GiB is the large-server value; the flag is explicit either way.
-2. **Chosen: never take a held slot and never use `force`.** A free slot's old conversation is checkpointed before
-   the automatic restore overwrites it; under `--kv-unified`, a restore that would need a non-empty victim is
-   skipped and the prompt prefills normally.
+2. **Chosen: never take a held slot and never use `force`.** A free slot's old conversation is preserved before
+   the automatic restore overwrites it; under `--kv-unified`, a preserveable non-empty idle target/victim needs a
+   pinned exact-scope L2 copy or (restore path only) a live lease on a committed exact format-2 L3 copy of its full
+   stable unshifted saved boundary; if that proof is missing or any victim is protected the restore is skipped and
+   the prompt prefills normally.
 3. **Chosen: keep 1 entry per lineage by default, pruned lazily.** Raise `--slot-archive-versions` for more
    rollback points. The admin pin route is implemented.
 4. **Chosen: JSON snapshot plus an append-only journal.** Structural changes are appended to `manifest.log` and
@@ -1093,8 +1126,11 @@ Still open at this revision:
 - With `--slot-archive-dir` and no client changes, a conversation that diverges (switch/compact) is checkpointed,
   and a later prompt that continues it is restored with only the suffix prefilled; `cached_tokens` reports the
   archived prefix.
-- With `--kv-unified`, a restore grows the slot only when the victims are empty; the restored slot is pinned until
-  admission and reused; a non-empty victim means the archive hit is skipped, not a `409`.
+- With `--kv-unified`, a restore grows the slot only when its plan is feasible and every non-empty target/victim is
+  backed by a pinned exact-scope L2 copy or a live exact committed format-2 L3 lease of its full stable, unshifted
+  saved boundary; a shorter prefix, foreign scope/conversation, foreign fingerprint, non-zero rope, shifted/windowed
+  state, uncommitted spill reservation, corrupt/incomplete entry or missing proof skips the hit (not a `409`) and
+  leaves capacities/history untouched. The restored slot is pinned until admission and reused.
 - The archive never exceeds `--slot-archive-gb` (within one entry and the 1 GiB reserve); LRU and lineage pruning
   are tested.
 - A missing/corrupt/foreign/owner-mismatched entry falls back to a normal prefill and the request succeeds.

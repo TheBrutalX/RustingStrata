@@ -521,17 +521,25 @@ is restorable, but it does not share the v2 segments of the earlier entries.
 An idle target/victim must not be held, prefilling, pinned, admitted in the batch, active in the model, or carrying
 queued step/spec work or a conflicting pending KV/quota claim. It never uses the `force=1` of the explicit route.
 If the chosen slot holds another conversation, the server preserves it before the restore overwrites it; under
-`--kv-unified` that means a confirmed, pinned exact-scope host-RAM L2 copy (`--cache-ram`), while outside unified it
-is the existing archive checkpoint. Under `--kv-unified`, a non-empty idle reclaim victim is allowed only after
-its exact-scope state is likewise saved in a pinned L2 copy before any shrink; a handle-less/uncommitted
-asynchronous spill is not enough. If the target state cannot be preserved, the L2 copy is unavailable (including
-an oversized state), or any victim fails the narrow idle rule, the hit is skipped, the archive lease is dropped and
-the prompt is prefilled normally (or returns its own clean admission error if prefill cannot fit). If no slot is
-free the request queues as usual and then prefills. A corrupt, foreign or owner-mismatched entry is a cache miss,
-not a failed request. Automatic restore never returns `409` and never mutates a protected slot; the explicit
-`POST /slots/{id}?action=restore` route keeps its documented `force=1` contract unchanged. A restored slot is
-pinned until the request is admitted or `action=erase` clears it, so a reclaim cannot take it between restore and
-admission. The restored prefix is reported as `usage.prompt_tokens_details.cached_tokens`.
+`--kv-unified` that means a confirmed, pinned exact-scope host-RAM L2 copy (`--cache-ram`) or, only for this
+automatic-restore path, a live lease on a committed exact format-2 L3 archive entry matching the slot's full stable,
+unshifted saved boundary (exact owner, optional `conversation_id`, fingerprint, complete token equality, zero RoPE
+offset, validated state header and segment plan), while outside unified it is the existing archive checkpoint.
+Under `--kv-unified`, a non-empty idle reclaim victim is allowed only after the same proof is resolved before any
+shrink (prefer L2, fall back to the exact committed L3 lease); a handle-less/uncommitted asynchronous spill, a
+shorter prefix, a shifted/windowed state or a corrupt/incomplete entry is not enough. The proof is resolved for the
+restore target and every planned victim of both the prefix and whole-prompt plans before mutation; a live L3 lease
+stays held through the exact plan, shrink, restore, reader join and failure cleanup and blocks `DELETE`/GC until
+dropped. Normal admission stays L2-only and manual explicit `action=restore` keeps its `force=1` contract unchanged.
+If the target state cannot be preserved, neither exact backup is available, the exact plan changed, or any victim
+fails the narrow idle rule, the hit is skipped, all temporary pins/leases and KV/quota claims are released, the
+archive lease is dropped and the prompt is prefilled normally (or returns its own clean admission error if prefill
+cannot fit). If no slot is free the request queues as usual and then prefills. A corrupt, foreign or
+owner-mismatched entry is a cache miss, not a failed request. Automatic restore never returns `409` and never
+mutates a protected slot; the explicit `POST /slots/{id}?action=restore` route keeps its documented `force=1`
+contract unchanged. A restored slot is pinned until the request is admitted or `action=erase` clears it, so a
+reclaim cannot take it between restore and admission. The restored prefix is reported as
+`usage.prompt_tokens_details.cached_tokens`.
 
 **Shutdown.** With `--slot-archive-on-shutdown` (off by default), a graceful stop drains accepted requests and
 checkpoints every non-empty resident slot, most recently used first. `--slot-archive-shutdown-timeout` (default 30 s)
@@ -573,7 +581,8 @@ YaRN/RoPE flags and split, because the fingerprint is checked first.
 - `403`: a customer key on any archive route; those routes are admin-only.
 - `409`: a pin that would exceed `--slot-archive-pin-gb`, or `DELETE` of an entry leased by an in-flight restore
   (retry after it completes). Automatic archive restore itself never returns it and never forces: it skips the hit
-  and prefills when it cannot preserve an idle victim/target in pinned L2 RAM. An explicit
+  and prefills when it cannot resolve an exact pinned L2 copy or (restore path only) a live lease on a committed
+  exact format-2 L3 copy of the full stable unshifted saved boundary for the target/every victim. An explicit
   `POST /slots/{id}?action=restore` through `--slot-save-path` keeps its existing `409` when `--kv-unified` would
   evict a non-empty slot; retry with `?force=1` only if that is intended.
 - `404`: `pin`/`unpin` of an id that is no longer in the manifest, for example after a TTL GC.

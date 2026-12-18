@@ -299,6 +299,30 @@ impl Scope {
     }
 }
 
+/// Caller-held preservation proof for one slot overwritten or shrunk by an automatic archive restore.
+///
+/// An `L2` handle came from [`GpuModel::kv_pin_saved_state`] and must stay pinned until the restore finishes; an
+/// `L3` lease came from a committed exact format-2 archive entry matching the slot's full saved boundary and must
+/// stay alive through the restore transaction. The restore-only seam
+/// [`GpuModel::kv_apply_archive_restore_plan`] revalidates every proof against the slot's current saved boundary
+/// and that the archive lease is still live before authorizing any shrink; ordinary admission never accepts L3
+/// proofs and keeps its L2-only save-before-shrink gate.
+#[derive(Clone, Copy)]
+pub enum SavedStateProof<'a> {
+    /// A pinned exact-scope L2 copy of the slot's current saved state.
+    L2 { slot: usize, handle: usize },
+    /// A live lease on an exact committed format-2 L3 copy of the slot's current saved state.
+    L3 { slot: usize, lease: &'a crate::slot_archive::Lease, scope: &'a Scope, tokens: &'a [u32], fingerprint: u64 },
+}
+
+impl SavedStateProof<'_> {
+    fn slot(&self) -> usize {
+        match self {
+            SavedStateProof::L2 { slot, .. } | SavedStateProof::L3 { slot, .. } => *slot,
+        }
+    }
+}
+
 /// Fixed, bounded reason a real prompt-cache boundary missed the parked host-RAM prefix pool. Labels are the only
 /// miss text logged or exported; no prompt, token, owner or conversation data is part of a reason.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -3956,8 +3980,10 @@ impl<'a> GpuModel<'a> {
     /// Apply the whole-prompt reservation retained for slot `s` exactly once (no-op when none). In S5b the model
     /// always saves and pins the exact-scope L2 copy of every non-empty planned victim before shrinking it, so the
     /// legacy `victims_parked` hint no longer authorizes a shrink: the parameter is kept for API compatibility and
-    /// ignored. If the live state changed since admission, the plan is revalidated/recomputed for the same full
-    /// prompt length and the fresh plan's victims are saved before growing; never a shorter phase length.
+    /// ignored. This normal admission path remains **L2-only**: L3 archive preservation is accepted only by the
+    /// restore-only [`Self::kv_apply_archive_restore_plan`] seam. If the live state changed since admission, the plan
+    /// is revalidated/recomputed for the same full prompt length and the fresh plan's victims are saved before
+    /// growing; never a shorter phase length.
     pub fn kv_apply_request(&mut self, s: usize, _victims_parked: bool) -> anyhow::Result<()> {
         let r = self.kv_apply_request_inner(s);
         if r.is_err() { self.kv_clear_request(s); }
@@ -4014,13 +4040,137 @@ impl<'a> GpuModel<'a> {
     }
 
     /// Apply an already computed unified exact plan without a stored whole-prompt reservation (automatic archive
-    /// restore on the single-slot path). Applies only if the target needs growth; `kv_grow_unified` revalidates the
+    /// restore on the single-slot path). This remains the L2-only S5b path: `kv_grow_unified` revalidates the
     /// plan/victim predicate and saves/pins every non-empty victim's exact L2 copy before any shrink.
     pub fn kv_apply_exact_plan(&mut self, s: usize, plan: &KvPlan) -> anyhow::Result<()> {
         anyhow::ensure!(self.kv_budget > 0, "unified KV is off");
         anyhow::ensure!(s < self.kv_cap.len(), "slot {s} of {}", self.kv_cap.len());
         if plan.target <= self.kv_cap[s] { return Ok(()); }
         self.kv_grow_unified(s, plan)
+    }
+
+    /// Restore-only exact-plan seam for automatic archive restores: apply `plan` to slot `s`, authorizing every
+    /// non-empty planned victim (and the overwritten target) through the caller's `proofs` — a pinned exact-scope L2
+    /// handle or a **live** lease on a committed exact format-2 L3 entry matching the slot's current stable,
+    /// unshifted saved boundary. Unlike [`Self::kv_apply_request`]/[`Self::kv_grow_unified`], this seam never
+    /// invents or re-pins an L2 copy itself and never replans: the stored whole-prompt reservation (when present) must
+    /// carry exactly `plan` (same target and victims). The model-side idle/active/pending/coherence/headroom/budget,
+    /// quota-accounting, one-row-floor and shrink-recovery checks stay authoritative; any changed plan, missing or
+    /// stale proof fails closed before any shrink, and the wrapper clears the request/quota claim on error. The
+    /// caller owns the L2 pins and L3 leases and must keep them alive through the restore, reader join and failure
+    /// cleanup.
+    pub fn kv_apply_archive_restore_plan(
+        &mut self,
+        s: usize,
+        plan: &KvPlan,
+        proofs: &[SavedStateProof<'_>],
+    ) -> anyhow::Result<()> {
+        let r = self.kv_apply_archive_restore_plan_inner(s, plan, proofs);
+        if r.is_err() && self.kv_budget > 0 { self.kv_clear_request(s); }
+        r
+    }
+
+    fn kv_apply_archive_restore_plan_inner(
+        &mut self,
+        s: usize,
+        plan: &KvPlan,
+        proofs: &[SavedStateProof<'_>],
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(self.kv_budget > 0, "unified KV is off");
+        anyhow::ensure!(s < self.kv_cap.len(), "slot {s} of {}", self.kv_cap.len());
+        if let Some(res) = self.kv_request.get(s).and_then(Option::as_ref) {
+            anyhow::ensure!(
+                res.plan.target == plan.target && res.plan.victims == plan.victims,
+                "unified KV archive restore: slot {s} exact plan changed since admission \
+                 (reserved target {} victims {:?}, got target {} victims {:?})",
+                res.plan.target, res.plan.victims, plan.target, plan.victims
+            );
+        }
+        if plan.target <= self.kv_cap[s] {
+            anyhow::ensure!(plan.victims.is_empty(),
+                "unified KV archive restore: slot {s} plan names victims without growing");
+            self.verify_restore_plan_proofs(s, plan, proofs)?;
+            return Ok(());
+        }
+        anyhow::ensure!(self.kv_slot_usable_target(s),
+            "unified KV archive restore: slot {s} is not a coherent, valid restore target");
+        self.kv_grow_unified_precheck(s, plan)?;
+        self.verify_restore_plan_proofs(s, plan, proofs)?;
+        // Surrender the pending whole-prompt reservation's ledger claim to the resize transaction while keeping the
+        // reservation (same target/plan, zero claim) for the prefill that follows the restore.
+        let had_claim = if let Some(res) = self.kv_request.get_mut(s).and_then(Option::as_mut) {
+            let had = res.claim > 0 || !res.plan.victims.is_empty();
+            res.plan = plan.clone();
+            res.needed = plan.target;
+            res.claim = 0;
+            Some(had)
+        } else {
+            None
+        };
+        if let Some(had) = had_claim {
+            self.gpu.kv_plan_clear(s);
+            if had { self.kv_log_quota(&format!("slot {s} claim released to archive restore resize")); }
+        }
+        self.kv_grow_unified_execute(s, plan, true)
+    }
+
+    /// Validate one caller-held preservation proof against slot `s`'s current saved boundary (stable, non-empty,
+    /// unshifted saved state; for L2 a pinned exact-scope active copy; for L3 a live archive lease plus exact scope,
+    /// token history and fingerprint). Fails closed on any mismatch or a shifted/windowed/unstable state.
+    fn verify_saved_state_proof(&mut self, s: usize, proof: &SavedStateProof<'_>) -> anyhow::Result<()> {
+        anyhow::ensure!(self.kv_slot_l3_backup_ready(s),
+            "unified KV archive restore: slot {s} has no stable, unshifted saved boundary for preservation");
+        let scope = self.slot_saved_scope(s).clone();
+        let ids = self.slot_saved(s).0.to_vec();
+        let fingerprint = self.slot_fingerprint();
+        match proof {
+            SavedStateProof::L2 { slot, handle } => {
+                anyhow::ensure!(*slot == s,
+                    "unified KV archive restore: L2 proof for slot {slot} cannot preserve slot {s}");
+                let exact = self.parked.exact_active(&scope, &ids, |p| self.parked_fits(p)) == Some(*handle)
+                    && self.parked.get(*handle).is_some_and(|p| p.pinned);
+                anyhow::ensure!(exact,
+                    "unified KV archive restore: slot {s} has no pinned exact-scope L2 copy at handle {handle}");
+            }
+            SavedStateProof::L3 { slot, lease, scope: pscope, tokens, fingerprint: pfp } => {
+                anyhow::ensure!(*slot == s,
+                    "unified KV archive restore: L3 proof for slot {slot} cannot preserve slot {s}");
+                anyhow::ensure!(lease.is_live(),
+                    "unified KV archive restore: slot {s} L3 archive lease is no longer live");
+                anyhow::ensure!(**pscope == scope,
+                    "unified KV archive restore: slot {s} L3 archive scope does not match its saved scope");
+                anyhow::ensure!(tokens.as_ref() == ids.as_slice(),
+                    "unified KV archive restore: slot {s} L3 archive token history does not match its saved boundary");
+                anyhow::ensure!(*pfp == fingerprint,
+                    "unified KV archive restore: slot {s} L3 archive fingerprint does not match the model");
+            }
+        }
+        Ok(())
+    }
+
+    /// Require a valid preservation proof for the restore target (when non-empty) and every non-empty planned victim.
+    /// Empty slots need no backup; extra proofs (for victims of the caller's other plan) are ignored.
+    fn verify_restore_plan_proofs(&mut self, s: usize, plan: &KvPlan, proofs: &[SavedStateProof<'_>])
+        -> anyhow::Result<()>
+    {
+        if !self.kv_slot_empty_for_reclaim(s) {
+            let Some(proof) = proofs.iter().find(|p| p.slot() == s) else {
+                anyhow::bail!("unified KV archive restore: non-empty restore target slot {s} has no preservation proof");
+            };
+            self.verify_saved_state_proof(s, proof)?;
+        }
+        let mut seen = std::collections::HashSet::new();
+        for &v in &plan.victims {
+            anyhow::ensure!(v != s && self.kv_victim_idle_model(v, s),
+                "unified KV archive restore: slot {s} plan victim {v} is not an idle, coherent, unclaimed slot");
+            anyhow::ensure!(seen.insert(v), "unified KV archive restore: slot {s} plan names victim {v} more than once");
+            if self.kv_slot_empty_for_reclaim(v) { continue; }
+            let Some(proof) = proofs.iter().find(|p| p.slot() == v) else {
+                anyhow::bail!("unified KV archive restore: non-empty victim slot {v} has no preservation proof");
+            };
+            self.verify_saved_state_proof(v, proof)?;
+        }
+        Ok(())
     }
 
     /// Drop any whole-prompt reservation for slot `s` on every part (completion/error path before decode).
@@ -4059,9 +4209,13 @@ impl<'a> GpuModel<'a> {
         r
     }
 
-    fn kv_grow_unified_inner(&mut self, s: usize, plan: &KvPlan, require_saved: bool) -> anyhow::Result<()> {
+    /// Validate an exact unified plan, the model-side victim idle predicate, the physical headroom and the budget
+    /// end state before any buffer, victim or L2 pool mutation. Shared by normal S5b admission and the automatic
+    /// archive-restore seam; never changes state.
+    fn kv_grow_unified_precheck(&self, s: usize, plan: &KvPlan) -> anyhow::Result<()> {
         let budget = self.kv_budget;
         let new = plan.target;
+        anyhow::ensure!(s < self.kv_cap.len(), "unified KV: slot {s} of {}", self.kv_cap.len());
         anyhow::ensure!(new > self.kv_cap[s], "unified KV: slot {s} does not need growth");
         // Revalidate the exact plan and the model-side idle predicate before touching any buffer or the L2 pool.
         // The caller may only apply the plan it received: no duplicate/out-of-range/target victim, no active or
@@ -4090,6 +4244,44 @@ impl<'a> GpuModel<'a> {
         for &i in &plan.victims { after[i] = 1; }
         anyhow::ensure!(fits(&after),
             "unified KV budget exhausted: slot {s} needs {new} tokens, {} of {budget} are in use", self.kv_used());
+        Ok(())
+    }
+
+    /// Shrink every planned victim to its one-row floor (dropping its stale cache), verify the budget end state and
+    /// grow the target. With `recover`, a post-release shrink failure is retried once through the existing baseline
+    /// recovery while the caller's preservation pin/lease stays alive; manual force=1 keeps its old immediate error.
+    fn kv_grow_unified_execute(&mut self, s: usize, plan: &KvPlan, recover: bool) -> anyhow::Result<()> {
+        let budget = self.kv_budget;
+        let new = plan.target;
+        for &i in &plan.victims {
+            // Drop the victim's history only after its caches really shrank: a failed shrink keeps the old rows.
+            if let Err(e) = self.kv_resize(i, 1, false) {
+                if !recover { return Err(e); }
+                // A post-release shrink failure poisons the victim; immediately try the existing baseline
+                // recovery while the saved L2/L3 proof stays pinned/leased. Pre-release failures keep old caches.
+                let was_invalid = self.slot_invalid_chain(i);
+                let recovered = self.recover_invalid_slot(i);
+                if was_invalid && recovered.is_ok() {
+                    return Err(e.context(format!(
+                        "unified KV: reclaiming idle slot {i} failed; slot {i} was rebuilt at its base capacity")));
+                }
+                if let Err(rec) = recovered {
+                    return Err(e.context(format!(
+                        "unified KV: reclaiming idle slot {i} failed and baseline recovery failed: {rec:#}")));
+                }
+                return Err(e);
+            }
+            self.drop_slot_cache(i);
+        }
+        let fits = |caps: &[usize]| caps.iter().sum::<usize>() - caps[s] + new <= budget;
+        anyhow::ensure!(fits(&self.kv_cap),
+            "unified KV budget exhausted: slot {s} needs {new} tokens, {} of {budget} are in use", self.kv_used());
+        crate::say!("unified KV: slot {s} grows to {new} tokens ({} of {budget} in use before the copy)", self.kv_used());
+        self.kv_resize(s, new, true)
+    }
+
+    fn kv_grow_unified_inner(&mut self, s: usize, plan: &KvPlan, require_saved: bool) -> anyhow::Result<()> {
+        self.kv_grow_unified_precheck(s, plan)?;
         let mut pins: Vec<usize> = Vec::new();
         let outcome = (|| -> anyhow::Result<()> {
             if require_saved {
@@ -4111,30 +4303,7 @@ impl<'a> GpuModel<'a> {
                     if v != s { let _ = self.park_slot_ram(v); }
                 }
             }
-            for &i in &plan.victims {
-                // Drop the victim's history only after its caches really shrank: a failed shrink keeps the old rows.
-                if let Err(e) = self.kv_resize(i, 1, false) {
-                    if !require_saved { return Err(e); }
-                    // A post-release shrink failure poisons the victim; immediately try the existing baseline
-                    // recovery while the saved L2 handle stays pinned. Pre-release failures keep the old caches.
-                    let was_invalid = self.slot_invalid_chain(i);
-                    let recovered = self.recover_invalid_slot(i);
-                    if was_invalid && recovered.is_ok() {
-                        return Err(e.context(format!(
-                            "unified KV: reclaiming idle slot {i} failed; slot {i} was rebuilt at its base capacity")));
-                    }
-                    if let Err(rec) = recovered {
-                        return Err(e.context(format!(
-                            "unified KV: reclaiming idle slot {i} failed and baseline recovery failed: {rec:#}")));
-                    }
-                    return Err(e);
-                }
-                self.drop_slot_cache(i);
-            }
-            anyhow::ensure!(fits(&self.kv_cap),
-                "unified KV budget exhausted: slot {s} needs {new} tokens, {} of {budget} are in use", self.kv_used());
-            crate::say!("unified KV: slot {s} grows to {new} tokens ({} of {budget} in use before the copy)", self.kv_used());
-            self.kv_resize(s, new, true)
+            self.kv_grow_unified_execute(s, plan, require_saved)
         })();
         for h in pins { self.parked.unpin(h); }
         outcome
@@ -5835,6 +6004,17 @@ impl<'a> GpuModel<'a> {
             && self.kv_cap[s] > 0
             && !self.kv_invalid.get(s).copied().unwrap_or(true)
             && self.kv_cap_matches_buffers(s)
+    }
+
+    /// Whether slot `s` has the exact stable, unshifted saved boundary an L2/L3 preservation proof can describe: a
+    /// non-empty saved token history at a stable boundary (`saved_pos == saved_ids.len()`), not an image-shifted or
+    /// sliding-window state (zero RoPE offset), and no RPC worker state.
+    pub fn kv_slot_l3_backup_ready(&self, s: usize) -> bool {
+        if s >= self.seqs.len() || !self.rpc.is_empty() || self.windowed(s) || self.slot_shifted(s) {
+            return false;
+        }
+        let ids = self.slot_saved(s).0;
+        !ids.is_empty() && self.slot_saved_pos(s) == ids.len() && self.slot_rope_offset(s) == 0
     }
 
     /// Read-only prediction whether an exact-scope L2 copy of slot `s` can be obtained: either an exact active entry

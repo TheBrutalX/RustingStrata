@@ -346,6 +346,18 @@ impl Lease {
     pub fn id(&self) -> &str {
         &self.id
     }
+
+    /// Whether this guard's lease is still registered in its archive's lease table. A live guard always reports
+    /// `true`; dropping it releases the count, so a stale/reconstructed reference reports `false`.
+    pub fn is_live(&self) -> bool {
+        self.leases
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&self.id)
+            .copied()
+            .unwrap_or(0)
+            > 0
+    }
 }
 
 impl Drop for Lease {
@@ -2419,6 +2431,69 @@ impl Archive {
         self.stats.hits += 1;
         let lease = self.add_lease(&entry.id);
         Ok(Some((entry, lease)))
+    }
+
+    /// Exact full-boundary leased lookup for L3 preservation during an automatic archive restore.
+    ///
+    /// Unlike [`Archive::lookup_leased_conv`], which matches the longest saved prefix of an incoming request, this
+    /// matches only a committed format-2 entry whose complete token history equals `tokens`, with the exact owner,
+    /// optional conversation bucket, model fingerprint and a validated zero-rope `STRSTATE` state header plus
+    /// segment plan. An in-flight spill reservation is never exposed (it is not in the committed `entries`), and a
+    /// structurally corrupt/incomplete entry, non-zero rope offset or any mismatch returns `Ok(None)`. On a hit the
+    /// entry is touched and a [`Lease`] is returned that blocks `DELETE`/GC until dropped. Request lookup hit/miss
+    /// counters are not changed.
+    pub fn lookup_exact_leased_conv(
+        &mut self,
+        owner: u64,
+        conversation: Option<&str>,
+        tokens: &[u32],
+        fingerprint: u64,
+    ) -> Result<Option<(ArchiveEntry, Lease)>> {
+        if tokens.is_empty() {
+            return Ok(None);
+        }
+        let hash = prefix_hash(tokens);
+        let mut candidates: Vec<String> = self
+            .entries
+            .values()
+            .filter(|e| {
+                e.format == 2
+                    && e.owner == owner
+                    && e.fingerprint == fingerprint
+                    && e.n_tokens == tokens.len()
+                    && e.prefix_hash == hash
+                    && conversation_matches(e, conversation)
+            })
+            .map(|e| e.id.clone())
+            .collect();
+        candidates.sort();
+        for id in candidates {
+            let Some(entry) = self.entries.get(&id).cloned() else { continue };
+            let plan = match self.segmented_restore_plan(&entry) {
+                Ok(plan) => plan,
+                Err(err) => {
+                    crate::detail!("slot archive: exact preservation lookup rejected {id}: {err:#}");
+                    continue;
+                }
+            };
+            if plan.owner != owner
+                || plan.fingerprint != fingerprint
+                || plan.conversation.as_deref() != conversation
+                || plan.rope_offset != 0
+                || plan.tokens.as_slice() != tokens
+            {
+                continue;
+            }
+            let used = now_ms();
+            if let Some(entry) = self.entries.get_mut(&id) {
+                entry.last_used_ms = used;
+                let cloned = entry.clone();
+                self.note_touch(&id, used);
+                let lease = self.add_lease(&id);
+                return Ok(Some((cloned, lease)));
+            }
+        }
+        Ok(None)
     }
 
     /// Take a lease on an existing entry. `None` when no entry with `id` is currently indexed.
@@ -6588,6 +6663,148 @@ mod tests {
         }
         archive.put_state(&mut save, tokens, b"test-recurrent-payload").unwrap();
         archive.finish_segmented(&mut save).unwrap()
+    }
+
+    /// Build a v2 entry with an explicit rope offset through the phased writer (no GPU).
+    fn v2_entry_conv_rope(
+        archive: &mut Archive,
+        owner: u64,
+        conversation: Option<&str>,
+        tokens: &[u32],
+        rope_offset: i32,
+        reason: &str,
+    ) -> ArchiveEntry {
+        let mut save = archive
+            .begin_segmented_conv(tokens, owner, conversation, FP, rope_offset, reason)
+            .unwrap();
+        if save.is_reusable() {
+            return archive.finish_segmented(&mut save).unwrap();
+        }
+        let mut parent = save.parent().map(str::to_string);
+        for chunk in tokens.chunks(4) {
+            let payload: Vec<u8> = chunk.iter().flat_map(|t| t.to_le_bytes()).collect();
+            parent = Some(archive.put_segment(&mut save, parent.as_deref(), chunk, &payload).unwrap());
+        }
+        archive.put_state(&mut save, tokens, b"test-recurrent-payload").unwrap();
+        archive.finish_segmented(&mut save).unwrap()
+    }
+
+    /// Exact L3 preservation lookup: a committed format-2 row matches only its complete saved token boundary with
+    /// exact owner/conversation/fingerprint/zero rope and a valid state header/segment plan. It returns a live lease
+    /// that blocks DELETE/GC until dropped, never increments request hit/miss counters, and a shorter prefix,
+    /// changed token, foreign scope or unshifted/rope mismatch misses.
+    #[test]
+    fn exact_preservation_lookup_requires_committed_full_boundary_and_leases() {
+        let tmp = TempDir::new("exact-preserve");
+        let dir = tmp.path();
+        let mut archive = Archive::open(config(dir)).unwrap();
+        let tokens: Vec<u32> = (1..=12).collect();
+        let entry = v2_entry_conv(&mut archive, 7, Some("conv-a"), &tokens, "spill");
+        let before = archive.stats();
+        let (hit, lease) = archive
+            .lookup_exact_leased_conv(7, Some("conv-a"), &tokens, FP)
+            .unwrap()
+            .expect("the committed exact full boundary must match");
+        assert_eq!(hit.id, entry.id);
+        assert_eq!(hit.n_tokens, tokens.len());
+        assert_eq!(lease.id(), entry.id);
+        assert!(lease.is_live());
+        assert_eq!(archive.leases(&entry.id), 1);
+        let after = archive.stats();
+        assert_eq!((after.hits, after.misses), (before.hits, before.misses),
+            "preservation lookups must not count as request prefix hits/misses");
+        assert_eq!((after.entries, after.restores, after.failures), (before.entries, before.restores, before.failures));
+
+        // Not a prefix lookup: a shorter boundary or one changed saved token must miss.
+        assert!(archive.lookup_exact_leased_conv(7, Some("conv-a"), &tokens[..8], FP).unwrap().is_none());
+        let mut changed = tokens.clone();
+        changed[5] = 999;
+        assert!(archive.lookup_exact_leased_conv(7, Some("conv-a"), &changed, FP).unwrap().is_none());
+        // Foreign owner or fingerprint and foreign/missing conversation scope miss.
+        assert!(archive.lookup_exact_leased_conv(8, Some("conv-a"), &tokens, FP).unwrap().is_none());
+        assert!(archive.lookup_exact_leased_conv(7, Some("conv-a"), &tokens, FP ^ 1).unwrap().is_none());
+        assert!(archive.lookup_exact_leased_conv(7, Some("conv-b"), &tokens, FP).unwrap().is_none());
+        assert!(archive.lookup_exact_leased_conv(7, None, &tokens, FP).unwrap().is_none());
+        let unscoped_tokens: Vec<u32> = (100..=111).collect();
+        let unscoped = v2_entry_conv(&mut archive, 7, None, &unscoped_tokens, "spill");
+        let (hit_u, lease_u) = archive
+            .lookup_exact_leased_conv(7, None, &unscoped_tokens, FP)
+            .unwrap()
+            .unwrap();
+        assert_eq!(hit_u.id, unscoped.id);
+        assert!(archive.lookup_exact_leased_conv(7, Some("conv-a"), &unscoped_tokens, FP).unwrap().is_none());
+        drop(lease_u);
+
+        // A leased entry cannot be deleted or GC'd (even over budget); dropping the lease releases it.
+        assert!(archive.delete(&entry.id).is_err(), "a leased entry must reject DELETE");
+        archive.cfg.budget_bytes = RESERVE_BYTES;
+        let _report = archive.gc().unwrap();
+        assert!(archive.entries.contains_key(&entry.id), "GC must skip a leased entry");
+        assert!(entry.state_file.as_ref().unwrap().exists());
+        assert!(lease.is_live());
+        assert_eq!(archive.leases(&entry.id), 1);
+        drop(lease);
+        assert_eq!(archive.leases(&entry.id), 0, "dropping the lease releases it");
+        let report = archive.gc().unwrap();
+        assert!(report.evicted >= 1, "the unleased entry is evictable again: {report:?}");
+        assert!(!archive.entries.contains_key(&entry.id));
+        assert!(!entry.state_file.as_ref().unwrap().exists());
+    }
+
+    /// Non-zero rope, structurally corrupt/truncated state files, missing segments and uncommitted spill
+    /// reservations cannot authorize exact L3 preservation; once committed the same boundary matches.
+    #[test]
+    fn exact_preservation_lookup_rejects_rope_corrupt_incomplete_and_uncommitted() {
+        let tmp = TempDir::new("exact-reject");
+        let dir = tmp.path();
+        let mut archive = Archive::open(config(dir)).unwrap();
+        let tokens: Vec<u32> = (1..=12).collect();
+        let shifted = v2_entry_conv_rope(&mut archive, 7, Some("rope"), &tokens, 3, "spill");
+        assert!(
+            archive.lookup_exact_leased_conv(7, Some("rope"), &tokens, FP).unwrap().is_none(),
+            "a non-zero rope offset cannot authorize unshifted preservation"
+        );
+        assert!(archive.entries.contains_key(&shifted.id));
+
+        let bad_tokens: Vec<u32> = (200..=211).collect();
+        let bad = v2_entry_conv(&mut archive, 7, Some("bad"), &bad_tokens, "spill");
+        let state = bad.state_file.clone().unwrap();
+        let raw = fs::read(&state).unwrap();
+        fs::write(&state, &raw[..raw.len() / 2]).unwrap();
+        assert!(archive.lookup_exact_leased_conv(7, Some("bad"), &bad_tokens, FP).unwrap().is_none(),
+            "a truncated/incomplete state file must miss");
+
+        let bad2_tokens: Vec<u32> = (300..=311).collect();
+        let bad2 = v2_entry_conv(&mut archive, 7, Some("bad2"), &bad2_tokens, "spill");
+        let state2 = bad2.state_file.clone().unwrap();
+        let mut raw2 = fs::read(&state2).unwrap();
+        raw2[0] ^= 0xff;
+        fs::write(&state2, &raw2).unwrap();
+        assert!(archive.lookup_exact_leased_conv(7, Some("bad2"), &bad2_tokens, FP).unwrap().is_none(),
+            "a corrupt state header must miss");
+
+        let miss_tokens: Vec<u32> = (400..=411).collect();
+        let miss = v2_entry_conv(&mut archive, 7, Some("missing"), &miss_tokens, "spill");
+        let seg_id = miss.segments[0].id.clone();
+        let seg_path = archive.segments.segment(&seg_id).unwrap().file.clone();
+        fs::remove_file(&seg_path).unwrap();
+        assert!(archive.lookup_exact_leased_conv(7, Some("missing"), &miss_tokens, FP).unwrap().is_none(),
+            "a missing segment file must fail the plan validation");
+
+        let spill_tokens: Vec<u32> = (500..=515).collect();
+        let res = archive.reserve_spill(&spill_tokens, 7, Some("pending"), FP, 0, 1024).unwrap();
+        assert!(archive.lookup_exact_leased_conv(7, Some("pending"), &spill_tokens, FP).unwrap().is_none(),
+            "an uncommitted spill reservation is never exposed");
+        assert!(!archive.entries.contains_key(&res.id));
+        assert!(archive.release_spill(&res.id));
+
+        let committed = v2_entry_conv(&mut archive, 7, Some("pending"), &spill_tokens, "spill");
+        let (hit, lease) = archive
+            .lookup_exact_leased_conv(7, Some("pending"), &spill_tokens, FP)
+            .unwrap()
+            .expect("committed exact entry must match once durable");
+        assert_eq!(hit.id, committed.id);
+        drop(lease);
     }
 
     /// A v2 checkpoint stores its scope in the entry, its id and its state file, and only the same scope can

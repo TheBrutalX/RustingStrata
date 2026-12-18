@@ -1581,6 +1581,98 @@ fn serve_unified_park_reuses_unscoped_contexts() {
     if let Err(e) = result { panic!("{e}") }
 }
 
+/// Issue #229 E2E (`--parallel 3 --kv-unified`, written now; pending an authorised GPU/model window): two
+/// same-owner, unscoped (`conversation_id` absent) contexts A and B alternate A→B→A with a bounded RAM pool
+/// (`--cache-ram 1` MB) and archive enabled so pool pressure spills/reuses states. Returning A and then B must
+/// report cached tokens > 0 with valid replies and the server must stay healthy; all three slots remain visible.
+/// Model- and GPU-gated like `serve_unified_park_reuses_unscoped_contexts`.
+#[test]
+fn serve_parallel3_archive_l3_backup_aba_under_pressure() {
+    let Some(model) = std::env::var_os("STRATA_MODEL").filter(|p| std::path::Path::new(p).exists()) else {
+        eprintln!("SKIP: no STRATA_MODEL"); return
+    };
+    if !std::env::var("STRATA_TEST_BACKENDS").is_ok_and(|v| v.split(',').any(|b| b.trim().eq_ignore_ascii_case("cuda"))) {
+        eprintln!("SKIP: STRATA_TEST_BACKENDS does not select cuda");
+        return
+    }
+    let _gpu = GPU.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = TempDir::new("l3-aba-e2e");
+    std::fs::write(dir.path().join("keys.txt"), "acme acme-0123456789abcdef\n").unwrap();
+    let (root, acme) = ("root-0123456789abcdef", "acme-0123456789abcdef");
+    let archive = dir.path().join("archive");
+    let _ = std::fs::remove_dir_all(&archive);
+    std::fs::create_dir_all(&archive).unwrap();
+    let server = TestServer::start("l3-aba-e2e", ready_healthy, Duration::from_secs(600), &dir, |addr| {
+        let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_rustingstrata"));
+        cmd.args(["serve", "--model"]).arg(&model)
+            .args(["--gpu", "--backend", "cuda", "--kv", "q4", "--ctx", "8192", "--parallel", "3",
+                   "--kv-unified", "--cache-ram", "1", "--fixed-experts", "--addr", addr,
+                   "--api-key", root, "--api-keys"]).arg(dir.path().join("keys.txt"))
+            .arg("--slot-archive-dir").arg(&archive)
+            .args(["--slot-archive-gb", "8", "--slot-archive-min-tokens", "1", "--slot-archive-min-delta", "1"]);
+        cmd
+    });
+    let addr = server.addr();
+    let post = |path: &str, body: &str, key: &str| -> String {
+        server.request(&format!("POST {path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {key}\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len()))
+    };
+    let json = |r: &str| -> serde_json::Value { serde_json::from_str(r.split_once("\r\n\r\n").map_or("", |x| x.1)).unwrap_or_default() };
+    let get_json = |path: &str| -> serde_json::Value {
+        let r = server.request(&format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {root}\r\nConnection: close\r\n\r\n"));
+        json(&r)
+    };
+    let cached = |v: &serde_json::Value| v["usage"]["prompt_tokens_details"]["cached_tokens"].as_u64().unwrap_or(0);
+    let reply = |v: &serde_json::Value| -> String {
+        v["choices"][0]["message"]["content"].as_str().unwrap_or_default().trim().to_string()
+    };
+    // Two distinct long unscoped contexts: 500 numbers each stay below the 8192/3 base share (no normal-admission
+    // victim eviction) while the copied state exceeds the 1 MB RAM pool and spills under pressure.
+    let prompt = |tag: u32| -> String {
+        format!("Agentic context {tag}: {}. Reply with one short word.",
+                (0..500).map(|i| (i + tag * 1000).to_string()).collect::<Vec<_>>().join(", "))
+    };
+    let (a_text, b_text) = (prompt(0), prompt(1));
+    let chat = |body: &serde_json::Value| -> serde_json::Value {
+        json(&post("/v1/chat/completions", &body.to_string(), acme))
+    };
+    let result = (|| -> Result<(), String> {
+        let first_a = chat(&serde_json::json!({"messages": [{"role": "user", "content": &a_text}],
+            "max_tokens": 4, "temperature": 0, "chat_template_kwargs": {"enable_thinking": false}}));
+        let first_a_reply = reply(&first_a);
+        if first_a_reply.is_empty() { return Err(format!("context A got no reply: {first_a}")) }
+        let first_b = chat(&serde_json::json!({"messages": [{"role": "user", "content": &b_text}],
+            "max_tokens": 4, "temperature": 0, "chat_template_kwargs": {"enable_thinking": false}}));
+        let first_b_reply = reply(&first_b);
+        if first_b_reply.is_empty() { return Err(format!("context B got no reply: {first_b}")) }
+        // Return to A with its prior turn as assistant history (same owner, no conversation_id).
+        let second_a = chat(&serde_json::json!({"messages": [
+                {"role": "user", "content": &a_text},
+                {"role": "assistant", "content": &first_a_reply},
+                {"role": "user", "content": "Answer with one short word."}],
+            "max_tokens": 4, "temperature": 0, "chat_template_kwargs": {"enable_thinking": false}}));
+        if reply(&second_a).is_empty() { return Err(format!("returning A got no reply: {second_a}")) }
+        if cached(&second_a) == 0 { return Err(format!("returning A reported no cached tokens: {second_a}")) }
+        // Return to B as well: neither unscoped context's saved state may be silently dropped.
+        let second_b = chat(&serde_json::json!({"messages": [
+                {"role": "user", "content": &b_text},
+                {"role": "assistant", "content": &first_b_reply},
+                {"role": "user", "content": "Answer with one short word."}],
+            "max_tokens": 4, "temperature": 0, "chat_template_kwargs": {"enable_thinking": false}}));
+        if reply(&second_b).is_empty() { return Err(format!("returning B got no reply: {second_b}")) }
+        if cached(&second_b) == 0 { return Err(format!("returning B reported no cached tokens: {second_b}")) }
+        let slots = get_json("/slots");
+        if slots["n_slots"] != 3 { return Err(format!("/slots after A/B/A: {slots}")) }
+        let archive_entries = get_json("/slots/archive")["entries"].as_array().cloned().unwrap_or_default();
+        let owners: std::collections::BTreeSet<u64> = archive_entries.iter()
+            .filter_map(|e| e["owner"].as_u64()).collect();
+        if owners.len() > 1 { return Err(format!("mixed-owner archive entries: {archive_entries:?}")) }
+        eprintln!("E2E A/B/A cached: A={} B={} archive_entries={}", cached(&second_a), cached(&second_b), archive_entries.len());
+        Ok(())
+    })();
+    server.stop();
+    if let Err(e) = result { panic!("{e}") }
+}
+
 /// `POST /slots/{id}` with an out-of-range ID is a 400 `Invalid slot ID`, writes no file and leaves the server
 /// running, for one slot (`Runner::Gpu` on the serving thread) and two (`Runner::Slot` -> `controls`). Before the
 /// direct handler validated the ID, its `slot_tokens` read indexed `self.seqs` out of bounds and panicked the
