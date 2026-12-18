@@ -5757,6 +5757,24 @@ impl<'a> GpuModel<'a> {
         r
     }
 
+    /// Retain the saved prefixes of `slots` for a reasoning-effort variant switch (S7): snapshot each slot's stable
+    /// saved boundary into the existing bounded L2 `ParkedPool` through [`Self::park_slot_ram`], so the existing
+    /// LRU accounting and S5c spill offer are unchanged. The caller has already applied the narrow idle/pin rule;
+    /// this helper only snapshots and returns the slots that entered L2. Best-effort by design: a disabled pool, an
+    /// unstable/missing boundary or a snapshot error leaves the resident slot and the request untouched, and the
+    /// `strata_parked_cache_*` hit/miss/restore counters are not touched.
+    pub fn park_variant_prefixes(&mut self, slots: &[usize]) -> Vec<usize> {
+        let mut parked = Vec::new();
+        for &s in slots {
+            match self.park_slot_ram(s) {
+                Ok(true) => parked.push(s),
+                Ok(false) => {}
+                Err(e) => crate::detail!("variant retain: slot {s} not parked: {e:#}"),
+            }
+        }
+        parked
+    }
+
     /// Whether slot `s` holds no reusable state at all (neither live history nor a saved boundary). Empty slots need
     /// no L2 copy before a shrink; any other slot must have one.
     pub fn kv_slot_empty_for_reclaim(&self, s: usize) -> bool {

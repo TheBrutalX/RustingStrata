@@ -2528,6 +2528,93 @@ mod tests {
         assert_eq!(gm.parked.entries()[0].ids, b[..4], "the least recently parked state must be evicted");
     }
 
+    /// S7 regression: a Qwen4 reasoning-effort switch A→B uses another free slot (the same-slot divergence path
+    /// would park A by itself); the outgoing variant's idle saved prefix must be retained in L2 by the preservation
+    /// helper. Clearing A's resident slot then switching back to A must reuse the parked exact-scope prefix, prefill
+    /// only the suffix and match a fresh run's logits and state. Without retention, the switch-back reuses 0 tokens.
+    #[test]
+    fn variant_switch_retains_outgoing_prefix_for_warm_return() {
+        use crate::gpu_model::Scope;
+        let path = write_tiny_qwen3_gguf("variant_retain_aba");
+        let gg = Gguf::open(&path.0).unwrap();
+        let m = Model::load(&gg).unwrap();
+        let (backend, control) = StubBackend::new_with_control();
+        let mut gm = GpuModel::load_slots_kv(&m, backend, 1024, 4, 0, 3, true).unwrap();
+        assert!(gm.kv_unified());
+        gm.cache_ram = 8 << 20;
+        let (owner, conv) = (7u64, Some("variant-aba"));
+        let scope = Scope::new(owner, conv);
+        gm.owner = owner;
+        gm.conversation = conv.map(str::to_string);
+
+        // A (high effort) installs its saved prefix in slot 0.
+        let a = [1u32, 2, 3, 4, 5, 6, 7, 8];
+        let a_saved = a[..6].to_vec();
+        gm.use_slot(0);
+        let (_, ra) = gm.prefill_cached(&a, 0, 6).unwrap();
+        assert_eq!(ra, 0);
+        assert_eq!(gm.slot_saved(0).0, &a_saved[..]);
+        assert_eq!(gm.slot_saved_scope(0), &scope);
+
+        // B (low effort) has no compatible prefix and takes another free slot.
+        let b = [20u32, 21, 22, 23, 24, 25, 26, 27];
+        gm.use_slot(1);
+        let (_, rb) = gm.prefill_cached(&b, 0, 6).unwrap();
+        assert_eq!(rb, 0, "A's variant prefix must not be reused for B");
+        assert!(gm.parked.iter().all(|p| p.ids != a_saved),
+            "with B on another slot, A is resident but not yet in L2 (the S7 bug)");
+
+        // Scheduler transition preservation helper: snapshots the idle outgoing slot into the bounded L2 pool.
+        assert_eq!(gm.park_variant_prefixes(&[0]), vec![0]);
+        assert!(gm.parked.iter().any(|p| p.ids == a_saved && p.scope == scope),
+            "A's saved prefix must enter the L2 pool with its exact scope");
+
+        // Clear A's resident slot so only the L2 copy can answer the switch back to A.
+        gm.use_slot(0);
+        gm.reset().unwrap();
+        assert!(gm.slot_tokens(0).is_empty() && gm.slot_saved(0).0.is_empty());
+
+        // Switch back to A with a prompt continuing the saved prefix (keep = 8, suffix beyond the 6 saved tokens).
+        let mut a_back = a_saved.clone();
+        a_back.extend([31u32, 32, 33, 34]);
+        let keep = 8;
+        gm.use_slot(0);
+        gm.owner = owner;
+        gm.conversation = conv.map(str::to_string);
+        let before = gm.parked_cache_snapshot();
+        let ops_before = control.ops();
+        let (logits, reused) = gm.prefill_cached(&a_back, 0, keep)
+            .unwrap_or_else(|e| panic!("switch back to A failed: {e:#}"));
+        let switch_ops = control.ops() - ops_before;
+        assert_eq!(reused, a_saved.len(), "A must warm-restore exactly its saved prefix from L2");
+        let after = gm.parked_cache_snapshot();
+        assert_eq!((after.hits - before.hits, after.restores - before.restores, after.misses - before.misses),
+            (1, 1, 0), "the RAM restore is one hit and one restore, no miss");
+        assert!(gm.parked.iter().all(|p| p.ids != a_saved), "an accepted restore consumes the parked copy");
+        assert_eq!(gm.slot_tokens(0), &a_back[..]);
+        assert_eq!(gm.slot_saved(0).0, &a_back[..keep]);
+
+        // Fresh-run parity: a clean model prefills the whole switch-back prompt; logits and state must match.
+        let oracle_path = write_tiny_qwen3_gguf("variant_retain_aba_oracle");
+        let oracle_gg = Gguf::open(&oracle_path.0).unwrap();
+        let oracle_m = Model::load(&oracle_gg).unwrap();
+        let (oracle_backend, oracle_control) = StubBackend::new_with_control();
+        let mut oracle = GpuModel::load_slots_kv(&oracle_m, oracle_backend, 1024, 4, 0, 3, true).unwrap();
+        oracle.cache_ram = 8 << 20;
+        oracle.owner = owner;
+        oracle.conversation = conv.map(str::to_string);
+        let oracle_ops_before = oracle_control.ops();
+        let (fresh_logits, fresh_reused) = oracle.prefill_cached(&a_back, 0, keep).unwrap();
+        let fresh_ops = oracle_control.ops() - oracle_ops_before;
+        assert_eq!(fresh_reused, 0);
+        assert_eq!(logits, fresh_logits, "restored switch-back logits must match a fresh run of A");
+        assert_eq!(gm.slot_tokens(0), oracle.slot_tokens(0));
+        assert_eq!(gm.slot_saved(0), oracle.slot_saved(0));
+        assert_eq!(gm.slot_pos(0), oracle.slot_pos(0));
+        assert!(switch_ops > 0 && switch_ops < fresh_ops,
+            "suffix-only prefill must do less forward work than the full fresh prompt: {switch_ops} vs {fresh_ops}");
+    }
+
     /// An infeasible unified restore must fail cleanly: the parked candidate stays in the pool and the target slot
     /// keeps its own (short) saved state, so no stale KV from the parked prefix is installed. The stub's injected
     /// allocation failure models a full card when `unpark_unified` tries to regrow the slot for the parked tokens.

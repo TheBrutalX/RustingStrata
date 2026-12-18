@@ -942,6 +942,17 @@ impl Template {
         (Template::Qwen4 { effort: Some(e) }, Some(e != "off"))
     }
 
+    /// The canonical reasoning-effort level the built-in Qwen4 template renders for the resolved `think` flag: the
+    /// level [`Self::with_effort`] selected, or Qwen4's render fallback (`high`/`off`) when the request named none
+    /// or an unsupported level. `None` for every other template, so only the built-in Qwen4 variant is tracked.
+    pub fn effort_tag(self, think: bool) -> Option<&'static str> {
+        match self {
+            Template::Qwen4 { effort: Some(effort) } => Some(effort),
+            Template::Qwen4 { effort: None } => Some(if think { "high" } else { "off" }),
+            _ => None,
+        }
+    }
+
     /// The prompt that ends inside the last message when it is an assistant message without tool calls, so the
     /// model continues that reply (prefill, as llama.cpp's server and the Anthropic Messages API do). `None` when
     /// the last message is not one.
@@ -1973,6 +1984,40 @@ mod qwen4_tests {
         assert_eq!(render("7", Some(false)), want("off", "<think></think>"));
         // Other templates ignore the level.
         assert_eq!(Template::Xml.with_effort(Some("medium"), None), (Template::Xml, None));
+    }
+
+    /// The variant tag is the rendered canonical Qwen4 level: request aliases and server defaults are resolved by
+    /// `with_effort`, `think = false` forces `off`, and an unset/unknown level falls back to the resolved `think`
+    /// value (`high`/`off`). Other templates carry no tag.
+    #[test]
+    fn qwen4_effort_tag_is_the_canonical_rendered_level() {
+        let q4 = Template::Qwen4 { effort: None };
+        let tag = |effort: Option<&str>, think_req: Option<bool>, think_default: bool| {
+            let (tpl, think) = q4.with_effort(effort, think_req);
+            tpl.effort_tag(think.unwrap_or(think_default))
+        };
+        for (effort, want) in [
+            ("xhigh", "xhigh"), ("max", "xhigh"), ("high", "high"), ("medium", "high"),
+            ("low", "low"), ("minimal", "low"), ("off", "off"), ("none", "off"),
+        ] {
+            assert_eq!(tag(Some(effort), None, true), Some(want), "alias {effort}");
+            assert_eq!(tag(Some(effort), Some(true), false), Some(want), "alias {effort} with think=true");
+            assert_eq!(tag(Some(effort), Some(false), true), Some("off"), "think=false forces off for {effort}");
+        }
+        // Missing or unsupported levels are ignored by with_effort: the tag follows the resolved think fallback.
+        for effort in [None, Some("7"), Some("unsupported")] {
+            assert_eq!(tag(effort, None, true), Some("high"));
+            assert_eq!(tag(effort, None, false), Some("off"));
+            assert_eq!(tag(effort, Some(true), false), Some("high"));
+            assert_eq!(tag(effort, Some(false), true), Some("off"));
+        }
+        // Already canonical templates report the level directly.
+        assert_eq!(Template::Qwen4 { effort: Some("xhigh") }.effort_tag(false), Some("xhigh"));
+        // No tag for other templates.
+        for tpl in [Template::Xml, Template::Ds, Template::Flint, Template::MiniCpm5, Template::Json { reasoning: false, hybrid: true }] {
+            assert_eq!(tpl.effort_tag(true), None);
+            assert_eq!(tpl.effort_tag(false), None);
+        }
     }
 
     /// The reply continues the prompt: after `<think>` it is reasoning until `</think>`; after `<think></think>` it is all answer.
