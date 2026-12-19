@@ -1871,14 +1871,15 @@ fn serve_parallel3_archive_l3_backup_aba_under_pressure() {
     if let Err(e) = result { panic!("{e}") }
 }
 
-/// Issue #235 Rule 15 E2E (`--parallel 3 --kv-unified`): two same-owner, unscoped (`conversation_id` absent)
-/// contexts A and B alternate A→B→A→B→A under unified slot pressure (prefixes above the base share force
-/// growth/reclaim) and a 256 MB RAM pool (`--cache-ram 268435456`) that can hold the victim's required L2 snapshot
-/// (a 1 MB pool rejects reclaim at admission before the growth precheck is reached). Returning contexts must report
-/// cached tokens > 0 with valid replies, all three slots remain visible/healthy, archive entries never mix owners,
-/// and the server survives a final health check. Model- and GPU-gated like `serve_unified_park_reuses_unscoped_contexts`.
+/// Issue #234 E2E (`--parallel 3 --kv-unified`, real CUDA): two long same-owner, unscoped (`conversation_id`
+/// absent) contexts A and B each exceed the base share (`--ctx 8192`, base 2730 tokens per slot; A is ~3.4k and B
+/// ~4.9k tokens, both fitting the 8192 context) with bounded `--cache-ram 1024` MB and the archive enabled. After
+/// A/B, an image turn on A runs with a real `--mmproj`; returning to A and then B must both report cached tokens
+/// > 0 with successful replies. `/health` stays 200, all three slots remain visible, and the captured server log
+/// must contain no invalid-slot or OOM diagnostics. Requires a vision-capable model plus a real projector (not a
+/// text-only STRATA_MODEL); GPU-gated like `serve_parallel3_archive_l3_backup_aba_under_pressure`.
 #[test]
-fn serve_parallel3_unified_headroom_guard_aba_pressure() {
+fn serve_parallel3_image_turn_preserves_saved_prefix_under_pressure() {
     let Some(model) = std::env::var_os("STRATA_MODEL").filter(|p| std::path::Path::new(p).exists()) else {
         eprintln!("SKIP: no STRATA_MODEL"); return
     };
@@ -1886,46 +1887,52 @@ fn serve_parallel3_unified_headroom_guard_aba_pressure() {
         eprintln!("SKIP: STRATA_TEST_BACKENDS does not select cuda");
         return
     }
+    let mmproj = std::env::var_os("STRATA_MMPROJ").map(std::path::PathBuf::from)
+        .or_else(|| rusting_strata::vision::find_sibling(std::path::Path::new(&model)));
+    let Some(mmproj) = mmproj.filter(|p| p.exists()) else {
+        eprintln!("SKIP: no real mmproj next to STRATA_MODEL or in STRATA_MMPROJ"); return
+    };
     let _gpu = GPU.lock().unwrap_or_else(|e| e.into_inner());
-    let dir = TempDir::new("kv235-aba-e2e");
+    let dir = TempDir::new("image-turn-preserve-e2e");
     std::fs::write(dir.path().join("keys.txt"), "acme acme-0123456789abcdef\n").unwrap();
     let (root, acme) = ("root-0123456789abcdef", "acme-0123456789abcdef");
     let archive = dir.path().join("archive");
     let _ = std::fs::remove_dir_all(&archive);
     std::fs::create_dir_all(&archive).unwrap();
-    let server = TestServer::start("kv235-aba-e2e", ready_healthy, Duration::from_secs(600), &dir, |addr| {
+    let server = TestServer::start("image-turn-preserve-e2e", ready_healthy, Duration::from_secs(900), &dir, |addr| {
         let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_rustingstrata"));
         cmd.args(["serve", "--model"]).arg(&model)
-            .args(["--gpu", "--backend", "cuda", "--kv", "q4", "--ctx", "4096", "--parallel", "3",
-                   "--kv-unified", "--cache-ram", "268435456", "--fixed-experts", "--addr", addr,
+            .args(["--gpu", "--backend", "cuda", "--kv", "q4", "--ctx", "8192", "--parallel", "3",
+                   "--kv-unified", "--cache-ram", "1024", "--fixed-experts", "--addr", addr,
                    "--api-key", root, "--api-keys"]).arg(dir.path().join("keys.txt"))
+            .arg("--mmproj").arg(&mmproj)
             .arg("--slot-archive-dir").arg(&archive)
             .args(["--slot-archive-gb", "8", "--slot-archive-min-tokens", "1", "--slot-archive-min-delta", "1"]);
         cmd
     });
     let addr = server.addr();
     let post = |path: &str, body: &str, key: &str| -> String {
-        server.request(&format!("POST {path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {key}\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len()))
+        let raw = format!("POST {path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {key}\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+        server.request_for(&raw, Duration::from_secs(180))
     };
     let json = |r: &str| -> serde_json::Value { serde_json::from_str(r.split_once("\r\n\r\n").map_or("", |x| x.1)).unwrap_or_default() };
     let get_json = |path: &str| -> serde_json::Value {
-        let r = server.request(&format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {root}\r\nConnection: close\r\n\r\n"));
+        let r = server.request_for(&format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {root}\r\nConnection: close\r\n\r\n"), Duration::from_secs(30));
         json(&r)
     };
     let cached = |v: &serde_json::Value| v["usage"]["prompt_tokens_details"]["cached_tokens"].as_u64().unwrap_or(0);
     let reply = |v: &serde_json::Value| -> String {
         v["choices"][0]["message"]["content"].as_str().unwrap_or_default().trim().to_string()
     };
-    // Two distinct unscoped contexts above the 4096/3 base share so a slot must grow and reclaim another slot under
-    // unified pressure; the 256 MB RAM pool can hold the parked snapshot across the A/B alternation.
+    // Distinct unscoped contexts above the 8192/3 base share, long enough to force unified target growth/victim
+    // pressure while fitting the 8192 context and the bounded 1024 MB RAM pool.
     let prompt = |tag: u32| -> String {
         format!("Agentic context {tag}: {}. Reply with one short word.",
-                (0..600).map(|i| (i + tag * 1000).to_string()).collect::<Vec<_>>().join(", "))
+                (0..700).map(|i| (i + tag * 10000).to_string()).collect::<Vec<_>>().join(", "))
     };
     let (a_text, b_text) = (prompt(0), prompt(1));
-    let chat = |body: &serde_json::Value| -> serde_json::Value {
-        json(&post("/v1/chat/completions", &body.to_string(), acme))
-    };
+    let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
+    let chat = |body: &serde_json::Value| -> serde_json::Value { json(&post("/v1/chat/completions", &body.to_string(), acme)) };
     let result = (|| -> Result<(), String> {
         let first_a = chat(&serde_json::json!({"messages": [{"role": "user", "content": &a_text}],
             "max_tokens": 4, "temperature": 0, "chat_template_kwargs": {"enable_thinking": false}}));
@@ -1935,44 +1942,42 @@ fn serve_parallel3_unified_headroom_guard_aba_pressure() {
             "max_tokens": 4, "temperature": 0, "chat_template_kwargs": {"enable_thinking": false}}));
         let first_b_reply = reply(&first_b);
         if first_b_reply.is_empty() { return Err(format!("context B got no reply: {first_b}")) }
-        // Return to A and then to B with their prior turn as assistant history (same owner, no conversation_id).
+        // Image turn on A (same owner, no conversation_id) with the real projector.
+        let image_a = chat(&serde_json::json!({"messages": [
+                {"role": "user", "content": &a_text},
+                {"role": "assistant", "content": &first_a_reply},
+                {"role": "user", "content": [
+                    {"type": "text", "text": "What is in this image? Reply with one short word."},
+                    {"type": "image_url", "image_url": {"url": format!("data:image/png;base64,{png}")}}]}],
+            "max_tokens": 4, "temperature": 0, "chat_template_kwargs": {"enable_thinking": false}}));
+        if reply(&image_a).is_empty() { return Err(format!("image turn on A got no reply: {image_a}")) }
+        // Return to A's pre-image text history: its preserved saved prefix must be restored without re-prefilling.
         let second_a = chat(&serde_json::json!({"messages": [
                 {"role": "user", "content": &a_text},
                 {"role": "assistant", "content": &first_a_reply},
                 {"role": "user", "content": "Answer with one short word."}],
             "max_tokens": 4, "temperature": 0, "chat_template_kwargs": {"enable_thinking": false}}));
         if reply(&second_a).is_empty() { return Err(format!("returning A got no reply: {second_a}")) }
-        if cached(&second_a) == 0 { return Err(format!("returning A reported no cached tokens: {second_a}")) }
+        if cached(&second_a) == 0 { return Err(format!("returning A after an image turn reported no cached tokens: {second_a}")) }
+        // Return to B as well: the image turn must not have dropped B's saved prefix.
         let second_b = chat(&serde_json::json!({"messages": [
                 {"role": "user", "content": &b_text},
                 {"role": "assistant", "content": &first_b_reply},
                 {"role": "user", "content": "Answer with one short word."}],
             "max_tokens": 4, "temperature": 0, "chat_template_kwargs": {"enable_thinking": false}}));
         if reply(&second_b).is_empty() { return Err(format!("returning B got no reply: {second_b}")) }
-        if cached(&second_b) == 0 { return Err(format!("returning B reported no cached tokens: {second_b}")) }
-        // Third A turn: the server must still accept and reuse the conversation without leaving a poisoned slot.
-        let third_a = chat(&serde_json::json!({"messages": [
-                {"role": "user", "content": &a_text},
-                {"role": "assistant", "content": &first_a_reply},
-                {"role": "user", "content": "Answer with one short word."},
-                {"role": "assistant", "content": reply(&second_a)},
-                {"role": "user", "content": "Answer with one short word."}],
-            "max_tokens": 4, "temperature": 0, "chat_template_kwargs": {"enable_thinking": false}}));
-        if reply(&third_a).is_empty() { return Err(format!("third A turn got no reply: {third_a}")) }
-        if cached(&third_a) == 0 { return Err(format!("third A turn reported no cached tokens: {third_a}")) }
+        if cached(&second_b) == 0 { return Err(format!("returning B after an image turn reported no cached tokens: {second_b}")) }
+        let health = server.request_for(&format!("GET /health HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"), Duration::from_secs(30));
+        if !ready_healthy(&health) { return Err(format!("/health after the image-return sequence: {health:?}")) }
         let slots = get_json("/slots");
-        if slots["n_slots"] != 3 { return Err(format!("/slots after A/B/A/B/A: {slots}")) }
-        let archive_entries = get_json("/slots/archive")["entries"].as_array().cloned().unwrap_or_default();
-        let owners: std::collections::BTreeSet<u64> = archive_entries.iter()
-            .filter_map(|e| e["owner"].as_u64()).collect();
-        if owners.len() > 1 { return Err(format!("mixed-owner archive entries: {archive_entries:?}")) }
-        if !server.try_request(&format!("GET /health HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"))
-            .is_ok_and(|s| s.starts_with("HTTP/1.1 200"))
-        {
-            return Err("/health is not 200 after A/B/A/B/A".into())
+        if slots["n_slots"] != 3 || slots["slots"].as_array().is_some_and(|a| a.len() != 3) {
+            return Err(format!("/slots after the image-return sequence: {slots}"));
         }
-        eprintln!("E2E A/B/A headroom guard cached: A={} B={} thirdA={} archive_entries={}",
-            cached(&second_a), cached(&second_b), cached(&third_a), archive_entries.len());
+        let log = std::fs::read_to_string(server.log()).unwrap_or_default();
+        for bad in ["invalid until reset", "K/V buffers hold a different row count", "CUDA_ERROR_OUT_OF_MEMORY", "finish=error"] {
+            if log.contains(bad) { return Err(format!("server log contains {bad:?}: {}", server.stderr())); }
+        }
+        eprintln!("E2E image-turn A/B/image/A/B cached: A={} B={}", cached(&second_a), cached(&second_b));
         Ok(())
     })();
     server.stop();
@@ -3004,4 +3009,112 @@ fn inline_slots_reply_matches_model_state_and_owner_filter() {
     let (st, v) = inline_slots_reply(&gpu, Some(&owner9));
     assert_eq!(st, "200 OK");
     assert!(v["slots"].as_array().unwrap().is_empty());
+}
+
+/// Issue #235 Rule 15 E2E (`--parallel 3 --kv-unified`): two same-owner, unscoped (`conversation_id` absent)
+/// contexts A and B alternate A→B→A→B→A under unified slot pressure (prefixes above the base share force
+/// growth/reclaim) and a 256 MB RAM pool (`--cache-ram 268435456`) that can hold the victim's required L2 snapshot
+/// (a 1 MB pool rejects reclaim at admission before the growth precheck is reached). Returning contexts must report
+/// cached tokens > 0 with valid replies, all three slots remain visible/healthy, archive entries never mix owners,
+/// and the server survives a final health check. Model- and GPU-gated like `serve_unified_park_reuses_unscoped_contexts`.
+#[test]
+fn serve_parallel3_unified_headroom_guard_aba_pressure() {
+    let Some(model) = std::env::var_os("STRATA_MODEL").filter(|p| std::path::Path::new(p).exists()) else {
+        eprintln!("SKIP: no STRATA_MODEL"); return
+    };
+    if !std::env::var("STRATA_TEST_BACKENDS").is_ok_and(|v| v.split(',').any(|b| b.trim().eq_ignore_ascii_case("cuda"))) {
+        eprintln!("SKIP: STRATA_TEST_BACKENDS does not select cuda");
+        return
+    }
+    let _gpu = GPU.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = TempDir::new("kv235-aba-e2e");
+    std::fs::write(dir.path().join("keys.txt"), "acme acme-0123456789abcdef\n").unwrap();
+    let (root, acme) = ("root-0123456789abcdef", "acme-0123456789abcdef");
+    let archive = dir.path().join("archive");
+    let _ = std::fs::remove_dir_all(&archive);
+    std::fs::create_dir_all(&archive).unwrap();
+    let server = TestServer::start("kv235-aba-e2e", ready_healthy, Duration::from_secs(600), &dir, |addr| {
+        let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_rustingstrata"));
+        cmd.args(["serve", "--model"]).arg(&model)
+            .args(["--gpu", "--backend", "cuda", "--kv", "q4", "--ctx", "4096", "--parallel", "3",
+                   "--kv-unified", "--cache-ram", "268435456", "--fixed-experts", "--addr", addr,
+                   "--api-key", root, "--api-keys"]).arg(dir.path().join("keys.txt"))
+            .arg("--slot-archive-dir").arg(&archive)
+            .args(["--slot-archive-gb", "8", "--slot-archive-min-tokens", "1", "--slot-archive-min-delta", "1"]);
+        cmd
+    });
+    let addr = server.addr();
+    let post = |path: &str, body: &str, key: &str| -> String {
+        server.request(&format!("POST {path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {key}\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len()))
+    };
+    let json = |r: &str| -> serde_json::Value { serde_json::from_str(r.split_once("\r\n\r\n").map_or("", |x| x.1)).unwrap_or_default() };
+    let get_json = |path: &str| -> serde_json::Value {
+        let r = server.request(&format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {root}\r\nConnection: close\r\n\r\n"));
+        json(&r)
+    };
+    let cached = |v: &serde_json::Value| v["usage"]["prompt_tokens_details"]["cached_tokens"].as_u64().unwrap_or(0);
+    let reply = |v: &serde_json::Value| -> String {
+        v["choices"][0]["message"]["content"].as_str().unwrap_or_default().trim().to_string()
+    };
+    // Two distinct unscoped contexts above the 4096/3 base share so a slot must grow and reclaim another slot under
+    // unified pressure; the 256 MB RAM pool can hold the parked snapshot across the A/B alternation.
+    let prompt = |tag: u32| -> String {
+        format!("Agentic context {tag}: {}. Reply with one short word.",
+                (0..600).map(|i| (i + tag * 1000).to_string()).collect::<Vec<_>>().join(", "))
+    };
+    let (a_text, b_text) = (prompt(0), prompt(1));
+    let chat = |body: &serde_json::Value| -> serde_json::Value {
+        json(&post("/v1/chat/completions", &body.to_string(), acme))
+    };
+    let result = (|| -> Result<(), String> {
+        let first_a = chat(&serde_json::json!({"messages": [{"role": "user", "content": &a_text}],
+            "max_tokens": 4, "temperature": 0, "chat_template_kwargs": {"enable_thinking": false}}));
+        let first_a_reply = reply(&first_a);
+        if first_a_reply.is_empty() { return Err(format!("context A got no reply: {first_a}")) }
+        let first_b = chat(&serde_json::json!({"messages": [{"role": "user", "content": &b_text}],
+            "max_tokens": 4, "temperature": 0, "chat_template_kwargs": {"enable_thinking": false}}));
+        let first_b_reply = reply(&first_b);
+        if first_b_reply.is_empty() { return Err(format!("context B got no reply: {first_b}")) }
+        // Return to A and then to B with their prior turn as assistant history (same owner, no conversation_id).
+        let second_a = chat(&serde_json::json!({"messages": [
+                {"role": "user", "content": &a_text},
+                {"role": "assistant", "content": &first_a_reply},
+                {"role": "user", "content": "Answer with one short word."}],
+            "max_tokens": 4, "temperature": 0, "chat_template_kwargs": {"enable_thinking": false}}));
+        if reply(&second_a).is_empty() { return Err(format!("returning A got no reply: {second_a}")) }
+        if cached(&second_a) == 0 { return Err(format!("returning A reported no cached tokens: {second_a}")) }
+        let second_b = chat(&serde_json::json!({"messages": [
+                {"role": "user", "content": &b_text},
+                {"role": "assistant", "content": &first_b_reply},
+                {"role": "user", "content": "Answer with one short word."}],
+            "max_tokens": 4, "temperature": 0, "chat_template_kwargs": {"enable_thinking": false}}));
+        if reply(&second_b).is_empty() { return Err(format!("returning B got no reply: {second_b}")) }
+        if cached(&second_b) == 0 { return Err(format!("returning B reported no cached tokens: {second_b}")) }
+        // Third A turn: the server must still accept and reuse the conversation without leaving a poisoned slot.
+        let third_a = chat(&serde_json::json!({"messages": [
+                {"role": "user", "content": &a_text},
+                {"role": "assistant", "content": &first_a_reply},
+                {"role": "user", "content": "Answer with one short word."},
+                {"role": "assistant", "content": reply(&second_a)},
+                {"role": "user", "content": "Answer with one short word."}],
+            "max_tokens": 4, "temperature": 0, "chat_template_kwargs": {"enable_thinking": false}}));
+        if reply(&third_a).is_empty() { return Err(format!("third A turn got no reply: {third_a}")) }
+        if cached(&third_a) == 0 { return Err(format!("third A turn reported no cached tokens: {third_a}")) }
+        let slots = get_json("/slots");
+        if slots["n_slots"] != 3 { return Err(format!("/slots after A/B/A/B/A: {slots}")) }
+        let archive_entries = get_json("/slots/archive")["entries"].as_array().cloned().unwrap_or_default();
+        let owners: std::collections::BTreeSet<u64> = archive_entries.iter()
+            .filter_map(|e| e["owner"].as_u64()).collect();
+        if owners.len() > 1 { return Err(format!("mixed-owner archive entries: {archive_entries:?}")) }
+        if !server.try_request(&format!("GET /health HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"))
+            .is_ok_and(|s| s.starts_with("HTTP/1.1 200"))
+        {
+            return Err("/health is not 200 after A/B/A/B/A".into())
+        }
+        eprintln!("E2E A/B/A headroom guard cached: A={} B={} thirdA={} archive_entries={}",
+            cached(&second_a), cached(&second_b), cached(&third_a), archive_entries.len());
+        Ok(())
+    })();
+    server.stop();
+    if let Err(e) = result { panic!("{e}") }
 }

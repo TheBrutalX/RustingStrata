@@ -7,7 +7,7 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::AtomicUsize;
 use rusting_strata::{detail, say, term};
 use rusting_strata::model::{Model, State};
-use rusting_strata::{backend, gpu_model::{GpuModel, KvPlan, ParkedMissReason, ParkedSpillJob, ParkedSpillSink, SavedStateProof, Scope, SegmentSink, SpillCompletion, write_parked_spill, rpc::Remote}};
+use rusting_strata::{backend, gpu_model::{GpuModel, ImagePreservationRestore, KvPlan, ParkedMissReason, ParkedSpillJob, ParkedSpillSink, SavedStateProof, Scope, SegmentSink, SpillCompletion, write_parked_spill, rpc::Remote}};
 use rusting_strata::{config::ModelConfig, gguf::Gguf, hf, ops, ops::{Sampler, ThinkBoundary, dry_breakers, seed}, quant::GgmlType, serve, tokenizer::Tokenizer};
 use rusting_strata::chat::{Hold, Jinja, Msg, Template, Think};
 use rusting_strata::jinja::JinjaTemplate;
@@ -6668,6 +6668,16 @@ impl ParkedSpillSink for SpillQueue {
         results
     }
 
+    fn lease_exact(&self, owner: u64, conversation: Option<&str>, tokens: &[u32], fingerprint: u64)
+        -> Option<(ArchiveEntry, Lease)>
+    {
+        let mut a = match self.inner.archive.lock() { Ok(a) => a, Err(_) => { crate::say!("archive: exact preservation lookup: lock poisoned"); return None; } };
+        match a.lookup_exact_leased_conv(owner, conversation, tokens, fingerprint) {
+            Ok(hit) => hit,
+            Err(e) => { a.note_failure(); crate::say!("archive: exact preservation lookup: {e:#}"); None }
+        }
+    }
+
     fn stop(&self) {
         self.stop_impl();
     }
@@ -7274,6 +7284,19 @@ fn archive_lookup_exact(archive: &ArchiveHandle, owner: u64, conversation: Optio
     }
 }
 
+/// Take a matching image-source preservation record for a returning text request: a live lease on the exact
+/// committed entry captured before the image reset (`Leased`), or an exact `lookup_exact_leased_conv` of the
+/// handle-less L3 entry after its S5c spill committed (`Committed`). Pending or mismatched records return None
+/// untouched; a failed exact lookup is a miss (fail closed).
+fn preserved_archive_hit(archive: &ArchiveHandle, g: &mut GpuModel, owner: u64, conversation: Option<&str>,
+                         ids: &[u32], keep: usize) -> Option<(ArchiveEntry, Lease)> {
+    match g.take_image_preservation_restore(owner, conversation, ids, keep)? {
+        ImagePreservationRestore::Leased(entry, lease) => Some((entry, lease)),
+        ImagePreservationRestore::Committed { tokens, fingerprint } =>
+            archive_lookup_exact(archive, owner, conversation, &tokens, fingerprint),
+    }
+}
+
 /// One caller-held L3 preservation proof: a live archive lease on a committed exact format-2 copy together with
 /// the slot's saved scope and full token boundary it was matched against. Dropping it releases the lease.
 struct LeasedBackup {
@@ -7715,7 +7738,8 @@ where F: FnMut(&mut GpuModel<'_>) -> anyhow::Result<()> {
 /// prefill path in place (docs/SLOT-ARCHIVE.md §13).
 fn archive_before_single(archive: &ArchiveHandle, g: &mut GpuModel, owner: u64, ids: &[u32], keep: usize,
                          conversation: Option<&str>) {
-    let hit = archive_lookup(archive, owner, conversation, ids, keep, g.slot_fingerprint(), g.ctx());
+    let hit = preserved_archive_hit(archive, g, owner, conversation, ids, keep).or_else(||
+        archive_lookup(archive, owner, conversation, ids, keep, g.slot_fingerprint(), g.ctx()));
     // The bounded RAM pool is global; a parked prefix is RAM for the disk-hit comparison too (issue #189).
     let parked = g.best_parked_prefix(owner, conversation, ids, keep).map_or(0, |(n, _)| n);
     // The lease lives until the restore finishes (or the block is left without one). It cannot outlive this
@@ -8650,20 +8674,53 @@ impl Serving {
                         let job = s.chats.remove(j).unwrap();
                         g.set_active(&s.active());
                         match scheduler_admission_result(&job, g.kv_admit_request(sl, prompt_len)) {
-                            Ok(plan) => match park_and_apply_admission(&mut s, g, sl, &plan, &adm) {
-                                Ok(()) => { s.pinned[sl] = false; adm.push((sl, job)); }
-                                Err(err) => { let _ = scheduler_admission_result(&job, Err(err)); }
-                            },
+                            Ok(plan) => {
+                                // Capture the image slot's stable saved boundary before the admission plan can
+                                // resize/reclaim it (issue #234). Idempotent with `prefill_image_body`.
+                                if let Err(e) = g.preserve_image_source(sl) {
+                                    detail!("image source: slot {sl} preservation failed: {e:#}");
+                                }
+                                match park_and_apply_admission(&mut s, g, sl, &plan, &adm) {
+                                    Ok(()) => { s.pinned[sl] = false; adm.push((sl, job)); }
+                                    Err(err) => { let _ = scheduler_admission_result(&job, Err(err)); }
+                                }
+                            }
                             Err(()) => {}
                         }
                     }
                 }
                 while adm.len() < lim && !matches!(adm.first(), Some((_, Job::Image { .. }))) {
-                    let Some(j) = s.next_chat() else { break };
+                    // A returning chat matching a pending image-source S5c spill is deferred while the bounded
+                    // worker commits it: leave it queued, keep serving the other slots, and never hold the archive
+                    // lock while waiting. Other queued chats keep their usual oldest/fewest-held order.
+                    let holds = |o: u64| s.held.iter().zip(&s.who).filter(|&(&h, &w)| h && w == o).count();
+                    let Some(j) = (0..s.chats.len()).filter(|&i| match &s.chats[i] {
+                        Job::Chat { ids, keep, owner, conversation, .. } =>
+                            !g.image_preservation_pending_for(*owner, conversation.as_deref(), ids, *keep),
+                        _ => true,
+                    }).min_by_key(|&i| (match &s.chats[i] {
+                        Job::Chat { owner, .. } | Job::Image { owner, .. } => holds(*owner),
+                        _ => usize::MAX,
+                    }, i)) else { break };
                     if !adm.is_empty() && !(fits(&s.chats[j]) && fits(&adm[0].1)) { break; }
                     let Job::Chat { ids, keep, owner, conversation, .. } = &s.chats[j] else { break };
                     // Copy the scalars so the borrow of `s.chats` ends before the admission/archive hooks need `&mut s`.
                     let (owner, keep, conversation) = (*owner, *keep, conversation.clone());
+                    // An idle image-shifted slot cannot be a normal unified-admission victim (shifted state is
+                    // excluded fail-closed) and its M-RoPE rows are never reusable for text. Release such idle
+                    // slots before planning this text request so a returning context whose preserved prefix is
+                    // in L2/L3 does not fail the plan with a forbidden shifted victim (issue #234 F5).
+                    if g.kv_unified() {
+                        for i in 0..n {
+                            if sched_slot_idle(&s, &adm, i) && g.slot_rope_offset(i) != 0 {
+                                match g.reset_idle_image_slot(i) {
+                                    Ok(true) => say!("unified KV: released idle image-shifted slot {i} before text admission"),
+                                    Ok(false) => {}
+                                    Err(e) => say!("unified KV: releasing idle image-shifted slot {i}: {e:#}"),
+                                }
+                            }
+                        }
+                    }
                     // The bounded RAM pool is global, not attached to a slot: score its best exact prefix once for
                     // this request. When it beats the resident states, prefer an empty slot so the parked copy can be
                     // installed without discarding another conversation's state (issue #189).
@@ -8717,11 +8774,18 @@ impl Serving {
                         let full_cursor = own(g.slot_live_scope(sl)) && !g.slot_shifted(sl) && g.slot_pos(sl) == full;
                         // A matching parked prefix is RAM too: a disk hit shorter than it is not worth a restore.
                         let ram = slot_archive::resident_reusable_prefix(saved_n, live, full, full_cursor).max(parked);
+                        // Prefer a matching image-source preservation record (a live exact L3 lease captured
+                        // before an image reset, or an exact lookup after its S5c job committed) over the normal
+                        // longest-prefix lookup; otherwise keep the existing lookup.
+                        let preserved = preserved_archive_hit(archive, g, owner, conversation.as_deref(), ids, keep);
+                        let lookup = if preserved.is_some() { preserved } else {
+                            archive_lookup(archive, owner, conversation.as_deref(), ids, keep,
+                                g.slot_fingerprint(), g.ctx())
+                        };
                         // The lease protects the chosen hit only until this iteration has tried the restore. Every
                         // early exit below (RAM already longer, no free slot, blocked unified growth) leaves the
                         // block with the lease still unused and drops it before admission continues.
-                        if let Some((hit, lease)) = archive_lookup(archive, owner, conversation.as_deref(), ids, keep,
-                            g.slot_fingerprint(), g.ctx())
+                        if let Some((hit, lease)) = lookup
                             && slot_archive::disk_hit_beats_resident(ram, hit.n_tokens, keep)
                             && let Some(rs) = (0..n).filter(|&i| sched_slot_idle(&s, &adm, i)
                                     && restore_target_ok(&s, g, &adm, i, sl))
@@ -10345,7 +10409,16 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, mut l: Option<&mu
             let mut admitted_slot = None;
             if let Runner::Gpu(g) = &mut *r && g.kv_unified() {
                 let slot = g.current_slot();
-                match g.kv_admit_request(slot, prompt_len).and_then(|_| g.kv_apply_request(slot, false)) {
+                let admitted = (|| -> anyhow::Result<()> {
+                    g.kv_admit_request(slot, prompt_len)?;
+                    if vision_prompt.is_some() {
+                        if let Err(e) = g.preserve_image_source(slot) {
+                            detail!("image source: slot {slot} preservation failed: {e:#}");
+                        }
+                    }
+                    g.kv_apply_request(slot, false)
+                })();
+                match admitted {
                     Ok(()) => admitted_slot = Some(slot),
                     Err(err) => {
                         g.kv_clear_request(slot);
@@ -13101,6 +13174,264 @@ mod archive_admission_tests {
             assert!(restore_blocked(Some(&[1]), 0, |_| idle_victim_ok(state)),
                 "a protected or shifted L3-backed victim must block the restore plan: {name}");
         }
+    }
+
+    /// Wait on the bounded spill queue's condition variable until at least one completion result is available
+    /// (used by the deterministic oversized `handle: None` S5c preservation test; no timed sleeps).
+    fn wait_spill_result(q: &super::SpillQueue) {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let mut st = q.inner.state.lock().unwrap_or_else(|p| p.into_inner());
+        while st.results.is_empty() {
+            let left = deadline.saturating_duration_since(Instant::now());
+            assert!(!left.is_zero(), "timed out waiting for the spill completion");
+            let (next, _) = q.inner.cv.wait_timeout(st, left).unwrap_or_else(|p| p.into_inner());
+            st = next;
+        }
+    }
+
+    /// Issue #234 oversized L3 path: an over-cap image-source snapshot is submitted as a bounded S5c job with
+    /// `handle: None` associated with only its exact `{Scope, tokens, fingerprint, rope=0}` metadata. Before the
+    /// durable commit the exact lookup misses and no proof exists; after commit the bounded preservation record is
+    /// committed, the first matching return admission leases the exact entry through `lookup_exact_leased_conv`,
+    /// and the existing async restore + exact `kv_plan`/`kv_apply_archive_restore_plan` seam consumes that lease
+    /// through the reader join and cleanup. A wrong completion id is ignored, and failure/cancel, queue-full and
+    /// scope/prefix mismatches release metadata/lease and remain misses (fail closed). The existing archive checks
+    /// cover foreign scope/fingerprint/token/non-zero-rope/corruption/uncommitted entries underneath the same
+    /// exact lookup.
+    #[test]
+    fn image_source_preservation_oversized_s5c_commit_lease_restore_and_failures() {
+        use rusting_strata::gpu_model::{GpuModel, ParkedSpillJob, ParkedSpillSink, SpillCompletion};
+        use rusting_strata::slot_archive::{Archive, ArchiveConfig, RESERVE_BYTES};
+        use std::sync::{Arc, Barrier, Mutex};
+        use std::sync::atomic::{AtomicU64, Ordering as Ord};
+
+        let path = write_tiny_qwen3_gguf("image_oversized_s5c");
+        let gg = Gguf::open(&path.0).unwrap();
+        let m = Model::load(&gg).unwrap();
+        let owner = 7u64;
+        let a: Vec<u32> = (0..700).map(|i| 1 + ((i * 7 + 3) % 15) as u32).collect();
+        let ka = 699usize;
+        let dir = std::env::temp_dir().join(format!("strata-image-s5c-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let archive: ArchiveHandle = Arc::new(Mutex::new(Archive::open(ArchiveConfig {
+            dir: dir.clone(), budget_bytes: RESERVE_BYTES + (32 << 20), min_tokens: 1, min_delta: 0, versions: 1,
+        }).unwrap()));
+
+        // --- Success path: paused worker proves nothing is committed or usable before the durable spill commit.
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let hook = {
+            let (e, r) = (entered.clone(), release.clone());
+            Arc::new(move || { e.wait(); r.wait(); }) as Arc<dyn Fn() + Send + Sync>
+        };
+        let q = super::SpillQueue::start_with_hooks(archive.clone(), 4, 1 << 20, Some(hook), None);
+        let mut gm = GpuModel::load_slots_kv(&m, TestBackend::new(), 2048, 4, 0, 2, true).unwrap();
+        gm.cache_ram = 1; // any snapshot is over-cap: the L2 path is unavailable
+        gm.owner = owner;
+        gm.conversation = None;
+        gm.use_slot(0);
+        gm.prefill_cached(&a, 0, ka).unwrap();
+        let saved = gm.slot_saved(0).0.to_vec();
+        let fp = gm.slot_fingerprint();
+        assert_eq!(saved, a[..ka]);
+        gm.set_parked_spill_sink(Some(q.clone() as Arc<dyn ParkedSpillSink>));
+        assert_eq!(gm.preserve_image_source(0).unwrap(), true, "oversized state queues an S5c preservation job");
+        assert_eq!(gm.parked_cache_snapshot().entries, 0, "nothing enters the L2 pool over cache_ram");
+        entered.wait(); // worker popped the handle-less job and is paused before starting the writer
+        assert_eq!(q.outstanding().0, 1, "one bounded queue credit is charged for the uncommitted job");
+        assert_eq!(gm.image_preservation_count(), 1);
+        assert!(gm.image_preservation_pending_for(owner, None, &a, ka), "matching return chat must be deferred");
+        assert!(!gm.image_preservation_pending_for(owner + 1, None, &a, ka), "foreign owner is not a match");
+        assert!(!gm.image_preservation_pending_for(owner, Some("conv"), &a, ka), "foreign conversation is not a match");
+        assert!(gm.take_image_preservation_restore(owner, None, &a, ka).is_none(),
+            "a pending job is never a preservation proof");
+        assert!(archive.lock().unwrap().lookup_exact_leased_conv(owner, None, &saved, fp).unwrap().is_none(),
+            "exact lookup must miss before the durable spill commit");
+        // Simulate the image reset dropping the slot's saved boundary while the spill is still pending.
+        gm.use_slot(0);
+        gm.reset().unwrap();
+        assert!(gm.slot_tokens(0).is_empty());
+
+        release.wait(); // let the writer commit the exact format-2 spill entry
+        wait_spill_result(&q);
+        gm.poll_spill_completions();
+        assert_eq!(q.outstanding(), (0, 0, 0, 0), "completion polling releases queue credit");
+        assert_eq!(gm.image_preservation_count(), 1, "completion is associated with the exact bounded record");
+        assert!(!gm.image_preservation_pending_for(owner, None, &a, ka));
+        {
+            let ar = archive.lock().unwrap();
+            let entries = ar.list(None, 0);
+            assert_eq!(entries.len(), 1, "one committed exact entry: {entries:?}");
+            assert_eq!((entries[0].format, entries[0].n_tokens, entries[0].owner, entries[0].fingerprint),
+                (2, ka, owner, fp));
+            assert_eq!(entries[0].conversation, None);
+            assert_eq!(ar.leases(&entries[0].id), 0, "no lease exists before the return admission");
+        }
+        // First matching return admission: exact lookup leases the committed entry; the record is consumed.
+        let (entry, lease) = preserved_archive_hit(&archive, &mut gm, owner, None, &a, ka)
+            .expect("committed preservation must lease the exact entry on the first matching admission");
+        assert_eq!(gm.image_preservation_count(), 0, "matching admission consumes the bounded record");
+        assert_eq!(entry.n_tokens, ka);
+        assert_eq!(entry.owner, owner);
+        assert_eq!(entry.fingerprint, fp);
+        assert!(lease.is_live());
+        assert_eq!(archive.lock().unwrap().leases(&entry.id), 1, "the lease protects the entry during restore");
+        // Existing exact restore + exact plan seam; the lease stays live through reader join and cleanup.
+        let plan = gm.kv_admit_request(0, entry.n_tokens).unwrap();
+        assert_eq!(plan.victims.len(), 0);
+        gm.kv_apply_archive_restore_plan(0, &plan, &[]).unwrap();
+        let restored = archive_restore(&archive, &mut gm, 0, &entry, lease, &mut |_| Ok(()))
+            .unwrap_or_else(|e| panic!("exact preservation restore failed: {e:#}"));
+        assert_eq!(restored, ka);
+        assert_eq!(archive.lock().unwrap().leases(&entry.id), 0, "restore joins the reader and releases the lease");
+        assert_eq!(gm.slot_tokens(0), &saved[..]);
+        assert!(!gm.kv_slot_invalid_flag(0));
+        assert!(gm.kv_slot_capacity_coherent(0));
+        let mut cont = a.clone();
+        cont.extend_from_slice(&[1, 2, 3]);
+        gm.use_slot(0);
+        gm.owner = owner;
+        gm.conversation = None;
+        let (logits, reused) = gm.prefill_cached(&cont, 0, ka).unwrap();
+        assert!(logits.iter().all(|x| x.is_finite()));
+        assert_eq!(reused, ka, "the restored exact prefix is reused as cached tokens");
+        assert!(!gm.kv_slot_has_pending_request(0), "completion clears the request reservation");
+        if let Some(d) = gm.kv_quota_diagnostics() {
+            assert_eq!(d["reserved_bytes"].as_u64(), Some(0));
+            assert_eq!(d["inflight_bytes"].as_u64(), Some(0));
+        }
+        drop(gm);
+        q.stop_and_join();
+
+        // --- Failure/cancel/mismatch path with a controllable bounded sink (no disk writer needed).
+        struct ControlledSink {
+            next: AtomicU64,
+            deny: std::sync::atomic::AtomicBool,
+            jobs: Mutex<Vec<(u64, Option<usize>, usize)>>,
+            reservations: Mutex<std::collections::BTreeMap<u64, usize>>,
+            completions: Mutex<Vec<SpillCompletion>>,
+        }
+        impl ControlledSink {
+            fn new() -> Arc<Self> {
+                Arc::new(Self {
+                    next: AtomicU64::new(0), deny: std::sync::atomic::AtomicBool::new(false),
+                    jobs: Mutex::new(Vec::new()),
+                    reservations: Mutex::new(std::collections::BTreeMap::new()),
+                    completions: Mutex::new(Vec::new()),
+                })
+            }
+            fn complete(&self, job_id: u64, ok: bool, error: Option<&str>) {
+                self.completions.lock().unwrap().push(SpillCompletion {
+                    job_id, handle: None, ok, error: error.map(str::to_string),
+                });
+            }
+        }
+        impl ParkedSpillSink for ControlledSink {
+            fn accepting(&self) -> bool { true }
+            fn reserve(&self, bytes: usize) -> Option<u64> {
+                if self.deny.load(Ord::Relaxed) { return None; }
+                let id = self.next.fetch_add(1, Ord::Relaxed) + 1;
+                self.reservations.lock().unwrap().insert(id, bytes);
+                Some(id)
+            }
+            fn release(&self, reservation: u64) { self.reservations.lock().unwrap().remove(&reservation); }
+            fn try_submit(&self, job: ParkedSpillJob, reservation: u64) -> bool {
+                if self.reservations.lock().unwrap().remove(&reservation).is_none() { return false; }
+                self.jobs.lock().unwrap().push((reservation, job.handle(), job.bytes()));
+                true
+            }
+            fn poll_completions(&self) -> Vec<SpillCompletion> {
+                std::mem::take(&mut *self.completions.lock().unwrap())
+            }
+        }
+        let sink = ControlledSink::new();
+        let mut gm2 = GpuModel::load_slots_kv(&m, TestBackend::new(), 2048, 4, 0, 2, true).unwrap();
+        gm2.cache_ram = 1;
+        gm2.owner = owner;
+        gm2.conversation = None;
+        gm2.use_slot(0);
+        gm2.prefill_cached(&a, 0, ka).unwrap();
+        gm2.set_parked_spill_sink(Some(sink.clone() as Arc<dyn ParkedSpillSink>));
+        assert!(gm2.preserve_image_source(0).unwrap());
+        let (job_id, handle, _) = *sink.jobs.lock().unwrap().first().expect("oversized job submitted");
+        assert_eq!(handle, None, "the over-cap S5c job carries no L1 handle");
+        assert_eq!(gm2.image_preservation_count(), 1);
+        // A mismatched completion id does not consume or alter the bounded record.
+        sink.complete(job_id + 999, true, None);
+        gm2.poll_spill_completions();
+        assert_eq!(gm2.image_preservation_count(), 1);
+        assert!(gm2.image_preservation_pending_for(owner, None, &a, ka));
+        // The matching job fails or is cancelled: metadata is dropped and the state remains a miss.
+        sink.complete(job_id, false, Some("spill cancelled at shutdown"));
+        gm2.poll_spill_completions();
+        assert_eq!(gm2.image_preservation_count(), 0, "failed/cancelled completion releases metadata");
+        assert!(!gm2.image_preservation_pending_for(owner, None, &a, ka));
+        assert!(gm2.take_image_preservation_restore(owner, None, &a, ka).is_none());
+        assert!(sink.reservations.lock().unwrap().is_empty());
+        assert!(archive.lock().unwrap().lookup_exact_leased_conv(owner, None, &saved, fp).unwrap().is_none()
+            || archive.lock().unwrap().list(None, 0).len() == 1, "nothing new is claimed for the uncached model");
+        // Queue-full before any copy: no record is invented and no credit stays charged.
+        sink.deny.store(true, Ord::Relaxed);
+        assert_eq!(gm2.preserve_image_source(0).unwrap(), false);
+        assert_eq!(gm2.image_preservation_count(), 0);
+        assert!(sink.reservations.lock().unwrap().is_empty());
+
+        // --- Committed exact L3 lease captured before the image reset; mismatched queries leave it intact and the
+        // matching transfer releases it; drop releases the rest (shutdown/supersession).
+        let mut gm3 = GpuModel::load_slots_kv(&m, TestBackend::new(), 2048, 4, 0, 2, true).unwrap();
+        gm3.cache_ram = 0; // no L2 copy: only the committed exact L3 entry can preserve the boundary
+        gm3.owner = owner;
+        gm3.conversation = None;
+        gm3.use_slot(0);
+        gm3.prefill_cached(&a, 0, ka).unwrap();
+        gm3.set_parked_spill_sink(Some(q.clone() as Arc<dyn ParkedSpillSink>));
+        assert_eq!(gm3.preserve_image_source(0).unwrap(), true, "committed exact L3 entry is leased before reset");
+        assert_eq!(gm3.image_preservation_count(), 1);
+        assert_eq!(archive.lock().unwrap().leases(&entry.id), 1, "the bounded record holds a live lease");
+        let changed = {
+            let mut t = a.clone();
+            t[0] = 15;
+            t
+        };
+        assert!(gm3.take_image_preservation_restore(owner + 1, None, &a, ka).is_none(), "foreign owner misses");
+        assert!(gm3.take_image_preservation_restore(owner, Some("conv"), &a, ka).is_none(), "foreign conversation misses");
+        assert!(gm3.take_image_preservation_restore(owner, None, &changed, ka).is_none(), "wrong token prefix misses");
+        assert!(gm3.take_image_preservation_restore(owner, None, &a, ka - 1).is_none(), "short keep misses");
+        assert_eq!(gm3.image_preservation_count(), 1, "mismatched queries leave the record intact");
+        assert_eq!(archive.lock().unwrap().leases(&entry.id), 1, "mismatched queries leave the lease live");
+        match gm3.take_image_preservation_restore(owner, None, &a, ka).expect("matching lease transfer") {
+            ImagePreservationRestore::Leased(e, l) => {
+                assert_eq!(e.id, entry.id);
+                assert!(l.is_live());
+            }
+            _ => panic!("a pre-reset committed lease must transfer directly"),
+        }
+        assert_eq!(gm3.image_preservation_count(), 0);
+        assert_eq!(archive.lock().unwrap().leases(&entry.id), 0, "transferring the lease out of the record releases it on drop");
+        // A shifted (non-zero rope) boundary is never preserved, and an uncommitted spill reservation is not a hit.
+        let mut gm4 = GpuModel::load_slots_kv(&m, TestBackend::new(), 2048, 4, 0, 2, true).unwrap();
+        gm4.cache_ram = 0;
+        gm4.owner = owner;
+        gm4.conversation = None;
+        gm4.use_slot(0);
+        gm4.prefill_cached(&a, 0, ka).unwrap();
+        gm4.rope_offset = 3;
+        gm4.set_parked_spill_sink(Some(q.clone() as Arc<dyn ParkedSpillSink>));
+        assert_eq!(gm4.preserve_image_source(0).unwrap(), false, "a shifted saved boundary is not preservable");
+        assert_eq!(gm4.image_preservation_count(), 0);
+        assert_eq!(archive.lock().unwrap().leases(&entry.id), 0);
+        // Shutdown/drop releases any still-recorded lease.
+        gm4.rope_offset = 0;
+        assert!(gm4.preserve_image_source(0).unwrap());
+        assert_eq!(archive.lock().unwrap().leases(&entry.id), 1);
+        drop(gm4);
+        assert_eq!(archive.lock().unwrap().leases(&entry.id), 0, "dropping the model releases the preserved lease");
+        drop(gm3);
+        drop(gm2);
+        q.stop_and_join();
+        drop(archive);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Deterministic two-context A→B→A regression matching the production symptom: same API-key owner, no

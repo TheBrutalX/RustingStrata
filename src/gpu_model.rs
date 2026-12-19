@@ -36,6 +36,9 @@ const KV_LADDER: usize = 4;
 /// prefill attention reads per 32-key group (with 16-key tiles, HIP at head_dim 256, a tile at an odd 16 reads the
 /// bits of the next 4 blocks; a drop of 32 moved where that lands and changed the output).
 const KV_DROP_STEP: usize = 128;
+/// Bound on exact image-source preservation records (pending/committed L3 identities and live archive leases).
+/// Kept small alongside the bounded S5c queue and evicted FIFO with the lease dropped on supersession.
+const IMAGE_PRESERVATION_MAX: usize = 4;
 
 /// The old buffers stay live until every replacement has been allocated.
 fn kv_replacement_bytes(bytes: usize, cap: usize, new: usize) -> usize {
@@ -47,6 +50,7 @@ fn kv_growth_shrink(need: usize, free: usize, vram_margin: usize) -> usize {
     need.saturating_add(vram_margin).saturating_sub(free).saturating_add(64 << 20)
 }
 use crate::backend::{att_gqa_min, ATT_SPLITS, Backend, Buf, GpuTensor};
+use crate::slot_archive::{ArchiveEntry, Lease};
 use crate::expert_cache::ExpertCache;
 use crate::model::Model;
 use crate::ops::Sampler;
@@ -398,6 +402,33 @@ fn parked_miss_log_line(reason: Option<ParkedMissReason>) -> &'static str {
 struct SpillMeta {
     fingerprint: u64,
     rope_offset: i32,
+}
+
+/// Exact stable saved boundary captured before an image turn resets its source slot.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ImageBoundary {
+    scope: Scope,
+    tokens: Vec<u32>,
+    fingerprint: u64,
+    rope_offset: i32,
+}
+
+/// One bounded record of an image-source boundary preserved on the exact L3 path: either a pending handle-less
+/// S5c job id (submitted for an oversize snapshot), a committed exact entry awaiting exact lookup, or a live lease
+/// captured before the reset (with the exact committed entry) and transferred to the restore.
+struct ImagePreservation {
+    boundary: ImageBoundary,
+    pending_job: Option<u64>,
+    committed: bool,
+    leased: Option<(ArchiveEntry, Lease)>,
+}
+
+/// What a matching return request gets from a committed image-source preservation record. `Leased` carries the
+/// exact committed entry and the live lease captured before the image reset; `Committed` names the exact boundary
+/// to lease via `lookup_exact_leased_conv` after an oversized S5c spill committed.
+pub enum ImagePreservationRestore {
+    Leased(ArchiveEntry, Lease),
+    Committed { tokens: Vec<u32>, fingerprint: u64 },
 }
 
 /// One saved conversation state in the bounded host-RAM prompt-cache pool: its tokens, the PLE tokens before it,
@@ -836,6 +867,11 @@ pub trait ParkedSpillSink: Send + Sync {
     fn try_submit(&self, job: ParkedSpillJob, reservation: u64) -> bool;
     /// Non-blocking poll of completed jobs. Credits for returned jobs are released by this call.
     fn poll_completions(&self) -> Vec<SpillCompletion>;
+    /// Short read-only lookup of a committed exact format-2 entry matching the full boundary, returning its entry
+    /// and a live lease. Never blocks on disk and never holds the archive lock across a wait; default none for
+    /// model-only sinks.
+    fn lease_exact(&self, _owner: u64, _conversation: Option<&str>, _tokens: &[u32], _fingerprint: u64)
+        -> Option<(ArchiveEntry, Lease)> { None }
     /// Stop admission and cancel queued/in-flight work (shutdown cutoff).
     fn stop(&self) {}
 }
@@ -1469,6 +1505,8 @@ pub struct GpuModel<'a> {
     parked: ParkedPool,
     /// Asynchronous archive spill seam (server-owned queue) and its pending job-id → L1-handle map.
     spill_sink: Option<std::sync::Arc<dyn ParkedSpillSink>>,
+    /// Bounded records of image-source saved boundaries preserved on the exact L3 path (issue #234).
+    image_preservations: Vec<ImagePreservation>,
     pending_spills: std::collections::BTreeMap<u64, usize>,
     /// Completions deferred because their pending L1 candidate was pinned by an in-flight restore.
     deferred_spills: Vec<SpillCompletion>,
@@ -3001,7 +3039,7 @@ impl<'a> GpuModel<'a> {
         let pf_auto = pf.is_some().then_some(PfAuto { min: pf_min, max: pf_max }).filter(|_| auto.is_some() && pf_arena.is_some());
         let _ = &mut ext_draft;
         crate::weights::trim_working_set();
-        let model = GpuModel { m, gpu, layers, output_norm, output_hc, output, ple_ring, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, x, worker, logits, amax, ids, slots, step_buf, rope_buf, rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, snap_start: 0, snap_nt: 0, saved, saved_pos: 0, saved_ids: vec![], history: vec![], reply_base: vec![], reply_mark: 0, reply_kept: false, sys: None, parked: ParkedPool::default(), spill_sink: None, pending_spills: Default::default(), deferred_spills: Vec::new(), owner: 0, conversation: None, saved_owner: 0, sys_owner: 0, live_scope: Scope::default(), saved_scope: Scope::default(), sys_scope: Scope::default(), cache_ram: 0, cache, adapt_every, adapt_swaps, keep_decode_set, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, dense_pf, host_exp, hc_defer: Default::default(), hc_pend: Default::default(), hc_cnt, cpu_time: Duration::ZERO, resumed: Default::default(), lora_applied: Default::default(), lora_down, lora_tmp, lora_host, lora_host_deltas: lora_host || std::env::var_os("STRATA_LORA_HOST").is_some(), drafts: (0, 0), split_time: Default::default(), k, nsnap, short: 32, pf, pf_auto, pf_arena, prompt_cache_path: None, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), drafts_off: None, mhc_ones, graph_tag: 0, ngram: None, ngrams: (0..ns).map(|_| None).collect(), ngram_cur: 0, first: range.start, next: None, rpc: Vec::new(), vram_margin, kv_per_row, kv_quota_owned,
+        let model = GpuModel { m, gpu, layers, output_norm, output_hc, output, ple_ring, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, x, worker, logits, amax, ids, slots, step_buf, rope_buf, rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, snap_start: 0, snap_nt: 0, saved, saved_pos: 0, saved_ids: vec![], history: vec![], reply_base: vec![], reply_mark: 0, reply_kept: false, sys: None, parked: ParkedPool::default(), spill_sink: None, image_preservations: Vec::new(), pending_spills: Default::default(), deferred_spills: Vec::new(), owner: 0, conversation: None, saved_owner: 0, sys_owner: 0, live_scope: Scope::default(), saved_scope: Scope::default(), sys_scope: Scope::default(), cache_ram: 0, cache, adapt_every, adapt_swaps, keep_decode_set, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, dense_pf, host_exp, hc_defer: Default::default(), hc_pend: Default::default(), hc_cnt, cpu_time: Duration::ZERO, resumed: Default::default(), lora_applied: Default::default(), lora_down, lora_tmp, lora_host, lora_host_deltas: lora_host || std::env::var_os("STRATA_LORA_HOST").is_some(), drafts: (0, 0), split_time: Default::default(), k, nsnap, short: 32, pf, pf_auto, pf_arena, prompt_cache_path: None, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), drafts_off: None, mhc_ones, graph_tag: 0, ngram: None, ngrams: (0..ns).map(|_| None).collect(), ngram_cur: 0, first: range.start, next: None, rpc: Vec::new(), vram_margin, kv_per_row, kv_quota_owned,
                       cur: 0, seqs, kv_cap: if grow { vec![kv0; ns] } else { vec![] },
                       kv_invalid: if grow { vec![false; ns] } else { vec![] }, kv_recovering: false,
                       #[cfg(test)]
@@ -3083,6 +3121,23 @@ impl<'a> GpuModel<'a> {
         for r in &mut self.rpc { r.send(rpc::RESET, &[])?; }
         if let Some(n) = self.next.as_mut() { n.reset()?; }
         Ok(())
+    }
+
+    /// Release an idle image-shifted slot before a text admission. The slot's M-RoPE-shifted rows can
+    /// never be reused for text, and normal unified admission refuses shifted slots as victims, so
+    /// leaving one idle could make a returning text request's plan fail victim eligibility even when
+    /// its saved prefix is preserved in L2/L3. Reset it back to the base capacity; the caller has
+    /// already verified scheduler idleness. Best-effort: returns `Ok(false)` for a non-shifted slot.
+    pub fn reset_idle_image_slot(&mut self, slot: usize) -> anyhow::Result<bool> {
+        if self.kv_budget == 0 || slot >= self.seqs.len() || self.slot_rope_offset(slot) == 0 {
+            return Ok(false);
+        }
+        let prev = self.cur;
+        if slot != prev { self.use_slot(slot); }
+        self.kv_clear_request(slot);
+        let r = self.reset();
+        if slot != prev { self.use_slot(prev); }
+        r.map(|()| true)
     }
 
     /// Whether any linked model part marks slot `s` as poisoned by a failed resize.
@@ -3197,9 +3252,14 @@ impl<'a> GpuModel<'a> {
 
     fn prefill_image_body(&mut self, p: &crate::vision::Prompt, embs: &[Vec<Vec<f32>>], hashes: &[u64], sys: usize, keep: usize,
         between: &mut dyn FnMut(&mut Self) -> anyhow::Result<()>) -> anyhow::Result<(Vec<f32>, usize)> {
+        let slot = self.cur;
+        // Preserve the stable pre-image saved boundary before any admission resize, reset or draft-head
+        // detachment can drop it (issue #234). Idempotent when the serving admission path already captured it.
+        if let Err(e) = self.preserve_image_source(slot) {
+            crate::detail!("image source: slot {slot} preservation failed: {e:#}");
+        }
         // The whole expanded image prompt is admitted once before any draft/cache reset or forward (issue #200);
         // the serving path may already have retained this reservation.
-        let slot = self.cur;
         if self.kv_budget > 0 {
             let stale = self.kv_request.get(slot).and_then(Option::as_ref).is_some_and(|r| r.prompt != p.ids.len());
             if stale { self.kv_clear_request(slot); }
@@ -5802,6 +5862,184 @@ impl<'a> GpuModel<'a> {
         self.spill_sink = sink;
     }
 
+    /// Associate or resolve an oversized (handle-less) S5c completion with the bounded image-source preservation
+    /// record carrying that exact job id. A durable success marks the record committed (the first matching return
+    /// admission then leases the exact entry via `lookup_exact_leased_conv`); a failure/cancellation drops the
+    /// record so it can never be used as proof. Completions without a matching record keep the old logging only.
+    fn note_oversized_spill_completion(&mut self, c: &SpillCompletion) {
+        let Some(i) = self.image_preservations.iter().position(|p| p.pending_job == Some(c.job_id)) else {
+            if !c.ok {
+                crate::detail!("park spill: oversized state was not archived: {}", c.error.as_deref().unwrap_or("save failed"));
+            }
+            return;
+        };
+        let tokens = self.image_preservations[i].boundary.tokens.len();
+        self.image_preservations[i].pending_job = None;
+        if c.ok {
+            self.image_preservations[i].committed = true;
+            crate::detail!("image source: S5c job {} committed exact L3 boundary ({tokens} tokens)", c.job_id);
+        } else {
+            self.image_preservations.remove(i);
+            crate::detail!("image source: S5c job {} did not commit; preservation dropped: {}",
+                c.job_id, c.error.as_deref().unwrap_or("save failed"));
+        }
+    }
+
+    /// The longest bounded image-source preservation record matching this text request's exact scope, model
+    /// fingerprint and full saved-token prefix. Ties prefer a committed/leased record over a pending job.
+    fn best_image_preservation_match(&self, owner: u64, conversation: Option<&str>, tokens: &[u32], keep: usize)
+        -> Option<usize>
+    {
+        let keep = keep.min(tokens.len());
+        if keep == 0 || tokens.is_empty() { return None; }
+        let fp = self.slot_fingerprint();
+        self.image_preservations.iter().enumerate()
+            .filter(|(_, p)| {
+                p.boundary.fingerprint == fp
+                    && p.boundary.rope_offset == 0
+                    && p.boundary.scope.matches(owner, conversation)
+                    && !p.boundary.tokens.is_empty()
+                    && p.boundary.tokens.len() <= keep
+                    && tokens[..keep].starts_with(&p.boundary.tokens)
+            })
+            .max_by_key(|(_, p)| {
+                let ready = p.pending_job.is_none()
+                    && (p.committed || p.leased.as_ref().is_some_and(|(_, l)| l.is_live()));
+                (p.boundary.tokens.len(), u8::from(ready))
+            })
+            .map(|(i, _)| i)
+    }
+
+    /// Whether a matching image-source preservation record is still waiting on its exact handle-less S5c spill.
+    /// The scheduler defers such a returning chat (leaving it queued and serving other slots) instead of letting
+    /// it prefill from scratch before the durable commit.
+    pub fn image_preservation_pending_for(&self, owner: u64, conversation: Option<&str>, tokens: &[u32], keep: usize) -> bool {
+        let Some(i) = self.best_image_preservation_match(owner, conversation, tokens, keep) else { return false };
+        self.image_preservations[i].pending_job.is_some()
+    }
+
+    /// Take the matching committed/leased image-source preservation record for a returning text admission.
+    /// Pending or mismatched records are left untouched; a stale lease (no longer live) fails closed and is dropped.
+    pub fn take_image_preservation_restore(&mut self, owner: u64, conversation: Option<&str>, tokens: &[u32], keep: usize)
+        -> Option<ImagePreservationRestore>
+    {
+        let i = self.best_image_preservation_match(owner, conversation, tokens, keep)?;
+        if self.image_preservations[i].pending_job.is_some() { return None; }
+        let stale_lease = self.image_preservations[i].leased.as_ref().is_some_and(|(_, l)| !l.is_live());
+        if stale_lease {
+            self.image_preservations.remove(i);
+            return None;
+        }
+        if self.image_preservations[i].leased.is_none() && !self.image_preservations[i].committed {
+            return None;
+        }
+        let rec = self.image_preservations.remove(i);
+        match rec.leased {
+            Some((entry, lease)) => Some(ImagePreservationRestore::Leased(entry, lease)),
+            None => Some(ImagePreservationRestore::Committed {
+                tokens: rec.boundary.tokens, fingerprint: rec.boundary.fingerprint,
+            }),
+        }
+    }
+
+    /// Number of bounded image-source preservation records currently held (pending jobs or live leases).
+    pub fn image_preservation_count(&self) -> usize { self.image_preservations.len() }
+
+    /// Drop any preservation record for an exact boundary (e.g. after it entered the active L2 pool).
+    fn remove_image_preservation(&mut self, scope: &Scope, tokens: &[u32], fingerprint: u64) -> bool {
+        let before = self.image_preservations.len();
+        self.image_preservations.retain(|p| !(p.boundary.scope == *scope
+            && p.boundary.tokens == tokens && p.boundary.fingerprint == fingerprint));
+        self.image_preservations.len() != before
+    }
+
+    /// Add or refresh one bounded image-source preservation record. Re-inserting the exact boundary updates it in
+    /// place; over the bound, the oldest record is superseded and its lease released by drop.
+    fn add_image_preservation(&mut self, boundary: ImageBoundary, pending_job: Option<u64>, committed: bool,
+                              leased: Option<(ArchiveEntry, Lease)>) {
+        if let Some(p) = self.image_preservations.iter_mut().find(|p| {
+            p.boundary.scope == boundary.scope && p.boundary.tokens == boundary.tokens
+                && p.boundary.fingerprint == boundary.fingerprint && p.boundary.rope_offset == boundary.rope_offset
+        }) {
+            if pending_job.is_some() { p.pending_job = pending_job; }
+            p.committed |= committed;
+            if leased.is_some() { p.leased = leased; }
+            return;
+        }
+        if self.image_preservations.len() >= IMAGE_PRESERVATION_MAX {
+            let old = self.image_preservations.remove(0);
+            crate::detail!("image source: superseding preserved boundary ({} tokens)", old.boundary.tokens.len());
+        }
+        self.image_preservations.push(ImagePreservation { boundary, pending_job, committed, leased });
+    }
+
+    /// Idempotent pre-image preservation helper (issue #234): capture the selected slot's stable, unshifted,
+    /// non-windowed, non-RPC saved boundary before the image path resets it. Prefers the bounded L2 `ParkedPool`
+    /// within `--cache-ram`; otherwise takes an exact committed format-2 L3 lease through the spill sink when one
+    /// exists, or submits an oversized state to the bounded S5c queue as a handle-less job whose service
+    /// identity is recorded here. Deduplicates by exact scope + full saved tokens so the scheduled image
+    /// admission and the direct `prefill_image_body` entry never double-account. A full queue/disabled pool/
+    /// mismatched entry is a miss and never claims an uncommitted L3 proof.
+    pub fn preserve_image_source(&mut self, slot: usize) -> anyhow::Result<bool> {
+        if self.kv_budget == 0 || slot >= self.seqs.len() { return Ok(false); }
+        self.poll_spill_completions();
+        let prev = self.cur;
+        if slot != prev { self.use_slot(slot); }
+        let result = (|| -> anyhow::Result<bool> {
+            if !self.rpc.is_empty() || self.windowed(slot) || self.slot_shifted(slot)
+                || self.tail().drafts_off.is_some() || self.saved_ids.is_empty()
+                || self.saved_pos != self.saved_ids.len() || self.saved_ids.len() > self.ctx
+            {
+                crate::detail!("image source: slot {slot} has no stable unshifted saved boundary to preserve");
+                return Ok(false);
+            }
+            let scope = self.saved_scope.clone();
+            let tokens = self.saved_ids.clone();
+            let fingerprint = self.slot_fingerprint();
+            if self.parked.exact_active(&scope, &tokens, |p| self.parked_fits(p)).is_some() {
+                self.remove_image_preservation(&scope, &tokens, fingerprint);
+                return Ok(true);
+            }
+            if self.image_preservations.iter().any(|p| {
+                p.boundary.scope == scope && p.boundary.tokens == tokens
+                    && p.boundary.fingerprint == fingerprint && p.boundary.rope_offset == 0
+            }) {
+                return Ok(true);
+            }
+            let size = self.saved_snapshot_size();
+            if let Some(size) = size && self.cache_ram > 0 && size <= self.cache_ram {
+                if let Some(pk) = self.snapshot_saved(self.cache_ram)? && self.insert_parked(pk) {
+                    crate::detail!("image source: slot {slot} saved prefix ({} tokens) preserved in L2 RAM", tokens.len());
+                    return Ok(true);
+                }
+            }
+            let sink = self.spill_sink.clone();
+            if let Some((entry, lease)) = sink.as_ref().and_then(|s| {
+                s.lease_exact(scope.owner, scope.conversation.as_deref(), &tokens, fingerprint)
+            }) {
+                let (id, n) = (entry.id.clone(), tokens.len());
+                let boundary = ImageBoundary { scope, tokens, fingerprint, rope_offset: 0 };
+                self.add_image_preservation(boundary, None, true, Some((entry, lease)));
+                crate::detail!("image source: slot {slot} preserved by committed exact L3 entry {id} ({n} tokens)");
+                return Ok(true);
+            }
+            if let Some(size) = size && self.cache_ram > 0 && size > self.cache_ram {
+                if let Some(job_id) = self.try_spill_oversized_snapshot_job(size)? {
+                    let n = tokens.len();
+                    let boundary = ImageBoundary { scope, tokens, fingerprint, rope_offset: 0 };
+                    self.add_image_preservation(boundary, Some(job_id), false, None);
+                    crate::detail!("image source: slot {slot} oversized prefix ({n} tokens, {size} B) queued as S5c job {job_id}");
+                    return Ok(true);
+                }
+            }
+            crate::detail!("image source: slot {slot} saved prefix ({} tokens) was not preserved (cache_ram {})",
+                tokens.len(), self.cache_ram);
+            Ok(false)
+        })();
+        if slot != prev { self.use_slot(prev); }
+        result
+    }
+
     /// Apply completed spill jobs on the model thread: consume the matching L1 handle only on a durable commit,
     /// restore a failed/cancelled candidate to the L1 pool, and never touch the `strata_parked_cache_*` counters.
     pub fn poll_spill_completions(&mut self) {
@@ -5816,9 +6054,7 @@ impl<'a> GpuModel<'a> {
         let mut deferred = Vec::new();
         for c in results {
             let Some(handle) = c.handle else {
-                if !c.ok {
-                    crate::detail!("park spill: oversized state was not archived: {}", c.error.as_deref().unwrap_or("save failed"));
-                }
+                self.note_oversized_spill_completion(&c);
                 continue;
             };
             if self.parked.pending_is_pinned(handle) {
@@ -5889,32 +6125,38 @@ impl<'a> GpuModel<'a> {
 
     /// Try to spill the current saved state without an L1 copy when it is larger than `cache_ram`. The queue byte
     /// credit is reserved before any GPU→host copy; without credit or exact metadata the state stays a RAM miss.
-    fn try_spill_oversized_snapshot(&mut self, size: usize) -> anyhow::Result<bool> {
+    /// Returns the S5c reservation/job id when the job was accepted.
+    fn try_spill_oversized_snapshot_job(&mut self, size: usize) -> anyhow::Result<Option<u64>> {
         if self.cache_ram == 0 || self.tail().drafts_off.is_some() || self.rope_offset != 0
             || self.parts().any(|q| q.rope_offset != 0) || self.saved_ids.is_empty()
             || self.saved_ids.len() > self.ctx
         {
             crate::detail!("park: oversized state is not spill-eligible; RAM miss");
-            return Ok(false);
+            return Ok(None);
         }
-        let Some(sink) = self.spill_sink.clone() else { return Ok(false); };
-        if !sink.accepting() { return Ok(false); }
+        let Some(sink) = self.spill_sink.clone() else { return Ok(None); };
+        if !sink.accepting() { return Ok(None); }
         let Some(reservation) = sink.reserve(size) else {
             crate::detail!("park: oversized state needs {size} B; spill queue full, RAM miss");
-            return Ok(false);
+            return Ok(None);
         };
         let pk = match self.snapshot_saved(size) {
             Ok(Some(pk)) => pk,
-            Ok(None) => { sink.release(reservation); return Ok(false); }
+            Ok(None) => { sink.release(reservation); return Ok(None); }
             Err(e) => { sink.release(reservation); return Err(e); }
         };
         let Some(job) = self.spill_job_from(&pk, None) else {
             sink.release(reservation);
-            return Ok(false);
+            return Ok(None);
         };
         let staged = sink.try_submit(job, reservation);
         crate::detail!("park: oversized state {} B {} for archive spill", size, if staged { "queued" } else { "rejected (RAM miss);" });
-        Ok(staged)
+        Ok(staged.then_some(reservation))
+    }
+
+    /// Boolean wrapper retained for the existing parking paths.
+    fn try_spill_oversized_snapshot(&mut self, size: usize) -> anyhow::Result<bool> {
+        Ok(self.try_spill_oversized_snapshot_job(size)?.is_some())
     }
 
     fn insert_parked(&mut self, pk: Parked) -> bool {

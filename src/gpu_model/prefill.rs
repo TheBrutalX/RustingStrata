@@ -4597,6 +4597,106 @@ mod tests {
         assert_quota_clean(&gm, &control);
     }
 
+    /// Issue #234: under unified KV with an MTP draft head, an image turn resets the selected slot and takes the
+    /// head aside. Before the fix that reset dropped the slot's stable saved prefix without preserving it in L2, so
+    /// the next same-owner unscoped text turn had to prefill from zero. A→B→image(A)→A→B with prompts above the
+    /// base share exercises target growth, victim reclamation and the bounded L2 pool: A and B must both return
+    /// with `reused > 0`, exact saved scope/tokens, coherent capacities, valid slots and no leaked reservation.
+    #[test]
+    fn unified_image_turn_preserves_saved_prefix_a_b_image_a_a_b() {
+        use crate::gpu_model::Scope;
+        let path = write_tiny_mtp_gguf("image_turn_preserve_234", 0);
+        let gg = Gguf::open(&path.0).unwrap();
+        let m = Model::load(&gg).unwrap();
+        let (backend, control) = StubBackend::new_with_control();
+        // ctx 5000 over 3 slots = base 1666 each; prompts of 1800/1801 grow targets to 2048.
+        let mut gm = GpuModel::load_slots_kv_mtp(&m, backend, 5000, 4, 0, 2, 3, true).unwrap();
+        assert!(gm.kv_unified());
+        assert!(gm.mtp.is_some(), "fixture must load the MTP draft head onto the slots");
+        assert_eq!(gm.kv_caps(), &[1666, 1666, 1666]);
+        gm.cache_ram = 64 << 20;
+        let (owner, scope) = (7u64, Scope::new(7, None));
+        gm.owner = owner;
+        gm.conversation = None;
+        let a: Vec<u32> = (0..1800).map(|i| 1 + ((i * 7 + 3) % 15) as u32).collect();
+        let b: Vec<u32> = (0..1801).map(|i| 1 + ((i * 5 + 9) % 15) as u32).collect();
+        let (ka, kb) = (1799usize, 1800usize);
+
+        // A grows slot 0 to 2048 and reclaims the idle slot 1; slot 2 stays at its base capacity.
+        gm.use_slot(0);
+        let (_, r0) = gm.prefill_cached(&a, 0, ka).unwrap();
+        assert_eq!(r0, 0);
+        assert_eq!(gm.kv_caps(), &[2048, 1, 1666]);
+        assert_eq!(gm.slot_saved(0).0, &a[..ka]);
+        assert_eq!(gm.slot_saved_scope(0), &scope);
+
+        // B grows slot 2 to 2048 while A remains resident in slot 0 (growth reuses the already-reclaimed slot 1).
+        gm.use_slot(2);
+        let (_, rb0) = gm.prefill_cached(&b, 0, kb).unwrap();
+        assert_eq!(rb0, 0);
+        assert_eq!(gm.kv_caps(), &[2048, 1, 2048]);
+        assert_eq!(gm.slot_saved(2).0, &b[..kb]);
+        assert_eq!(gm.slot_saved(0).0, &a[..ka], "A must still be resident before the image turn");
+
+        // Image turn of A on A's slot: the MTP head is set aside and the slot reset; the saved A boundary must be
+        // preserved before that reset, with the head-shaped buffers still present.
+        gm.use_slot(0);
+        gm.owner = owner;
+        gm.conversation = None;
+        let mut base_ids = vec![4u32; 300];
+        base_ids.extend([1, 2, 3]); // vision_start, image_pad, vision_end
+        base_ids.extend(vec![5u32; 300]);
+        let p = crate::vision::expand_images(&base_ids, 1, 3, 2, &[(2, 2)]).unwrap();
+        assert_eq!(p.ids.len(), 606);
+        let embs = vec![vec![vec![0.1f32; 64]; p.images[0].n_tokens()]];
+        let hashes = [7u64];
+        let (image_logits, image_reused) = gm.prefill_image_cached_with(&p, &embs, &hashes, 0, 0, &mut |_| Ok(()))
+            .unwrap_or_else(|e| panic!("image prompt failed: {e:#}"));
+        assert!(!image_logits.is_empty());
+        assert_eq!(image_reused, 0);
+        assert!(gm.mtp.is_none() && gm.drafts_off.is_some(),
+            "the fixture must actually enter the MTP head / drafts_off image branch");
+        assert!(gm.parked.iter().any(|pk| pk.ids == a[..ka] && pk.scope == scope),
+            "the image-source saved boundary A must be parked in the bounded L2 pool before reset");
+
+        // Returning A with its saved boundary must restore the pre-image prefix from L2 (no re-prefill of A)
+        // while B remains resident in slot 2.
+        gm.use_slot(0);
+        gm.owner = owner;
+        gm.conversation = None;
+        let (logits_a, r1) = gm.prefill_cached(&a, 0, ka)
+            .unwrap_or_else(|e| panic!("returning A failed: {e:#}"));
+        assert!(logits_a.iter().all(|x| x.is_finite()));
+        assert!(gm.mtp.is_some() && gm.drafts_off.is_none(), "returning text takes the MTP head back");
+        assert_eq!(r1, ka, "returning A must reuse the pre-image saved prefix from L2");
+        assert_eq!(gm.slot_saved(0).0, &a[..ka]);
+        assert_eq!(gm.slot_saved_scope(0), &scope);
+        assert_eq!(gm.kv_caps(), &[2048, 1, 2048]);
+        let snapshot = gm.parked_cache_snapshot();
+        assert!(snapshot.hits >= 1 && snapshot.restores >= 1, "the restored prefix must count as an L2 restore");
+        assert!(snapshot.bytes <= gm.cache_ram as u64, "the bounded L2 pool must stay within cache_ram");
+
+        // Returning B reuses B's resident saved prefix as well: neither unscoped context lost its state.
+        gm.use_slot(2);
+        gm.owner = owner;
+        gm.conversation = None;
+        let (logits_b, r2) = gm.prefill_cached(&b, 0, kb)
+            .unwrap_or_else(|e| panic!("returning B failed: {e:#}"));
+        assert!(logits_b.iter().all(|x| x.is_finite()));
+        assert_eq!(r2, kb, "returning B must reuse its resident saved prefix");
+        assert_eq!(gm.slot_saved(2).0, &b[..kb]);
+        assert_eq!(gm.slot_saved_scope(2), &scope);
+
+        for s in 0..3 {
+            let cap = gm.kv_caps()[s];
+            assert_coherent_slot(&gm, s, cap);
+        }
+        assert!(gm.kv_invalid.iter().all(|&v| !v));
+        assert!(gm.kv_request.iter().all(Option::is_none), "no whole-prompt reservation may remain");
+        assert!(gm.parked_cache_snapshot().bytes <= gm.cache_ram as u64);
+        assert_quota_clean(&gm, &control);
+    }
+
     /// Issue #200: a token-budget-fitting prompt whose exact whole-prompt target does not fit the device headroom
     /// (with every other slot active, so no eligible victim) must fail at admission, before any cache/prefill
     /// mutation or forward. On the base revision the first `sys` phase grows the slot and runs forwards, then a
