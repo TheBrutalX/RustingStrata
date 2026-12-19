@@ -3471,6 +3471,11 @@ impl<'a> GpuModel<'a> {
         (if s == self.cur { self.rope_offset != 0 } else { self.seqs[s].rope != 0 }) || self.windowed(s)
     }
 
+    /// Current position, including any prefix reused for this prompt.
+    pub fn slot_position(&self, s: usize) -> usize {
+        if s == self.cur { self.pos } else { self.seqs[s].pos }
+    }
+
     /// Whether the live sequence can be cut back to a shorter prefix: no recurrent layers and no auxiliary ring or
     /// draft state that exists only at the end of the sequence (all parts must qualify).
     fn live_rewind_safe(&self) -> bool {
@@ -5152,7 +5157,7 @@ impl<'a> GpuModel<'a> {
             if let (Some(arena), Some(cache)) = (q.pf_arena.as_ref(), q.cache.as_mut()) {
                 let end = arena.addr() + arena.len() as u64;
                 let limit = end.saturating_sub(prefill::Scratch::slab_bytes(q.m, chunk) as u64) & !15;
-                let (pools_end, moved) = match cache.fit_below(&*q.gpu, limit) {
+                let (pools_end, moved) = match cache.fit_below(q.m, &*q.gpu, limit) {
                     Ok(v) => v,
                     Err(e) => { let _ = q.gpu.graph_clear(); return Err(e) }
                 };
@@ -5185,7 +5190,7 @@ impl<'a> GpuModel<'a> {
                         None => return Err(e).with_context(|| format!("prefill buffer of {chunk} tokens")),
                         Some(old) => {
                             let want = prefill::Scratch::slab_bytes(q.m, old);
-                            let (pools_end, moved) = match cache.fit_below(&*q.gpu, end.saturating_sub(want as u64) & !15) {
+                            let (pools_end, moved) = match cache.fit_below(q.m, &*q.gpu, end.saturating_sub(want as u64) & !15) {
                                 Ok(v) => v,
                                 Err(e2) => { let _ = q.gpu.graph_clear(); return Err(e2) }
                             };
