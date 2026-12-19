@@ -4697,6 +4697,147 @@ mod tests {
         assert_quota_clean(&gm, &control);
     }
 
+    /// Issue #239: repeated image turns must reuse the image-shifted saved prefix even when an interleaved text
+    /// turn restores the draft head and the scheduler released the idle image slot (parking its head-aside prefix
+    /// in L2) before the next image turn. On the base revision `reset_idle_image_slot` and `prefill_image_body` drop
+    /// the image prefix and the next image prompt reuses 0 tokens.
+    #[test]
+    fn unified_image_prefix_reuses_across_interleaved_text_and_reset_idle() {
+        use crate::gpu_model::Scope;
+        let path = write_tiny_mtp_gguf("image_prefix_reuse_239", 0);
+        let gg = Gguf::open(&path.0).unwrap();
+        let m = Model::load(&gg).unwrap();
+        let (backend, control) = StubBackend::new_with_control();
+        let mut gm = GpuModel::load_slots_kv_mtp(&m, backend, 5000, 4, 0, 2, 3, true).unwrap();
+        assert!(gm.kv_unified());
+        assert!(gm.mtp.is_some(), "fixture must load the MTP draft head onto the slots");
+        gm.cache_ram = 64 << 20;
+        let (owner, scope) = (7u64, Scope::new(7, None));
+        gm.owner = owner;
+        gm.conversation = None;
+        // ~1706 rows, above the 1666 base share: the image turn grows slot 0 to 2048 and reclaims an idle slot.
+        let mut base_ids = vec![4u32; 850];
+        base_ids.extend([1, 2, 3]); // vision_start, image_pad, vision_end
+        base_ids.extend(vec![5u32; 850]);
+        let p = crate::vision::expand_images(&base_ids, 1, 3, 2, &[(2, 2)]).unwrap();
+        assert!(p.ids.len() > 1666, "the image prompt must exceed the base per-slot share");
+        let embs = vec![vec![vec![0.1f32; 64]; p.images[0].n_tokens()]];
+        let hashes = [7u64];
+        let keys = p.cache_keys(&hashes);
+        let keep = p.ids.len() - 1;
+
+        gm.use_slot(0);
+        let (_, r0) = gm.prefill_image_cached_with(&p, &embs, &hashes, 0, keep, &mut |_| Ok(()))
+            .unwrap_or_else(|e| panic!("first image prompt failed: {e:#}"));
+        assert_eq!(r0, 0);
+        assert!(gm.mtp.is_none() && gm.drafts_off.is_some(), "fixture must enter the head-aside image branch");
+        assert_eq!(gm.kv_caps()[0], 2048, "the image prompt must grow its slot above the base share");
+        assert!(gm.kv_caps()[1] == 1 || gm.kv_caps()[2] == 1, "the growth must reclaim an idle victim");
+        assert_eq!(gm.slot_saved(0).0, &keys[..keep]);
+        assert_eq!(gm.slot_saved_scope(0), &scope);
+
+        // Scheduler-style idle release parks the head-aside image prefix in L2 and resets the shifted slot.
+        assert!(gm.reset_idle_image_slot(0).unwrap());
+        assert_eq!(gm.kv_caps()[0], 1666, "the released image slot returns to the base share");
+        assert!(gm.slot_saved(0).0.is_empty());
+        assert_eq!(gm.parked_cache_snapshot().entries, 1, "the image prefix must be parked while idle");
+
+        // An interleaved text turn on another slot takes the draft head back and leaves the parked image state alone.
+        let text: Vec<u32> = (0..80).map(|i| 1 + ((i * 3 + 1) % 15) as u32).collect();
+        gm.use_slot(1);
+        gm.owner = owner;
+        gm.conversation = None;
+        let (_, rt) = gm.prefill_cached(&text, 0, text.len() - 1).unwrap();
+        assert_eq!(rt, 0);
+        assert!(gm.mtp.is_some() && gm.drafts_off.is_none(), "text takes the MTP head back");
+
+        // The repeated image turn (head present again) restores the saved prefix from L2 instead of prefilling it.
+        gm.use_slot(0);
+        gm.owner = owner;
+        gm.conversation = None;
+        let (logits, r1) = gm.prefill_image_cached_with(&p, &embs, &hashes, 0, keep, &mut |_| Ok(()))
+            .unwrap_or_else(|e| panic!("repeated image prompt failed: {e:#}"));
+        assert!(logits.iter().all(|x| x.is_finite()));
+        assert_eq!(r1, keep, "the repeated image prompt must reuse the saved image prefix from L2");
+        assert_eq!(gm.slot_saved(0).0, &keys[..keep]);
+        assert_eq!(gm.slot_saved_scope(0), &scope);
+        assert!(gm.mtp.is_none() && gm.drafts_off.is_some());
+        let snapshot = gm.parked_cache_snapshot();
+        assert!(snapshot.hits >= 1 && snapshot.restores >= 1, "the restored image prefix must count as an L2 restore");
+        assert!(snapshot.bytes <= gm.cache_ram as u64);
+        for s in 0..3 { assert_coherent_slot(&gm, s, gm.kv_caps()[s]); }
+        assert!(gm.kv_invalid.iter().all(|&v| !v));
+        assert!(gm.kv_request.iter().all(Option::is_none), "no whole-prompt reservation may remain");
+        assert_quota_clean(&gm, &control);
+    }
+
+    /// Issue #239: a text state saved with the MTP head present must survive an interleaved image turn.
+    /// `drafts_back` restores the head, synchronizes it to the slot and rewinds only the live tail beyond the
+    /// saved boundary, so the returning text prompt reuses the saved prefix with `mtp_synced()` true instead of
+    /// resetting the slot. On the base revision `drafts_back` resets the slot and the returning text reuses 0.
+    #[test]
+    fn unified_text_prefix_survives_an_image_turn_with_mtp() {
+        use crate::gpu_model::Scope;
+        let path = write_tiny_mtp_gguf("text_prefix_reuse_239", 0);
+        let gg = Gguf::open(&path.0).unwrap();
+        let m = Model::load(&gg).unwrap();
+        let (backend, control) = StubBackend::new_with_control();
+        let mut gm = GpuModel::load_slots_kv_mtp(&m, backend, 5000, 4, 0, 2, 3, true).unwrap();
+        assert!(gm.kv_unified());
+        assert!(gm.mtp.is_some(), "fixture must load the MTP draft head onto the slots");
+        gm.cache_ram = 64 << 20;
+        let (owner, scope) = (7u64, Scope::new(7, None));
+        gm.owner = owner;
+        gm.conversation = None;
+        // ~1800 rows, above the 1666 base share: the text turn grows slot 0 to 2048 and reclaims an idle slot.
+        let a: Vec<u32> = (0..1800).map(|i| 1 + ((i * 7 + 3) % 15) as u32).collect();
+        let ka = 1799usize;
+
+        gm.use_slot(0);
+        let (_, r0) = gm.prefill_cached(&a, 0, ka).unwrap();
+        assert_eq!(r0, 0);
+        assert_eq!(gm.kv_caps()[0], 2048, "the text prompt must grow its slot above the base share");
+        assert!(gm.kv_caps()[1] == 1 || gm.kv_caps()[2] == 1, "the growth must reclaim an idle victim");
+        assert_eq!(gm.slot_saved(0).0, &a[..ka]);
+        assert_eq!(gm.slot_saved_scope(0), &scope);
+
+        // An image turn on another slot takes the draft head aside; the text slot's saved state stays resident.
+        let mut base_ids = vec![4u32; 40];
+        base_ids.extend([1, 2, 3]);
+        base_ids.extend(vec![5u32; 40]);
+        let p = crate::vision::expand_images(&base_ids, 1, 3, 2, &[(2, 2)]).unwrap();
+        let embs = vec![vec![vec![0.1f32; 64]; p.images[0].n_tokens()]];
+        let hashes = [7u64];
+        gm.use_slot(1);
+        gm.owner = owner;
+        gm.conversation = None;
+        let (_, rimg) = gm.prefill_image_cached_with(&p, &embs, &hashes, 0, p.ids.len() - 1, &mut |_| Ok(()))
+            .unwrap_or_else(|e| panic!("image prompt failed: {e:#}"));
+        assert_eq!(rimg, 0);
+        assert!(gm.mtp.is_none() && gm.drafts_off.is_some());
+
+        // Returning with an extended text prompt reuses the saved prefix and re-synchronizes the MTP head.
+        let mut a2 = a.clone();
+        a2.extend([6u32, 7, 8, 9]);
+        let ka2 = a2.len() - 1;
+        gm.use_slot(0);
+        gm.owner = owner;
+        gm.conversation = None;
+        let (logits, r1) = gm.prefill_cached(&a2, 0, ka2)
+            .unwrap_or_else(|e| panic!("returning text failed: {e:#}"));
+        assert!(logits.iter().all(|x| x.is_finite()));
+        assert_eq!(r1, ka, "returning text must reuse the prefix saved before the image turn");
+        assert!(gm.mtp.is_some() && gm.drafts_off.is_none());
+        assert!(gm.mtp_synced(), "the MTP head must be synchronized after the kept prefix prefill");
+        assert_eq!(gm.slot_saved(0).0, &a2[..ka2]);
+        assert_eq!(gm.slot_saved_scope(0), &scope);
+        for s in 0..3 { assert_coherent_slot(&gm, s, gm.kv_caps()[s]); }
+        assert!(gm.kv_invalid.iter().all(|&v| !v));
+        assert!(gm.kv_request.iter().all(Option::is_none), "no whole-prompt reservation may remain");
+        assert!(gm.parked_cache_snapshot().bytes <= gm.cache_ram as u64);
+        assert_quota_clean(&gm, &control);
+    }
+
     /// Issue #200: a token-budget-fitting prompt whose exact whole-prompt target does not fit the device headroom
     /// (with every other slot active, so no eligible victim) must fail at admission, before any cache/prefill
     /// mutation or forward. On the base revision the first `sys` phase grows the slot and runs forwards, then a
