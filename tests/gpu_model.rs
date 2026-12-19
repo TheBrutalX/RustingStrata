@@ -2536,6 +2536,166 @@ fn unified_l3_backup_preserves_victim_and_restores_aba_parity() {
     let _ = std::fs::remove_dir_all(&base);
 }
 
+/// Issue #234 GPU parity (written now; pending an authorised GPU/model window): Qwen4-35B-A3B with its MTP head
+/// and a real mmproj runs two long same-owner unscoped contexts A/B, an image turn on A, then returns to A and B
+/// under `--kv-unified` slot pressure with a bounded L2 pool. Both restored states, logits and greedy continuations
+/// must match fresh-prefill oracles, with coherent capacities, valid slots and no leaked reservation.
+#[test]
+fn qwen4_image_turn_preserves_saved_prefix_parity_aba() {
+    let _gpu = common::gpu_lock();
+    let Some(p) = common::qwen4_path() else { return };
+    let mm = std::env::var_os("STRATA_QWEN4_MMPROJ").map(std::path::PathBuf::from)
+        .filter(|m| m.exists())
+        .or_else(|| rusting_strata::vision::find_sibling(&p));
+    let Some(mm) = mm else {
+        eprintln!("SKIP: no Qwen4 mmproj next to {} or in STRATA_QWEN4_MMPROJ", p.display());
+        return
+    };
+    let g = Gguf::open(&p).unwrap();
+    let m = Model::load(&g).unwrap();
+    let tok = Tokenizer::from_gguf(&g).unwrap();
+    let a_full = tok.encode(&"The quick brown fox jumps over the lazy dog. ".repeat(600)).unwrap();
+    let b_full = tok.encode(&"Rivers and mountains shape the weather of a valley. ".repeat(600)).unwrap();
+    if a_full.len() < 1801 || b_full.len() < 1801 {
+        eprintln!("SKIP: Qwen4 tokenizer produced {} / {} tokens, need 1801", a_full.len(), b_full.len());
+        return
+    }
+    let a = &a_full[..1800];
+    let b = &b_full[..1801];
+    let (ka, kb, owner) = (1799usize, 1800usize, 7u64);
+    let proj = rusting_strata::vision::VisionProjector::open(&mm).unwrap();
+    let img = image::RgbImage::from_pixel(64, 64, image::Rgb([200, 0, 0]));
+    let pre = proj.preprocess(&img).unwrap();
+    let (nx, ny) = proj.count_tokens(pre.width, pre.height).unwrap();
+    let feats = proj.encode(&pre).unwrap();
+    let (vs, ve, vp) = (
+        tok.token_id("<|vision_start|>").expect("vision_start token"),
+        tok.token_id("<|vision_end|>").expect("vision_end token"),
+        tok.token_id("<|image_pad|>").expect("image_pad token"),
+    );
+    let mut base = tok.encode("<|im_start|>user\nContext A: ").unwrap();
+    base.extend_from_slice(&[vs, vp, ve]);
+    base.extend(tok.encode("\nWhat is the main color of this image?<|im_end|>\n<|im_start|>assistant\n").unwrap());
+    let image_prompt = rusting_strata::vision::expand_images(&base, vs, ve, vp, &[(nx, ny)]).unwrap();
+    assert_eq!(image_prompt.images.len(), 1);
+    let embs = vec![feats];
+    let hashes = [0x234_u64];
+    let mut saw_gpu = false;
+    for (bk, gpu) in common::backends() {
+        saw_gpu = true;
+        eprintln!("backend {bk}");
+        let mut gm = GpuModel::load_slots_kv_mtp(&m, gpu, 5000, 64, 512 << 20, 1, 3, true).unwrap();
+        gm.adapt_every = 0;
+        gm.cache_ram = 1 << 30;
+        gm.owner = owner;
+        gm.conversation = None;
+        assert!(gm.kv_unified());
+        assert!(gm.mtp_active(), "{bk}: Qwen4 fixture must load the MTP head onto the slots");
+        // Fresh A on slot 0 and fresh B on slot 2: both grow to 2048 past the 1666 base share, the first growth
+        // reclaiming only idle slot 1, the second fitting without touching A.
+        gm.use_slot(0);
+        gm.prefill_cached(a, 0, ka).unwrap();
+        assert_eq!(gm.slot_saved(0).0, &a[..ka]);
+        gm.use_slot(2);
+        gm.prefill_cached(b, 0, kb).unwrap();
+        assert_eq!(gm.slot_saved(2).0, &b[..kb]);
+        assert_eq!(gm.kv_caps(), &[2048, 1, 2048]);
+        // Image turn on A's slot with the real projector; the MTP head is set aside.
+        gm.use_slot(0);
+        gm.owner = owner;
+        gm.conversation = None;
+        let (_, image_reused) = gm.prefill_image_cached_with(&image_prompt, &embs, &hashes, 0, 0, &mut |_| Ok(()))
+            .unwrap_or_else(|e| panic!("{bk}: Qwen4+mmproj image turn failed: {e:#}"));
+        assert_eq!(image_reused, 0);
+        assert!(!gm.mtp_active(), "{bk}: fixture must enter the MTP head / drafts_off image branch");
+        // Returning A restores its pre-image saved prefix.
+        gm.use_slot(0);
+        gm.owner = owner;
+        gm.conversation = None;
+        let (logits_a, reused_a) = gm.prefill_cached(a, 0, ka).unwrap();
+        assert_eq!(reused_a, ka, "{bk}: returning A must reuse its preserved prefix");
+        assert_eq!(gm.slot_tokens(0), a);
+        assert_eq!(gm.slot_saved(0).0, &a[..ka]);
+        assert_eq!(gm.slot_saved_scope(0).owner, owner);
+        let state_a = (gm.slot_tokens(0).to_vec(), gm.slot_saved(0).0.to_vec(), gm.slot_saved_scope(0).clone());
+        let mut greedy_a = Vec::new();
+        let mut la = logits_a.clone();
+        for _ in 0..4 {
+            let t = ops::argmax(&la) as u32;
+            greedy_a.push(t);
+            la = gm.step(t).unwrap();
+        }
+        // Returning B reuses B's saved prefix too.
+        gm.use_slot(2);
+        gm.owner = owner;
+        gm.conversation = None;
+        let (logits_b, reused_b) = gm.prefill_cached(b, 0, kb).unwrap();
+        assert_eq!(reused_b, kb, "{bk}: returning B must reuse its saved prefix");
+        assert_eq!(gm.slot_tokens(2), b);
+        assert_eq!(gm.slot_saved(2).0, &b[..kb]);
+        assert_eq!(gm.slot_saved_scope(2).owner, owner);
+        let state_b = (gm.slot_tokens(2).to_vec(), gm.slot_saved(2).0.to_vec(), gm.slot_saved_scope(2).clone());
+        let mut greedy_b = Vec::new();
+        let mut lb = logits_b.clone();
+        for _ in 0..4 {
+            let t = ops::argmax(&lb) as u32;
+            greedy_b.push(t);
+            lb = gm.step(t).unwrap();
+        }
+        for slot in 0..3 {
+            assert!(gm.kv_slot_capacity_coherent(slot), "{bk}: slot {slot} incoherent");
+            assert!(!gm.kv_slot_invalid_flag(slot), "{bk}: slot {slot} invalid");
+            assert!(!gm.kv_slot_has_pending_request(slot), "{bk}: slot {slot} leaked reservation");
+        }
+        assert!(gm.parked_cache_snapshot().bytes <= gm.cache_ram as u64);
+        drop(gm);
+        // Fresh-prefill oracle for both sequences: compare exact state, logits and greedy output.
+        let gpu2 = common::backend(bk).expect("oracle backend");
+        let mut oracle = GpuModel::load_slots_kv_mtp(&m, gpu2, 5000, 64, 512 << 20, 1, 3, true).unwrap();
+        oracle.adapt_every = 0;
+        oracle.cache_ram = 1 << 30;
+        oracle.owner = owner;
+        oracle.conversation = None;
+        oracle.use_slot(0);
+        let (fresh_a, _) = oracle.prefill_cached(a, 0, ka).unwrap();
+        assert_eq!(oracle.slot_tokens(0), state_a.0, "{bk}: restored A token history differs from fresh A");
+        assert_eq!(oracle.slot_saved(0).0, state_a.1, "{bk}: restored A saved boundary differs from fresh A");
+        assert_eq!(oracle.slot_saved_scope(0), &state_a.2, "{bk}: restored A saved scope differs from fresh A");
+        let mut fresh_greedy_a = Vec::new();
+        let mut lfa = fresh_a.clone();
+        for _ in 0..4 {
+            let t = ops::argmax(&lfa) as u32;
+            fresh_greedy_a.push(t);
+            lfa = oracle.step(t).unwrap();
+        }
+        assert_eq!(greedy_a, fresh_greedy_a, "{bk}: restored A greedy tokens differ from fresh A");
+        let diff_a = max_diff(&logits_a, &fresh_a);
+        let range_a = fresh_a.iter().copied().fold(f32::MIN, f32::max) - fresh_a.iter().copied().fold(f32::MAX, f32::min);
+        assert!(diff_a <= 0.05 * range_a, "{bk}: restored A logits differ from fresh by {diff_a} (range {range_a})");
+        oracle.use_slot(0);
+        oracle.reset().unwrap();
+        oracle.owner = owner;
+        oracle.conversation = None;
+        let (fresh_b, _) = oracle.prefill_cached(b, 0, kb).unwrap();
+        assert_eq!(oracle.slot_tokens(0), state_b.0, "{bk}: restored B token history differs from fresh B");
+        assert_eq!(oracle.slot_saved(0).0, state_b.1, "{bk}: restored B saved boundary differs from fresh B");
+        assert_eq!(oracle.slot_saved_scope(0), &state_b.2, "{bk}: restored B saved scope differs from fresh B");
+        let mut fresh_greedy_b = Vec::new();
+        let mut lfb = fresh_b.clone();
+        for _ in 0..4 {
+            let t = ops::argmax(&lfb) as u32;
+            fresh_greedy_b.push(t);
+            lfb = oracle.step(t).unwrap();
+        }
+        assert_eq!(greedy_b, fresh_greedy_b, "{bk}: restored B greedy tokens differ from fresh B");
+        let diff_b = max_diff(&logits_b, &fresh_b);
+        let range_b = fresh_b.iter().copied().fold(f32::MIN, f32::max) - fresh_b.iter().copied().fold(f32::MAX, f32::min);
+        assert!(diff_b <= 0.05 * range_b, "{bk}: restored B logits differ from fresh by {diff_b} (range {range_b})");
+        eprintln!("{bk} image-turn A/B parity: dA={diff_a}/{range_a} dB={diff_b}/{range_b} greedyA={greedy_a:?} greedyB={greedy_b:?}");
+    }
+    if !saw_gpu { eprintln!("SKIP: no GPU backend opened"); }
+}
+
 /// A prompt that continues only a prefix of the slot's live sequence (the client lost the reply's last token, e.g.
 /// a reply cut mid-token by `max_tokens`) reuses the common prefix: the write cursor moves back when the model can
 /// rewind.
