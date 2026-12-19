@@ -11,6 +11,24 @@ use crate::weights::Prefetch;
 use rayon::prelude::*;
 use super::pf_prof::{self, Pp};
 
+/// Bounded, content-free facts for the unified-cache divergence trace. Only lengths, indices and a fixed-width
+/// hash of a few token ids are ever logged -- never prompt text, token ids, owner, conversation or API key.
+fn trace_common(a: &[u32], b: &[u32]) -> (usize, usize) {
+    let n = a.len().min(b.len());
+    let mut i = 0;
+    while i < n && a[i] == b[i] { i += 1; }
+    (i, i)
+}
+
+fn trace_fingerprint(tokens: &[u32], at: usize) -> u64 {
+    let mut h = 0xcbf29ce484222325u64;
+    for &t in tokens.iter().skip(at).take(8) {
+        h ^= t as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
 /// What one part of a pipelined prefill hands the next: the chunk's `n` hidden-row values in `buf` (pinned, reused)
 /// or else in `xs`, and the PLE input.
 #[derive(Default)]
@@ -731,6 +749,18 @@ impl GpuModel<'_> {
         // usable (reset-then-unpark). A failure propagates with the slot still invalid and the candidate parked.
         self.recover_invalid_slot(self.cur)?;
         let shifted = self.rope_offset != 0;
+        // Verbose-only divergence facts, captured before `reuse_live` can rewind the live sequence. Nothing is
+        // computed when verbosity is off, so the hot path is unchanged.
+        let trace = if crate::term::verbose() {
+            let scope = self.request_scope();
+            let live_ids = self.slot_tokens(self.cur);
+            let (live_common, live_diff) = trace_common(&tokens[..keep], live_ids);
+            let (saved_common, saved_diff) = trace_common(&tokens[..keep], &self.saved_ids);
+            let stash = self.sys.as_ref().filter(|_| self.sys_scope.matches(scope.owner, scope.conversation.as_deref()))
+                .map_or(0, |s| s.3.len());
+            let fp = trace_fingerprint(&tokens[..keep], live_diff.min(keep));
+            Some((live_ids.len(), live_common, live_diff, self.saved_ids.len(), saved_common, saved_diff, stash, self.rope_offset, fp))
+        } else { None };
         let live = self.reuse_live(tokens, keep)?;
         self.rope_offset = 0;
         // As `cache_begin`: a new sequence starts a new reply, so a mark left by the previous one cannot match.
@@ -744,6 +774,9 @@ impl GpuModel<'_> {
         // every slot. A parked state is a hit only for the same scope, an exact saved-token prefix, buffers that fit,
         // and a feasible exact growth plan (checked in `unpark_unified` before anything is removed or reclaimed).
         let best = self.best_parked_prefix(scope.owner, scope.conversation.as_deref(), tokens, keep);
+        if let Some((live_len, live_common, live_diff, saved_len, saved_common, saved_diff, stash, rope, fp)) = trace {
+            crate::detail!("cache_begin_unified trace: keep={keep} live={live_len} live_common={live_common} live_diff={live_diff} saved={saved_len} saved_common={saved_common} saved_diff={saved_diff} stash={stash} best_parked={} shifted={shifted} rope={rope} fp={fp:x}", best.map_or(0, |(n, _)| n));
+        }
         if let Some((n, handle)) = best
             && n > live
             && (!extends || n > hit)
@@ -2035,13 +2068,28 @@ impl GpuModel<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::{GpuModel, Mixer, pack_expert_rows, split_cpu_experts};
+    use super::{GpuModel, Mixer, pack_expert_rows, split_cpu_experts, trace_common, trace_fingerprint};
     use crate::backend::{Backend, Buf, GpuTensor, KvQuota, KvQuotaStats};
     use crate::gguf::Gguf;
     use crate::model::Model;
     use crate::quant::GgmlType;
     use crate::rope::RopeParams;
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
+    #[test]
+    fn divergence_trace_fields_are_bounded_and_content_free() {
+        let a = [11u32, 22, 33, 44, 55, 66, 77, 88, 99, 100];
+        let b = [11u32, 22, 33, 44, 99, 55];
+        assert_eq!(trace_common(&a, &b), (4, 4));
+        assert_eq!(trace_common(&a, &a), (10, 10));
+        assert_eq!(trace_common(&[], &a), (0, 0));
+        // The fingerprint is a fixed-width hash of at most 8 token ids, stable for the same tokens and
+        // position; it is not a reversible encoding of prompt content.
+        let fp = trace_fingerprint(&a, 4);
+        assert_eq!(fp, trace_fingerprint(&a, 4));
+        assert_ne!(fp, trace_fingerprint(&b, 4));
+        assert_eq!(trace_fingerprint(&a, 100), 0xcbf29ce484222325u64);
+    }
 
     /// The owner of a stub `Buf`: returns its bytes to the backend's live counter when the buffer is dropped.
     struct LiveBytes {
