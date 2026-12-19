@@ -1871,12 +1871,12 @@ fn serve_parallel3_archive_l3_backup_aba_under_pressure() {
     if let Err(e) = result { panic!("{e}") }
 }
 
-/// Issue #235 Rule 15 E2E (`--parallel 3 --kv-unified`, written now; pending an authorised GPU/model window): two
-/// same-owner, unscoped (`conversation_id` absent) contexts A and B alternate A→B→A→B→A under unified slot pressure
-/// (prefixes above the base share force growth/reclaim) and a 1 MB RAM pool (`--cache-ram 1`) so parked states spill
-/// instead of staying resident. Returning contexts must report cached tokens > 0 with valid replies, all three slots
-/// remain visible/healthy, archive entries never mix owners, and the server survives a final health check. Model-
-/// and GPU-gated like `serve_unified_park_reuses_unscoped_contexts`.
+/// Issue #235 Rule 15 E2E (`--parallel 3 --kv-unified`): two same-owner, unscoped (`conversation_id` absent)
+/// contexts A and B alternate A→B→A→B→A under unified slot pressure (prefixes above the base share force
+/// growth/reclaim) and a 256 MB RAM pool (`--cache-ram 268435456`) that can hold the victim's required L2 snapshot
+/// (a 1 MB pool rejects reclaim at admission before the growth precheck is reached). Returning contexts must report
+/// cached tokens > 0 with valid replies, all three slots remain visible/healthy, archive entries never mix owners,
+/// and the server survives a final health check. Model- and GPU-gated like `serve_unified_park_reuses_unscoped_contexts`.
 #[test]
 fn serve_parallel3_unified_headroom_guard_aba_pressure() {
     let Some(model) = std::env::var_os("STRATA_MODEL").filter(|p| std::path::Path::new(p).exists()) else {
@@ -1897,7 +1897,7 @@ fn serve_parallel3_unified_headroom_guard_aba_pressure() {
         let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_rustingstrata"));
         cmd.args(["serve", "--model"]).arg(&model)
             .args(["--gpu", "--backend", "cuda", "--kv", "q4", "--ctx", "4096", "--parallel", "3",
-                   "--kv-unified", "--cache-ram", "1", "--fixed-experts", "--addr", addr,
+                   "--kv-unified", "--cache-ram", "268435456", "--fixed-experts", "--addr", addr,
                    "--api-key", root, "--api-keys"]).arg(dir.path().join("keys.txt"))
             .arg("--slot-archive-dir").arg(&archive)
             .args(["--slot-archive-gb", "8", "--slot-archive-min-tokens", "1", "--slot-archive-min-delta", "1"]);
@@ -1917,7 +1917,7 @@ fn serve_parallel3_unified_headroom_guard_aba_pressure() {
         v["choices"][0]["message"]["content"].as_str().unwrap_or_default().trim().to_string()
     };
     // Two distinct unscoped contexts above the 4096/3 base share so a slot must grow and reclaim another slot under
-    // unified pressure; the 1 MB RAM pool makes the parked states spill/reload during the A/B alternation.
+    // unified pressure; the 256 MB RAM pool can hold the parked snapshot across the A/B alternation.
     let prompt = |tag: u32| -> String {
         format!("Agentic context {tag}: {}. Reply with one short word.",
                 (0..600).map(|i| (i + tag * 1000).to_string()).collect::<Vec<_>>().join(", "))
