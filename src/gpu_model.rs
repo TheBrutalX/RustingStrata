@@ -3123,6 +3123,23 @@ impl<'a> GpuModel<'a> {
         Ok(())
     }
 
+    /// Release an idle image-shifted slot before a text admission. The slot's M-RoPE-shifted rows can
+    /// never be reused for text, and normal unified admission refuses shifted slots as victims, so
+    /// leaving one idle could make a returning text request's plan fail victim eligibility even when
+    /// its saved prefix is preserved in L2/L3. Reset it back to the base capacity; the caller has
+    /// already verified scheduler idleness. Best-effort: returns `Ok(false)` for a non-shifted slot.
+    pub fn reset_idle_image_slot(&mut self, slot: usize) -> anyhow::Result<bool> {
+        if self.kv_budget == 0 || slot >= self.seqs.len() || self.slot_rope_offset(slot) == 0 {
+            return Ok(false);
+        }
+        let prev = self.cur;
+        if slot != prev { self.use_slot(slot); }
+        self.kv_clear_request(slot);
+        let r = self.reset();
+        if slot != prev { self.use_slot(prev); }
+        r.map(|()| true)
+    }
+
     /// Whether any linked model part marks slot `s` as poisoned by a failed resize.
     fn slot_invalid_chain(&self, s: usize) -> bool {
         self.kv_invalid.get(s).copied().unwrap_or(false)

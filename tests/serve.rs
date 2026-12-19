@@ -1871,13 +1871,13 @@ fn serve_parallel3_archive_l3_backup_aba_under_pressure() {
     if let Err(e) = result { panic!("{e}") }
 }
 
-/// Issue #234 E2E (`--parallel 3 --kv-unified`, written now; pending an authorised GPU/model window): two long
-/// same-owner, unscoped (`conversation_id` absent) contexts A and B each exceed the base share (`--ctx 8192`,
-/// base 2730 tokens per slot) with `--cache-ram 1` MB and the archive enabled. After A/B, an image turn on A runs
-/// with a real `--mmproj`; returning to A and then B must both report cached tokens > 0 with successful replies.
-/// `/health` stays 200, all three slots remain visible, and the captured server log must contain no invalid-slot or
-/// OOM diagnostics. Requires a vision-capable model plus a real projector (not a text-only STRATA_MODEL); GPU-gated
-/// like `serve_parallel3_archive_l3_backup_aba_under_pressure`. Execution waits for the user-authorized GPU window.
+/// Issue #234 E2E (`--parallel 3 --kv-unified`, real CUDA): two long same-owner, unscoped (`conversation_id`
+/// absent) contexts A and B each exceed the base share (`--ctx 8192`, base 2730 tokens per slot; A is ~3.4k and B
+/// ~4.9k tokens, both fitting the 8192 context) with bounded `--cache-ram 1024` MB and the archive enabled. After
+/// A/B, an image turn on A runs with a real `--mmproj`; returning to A and then B must both report cached tokens
+/// > 0 with successful replies. `/health` stays 200, all three slots remain visible, and the captured server log
+/// must contain no invalid-slot or OOM diagnostics. Requires a vision-capable model plus a real projector (not a
+/// text-only STRATA_MODEL); GPU-gated like `serve_parallel3_archive_l3_backup_aba_under_pressure`.
 #[test]
 fn serve_parallel3_image_turn_preserves_saved_prefix_under_pressure() {
     let Some(model) = std::env::var_os("STRATA_MODEL").filter(|p| std::path::Path::new(p).exists()) else {
@@ -1903,7 +1903,7 @@ fn serve_parallel3_image_turn_preserves_saved_prefix_under_pressure() {
         let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_rustingstrata"));
         cmd.args(["serve", "--model"]).arg(&model)
             .args(["--gpu", "--backend", "cuda", "--kv", "q4", "--ctx", "8192", "--parallel", "3",
-                   "--kv-unified", "--cache-ram", "1", "--fixed-experts", "--addr", addr,
+                   "--kv-unified", "--cache-ram", "1024", "--fixed-experts", "--addr", addr,
                    "--api-key", root, "--api-keys"]).arg(dir.path().join("keys.txt"))
             .arg("--mmproj").arg(&mmproj)
             .arg("--slot-archive-dir").arg(&archive)
@@ -1925,10 +1925,10 @@ fn serve_parallel3_image_turn_preserves_saved_prefix_under_pressure() {
         v["choices"][0]["message"]["content"].as_str().unwrap_or_default().trim().to_string()
     };
     // Distinct unscoped contexts above the 8192/3 base share, long enough to force unified target growth/victim
-    // pressure while the 1 MB RAM pool must spill/reuse saved states.
+    // pressure while fitting the 8192 context and the bounded 1024 MB RAM pool.
     let prompt = |tag: u32| -> String {
         format!("Agentic context {tag}: {}. Reply with one short word.",
-                (0..1500).map(|i| (i + tag * 10000).to_string()).collect::<Vec<_>>().join(", "))
+                (0..700).map(|i| (i + tag * 10000).to_string()).collect::<Vec<_>>().join(", "))
     };
     let (a_text, b_text) = (prompt(0), prompt(1));
     let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";

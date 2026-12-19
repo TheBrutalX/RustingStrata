@@ -8706,6 +8706,21 @@ impl Serving {
                     let Job::Chat { ids, keep, owner, conversation, .. } = &s.chats[j] else { break };
                     // Copy the scalars so the borrow of `s.chats` ends before the admission/archive hooks need `&mut s`.
                     let (owner, keep, conversation) = (*owner, *keep, conversation.clone());
+                    // An idle image-shifted slot cannot be a normal unified-admission victim (shifted state is
+                    // excluded fail-closed) and its M-RoPE rows are never reusable for text. Release such idle
+                    // slots before planning this text request so a returning context whose preserved prefix is
+                    // in L2/L3 does not fail the plan with a forbidden shifted victim (issue #234 F5).
+                    if g.kv_unified() {
+                        for i in 0..n {
+                            if sched_slot_idle(&s, &adm, i) && g.slot_rope_offset(i) != 0 {
+                                match g.reset_idle_image_slot(i) {
+                                    Ok(true) => say!("unified KV: released idle image-shifted slot {i} before text admission"),
+                                    Ok(false) => {}
+                                    Err(e) => say!("unified KV: releasing idle image-shifted slot {i}: {e:#}"),
+                                }
+                            }
+                        }
+                    }
                     // The bounded RAM pool is global, not attached to a slot: score its best exact prefix once for
                     // this request. When it beats the resident states, prefer an empty slot so the parked copy can be
                     // installed without discarding another conversation's state (issue #189).
