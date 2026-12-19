@@ -498,10 +498,18 @@ pub trait Backend: Send {
     fn memset(&self, dst: &Buf) -> anyhow::Result<()>;
     /// Free and total device memory in bytes.
     fn mem_info(&self) -> anyhow::Result<(usize, usize)>;
+    /// Bytes of raw driver-free memory a new allocation can rely on, excluding allocator-cached pool blocks whose
+    /// sizes are unknown. `None` means the backend cannot give this per-allocation-safe bound; the unified-KV growth
+    /// precheck then refuses fail-closed. This is deliberately narrower than `mem_info`, whose aggregate figure keeps
+    /// its placement semantics for other callers.
+    fn growth_driver_free(&self) -> anyhow::Result<Option<usize>> { Ok(None) }
     /// Wait for all queued device work.
     fn sync(&self) -> anyhow::Result<()>;
     /// `sync`, and the memory of dropped buffers is free for other programs after it.
     fn sync_freed(&self) -> anyhow::Result<()> { self.sync() }
+    /// Return unused allocator-pool blocks to the driver after queued frees complete. Backends without a reusable
+    /// pool no-op; only the unified-KV failure-recovery path calls this, never the healthy allocation path.
+    fn trim_pool(&self) -> anyhow::Result<()> { Ok(()) }
     /// Time work queued on the main stream. Record a stop after joining any dependent streams.
     fn device_timer(&self) -> anyhow::Result<Option<Box<dyn DeviceTimer>>> { Ok(None) }
     /// A second queue for host-to-device copies, so they run beside the kernels (a prompt chunk's expert staging).

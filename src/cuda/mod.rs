@@ -2134,6 +2134,14 @@ impl Backend for Gpu {
         Ok(((free + self.pool_cached()).min(total), total))
     }
 
+    /// Raw `cuMemGetInfo` free: bytes the driver can satisfy for a fresh allocation of any size. Pool blocks are
+    /// deliberately excluded because their per-block sizes are opaque and a smaller cached block cannot satisfy a
+    /// larger replacement buffer.
+    fn growth_driver_free(&self) -> anyhow::Result<Option<usize>> {
+        let (free, _) = self.ctx.mem_get_info()?;
+        Ok(Some(free))
+    }
+
     fn sync(&self) -> anyhow::Result<()> { self.wait() }
     // Dropped buffers are freed into CUDA's memory pool, which gives them back at a stream sync, not at `wait`'s event.
     // The copy queues too: a copy still queued there must not write into a buffer that is dropped next.
@@ -2141,6 +2149,23 @@ impl Backend for Gpu {
         self.side.synchronize()?;
         self.copy.synchronize()?;
         Ok(self.stream.synchronize()?)
+    }
+
+    /// Synchronize queued frees, then return every unused stream-ordered pool block to the driver. Used only by the
+    /// bounded unified-KV baseline recovery: a failed staged resize leaves the old buffers cached in the pool where
+    /// they cannot satisfy the fresh base allocation. Errors propagate to the recovery caller.
+    fn trim_pool(&self) -> anyhow::Result<()> {
+        self.sync_freed()?;
+        if !self.ctx.has_async_alloc() { return Ok(()); }
+        self.ctx.bind_to_thread()?;
+        use cudarc::driver::result::{device, mem_pool};
+        // SAFETY: the ordinal is the one of this context and the pool belongs to its device.
+        let pool = unsafe { device::get(self.ctx.ordinal() as i32).and_then(|d| device::get_mem_pool(d)) }
+            .map_err(|e| anyhow::anyhow!("CUDA memory pool lookup failed: {e}"))?;
+        // SAFETY: `pool` came from the driver; keeping zero bytes trims every unused block.
+        unsafe { mem_pool::trim_to(pool, 0) }
+            .map_err(|e| anyhow::anyhow!("cuMemPoolTrimTo failed: {e}"))?;
+        Ok(())
     }
 
     fn device_timer(&self) -> anyhow::Result<Option<Box<dyn DeviceTimer>>> {
