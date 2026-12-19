@@ -2108,6 +2108,18 @@ mod tests {
         fail_min: std::sync::Arc<AtomicUsize>,
         fail_once_min: std::sync::Arc<std::sync::Mutex<Option<usize>>>,
         mem_free: std::sync::Arc<AtomicUsize>,
+        /// Aggregate pool bytes `mem_info` adds to the raw driver-free figure; `growth_driver_free`
+        /// deliberately excludes them, like CUDA's opaque cached pool blocks.
+        pool_cached: std::sync::Arc<AtomicUsize>,
+        /// Maximum single allocation size the synthetic allocator can satisfy (`0` unlimited): models
+        /// cached pool blocks too small for a larger replacement while raw driver free is insufficient.
+        alloc_limit: std::sync::Arc<AtomicUsize>,
+        /// Number of upcoming `trim_pool` calls that fail with an injected error.
+        trim_fail: std::sync::Arc<AtomicUsize>,
+        /// Allocation-log index at each `trim_pool` call (proves recovery ordering).
+        trim_log: std::sync::Arc<std::sync::Mutex<Vec<usize>>>,
+        /// Report the growth-safety capability as unknown (`None`), exercising the fail-closed refusal.
+        driver_free_unknown: std::sync::Arc<std::sync::atomic::AtomicBool>,
         track_live: std::sync::Arc<std::sync::atomic::AtomicBool>,
         base_live: std::sync::Arc<AtomicUsize>,
         alloc_log: std::sync::Arc<std::sync::Mutex<Vec<usize>>>,
@@ -2118,6 +2130,18 @@ mod tests {
     impl StubControl {
         fn live_bytes(&self) -> usize { self.live.load(Ordering::Relaxed) }
         fn set_ceiling(&self, bytes: usize) { self.ceiling.store(bytes, Ordering::Relaxed); }
+        /// Extra allocator-cached pool bytes reported by `mem_info` but excluded from `growth_driver_free`.
+        fn set_pool_cached(&self, bytes: usize) { self.pool_cached.store(bytes, Ordering::Relaxed); }
+        fn pool_cached_bytes(&self) -> usize { self.pool_cached.load(Ordering::Relaxed) }
+        /// Fail any single allocation larger than `bytes` (`0` disables): a synthetic per-size limit.
+        fn arm_alloc_limit(&self, bytes: usize) { self.alloc_limit.store(bytes, Ordering::Relaxed); }
+        /// Fail the next `times` pool trims (0 disables).
+        fn arm_trim_failure(&self, times: usize) { self.trim_fail.store(times, Ordering::Relaxed); }
+        /// Allocation-log index at each pool trim, in call order.
+        fn trim_marks(&self) -> Vec<usize> { self.trim_log.lock().unwrap().clone() }
+        fn trim_count(&self) -> usize { self.trim_log.lock().unwrap().len() }
+        /// Make `growth_driver_free` return `None` (backend cannot prove a driver-free bound).
+        fn set_driver_free_unknown(&self, yes: bool) { self.driver_free_unknown.store(yes, Ordering::Relaxed); }
         /// Fail any allocation of at least `bytes`; `0` disables. The shrink's placeholders are tiny, so a
         /// threshold above them targets only the real replacement buffers allocated after the old set is freed.
         fn arm_fail_min(&self, bytes: usize) { self.fail_min.store(bytes, Ordering::Relaxed); }
@@ -2160,6 +2184,11 @@ mod tests {
         fail_min: std::sync::Arc<AtomicUsize>,
         fail_once_min: std::sync::Arc<std::sync::Mutex<Option<usize>>>,
         mem_free: std::sync::Arc<AtomicUsize>,
+        pool_cached: std::sync::Arc<AtomicUsize>,
+        alloc_limit: std::sync::Arc<AtomicUsize>,
+        trim_fail: std::sync::Arc<AtomicUsize>,
+        trim_log: std::sync::Arc<std::sync::Mutex<Vec<usize>>>,
+        driver_free_unknown: std::sync::Arc<std::sync::atomic::AtomicBool>,
         track_live: std::sync::Arc<std::sync::atomic::AtomicBool>,
         base_live: std::sync::Arc<AtomicUsize>,
         alloc_log: std::sync::Arc<std::sync::Mutex<Vec<usize>>>,
@@ -2176,6 +2205,11 @@ mod tests {
             let fail_min = std::sync::Arc::new(AtomicUsize::new(0));
             let fail_once_min = std::sync::Arc::new(std::sync::Mutex::new(None));
             let mem_free = std::sync::Arc::new(AtomicUsize::new(4 << 30));
+            let pool_cached = std::sync::Arc::new(AtomicUsize::new(0));
+            let alloc_limit = std::sync::Arc::new(AtomicUsize::new(0));
+            let trim_fail = std::sync::Arc::new(AtomicUsize::new(0));
+            let trim_log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let driver_free_unknown = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             let track_live = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             let base_live = std::sync::Arc::new(AtomicUsize::new(0));
             let alloc_log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -2189,6 +2223,11 @@ mod tests {
                 fail_min: std::sync::Arc::clone(&fail_min),
                 fail_once_min: std::sync::Arc::clone(&fail_once_min),
                 mem_free: std::sync::Arc::clone(&mem_free),
+                pool_cached: std::sync::Arc::clone(&pool_cached),
+                alloc_limit: std::sync::Arc::clone(&alloc_limit),
+                trim_fail: std::sync::Arc::clone(&trim_fail),
+                trim_log: std::sync::Arc::clone(&trim_log),
+                driver_free_unknown: std::sync::Arc::clone(&driver_free_unknown),
                 track_live: std::sync::Arc::clone(&track_live),
                 base_live: std::sync::Arc::clone(&base_live),
                 alloc_log: std::sync::Arc::clone(&alloc_log),
@@ -2196,7 +2235,18 @@ mod tests {
                 dtoh_count: std::sync::Arc::clone(&dtoh_count),
                 quota: std::sync::Arc::clone(&quota),
             });
-            (backend, StubControl { live, ceiling, fail_min, fail_once_min, mem_free, track_live, base_live, alloc_log, ops, dtoh_count, quota })
+            (backend, StubControl { live, ceiling, fail_min, fail_once_min, mem_free, pool_cached, alloc_limit,
+                trim_fail, trim_log, driver_free_unknown, track_live, base_live, alloc_log, ops, dtoh_count, quota })
+        }
+
+        /// Raw driver-free bytes: the reported `mem_free`, minus net allocations since tracking started. The
+        /// allocator pool is separate and added only by `mem_info`.
+        fn raw_free(&self) -> usize {
+            let reported = self.mem_free.load(Ordering::Relaxed);
+            if self.track_live.load(Ordering::Relaxed) {
+                let used = self.live.load(Ordering::Relaxed).saturating_sub(self.base_live.load(Ordering::Relaxed));
+                reported.saturating_sub(used)
+            } else { reported }
         }
 
         /// The raw allocation path (allocator log, injected failures and the physical ceiling).
@@ -2215,6 +2265,11 @@ mod tests {
             let fail_min = self.fail_min.load(Ordering::Relaxed);
             if fail_min != 0 && len >= fail_min {
                 anyhow::bail!("stub backend injected allocation failure for {len} bytes");
+            }
+            let limit = self.alloc_limit.load(Ordering::Relaxed);
+            if limit != 0 && len > limit {
+                anyhow::bail!("stub backend per-size allocation limit: {len} bytes exceeds {limit} bytes \
+                               (cached pool blocks are too small and raw driver free is insufficient)");
             }
             let ceiling = self.ceiling.load(Ordering::Relaxed);
             if ceiling != 0 {
@@ -2266,14 +2321,25 @@ mod tests {
         }
         fn memset(&self, _dst: &Buf) -> anyhow::Result<()> { Ok(()) }
         fn mem_info(&self) -> anyhow::Result<(usize, usize)> {
-            let reported = self.mem_free.load(Ordering::Relaxed);
-            let free = if self.track_live.load(Ordering::Relaxed) {
-                let used = self.live.load(Ordering::Relaxed).saturating_sub(self.base_live.load(Ordering::Relaxed));
-                reported.saturating_sub(used)
-            } else { reported };
-            Ok((free, 8 << 30))
+            let total = 8 << 30;
+            let free = self.raw_free().saturating_add(self.pool_cached.load(Ordering::Relaxed));
+            Ok((free.min(total), total))
+        }
+        fn growth_driver_free(&self) -> anyhow::Result<Option<usize>> {
+            if self.driver_free_unknown.load(Ordering::Relaxed) { return Ok(None); }
+            Ok(Some(self.raw_free()))
         }
         fn sync(&self) -> anyhow::Result<()> { Ok(()) }
+        fn trim_pool(&self) -> anyhow::Result<()> {
+            self.trim_log.lock().unwrap().push(self.alloc_log.lock().unwrap().len());
+            let fail = self.trim_fail.load(Ordering::Relaxed);
+            if fail > 0 {
+                self.trim_fail.fetch_sub(1, Ordering::Relaxed);
+                anyhow::bail!("stub backend injected pool trim failure");
+            }
+            self.pool_cached.store(0, Ordering::Relaxed);
+            Ok(())
+        }
         fn graph(&self, _key: u64, f: &mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()> { f() }
         fn host_mailbox(&self, words: usize) -> anyhow::Result<(Buf, *mut u32)> {
             let mut v = vec![0u32; words.max(1)].into_boxed_slice();
@@ -3776,11 +3842,12 @@ mod tests {
         control.disarm();
     }
 
-    /// Issue #197: the token budget fits a 4,096-row target, but the device has only 3,000 rows' worth of free
-    /// bytes. Growth frees the target's 512 old rows, leaving 3,512 rows' worth -- still short of 4,096 -- so an
-    /// idle victim must be reclaimed. A token-only planner names no victim and fails to allocate.
+    /// Issue #197 / #235: the token budget fits a 4,096-row target, but the aggregate 3,000 rows' worth of free
+    /// bytes make the physical planner name an idle victim. That aggregate figure includes opaque pool/installed
+    /// credit, so the conservative growth precheck must refuse without proven driver-free headroom and leave every
+    /// capacity, buffer, victim and quota byte untouched.
     #[test]
-    fn unified_kv_growth_reclaims_idle_victim_when_vram_headroom_is_short() {
+    fn unified_kv_short_physical_headroom_plans_victim_but_refuses_unproven_growth() {
         // Controlled layout: a 65,536-token budget over three slots, target at 512 rows and one idle slot at
         // 1,024. The token budget has room for a 4,096-row target without reclaiming, so only physical headroom
         // can name a victim. `per_row` is the exact K+V bytes per KV row of this one-layer stub model.
@@ -3809,10 +3876,252 @@ mod tests {
         let victim = plan.victims[0];
         assert!(victim != 0 && !gm.kv_active()[victim]);
         let victim_cap = gm.kv_caps()[victim];
-        gm.kv_need(0, upto).unwrap_or_else(|e| panic!("headroom-aware growth failed: {e:#}"));
-        assert!(gm.kv_caps()[0] >= upto, "slot 0 did not grow: {:?}", gm.kv_caps());
-        assert_eq!(gm.kv_caps()[victim], 1, "victim {victim} was not reclaimed from {victim_cap}");
-        assert!(!gm.kv_invalid[0], "growth must not poison the target");
+        let caps_before = gm.kv_caps().to_vec();
+        let installed_before = installed_kv_bytes(&gm);
+        let live_before = control.live_bytes();
+        let err = gm.kv_need(0, upto).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("headroom") && msg.contains("guaranteed driver-free"), "{msg}");
+        assert_eq!(gm.kv_caps(), &caps_before[..], "a refused precheck must not change capacities");
+        assert_eq!(gm.kv_caps()[victim], victim_cap, "the planned victim must not be shrunk");
+        assert_eq!(installed_kv_bytes(&gm), installed_before, "no K/V buffer may change");
+        assert!(gm.kv_invalid.iter().all(|&v| !v), "a pre-mutation refusal must not poison any slot");
+        assert_eq!(control.live_bytes(), live_before, "no allocation may happen");
+        assert_quota_clean(&gm, &control);
+    }
+
+    /// Issue #235: the aggregate precheck (`mem_info` free + target installed bytes + victim-released bytes) admits a
+    /// staged growth whose larger replacement buffers the old pool blocks cannot satisfy. The conservative driver-free
+    /// precheck must refuse before pinning, shrinking the victim, allocating placeholders or touching any KV buffer,
+    /// leaving both slots, caches and quota accounting exactly unchanged. On base 8c046c47 the aggregate precheck admits
+    /// the plan and the synthetic per-size limit is hit only after mutation has started.
+    #[test]
+    fn unified_kv_growth_rejects_aggregate_pool_headroom_before_mutation() {
+        let path = write_tiny_qwen3_gguf("kv235_aggregate_pool_refusal");
+        let gg = Gguf::open(&path.0).unwrap();
+        let m = Model::load(&gg).unwrap();
+        let (backend, control) = StubBackend::new_with_control();
+        let mut gm = GpuModel::load_slots_kv(&m, backend, 4096, 4, 0, 2, true).unwrap();
+        assert!(gm.kv_unified());
+        gm.cache_ram = 8 << 20;
+        gm.owner = 7;
+        gm.conversation = None;
+        let a = [1u32, 2, 3, 4, 5];
+        let b = [6u32, 7, 8, 9, 10];
+        gm.use_slot(0);
+        gm.prefill_cached(&a, 0, 4).unwrap();
+        gm.use_slot(1);
+        gm.prefill_cached(&b, 0, 4).unwrap();
+        gm.set_active(&[true, false]);
+        gm.use_slot(0);
+        let per_row = per_row_bytes(&gm);
+        assert_eq!(gm.kv_caps(), &[2048, 2048]);
+        let caps_before = gm.kv_caps().to_vec();
+        let installed_before = installed_kv_bytes(&gm);
+        let k0_before = match &gm.layers[0].mixer { Mixer::Attn { kc, .. } => kc[0].len(), _ => unreachable!() };
+        let k1_before = match &gm.layers[0].mixer { Mixer::Attn { kc, .. } => kc[1].len(), _ => unreachable!() };
+        let tokens0_before = gm.slot_tokens(0).to_vec();
+        let tokens1_before = gm.slot_tokens(1).to_vec();
+        let saved0_before = gm.slot_saved(0).0.to_vec();
+        let saved1_before = gm.slot_saved(1).0.to_vec();
+        let parked_before = gm.parked_cache_snapshot();
+        let live_before = control.live_bytes();
+        let allocs_before = control.alloc_count();
+        assert_eq!(parked_before.entries, 0);
+
+        // Aggregate pool report passes the old precheck (`free + installed + victim-released >= need`), but the raw
+        // driver-free bound is tiny and a replacement buffer larger than the old cached blocks can never be served.
+        control.set_mem_free(100 * per_row);
+        control.set_pool_cached(500 * per_row);
+        let old_buf = per_row / 2 * 2048;
+        control.arm_alloc_limit(old_buf);
+
+        let plan = gm.kv_admit_request(0, 3000).unwrap();
+        assert_eq!(plan.target, 3072);
+        assert_eq!(plan.victims, vec![1], "the plan still names the idle victim under the token budget");
+        let allocs_after_admit = control.alloc_count();
+        assert_eq!(allocs_after_admit, allocs_before, "admission must not allocate");
+        let err = gm.kv_apply_request(0, false).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("headroom") && msg.contains("guaranteed driver-free"),
+            "the refusal must explain the unproven driver-free headroom: {msg}");
+
+        assert_eq!(gm.kv_caps(), &caps_before[..], "a refused plan must not change capacities");
+        assert_eq!(installed_kv_bytes(&gm), installed_before, "no K/V buffer may be replaced");
+        assert_eq!(match &gm.layers[0].mixer { Mixer::Attn { kc, .. } => kc[0].len(), _ => unreachable!() },
+            k0_before, "the target's buffers must be untouched");
+        assert_eq!(match &gm.layers[0].mixer { Mixer::Attn { kc, .. } => kc[1].len(), _ => unreachable!() },
+            k1_before, "the victim's buffers must be untouched");
+        assert_eq!(gm.slot_tokens(0), &tokens0_before[..]);
+        assert_eq!(gm.slot_tokens(1), &tokens1_before[..]);
+        assert_eq!(gm.slot_saved(0).0, &saved0_before[..], "the target's saved state must stay untouched");
+        assert_eq!(gm.slot_saved(1).0, &saved1_before[..], "the victim's cache must stay untouched");
+        assert!(gm.kv_invalid.iter().all(|&v| !v), "a pre-mutation refusal must keep both slots valid");
+        let parked_after = gm.parked_cache_snapshot();
+        assert_eq!((parked_after.entries, parked_after.hits, parked_after.restores),
+            (parked_before.entries, parked_before.hits, parked_before.restores), "no L2 pool change on refusal");
+        assert!(gm.kv_request.iter().all(Option::is_none), "the request claim must be cleared");
+        assert_eq!(control.allocations_since(allocs_before), Vec::<usize>::new(), "no allocation may be attempted");
+        assert_eq!(control.live_bytes(), live_before);
+        assert_eq!(control.trim_count(), 0, "the healthy growth path must not trim the pool");
+        let st = control.kv_stats();
+        assert_eq!(st.reserved, 0, "no pending claim may remain: {st:?}");
+        assert_eq!(st.inflight, 0, "no resize transaction may remain: {st:?}");
+        assert_eq!(st.live, installed_kv_bytes(&gm), "live must match installed bytes: {st:?}");
+        assert_quota_clean(&gm, &control);
+        control.arm_alloc_limit(0);
+    }
+
+    /// Issue #235: a backend that cannot give a trustworthy driver-free bound reports unknown, and the unified
+    /// growth precheck refuses fail-closed before any mutation instead of assuming its aggregate free is safe.
+    #[test]
+    fn unified_kv_growth_refuses_when_driver_free_is_unknown() {
+        let path = write_tiny_qwen3_gguf("kv235_unknown_driver_free");
+        let gg = Gguf::open(&path.0).unwrap();
+        let m = Model::load(&gg).unwrap();
+        let (backend, control) = StubBackend::new_with_control();
+        let mut gm = GpuModel::load_slots_kv(&m, backend, 4096, 4, 0, 2, true).unwrap();
+        gm.kv_resize(1, 1, false).unwrap();
+        gm.set_active(&[true, false]);
+        gm.use_slot(0);
+        let caps_before = gm.kv_caps().to_vec();
+        let installed_before = installed_kv_bytes(&gm);
+        control.set_driver_free_unknown(true);
+        let plan = gm.kv_admit_request(0, 3000).unwrap();
+        assert_eq!(plan.target, 3072);
+        assert!(plan.victims.is_empty());
+        let allocs_before = control.alloc_count();
+        let err = gm.kv_apply_request(0, false).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("headroom") && msg.contains("unprovable") && msg.contains("driver-free"), "{msg}");
+        assert_eq!(gm.kv_caps(), &caps_before[..]);
+        assert_eq!(installed_kv_bytes(&gm), installed_before);
+        assert!(gm.kv_invalid.iter().all(|&v| !v));
+        assert_eq!(control.allocations_since(allocs_before), Vec::<usize>::new());
+        assert!(gm.kv_request.iter().all(Option::is_none));
+        let st = control.kv_stats();
+        assert_eq!((st.reserved, st.inflight), (0, 0));
+        assert_eq!(st.live, installed_kv_bytes(&gm));
+        assert_quota_clean(&gm, &control);
+        control.set_driver_free_unknown(false);
+    }
+
+    /// Rule 15 / issue #235: deterministic same-owner, unscoped (`conversation_id` absent) two-context A→B→A
+    /// interleaving under synthetic unified slot/pool pressure. Returning A needs a 2,048→3,072 row growth while the
+    /// aggregate pool/installed credit would pass the old precheck but raw driver-free cannot satisfy the larger
+    /// replacement. The fix refuses before mutation, preserving B's live/saved rows, A's parked candidate and clean
+    /// quota accounting; after lifting the pressure the retry restores A without stale B rows and matches a fresh
+    /// prefill's state and logits exactly. On base 8c046c47 the aggregate precheck admits the growth, the synthetic
+    /// per-size limit fails the allocation, and the refusal/no-allocation assertions fail before this retry.
+    #[test]
+    fn two_context_unscoped_aba_survives_unprovable_headroom_pressure() {
+        let path = write_tiny_qwen3_gguf("kv235_aba_pressure");
+        let gg = Gguf::open(&path.0).unwrap();
+        let m = Model::load(&gg).unwrap();
+        let (backend, control) = StubBackend::new_with_control();
+        let mut gm = GpuModel::load_slots_kv(&m, backend, 4096, 4, 0, 2, true).unwrap();
+        assert!(gm.kv_unified());
+        gm.cache_ram = 8 << 20;
+        gm.owner = 7;
+        gm.conversation = None;
+        let a: Vec<u32> = (0..3000).map(|i| 1 + (i % 15) as u32).collect();
+        let b: Vec<u32> = (0..1000).map(|i| 1 + ((i * 7 + 3) % 15) as u32).collect();
+        assert_ne!(a[0], b[0]);
+        let (ka, kb) = (a.len() - 1, b.len() - 1);
+        let per_row = per_row_bytes(&gm);
+
+        // A (slot 0) grows past the base share and reclaims the empty slot 1 to its one-row floor.
+        gm.use_slot(0);
+        let (_, ra0) = gm.prefill_cached(&a, 0, ka).unwrap();
+        assert_eq!(ra0, 0);
+        assert_eq!(gm.kv_caps(), &[3072, 1], "A must grow slot 0 and reclaim slot 1");
+        assert_eq!(gm.slot_saved(0).0, &a[..ka]);
+        assert!(!gm.kv_invalid[0]);
+
+        // B diverges on the same slot: A's saved prefix is parked in the bounded RAM pool, slot 0 shrinks to base.
+        let (_, rb0) = gm.prefill_cached(&b, 0, kb).unwrap();
+        assert_eq!(rb0, 0, "B must not reuse A's prefix");
+        assert_eq!(gm.kv_caps(), &[2048, 1], "the divergence reset returns slot 0 to its base capacity");
+        assert_eq!(gm.slot_saved(0).0, &b[..kb]);
+        assert_eq!(gm.slot_tokens(0), &b[..]);
+        let parked_hit = gm.best_parked_prefix(7, None, &a, ka);
+        assert!(parked_hit.is_some_and(|(n, _)| n == ka), "A's saved prefix must be in the RAM pool");
+        let parked_before = gm.parked_cache_snapshot();
+
+        // Synthetic slot/pool pressure: aggregate `mem_info` reports cached pool plus installed credit, while raw
+        // driver-free is tiny and no replacement buffer larger than the old cached block can be satisfied.
+        let old_buf = per_row / 2 * 2048;
+        control.set_mem_free(100 * per_row);
+        control.set_pool_cached(1000 * per_row);
+        control.arm_alloc_limit(old_buf);
+        let caps_before = gm.kv_caps().to_vec();
+        let installed_before = installed_kv_bytes(&gm);
+        let b_tokens_before = gm.slot_tokens(0).to_vec();
+        let b_saved_before = gm.slot_saved(0).0.to_vec();
+        let live_before = control.live_bytes();
+        let allocs_before = control.alloc_count();
+        gm.use_slot(0);
+        gm.owner = 7;
+        gm.conversation = None;
+        let err = gm.prefill_cached(&a, 0, ka).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("headroom") && msg.contains("guaranteed driver-free"),
+            "returning A must fail closed on unproven driver headroom: {msg}");
+        assert_eq!(gm.kv_caps(), &caps_before[..], "the refusal must not change capacities");
+        assert_eq!(installed_kv_bytes(&gm), installed_before, "the refusal must not replace buffers");
+        assert_eq!(gm.slot_tokens(0), &b_tokens_before[..], "B's live rows must stay coherent");
+        assert_eq!(gm.slot_saved(0).0, &b_saved_before[..], "B's saved boundary must stay intact");
+        assert!(gm.kv_invalid.iter().all(|&v| !v));
+        assert!(gm.kv_request.iter().all(Option::is_none), "no request claim may leak");
+        let parked_after = gm.parked_cache_snapshot();
+        assert_eq!(parked_after.entries, parked_before.entries, "A's candidate must survive the refusal");
+        assert_eq!((parked_after.hits, parked_after.restores), (parked_before.hits, parked_before.restores));
+        assert!(gm.best_parked_prefix(7, None, &a, ka).is_some_and(|(n, _)| n == ka),
+            "A must remain restorable after the refused growth");
+        assert_eq!(control.allocations_since(allocs_before), Vec::<usize>::new(), "no allocation may be attempted");
+        assert_eq!(control.live_bytes(), live_before);
+        let st = control.kv_stats();
+        assert_eq!(st.reserved, 0);
+        assert_eq!(st.inflight, 0);
+        assert_eq!(st.live, installed_kv_bytes(&gm));
+        assert_quota_clean(&gm, &control);
+
+        // Lift the synthetic pressure and return to A: restore its parked prefix with no stale B rows and parity
+        // against a fresh prefill of A.
+        control.set_mem_free(8 << 30);
+        control.set_pool_cached(0);
+        control.arm_alloc_limit(0);
+        let (logits, ra1) = gm.prefill_cached(&a, 0, ka)
+            .unwrap_or_else(|e| panic!("returning A after lifting pressure failed: {e:#}"));
+        assert_eq!(ra1, ka, "returning A must reuse its parked prefix");
+        assert_eq!(gm.slot_tokens(0), &a[..], "the final A history must not contain stale B rows");
+        assert_eq!(gm.slot_saved(0).0, &a[..ka]);
+        assert_eq!(gm.kv_caps(), &[3072, 1], "A regrew slot 0 without extra victims");
+        assert!(gm.kv_invalid.iter().all(|&v| !v));
+        assert_coherent_slot(&gm, 0, 3072);
+        assert_coherent_slot(&gm, 1, 1);
+        assert!(gm.kv_request.iter().all(Option::is_none));
+        let parked_final = gm.parked_cache_snapshot();
+        assert_eq!((parked_final.hits - parked_before.hits, parked_final.restores - parked_before.restores), (1, 1));
+        assert_quota_clean(&gm, &control);
+
+        // Fresh oracle of A on a clean model with the same owner and no conversation_id.
+        let oracle_path = write_tiny_qwen3_gguf("kv235_aba_pressure_oracle");
+        let oracle_gg = Gguf::open(&oracle_path.0).unwrap();
+        let oracle_m = Model::load(&oracle_gg).unwrap();
+        let mut oracle = GpuModel::load_slots_kv(&oracle_m, StubBackend::new(), 4096, 4, 0, 2, true).unwrap();
+        oracle.cache_ram = 8 << 20;
+        oracle.owner = 7;
+        oracle.conversation = None;
+        oracle.use_slot(0);
+        let (fresh_logits, fresh_reused) = oracle.prefill_cached(&a, 0, ka).unwrap();
+        assert_eq!(fresh_reused, 0);
+        assert_eq!(logits, fresh_logits, "restored A logits must match a fresh prefill");
+        assert_eq!(gm.slot_tokens(0), oracle.slot_tokens(0));
+        assert_eq!(gm.slot_saved(0), oracle.slot_saved(0));
+        assert_eq!(gm.slot_pos(0), oracle.slot_pos(0));
+        assert_eq!(gm.history, oracle.history);
+        assert_eq!(gm.saved_ids, oracle.saved_ids);
     }
 
     /// The recorded 20:31 shape: every other slot is an active agentic context, so no idle victim can be reclaimed.
@@ -3883,26 +4192,23 @@ mod tests {
         let gg = Gguf::open(&path.0).unwrap();
         let m = Model::load(&gg).unwrap();
         let (backend, control) = StubBackend::new_with_control();
-        let mut gm = GpuModel::load_slots_kv(&m, backend, 65536, 4, 0, 3, true).unwrap();
-        let base = gm.kv_caps()[0];
-        let per_row = match &gm.layers[0].mixer {
-            Mixer::Attn { kc, vc, .. } => (kc[0].len() + vc[0].len()) / base,
-            _ => unreachable!(),
-        };
+        // 6,144 tokens over three slots: the 4,096-row target must reclaim the largest idle slot under the token
+        // budget as well, and the default synthetic driver-free headroom easily covers the replacement set.
+        let mut gm = GpuModel::load_slots_kv(&m, backend, 6144, 4, 0, 3, true).unwrap();
         gm.kv_resize(0, 512, false).unwrap();
         gm.kv_resize(1, 2048, false).unwrap();
         gm.kv_resize(2, 1024, false).unwrap();
-        control.set_mem_free(2000 * per_row);
         gm.set_active(&[true, false, false]);
         let plan = gm.kv_plan_preflight(0, 4096).unwrap();
         assert_eq!(plan.target, 4096);
-        assert_eq!(plan.victims, vec![1], "the largest idle slot alone has enough bytes at 2,000 rows' free");
+        assert_eq!(plan.victims, vec![1], "the largest idle slot must be reclaimed for the 4,096-row target");
         // A `keep`-phase request for fewer tokens at the same snapshot must still take the preflighted 4,096-row
         // plan (the fresh 3,000-row plan would round to 3,072).
         gm.kv_need(0, 3000).unwrap_or_else(|e| panic!("keep-phase growth failed: {e:#}"));
         assert_eq!(gm.kv_caps()[0], 4096, "the phase must apply the preflighted target, not replan for 3,000");
         assert_eq!(gm.kv_caps()[1], 1);
         assert_eq!(gm.kv_caps()[2], 1024);
+        assert_quota_clean(&gm, &control);
     }
 
     /// Issue #197 / review F1: if the VRAM snapshot fell after preflight, the old strict `upto` check replanned for
@@ -3915,7 +4221,7 @@ mod tests {
         let gg = Gguf::open(&path.0).unwrap();
         let m = Model::load(&gg).unwrap();
         let (backend, control) = StubBackend::new_with_control();
-        let mut gm = GpuModel::load_slots_kv(&m, backend, 65536, 4, 0, 3, true).unwrap();
+        let mut gm = GpuModel::load_slots_kv(&m, backend, 6144, 4, 0, 3, true).unwrap();
         let base = gm.kv_caps()[0];
         let per_row = match &gm.layers[0].mixer {
             Mixer::Attn { kc, vc, .. } => (kc[0].len() + vc[0].len()) / base,
@@ -3975,9 +4281,10 @@ mod tests {
         gm.kv_resize(1, 1, false).unwrap();
         assert_eq!(gm.kv_caps(), &[2048, 1], "slot 1 is back to its one-row floor");
 
-        // Model 3,000 rows of free VRAM after the shrink (freed slot-1 rows included), with the stub ceiling
-        // enforcing the same physical limit on live buffers.
-        let free_rows = 3000usize;
+        // Model 3,072 rows of free VRAM after the shrink (freed slot-1 rows included), with the stub ceiling
+        // enforcing the same physical limit on live buffers. That exactly covers the 3,072-row replacement under
+        // the conservative driver-free growth precheck (issue #235).
+        let free_rows = 3072usize;
         control.set_ceiling(control.live_bytes() + free_rows * per_row);
         control.set_mem_free_tracking(free_rows * per_row);
         let before = control.alloc_count();
@@ -3997,9 +4304,9 @@ mod tests {
         assert_eq!(gm.slot_pos(0), 0);
         assert!(gm.slot_tokens(0).is_empty(), "growth must not alter the slot's sequence state");
         gm.kv_clear_request(0);
-        // Live K/V is now 3,073 of 4,096 budget rows, leaving 1,023 protected rows. The card has 1,976 rows of
-        // physical free memory, so 953 rows remain available to non-KV allocations.
-        let refused = gm.gpu.alloc(1000 * per_row);
+        // Live K/V is now 3,073 of 4,096 budget rows, leaving 1,023 protected rows. After the 1,024-row growth the
+        // card has 2,048 rows of physical free memory, so 1,025 rows remain available to non-KV allocations.
+        let refused = gm.gpu.alloc(1100 * per_row);
         assert!(refused.is_err(), "the remaining KV reserve must still block non-KV allocations: {:?}", refused.as_ref().err());
         let allowed = gm.gpu.alloc(500 * per_row);
         assert!(allowed.is_ok(), "non-KV memory outside the reserve must stay allocatable: {:?}", allowed.err());
@@ -4400,12 +4707,11 @@ mod tests {
         let gg = Gguf::open(&path.0).unwrap();
         let m = Model::load(&gg).unwrap();
         let (backend, control) = StubBackend::new_with_control();
-        let mut gm = GpuModel::load_slots_kv(&m, backend, 32768, 64, 0, 3, true).unwrap();
+        let mut gm = GpuModel::load_slots_kv(&m, backend, 6144, 64, 0, 3, true).unwrap();
         gm.kv_resize(0, 512, false).unwrap();
         gm.kv_resize(1, 2048, false).unwrap();
         gm.kv_resize(2, 1024, false).unwrap();
         let per_row = per_row_bytes(&gm);
-        control.set_mem_free(2000 * per_row);
         gm.set_active(&[true, false, false]);
         gm.use_slot(0);
         let tokens: Vec<u32> = (0..4096).map(|i| (i % 100 + 1) as u32).collect();
@@ -4983,6 +5289,140 @@ mod tests {
         assert!(logits.iter().all(|x| x.is_finite()));
         assert_eq!(gm.slot_tokens(1), &h1b[..], "healthy slot context is retained and extended");
         assert_eq!(gm.slot_pos(1), h1b.len());
+        assert_quota_clean(&gm, &control);
+    }
+
+    /// Issue #235: a late injected allocation failure after the old buffers were released reaches baseline recovery.
+    /// The stub records the allocation-log index at each pool trim: one trim must run before the first base rebuild
+    /// attempt, and a second after the single emergency-reclaim pass before the one retry. The bounded recovery
+    /// restores coherent base slots with exact quota accounting and no unbounded retries.
+    #[test]
+    fn unified_kv_recovery_trims_pool_before_first_rebuild_and_before_retry() {
+        let path = write_tiny_qwen3_gguf("kv235_trim_order");
+        let gg = Gguf::open(&path.0).unwrap();
+        let m = Model::load(&gg).unwrap();
+        let (backend, control) = StubBackend::new_with_control();
+        let mut gm = GpuModel::load_slots_kv(&m, backend, 6144, 4, 0, 3, true).unwrap();
+        assert_eq!(gm.kv_caps(), &[2048, 2048, 2048]);
+        let per_row = per_row_bytes(&gm);
+        gm.cache_ram = 8 << 20;
+        gm.owner = 0;
+        gm.conversation = None;
+        let h1 = [1u32, 2, 3, 4, 5];
+        let h2 = [6u32, 7, 8, 9, 10];
+        gm.use_slot(1);
+        gm.prefill_cached(&h1, 0, 4).unwrap();
+        gm.use_slot(2);
+        gm.prefill_cached(&h2, 0, 4).unwrap();
+        gm.kv_resize(0, 1, false).unwrap();
+        gm.set_active(&[true, true, false]);
+        assert_eq!(gm.kv_caps(), &[1, 2048, 2048]);
+
+        // Room for the two 1-byte placeholders only: the 1,024-row growth, 1-row rollback and 2,048-row base
+        // rebuild all fail at the physical ceiling; reclaiming idle slot 2 (2,048 -> 1 row) makes the base fit.
+        control.set_pool_cached(512 * per_row);
+        control.set_ceiling(control.live_bytes() + 2);
+        let plan = gm.kv_admit_request(0, 500).unwrap();
+        assert_eq!(plan.target, 1024, "exact target for the 500-token prompt");
+        assert!(plan.victims.is_empty(), "the token budget fits without a planned victim");
+        assert!(control.kv_stats().reserved > 0, "admission claims its net growth");
+        arm_kv_faults(&mut gm, &["rollback"]);
+        let allocs_before = control.alloc_count();
+        let live_before = control.live_bytes();
+
+        let err = gm.kv_apply_request(0, false).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("reset to its base capacity"), "{msg}");
+        assert_eq!(kv_faults_left(&gm), 0);
+        assert_eq!(gm.kv_caps(), &[2048, 2048, 1], "target rebuilt at base; active slot kept; idle slot reclaimed");
+        assert_coherent_slot(&gm, 0, 2048);
+        assert_coherent_slot(&gm, 1, 2048);
+        assert_coherent_slot(&gm, 2, 1);
+        assert!(gm.kv_invalid.iter().all(|&v| !v));
+        assert_eq!(gm.slot_tokens(1), &h1[..], "the active slot keeps its live context");
+        assert!(gm.slot_tokens(2).is_empty(), "the reclaimed idle slot drops its live history after parking");
+        assert!(gm.parked.iter().any(|p| p.ids == h2[..4] && p.scope.owner == 0),
+            "the idle slot's reusable prefix must be parked in the RAM pool before shrinking");
+        assert!(gm.kv_request[0].is_none(), "the failed request claim must be cleared");
+        assert_quota_clean(&gm, &control);
+
+        // Ordering evidence from the allocation log: the first baseline attempt fails once, and the final retry
+        // allocates the two base buffers; the reclaim pass allocates only placeholders/small one-row buffers.
+        let log = control.allocations_since(allocs_before);
+        let base_buf = per_row / 2 * 2048;
+        let base_positions: Vec<usize> = log.iter().enumerate()
+            .filter_map(|(i, &b)| (b == base_buf).then_some(i)).collect();
+        assert_eq!(base_positions.len(), 3, "one failed baseline attempt then the retried pair: {log:?}");
+        let trims: Vec<usize> = control.trim_marks().into_iter()
+            .map(|abs| abs.saturating_sub(allocs_before)).collect();
+        assert_eq!(trims.len(), 2, "exactly two trims on the bounded recovery path: {trims:?}");
+        assert_eq!(trims[0], base_positions[0], "the first trim must precede the first baseline rebuild allocation");
+        assert_eq!(trims[1], base_positions[1], "the second trim must follow the reclaim pass and precede the retry");
+        assert_eq!(control.pool_cached_bytes(), 0, "trim returns cached pool bytes to the driver");
+        assert_eq!(control.live_bytes(), live_before, "the rebuilt base slot replaces slot 0's one old row exactly");
+        let st = control.kv_stats();
+        assert_eq!(st.inflight, 0);
+        assert_eq!(st.reserved, 0);
+        assert_eq!(st.live, (2048 + 2048 + 1) * per_row);
+        assert_eq!(st.live, installed_kv_bytes(&gm));
+        assert_eq!(st.quota, 6144 * per_row);
+    }
+
+    /// Issue #235: a trim error on the recovery path is surfaced, not ignored: the error precedes any baseline
+    /// rebuild allocation, the slot stays explicitly invalid with its placeholders exactly accounted, and the next
+    /// recovery after the trim failure succeeds with a coherent base slot. No healthy path calls trim.
+    #[test]
+    fn unified_kv_recovery_surfaces_pool_trim_failure_and_keeps_slot_invalid() {
+        let path = write_tiny_qwen3_gguf("kv235_trim_failure");
+        let gg = Gguf::open(&path.0).unwrap();
+        let m = Model::load(&gg).unwrap();
+        let (backend, control) = StubBackend::new_with_control();
+        let mut gm = GpuModel::load_slots_kv(&m, backend, 4096, 4, 0, 2, true).unwrap();
+        let per_row = per_row_bytes(&gm);
+        gm.kv_resize(1, 1, false).unwrap();
+        gm.kv_resize(0, 3072, true).unwrap();
+        assert_eq!(control.trim_count(), 0, "the healthy growth path must not trim");
+
+        // Shrink failure after release poisons slot 0 with two 1-byte placeholders.
+        control.arm_fail_min(1024);
+        gm.use_slot(0);
+        let err = gm.erase_slot(0).unwrap_err();
+        assert!(format!("{err:#}").contains("invalid until reset"), "{err:#}");
+        assert_eq!(gm.kv_caps(), &[1, 1]);
+        assert!(gm.kv_invalid[0] && !gm.kv_invalid[1]);
+        assert_eq!(gm.kv_slot_installed_bytes(0), 2);
+        let poisoned_live = control.kv_stats().live;
+        assert_eq!(poisoned_live, installed_kv_bytes(&gm));
+        assert_eq!(poisoned_live, per_row + 2);
+        control.disarm();
+        assert_eq!(control.trim_count(), 0, "a failed shrink without recovery must not trim");
+
+        // Inject a trim failure on the invalid slot's recovery.
+        control.arm_trim_failure(1);
+        let allocs_before = control.alloc_count();
+        let err = gm.erase_slot(0).expect_err("a pool trim failure must fail recovery");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("pool trim") && msg.contains("injected pool trim failure"), "{msg}");
+        assert_eq!(control.allocations_since(allocs_before), Vec::<usize>::new(),
+            "the trim failure must return before any baseline rebuild allocation");
+        assert_eq!(control.trim_count(), 1);
+        assert!(gm.kv_invalid[0], "the slot must stay explicitly invalid when its recovery failed");
+        assert_eq!(gm.kv_caps(), &[1, 1]);
+        assert_eq!(gm.kv_slot_installed_bytes(0), 2, "the placeholders must stay installed until a rebuild succeeds");
+        assert!(gm.kv_request.iter().all(Option::is_none));
+        let st = control.kv_stats();
+        assert_eq!(st.inflight, 0);
+        assert_eq!(st.reserved, 0);
+        assert_eq!(st.live, installed_kv_bytes(&gm));
+        assert_eq!(st.live, poisoned_live);
+
+        // The next recovery after the injected trim failure succeeds and restores a coherent base slot.
+        gm.erase_slot(0).unwrap_or_else(|e| panic!("recovery after the trim failure failed: {e:#}"));
+        assert_eq!(gm.kv_caps(), &[2048, 1]);
+        assert_coherent_slot(&gm, 0, 2048);
+        assert_coherent_slot(&gm, 1, 1);
+        assert!(gm.kv_invalid.iter().all(|&v| !v));
+        assert_eq!(control.trim_count(), 2, "the failing trim and the successful recovery trim only");
         assert_quota_clean(&gm, &control);
     }
 
