@@ -2386,6 +2386,74 @@ fn unified_park_archive_spill_round_trip() {
     let _ = std::fs::remove_dir_all(&base);
 }
 
+/// Rule 15 / issue #235 GPU parity (written now, pending an authorised GPU/model window): same-owner, unscoped
+/// (`conversation_id` absent) two-context A→B→A under unified slot pressure (3 slots at 768 tokens, base share 256;
+/// 400-token prompts force growth past the base share and reclaim another slot to its one-row floor). CUDA must
+/// report guaranteed driver-free bytes no larger than aggregate `mem_info`; returning A must reuse its parked prefix
+/// with fresh-prefill logits/greedy parity, all slots coherent/valid, no leaked request claim or in-flight quota
+/// transaction, and exact reset recovery. Written and compile-checked only while the GPU is reserved; no performance
+/// claim is made before an authorised run.
+#[test]
+fn unified_headroom_guard_preserves_unscoped_aba_parity() {
+    let _gpu = common::gpu_lock();
+    let Some(p) = common::model_path() else { return };
+    let g = Gguf::open(&p).unwrap();
+    let m = Model::load(&g).unwrap();
+    let tok = Tokenizer::from_gguf(&g).unwrap();
+    let a_ids = tok.encode(&"The quick brown fox jumps over the lazy dog. ".repeat(60)).unwrap();
+    let b_ids = tok.encode(&"Rivers and mountains shape the weather of a valley. ".repeat(60)).unwrap();
+    if a_ids.len() < 400 || b_ids.len() < 400 { eprintln!("SKIP: {} / {} tokens", a_ids.len(), b_ids.len()); return }
+    let (a, b) = (&a_ids[..400], &b_ids[..400]);
+    let (ka, kb, owner) = (300usize, 300usize, 7u64);
+    for (bk, gpu) in common::backends() {
+        eprintln!("backend {bk}");
+        if bk == "cuda" {
+            let driver = gpu.growth_driver_free().unwrap().expect("CUDA must report guaranteed driver-free bytes");
+            let aggregate = gpu.mem_info().unwrap().0;
+            assert!(driver <= aggregate, "CUDA driver-free {driver} must not exceed aggregate free {aggregate}");
+        }
+        // 3 slots at 768 unified tokens (base share 256): a 400-token prompt forces growth past the base share and
+        // reclaims another slot to its one-row floor (slot/pool pressure).
+        let mut gm = GpuModel::load_slots_kv(&m, gpu, 768, 64, 512 << 20, 3, true).unwrap();
+        gm.adapt_every = 0;
+        gm.cache_ram = 4 << 30;
+        gm.owner = owner;
+        gm.conversation = None;
+        gm.use_slot(0);
+        let (l0, r0) = gm.prefill_cached(a, 0, ka).unwrap();
+        assert_eq!(r0, 0, "{bk}: A starts from scratch");
+        assert!(gm.kv_caps()[0] > 256, "{bk}: A must grow past the base share: {:?}", gm.kv_caps());
+        let mut want = Vec::new();
+        let mut logits = l0.clone();
+        for _ in 0..8 { let t = ops::argmax(&logits) as u32; want.push(t); logits = gm.step(t).unwrap(); }
+        // Divergence to B parks A's saved prefix into the bounded RAM pool; returning A restores it.
+        let (_, rb) = gm.prefill_cached(b, 0, kb).unwrap();
+        assert!(rb < ka, "{bk}: B must diverge from A");
+        assert!(gm.best_parked_prefix(owner, None, a, ka).is_some_and(|(n, _)| n == ka),
+            "{bk}: A must be parked in RAM");
+        let (l1, r1) = gm.prefill_cached(a, 0, ka).unwrap();
+        assert_eq!(r1, ka, "{bk}: the parked A prefix must be reused");
+        let mut got = Vec::new();
+        let mut logits = l1.clone();
+        for _ in 0..8 { let t = ops::argmax(&logits) as u32; got.push(t); logits = gm.step(t).unwrap(); }
+        assert_eq!(got, want, "{bk}: restored state must produce the same greedy tokens");
+        let diff = max_diff(&l0, &l1);
+        let range = l0.iter().copied().fold(f32::MIN, f32::max) - l0.iter().copied().fold(f32::MAX, f32::min);
+        eprintln!("{bk} A/B/A headroom guard parity: caps {:?}, max |dlogit| {diff} (range {range})", gm.kv_caps());
+        assert!(diff <= 0.02 * range, "{bk}: restored logits differ from fresh A by {diff}");
+        for s in 0..3 {
+            assert!(gm.kv_slot_capacity_coherent(s), "{bk}: slot {s} buffers disagree with its capacity");
+            assert!(!gm.kv_slot_invalid_flag(s), "{bk}: slot {s} is poisoned");
+            assert!(!gm.kv_slot_has_pending_request(s), "{bk}: slot {s} leaked a request claim");
+        }
+        let diag = gm.kv_quota_diagnostics().expect("unified quota diagnostics");
+        assert_eq!(diag["reserved_bytes"], 0, "{bk}: {diag}");
+        assert_eq!(diag["inflight_bytes"], 0, "{bk}: {diag}");
+        assert!(diag["live_bytes"].as_u64().unwrap() <= diag["quota_bytes"].as_u64().unwrap(), "{bk}: {diag}");
+        gm.reset().unwrap();
+    }
+}
+
 /// Issue #229 GPU parity (written, pending an authorised GPU window): two same-owner unscoped contexts A/B
 /// alternate A→B→A under unified slot pressure with no L2 copy (`cache_ram=0`). Returning A must reclaim the
 /// non-empty idle B slot through an exact committed format-2 L3 lease, restore A's exact L3 prefix, and continue

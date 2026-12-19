@@ -4288,15 +4288,25 @@ impl<'a> GpuModel<'a> {
         }
         // Revalidate physical headroom for exactly this plan before touching a victim or any buffer. The snapshot
         // used to plan may have moved; never add a victim here, because a slot nominated after parking would lose
-        // its prefix. A snapshot that no longer fits fails cleanly instead of OOM-ing mid-resize.
+        // its prefix. The staged replacement allocates each larger K/V buffer afresh, while `mem_info` includes
+        // opaque pool blocks whose per-block size is unknown and the old target/victim buffers are smaller than the
+        // replacement (freed only into that pool): credit neither the pool nor installed/released bytes without a
+        // per-size proof. Fail closed on guaranteed driver-free bytes; a backend reporting unknown refuses. A
+        // snapshot that no longer fits fails cleanly before any mutation instead of OOM-ing mid-resize.
         let h = self.kv_headroom(s)?;
         let need = h.bytes_at(s, new);
         if need > 0 {
-            let avail = h.free.saturating_add(h.installed(s))
-                .saturating_add(plan.victims.iter().map(|&v| h.reclaimable(v)).sum::<usize>());
-            crate::backend::check_margin(need, avail, h.margin).map_err(|e| anyhow::anyhow!(
-                "unified KV headroom changed: slot {s} cannot allocate its {new}-token replacement \
-                 ({} MiB needed, {} MiB allocatable): {e:#}", need >> 20, avail >> 20))?;
+            let driver_free = match self.gpu.growth_driver_free()? {
+                Some(bytes) => bytes,
+                None => anyhow::bail!(
+                    "unified KV headroom unprovable: backend {} does not report guaranteed driver-free \
+                     memory; slot {s} cannot prove its {new}-token replacement ({} MiB needed) can be allocated",
+                    self.gpu.name(), need >> 20),
+            };
+            crate::backend::check_margin(need, driver_free, h.margin).map_err(|e| anyhow::anyhow!(
+                "unified KV headroom insufficient: slot {s} cannot prove its {new}-token replacement \
+                 ({} MiB needed, {} MiB guaranteed driver-free) can be allocated: {e:#}",
+                need >> 20, driver_free >> 20))?;
         }
         let fits = |caps: &[usize]| caps.iter().sum::<usize>() - caps[s] + new <= budget;
         // Recheck the planned end state on the live capacities: the caller may only apply the plan it received.
@@ -4504,10 +4514,16 @@ impl<'a> GpuModel<'a> {
         reclaimed
     }
 
-    /// Rebuild slot `s` at its base capacity with one bounded recovery pass if the first attempt cannot fit: attempt
-    /// the base rebuild once, perform one idle-resource reclaim pass, then retry the base rebuild once. Recursion is
-    /// refused while the pass runs. The caller keeps the slot marked invalid until `kv_rebuild_baseline` succeeds.
+    /// Rebuild slot `s` at its base capacity with one bounded recovery pass if the first attempt cannot fit: trim
+    /// unused pool blocks, attempt the base rebuild once, perform one idle-resource reclaim pass, trim again, then
+    /// retry the base rebuild once. Recursion is refused while the pass runs. The caller keeps the slot marked invalid
+    /// until `kv_rebuild_baseline` succeeds; trim and rebuild errors propagate (never a healthy-path trim or loop).
     fn kv_recover_baseline(&mut self, s: usize) -> anyhow::Result<()> {
+        // A failed unified resize leaves old buffers cached in the stream-ordered pool, where blocks too small for a
+        // fresh base set cannot satisfy it. Give the backend a chance to return them before the first attempt.
+        if let Err(e) = self.gpu.trim_pool() {
+            return Err(e.context(format!("unified KV: pool trim before base rebuild of slot {s} failed")));
+        }
         let first = match self.kv_rebuild_baseline(s) {
             Ok(()) => return Ok(()),
             Err(e) => e,
@@ -4516,6 +4532,13 @@ impl<'a> GpuModel<'a> {
         self.kv_recovering = true;
         let reclaimed = self.kv_reclaim_idle_for_baseline(s);
         self.kv_recovering = false;
+        // The reclaim pass freed idle slots into the same pool; trim once before the single retry so the driver sees
+        // those bytes for the base allocation.
+        if let Err(e) = self.gpu.trim_pool() {
+            return Err(anyhow::anyhow!(
+                "unified KV: base rebuild of slot {s} failed ({first:#}); pool trim after reclaiming {reclaimed} \
+                 idle slot(s) failed: {e:#}"));
+        }
         match self.kv_rebuild_baseline(s) {
             Ok(()) => {
                 if reclaimed > 0 {

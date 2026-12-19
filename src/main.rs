@@ -12953,6 +12953,7 @@ mod archive_admission_tests {
         }
         fn memset(&self, _dst: &Buf) -> anyhow::Result<()> { Ok(()) }
         fn mem_info(&self) -> anyhow::Result<(usize, usize)> { Ok((4 << 30, 8 << 30)) }
+        fn growth_driver_free(&self) -> anyhow::Result<Option<usize>> { Ok(Some(4 << 30)) }
         fn sync(&self) -> anyhow::Result<()> { Ok(()) }
         fn graph(&self, _key: u64, f: &mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()> { f() }
         fn host_mailbox(&self, words: usize) -> anyhow::Result<(Buf, *mut u32)> {
