@@ -2764,6 +2764,147 @@ fn qwen4_image_turn_preserves_saved_prefix_parity_aba() {
     if !saw_gpu { eprintln!("SKIP: no GPU backend opened"); }
 }
 
+/// Issue #239 GPU parity: Qwen4-35B-A3B with its MTP head and real projector repeats an image prompt after an
+/// interleaved text turn (and the scheduler-style idle release of the shifted image slot). The second image turn
+/// must restore the parked head-aside prefix from the bounded L2 pool (`reused == saved prefix`) and match a fresh
+/// prefill oracle in state, logits and greedy output, with coherent capacities and no leaked reservation.
+#[test]
+fn qwen4_repeated_image_prefix_reuses_across_text_turn_parity() {
+    let _gpu = common::gpu_lock();
+    let Some(p) = common::qwen4_path() else { return };
+    let mm = std::env::var_os("STRATA_QWEN4_MMPROJ").map(std::path::PathBuf::from)
+        .filter(|m| m.exists())
+        .or_else(|| rusting_strata::vision::find_sibling(&p));
+    let Some(mm) = mm else {
+        eprintln!("SKIP: no Qwen4 mmproj next to {} or in STRATA_QWEN4_MMPROJ", p.display());
+        return
+    };
+    let g = Gguf::open(&p).unwrap();
+    let m = Model::load(&g).unwrap();
+    let tok = Tokenizer::from_gguf(&g).unwrap();
+    let mut base = tok.encode(&"The quick brown fox jumps over the lazy dog. ".repeat(600)).unwrap();
+    if base.len() < 1750 {
+        eprintln!("SKIP: Qwen4 tokenizer produced only {} tokens, need 1750", base.len());
+        return
+    }
+    base.truncate(1750);
+    let proj = rusting_strata::vision::VisionProjector::open(&mm).unwrap();
+    let img = image::RgbImage::from_pixel(64, 64, image::Rgb([200, 0, 0]));
+    let pre = proj.preprocess(&img).unwrap();
+    let (nx, ny) = proj.count_tokens(pre.width, pre.height).unwrap();
+    let feats = proj.encode(&pre).unwrap();
+    let (vs, ve, vp) = (
+        tok.token_id("<|vision_start|>").expect("vision_start token"),
+        tok.token_id("<|vision_end|>").expect("vision_end token"),
+        tok.token_id("<|image_pad|>").expect("image_pad token"),
+    );
+    base.extend_from_slice(&[vs, vp, ve]);
+    base.extend(tok.encode("\nWhat is the main color of this image? Answer with one word.<|im_end|>\n<|im_start|>assistant\n").unwrap());
+    let p1 = rusting_strata::vision::expand_images(&base, vs, ve, vp, &[(nx, ny)]).unwrap();
+    assert_eq!(p1.images.len(), 1);
+    let keep1 = p1.ids.len() - 1;
+    let extra = tok.encode(" Continue with a short sentence.").unwrap();
+    assert!(!extra.is_empty());
+    let mut p2 = p1.clone();
+    let start = p1.next_position;
+    for (i, &t) in extra.iter().enumerate() {
+        p2.ids.push(t);
+        p2.positions.push([start + i as i32; 4]);
+    }
+    p2.next_position = start + extra.len() as i32;
+    let keep2 = p2.ids.len() - 1;
+    let embs = vec![feats];
+    let hashes = [0x239_u64];
+    let keys2 = p2.cache_keys(&hashes);
+    let owner = 7u64;
+    let text = tok.encode("<|im_start|>user\nInterleaved text request.<|im_end|>\n<|im_start|>assistant\n").unwrap();
+    let mut saw_gpu = false;
+    for (bk, gpu) in common::backends() {
+        saw_gpu = true;
+        eprintln!("backend {bk}");
+        let mut gm = GpuModel::load_slots_kv_mtp(&m, gpu, 5000, 64, 512 << 20, 1, 3, true).unwrap();
+        gm.adapt_every = 0;
+        gm.cache_ram = 1 << 30;
+        gm.owner = owner;
+        gm.conversation = None;
+        assert!(gm.kv_unified());
+        assert!(gm.mtp_active(), "{bk}: Qwen4 fixture must load the MTP head onto the slots");
+        gm.use_slot(0);
+        gm.owner = owner;
+        gm.conversation = None;
+        let (_, first_reused) = gm.prefill_image_cached_with(&p1, &embs, &hashes, 0, keep1, &mut |_| Ok(()))
+            .unwrap_or_else(|e| panic!("{bk}: first image prompt failed: {e:#}"));
+        assert_eq!(first_reused, 0);
+        assert!(!gm.mtp_active(), "{bk}: the image prompt must set the draft head aside");
+        assert_eq!(gm.slot_saved(0).0, &p1.cache_keys(&hashes)[..keep1]);
+        // Scheduler releases the idle shifted image slot before the text admission; the image prefix parks in L2.
+        assert!(gm.reset_idle_image_slot(0).unwrap(), "{bk}: the image slot must be idle and shifted");
+        // Interleaved text takes the draft head back; the parked head-aside image state stays in L2.
+        gm.use_slot(1);
+        gm.owner = owner;
+        gm.conversation = None;
+        let (_, text_reused) = gm.prefill_cached(&text, 0, text.len() - 1)
+            .unwrap_or_else(|e| panic!("{bk}: interleaved text failed: {e:#}"));
+        assert_eq!(text_reused, 0);
+        assert!(gm.mtp_active(), "{bk}: text must restore the draft head");
+        // Repeated image turn restores the saved prefix from L2 and continues from it.
+        gm.use_slot(0);
+        gm.owner = owner;
+        gm.conversation = None;
+        let (logits, second_reused) = gm.prefill_image_cached_with(&p2, &embs, &hashes, 0, keep2, &mut |_| Ok(()))
+            .unwrap_or_else(|e| panic!("{bk}: repeated image prompt failed: {e:#}"));
+        assert!(logits.iter().all(|x| x.is_finite()));
+        assert_eq!(second_reused, keep1, "{bk}: the repeated image turn must reuse the saved image prefix");
+        assert!(!gm.mtp_active(), "{bk}: the repeated image prompt must set the draft head aside again");
+        assert_eq!(gm.slot_tokens(0), &p2.ids[..], "{bk}: restored image token history differs");
+        assert_eq!(gm.slot_saved(0).0, &keys2[..keep2]);
+        assert_eq!(gm.slot_saved_scope(0).owner, owner);
+        assert_eq!(gm.slot_pos(0), p2.ids.len());
+        let state = (gm.slot_tokens(0).to_vec(), gm.slot_saved(0).0.to_vec(), gm.slot_saved_scope(0).clone());
+        let mut greedy = Vec::new();
+        let mut l = logits.clone();
+        for _ in 0..4 {
+            let t = ops::argmax(&l) as u32;
+            greedy.push(t);
+            l = gm.step(t).unwrap();
+        }
+        for slot in 0..3 {
+            assert!(gm.kv_slot_capacity_coherent(slot), "{bk}: slot {slot} incoherent");
+            assert!(!gm.kv_slot_invalid_flag(slot), "{bk}: slot {slot} invalid");
+            assert!(!gm.kv_slot_has_pending_request(slot), "{bk}: slot {slot} leaked reservation");
+        }
+        assert!(gm.parked_cache_snapshot().bytes <= gm.cache_ram as u64);
+        drop(gm);
+        // Fresh-prefill oracle for the repeated prompt.
+        let gpu2 = common::backend(bk).expect("oracle backend");
+        let mut oracle = GpuModel::load_slots_kv_mtp(&m, gpu2, 5000, 64, 512 << 20, 1, 3, true).unwrap();
+        oracle.adapt_every = 0;
+        oracle.cache_ram = 1 << 30;
+        oracle.owner = owner;
+        oracle.conversation = None;
+        oracle.use_slot(0);
+        let (fresh, fresh_reused) = oracle.prefill_image_cached_with(&p2, &embs, &hashes, 0, keep2, &mut |_| Ok(()))
+            .unwrap_or_else(|e| panic!("{bk}: fresh oracle image prompt failed: {e:#}"));
+        assert_eq!(fresh_reused, 0);
+        assert_eq!(oracle.slot_tokens(0), state.0, "{bk}: restored image token history differs from fresh");
+        assert_eq!(oracle.slot_saved(0).0, state.1, "{bk}: restored image saved boundary differs from fresh");
+        assert_eq!(oracle.slot_saved_scope(0), &state.2, "{bk}: restored image saved scope differs from fresh");
+        let mut fresh_greedy = Vec::new();
+        let mut lf = fresh.clone();
+        for _ in 0..4 {
+            let t = ops::argmax(&lf) as u32;
+            fresh_greedy.push(t);
+            lf = oracle.step(t).unwrap();
+        }
+        assert_eq!(greedy, fresh_greedy, "{bk}: restored image greedy tokens differ from fresh");
+        let diff = max_diff(&logits, &fresh);
+        let range = fresh.iter().copied().fold(f32::MIN, f32::max) - fresh.iter().copied().fold(f32::MAX, f32::min);
+        assert!(diff <= 0.05 * range, "{bk}: restored image logits differ from fresh by {diff} (range {range})");
+        eprintln!("{bk} repeated-image prefix parity: reused={second_reused} diff={diff}/{range} greedy={greedy:?}");
+    }
+    if !saw_gpu { eprintln!("SKIP: no GPU backend opened"); }
+}
+
 /// A prompt that continues only a prefix of the slot's live sequence (the client lost the reply's last token, e.g.
 /// a reply cut mid-token by `max_tokens`) reuses the common prefix: the write cursor moves back when the model can
 /// rewind.

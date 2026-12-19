@@ -1984,6 +1984,113 @@ fn serve_parallel3_image_turn_preserves_saved_prefix_under_pressure() {
     if let Err(e) = result { panic!("{e}") }
 }
 
+/// Issue #239 Rule 15 E2E (`--parallel 3 --kv-unified --mtp 1`, real CUDA + projector): a repeated image turn
+/// whose prefix is identical must reuse that prefix even after an interleaved text turn restores the MTP draft
+/// head (taking it back from `drafts_off`). The image turn runs with the head aside and parks its saved prefix in
+/// the bounded RAM pool; the interleaved text request releases the idle image slot and restores the head; the
+/// repeated image request must report large cached tokens instead of only the small system stash. The server must
+/// stay healthy, keep 3 slots, and log no invalid-slot/OOM/finish=error diagnostics.
+#[test]
+fn serve_parallel3_repeated_image_turn_reuses_prefix_with_mtp() {
+    let Some(model) = std::env::var_os("STRATA_MODEL").filter(|p| std::path::Path::new(p).exists()) else {
+        eprintln!("SKIP: no STRATA_MODEL"); return
+    };
+    if !std::env::var("STRATA_TEST_BACKENDS").is_ok_and(|v| v.split(',').any(|b| b.trim().eq_ignore_ascii_case("cuda"))) {
+        eprintln!("SKIP: STRATA_TEST_BACKENDS does not select cuda");
+        return
+    }
+    let mmproj = std::env::var_os("STRATA_MMPROJ").map(std::path::PathBuf::from)
+        .or_else(|| rusting_strata::vision::find_sibling(std::path::Path::new(&model)));
+    let Some(mmproj) = mmproj.filter(|p| p.exists()) else {
+        eprintln!("SKIP: no real mmproj next to STRATA_MODEL or in STRATA_MMPROJ"); return
+    };
+    let _gpu = GPU.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = TempDir::new("image-prefix-reuse-e2e");
+    std::fs::write(dir.path().join("keys.txt"), "acme acme-0123456789abcdef\n").unwrap();
+    let (root, acme) = ("root-0123456789abcdef", "acme-0123456789abcdef");
+    let archive = dir.path().join("archive");
+    let _ = std::fs::remove_dir_all(&archive);
+    std::fs::create_dir_all(&archive).unwrap();
+    let server = TestServer::start("image-prefix-reuse-e2e", ready_healthy, Duration::from_secs(900), &dir, |addr| {
+        let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_rustingstrata"));
+        cmd.args(["serve", "--model"]).arg(&model)
+            .args(["--gpu", "--backend", "cuda", "--kv", "q4", "--ctx", "8192", "--parallel", "3",
+                   "--kv-unified", "--cache-ram", "1024", "--mtp", "1", "--fixed-experts", "--addr", addr,
+                   "--api-key", root, "--api-keys"]).arg(dir.path().join("keys.txt"))
+            .arg("--mmproj").arg(&mmproj)
+            .arg("--slot-archive-dir").arg(&archive)
+            .args(["--slot-archive-gb", "8", "--slot-archive-min-tokens", "1", "--slot-archive-min-delta", "1"]);
+        cmd
+    });
+    let addr = server.addr();
+    let post = |path: &str, body: &str, key: &str| -> String {
+        let raw = format!("POST {path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {key}\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+        server.request_for(&raw, Duration::from_secs(180))
+    };
+    let json = |r: &str| -> serde_json::Value { serde_json::from_str(r.split_once("\r\n\r\n").map_or("", |x| x.1)).unwrap_or_default() };
+    let get_json = |path: &str| -> serde_json::Value {
+        let r = server.request_for(&format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {root}\r\nConnection: close\r\n\r\n"), Duration::from_secs(30));
+        json(&r)
+    };
+    let cached = |v: &serde_json::Value| v["usage"]["prompt_tokens_details"]["cached_tokens"].as_u64().unwrap_or(0);
+    let prompt_tokens = |v: &serde_json::Value| v["usage"]["prompt_tokens"].as_u64().unwrap_or(0);
+    let reply = |v: &serde_json::Value| -> String {
+        v["choices"][0]["message"]["content"].as_str().unwrap_or_default().trim().to_string()
+    };
+    let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
+    let chat = |body: &serde_json::Value| -> serde_json::Value { json(&post("/v1/chat/completions", &body.to_string(), acme)) };
+    let result = (|| -> Result<(), String> {
+        // A long text prefix plus the same image in the first user turn; the repeated turn carries that exact
+        // user message in history and appends a new user message with the same image.
+        let ask = format!("Context A: {}. What is in this image? Reply with one short word.",
+            (0..700).map(|i| i.to_string()).collect::<Vec<_>>().join(", "));
+        let first_msgs = serde_json::json!([{"role": "user", "content": [
+            {"type": "text", "text": ask},
+            {"type": "image_url", "image_url": {"url": format!("data:image/png;base64,{png}")}}]}]);
+        let first_a = chat(&serde_json::json!({"messages": first_msgs, "max_tokens": 4, "temperature": 0,
+            "chat_template_kwargs": {"enable_thinking": false}}));
+        let first_reply = reply(&first_a);
+        if first_reply.is_empty() { return Err(format!("first image turn got no reply: {first_a}")) }
+        let p1 = prompt_tokens(&first_a);
+        if p1 < 1000 { return Err(format!("first image prompt too short to measure reuse: {first_a}")) }
+        // Interleaved text request: takes the MTP draft head back from `drafts_off` and releases the idle shifted
+        // image slot, parking its saved prefix in the bounded RAM pool.
+        let text_b = chat(&serde_json::json!({"messages": [{"role": "user", "content": "Tell me a short fact about the moon. Reply with one word."}],
+            "max_tokens": 4, "temperature": 0, "chat_template_kwargs": {"enable_thinking": false}}));
+        if reply(&text_b).is_empty() { return Err(format!("interleaved text turn got no reply: {text_b}")) }
+        // Repeated image turn: same first user message image/tokens in history, plus its assistant reply and a new
+        // user message with the same image (the production pattern of re-sending images every turn).
+        let second_msgs = serde_json::json!([
+            {"role": "user", "content": [
+                {"type": "text", "text": ask},
+                {"type": "image_url", "image_url": {"url": format!("data:image/png;base64,{png}")}}]},
+            {"role": "assistant", "content": first_reply},
+            {"role": "user", "content": [
+                {"type": "text", "text": "What is in this image? Reply with one short word."},
+                {"type": "image_url", "image_url": {"url": format!("data:image/png;base64,{png}")}}]}]);
+        let second_a = chat(&serde_json::json!({"messages": second_msgs, "max_tokens": 4, "temperature": 0,
+            "chat_template_kwargs": {"enable_thinking": false}}));
+        if reply(&second_a).is_empty() { return Err(format!("repeated image turn got no reply: {second_a}")) }
+        let c2 = cached(&second_a);
+        if c2 < p1 / 2 { return Err(format!("repeated image turn reused only {c2} cached tokens of a {p1}-token prefix: {second_a}")) }
+        let health = server.request_for(&format!("GET /health HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"), Duration::from_secs(30));
+        if !ready_healthy(&health) { return Err(format!("/health after image reuse: {health:?}")) }
+        let slots = get_json("/slots");
+        if slots["n_slots"] != 3 || slots["slots"].as_array().is_some_and(|a| a.len() != 3) {
+            return Err(format!("/slots after image reuse: {slots}"));
+        }
+        let log = std::fs::read_to_string(server.log()).unwrap_or_default();
+        for bad in ["invalid until reset", "K/V buffers hold a different row count", "CUDA_ERROR_OUT_OF_MEMORY", "finish=error"] {
+            if log.contains(bad) { return Err(format!("server log contains {bad:?}: {}", server.stderr())); }
+        }
+        eprintln!("E2E repeated image prefix cached: first={} second={} prompt1={p1} prompt2={}",
+            cached(&first_a), c2, prompt_tokens(&second_a));
+        Ok(())
+    })();
+    server.stop();
+    if let Err(e) = result { panic!("{e}") }
+}
+
 /// `POST /slots/{id}` with an out-of-range ID is a 400 `Invalid slot ID`, writes no file and leaves the server
 /// running, for one slot (`Runner::Gpu` on the serving thread) and two (`Runner::Slot` -> `controls`). Before the
 /// direct handler validated the ID, its `slot_tokens` read indexed `self.seqs` out of bounds and panicked the
