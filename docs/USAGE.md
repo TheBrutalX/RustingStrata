@@ -287,8 +287,9 @@ settings: ctx 32768, kv q8, chunk 2048 (calibration), mtp 1 (preset), short 32 (
 
 `STRATA_KV_HOST=all` keeps the KV cache of every attention layer in host RAM instead of VRAM, and the VRAM it frees
 holds expert slots. `STRATA_KV_HOST=N` moves the layers from block N on, counted from 0 (`0` is the same as `all`).
-Any other value, such as `ALL`, a negative number or a block past the last, moves nothing. CUDA and HIP pin the
-memory and map it into the device address space. Vulkan allocates the cache in host-visible memory instead (GTT
+Any other value, such as `ALL`, a negative number or a block past the last, moves nothing. The `--kv-host all` and
+`--kv-host N` flags override this variable for the current model. CUDA and HIP pin the memory and map it into the device address space.
+Vulkan allocates the cache in host-visible memory instead (GTT
 on a discrete AMD card), which the GPU reads over PCIe; there is no CPU decode attention on Vulkan, so every layer
 decodes on the GPU over the host-backed cache — sparse layers reading only the rows they attend to, dense layers
 the whole cache each token.
@@ -545,8 +546,10 @@ temp = 0.85
 - A chat request whose `model` is a section name loads that model with its flags; the models folder is offered too. The
   router's models come first in `/v1/models`, under their aliases.
 - `model` is a path relative to the router file's folder, or a Hugging Face `owner/repo/file.gguf` or `owner/repo:TAG`.
-  A file that is not on disk is downloaded into the models folder at startup, before the server listens. Two sections
-  cannot load the same file.
+  A file that is not on disk is downloaded into the models folder at startup, before the server listens.
+- Several sections can name the same file. For example, `[precise]` and `[creative]` can both set `model = "a.gguf"`
+  with different `temp` values. Switching section names reloads the model with the chosen settings. Loading by path
+  without a section name uses the first matching section in file order.
 - A section's flags replace the shared ones for that model; flags on the command line win over both. A sampling flag
   (`temp`, `top_k`, ...) set in the file or on the command line also wins over the same field of a chat request, for
   the file's models.
@@ -595,6 +598,7 @@ ANTHROPIC_BASE_URL=http://127.0.0.1:8080 ANTHROPIC_API_KEY=secret ANTHROPIC_MODE
 | `POST /v1/messages/count_tokens` | Token count of a Messages request. |
 | `GET /props` | As llama-server: `default_generation_settings.n_ctx`, `n_ctx_train`, `model_alias`, `total_slots`. |
 | `POST /tokenize`, `POST /detokenize` | As llama-server. |
+| `GET /slots` | Live GPU slots. During a request, `n_prompt_tokens` is the full prompt size and `n_prompt_tokens_processed` advances during prefill. Both reset to zero when idle. Customer keys see only their own slots. |
 | `POST /slots/0?action=save` | Also `restore` and `erase`. See [Slot save and restore](#slot-save-and-restore). |
 | `POST /v1/vram` | See [Lend VRAM](#lend-vram). |
 | `POST /api/load` | See [Chat page](#chat-page). |
@@ -1173,7 +1177,7 @@ Experts that do not fit in VRAM are read from the GGUF through the page cache.
 | `STRATA_MLOCK_EXPERTS=1` | Off by default; Linux only, a no-op with a log line elsewhere. `STRATA_MLOCK=1` asks for this lock too. Pins the page-aligned byte ranges of the routed-expert tensors (`*_exps.weight`) of the main model file, from model load until the process exits; dense weights and the n-gram table are not locked. Needs a raised `ulimit -l` / `LimitMEMLOCK` (`RLIMIT_MEMLOCK`) and shares that limit with `STRATA_MLOCK_PLE`: both locks compete for the same allowance, so one can make the other fail. On `ENOMEM` or any other `mlock` error the warning names `STRATA_MLOCK_EXPERTS` and the errno, the ranges locked before it are released and the model still loads. Skipped with a warning when the model does not fit in RAM with 4 GB to spare. With the flag and the umbrella unset or `0`, nothing is locked and timings/numbers are unchanged. |
 | `STRATA_DIRECT_ROWS` | `1` reads n-gram table rows with `O_DIRECT` on any file system, `0` never. |
 | `STRATA_HUGEPAGE=1` | Asks for huge pages on the model map. |
-| `STRATA_KV_HOST=all`, `STRATA_KV_HOST=N` | The KV cache in host RAM: every attention layer, or those from block N on (counted from 0). CUDA, HIP and Vulkan (GPU reads over PCIe; no CPU decode attention). See [KV cache in host RAM](#kv-cache-in-host-ram). |
+| `STRATA_KV_HOST=all`, `STRATA_KV_HOST=N` | The KV cache in host RAM: every attention layer, or those from block N on (counted from 0). CUDA, HIP and Vulkan (GPU reads over PCIe; no CPU decode attention). The `--kv-host` flag overrides it. See [KV cache in host RAM](#kv-cache-in-host-ram). |
 | `STRATA_HA_THREADS=N` | Threads of the CPU decode attention over a host-RAM KV cache. Default: every logical core. |
 | `STRATA_HA_NO_STAGE=1` | Prefill reads a host-RAM KV cache over PCIe instead of a VRAM copy. |
 | `STRATA_HA_MAILBOX=1` | The CPU attention waits on a spinning thread instead of a stream host function (measured the same). |

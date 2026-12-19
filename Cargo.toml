@@ -35,7 +35,7 @@ cudarc = { version = "0.19", default-features = false, features = ["std", "drive
 libloading = "0.9"
 ash = "0.38"
 ureq = { version = "3", default-features = false, features = ["rustls"] }
-image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "tiff"] }
 base64 = "0.22"
 # Union of the fork's `serde`/`json` context bridge and upstream's Jinja engine features. Default features stay on
 # as in the fork (builtins, debug, macros, multi_template, adjacent_loop_items, std_collections); `loop_controls`

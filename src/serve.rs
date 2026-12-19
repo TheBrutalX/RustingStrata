@@ -1013,7 +1013,7 @@ pub fn slots_with_compat_fields(mut v: Value) -> Value {
     v
 }
 
-/// Inline `GET /slots` answer from the model thread's last snapshot (used at `--parallel 1` on the connection thread
+/// Inline `GET /slots` answer from the model thread's last snapshot (used on the connection thread
 /// so polling does not queue behind an active reply). Matches `handle()`'s status codes: 503 while no model is loaded,
 /// loading or auto-unloaded, 501 when a loaded CPU/own-backend model exposes no slot state, and 200 otherwise.
 pub fn inline_slots_reply(st: &Stats, who: Option<&Who>) -> (&'static str, Value) {
@@ -1037,6 +1037,8 @@ pub struct SlotSnapshot {
     pub id: usize,
     pub n_ctx: usize,
     pub is_processing: bool,
+    pub n_prompt_tokens: usize,
+    pub n_prompt_tokens_processed: usize,
     pub n_ctx_processed: usize,
     pub n_cache_tokens: usize,
     pub owner: u64,
@@ -1062,6 +1064,24 @@ pub struct ParkedCacheStats {
     pub miss_disabled: u64,
     pub evictions: u64,
     pub restores: u64,
+}
+
+impl SlotSnapshot {
+    pub fn begin(&mut self, owner: u64, total: usize) {
+        // A new key must not see the previous user's cache length.
+        if self.owner != owner { self.n_cache_tokens = 0; self.n_past = 0; }
+        self.owner = owner;
+        self.is_processing = true;
+        self.n_prompt_tokens = total;
+        self.n_prompt_tokens_processed = 0;
+        self.n_ctx_processed = 0;
+    }
+
+    pub fn advance(&mut self, position: usize) {
+        self.n_prompt_tokens_processed = self.n_prompt_tokens_processed.max(position.min(self.n_prompt_tokens));
+        self.n_ctx_processed = self.n_prompt_tokens_processed;
+        self.n_past = self.n_past.max(position);
+    }
 }
 
 /// What the chat page's side panel shows about the server, kept by the request loop and answered by the reader

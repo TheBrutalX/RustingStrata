@@ -1404,7 +1404,7 @@ fn serve_slot_save_restore() {
             let first = chat(&a);
             // The slot that took A saves it; the others hold no prompt.
             let slots = parallel.parse::<usize>().unwrap();
-            // GET /slots: llama-server's list, answered inline at --parallel 1 and by the model thread above it.
+            // GET /slots: llama-server's list, answered inline from the model thread snapshot.
             let list = {
                 let mut c = std::net::TcpStream::connect(&addr).unwrap();
                 write!(c, "GET /slots HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n").unwrap();
@@ -2787,9 +2787,8 @@ fn parses_vram_reserve() {
     }
 }
 
-/// `serve --router`: duplicate sections pointing to the same file via dot segments are refused, `/api/models`
-/// deduplicates routed models and reports each model's own `image` flag, and `/api/load` validates options against the
-/// target section's engine without registering a rejected `path`.
+/// `serve --router`: aliases of one file each keep their settings, while the folder copy stays hidden.
+/// `/api/load` validates against the selected section without registering a rejected `path`.
 #[test]
 fn serve_router_dedup_per_model_image_and_load_validation() {
     use std::io::{Read, Write};
@@ -2799,23 +2798,18 @@ fn serve_router_dedup_per_model_image_and_load_validation() {
     std::fs::create_dir_all(&cfg).unwrap();
     for f in ["a.gguf", "b.gguf", "c.gguf"] { std::fs::write(dir.join(f), b"GGUFjunk").unwrap(); }
 
-    // Duplicate-file check must catch `..` aliases for the same file on disk.
-    let dup = cfg.join("dup.toml");
-    std::fs::write(&dup, "[one]\nmodel = '../a.gguf'\n[two]\nmodel = '../cfg/../a.gguf'\n").unwrap();
-    let out = std::process::Command::new(env!("CARGO_BIN_EXE_rustingstrata"))
-        .args(["serve", "--router"]).arg(&dup).arg("--models-dir").arg(&dir).output().unwrap();
-    assert!(!out.status.success(), "duplicate router file should be refused");
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(stderr.contains("one section per model file"), "{stderr}");
-
+    let cache = dir.join("rusting_strata");
+    std::fs::create_dir_all(&cache).unwrap();
+    std::fs::write(cache.join("strata-a-vulkan-dev0-1.json"), "{}").unwrap();
     let router = cfg.join("router.toml");
     std::fs::write(&router, format!(
-        "[vision]\nmodel = '../a.gguf'\nmmproj = '{}'\ndevice = 0\n\n[big]\nmodel = '../b.gguf'\nmmproj = 'none'\ndevice = [0, 1]\n",
+        "[vision]\nmodel = '../a.gguf'\nmmproj = '{}'\ndevice = 0\n\n[text]\nmodel = '../cfg/../a.gguf'\nmmproj = 'none'\ndevice = [0, 1]\n\n[big]\nmodel = '../b.gguf'\nmmproj = 'none'\ndevice = [0, 1]\n",
         dir.join("mmproj-fake.gguf").display()
     )).unwrap();
     let addr = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().to_string();
     let key = "root-0123456789abcdef";
     let mut p = std::process::Command::new(env!("CARGO_BIN_EXE_rustingstrata"))
+        .env("XDG_CACHE_HOME", &dir)
         .args(["serve", "--router"]).arg(&router)
         .args(["--addr", &addr, "--api-key", key, "--models-dir"]).arg(&dir)
         .arg("--mcp").arg(dir.join("mcp.json"))
@@ -2833,11 +2827,21 @@ fn serve_router_dedup_per_model_image_and_load_validation() {
         let (st, v) = req("GET", "/api/models", "");
         assert!(st.contains("200"), "{st} {v}");
         let models = v["models"].as_array().unwrap();
+        assert_eq!(models[0]["calibrations"], serde_json::json!([]));
+        assert_eq!(models[1]["calibrations"], serde_json::json!(["vulkan"]));
         let got: Vec<(&str, bool)> = models.iter()
-            .filter(|m| matches!(m["id"].as_str(), Some("vision" | "big" | "a.gguf" | "b.gguf" | "c.gguf")))
+            .filter(|m| matches!(m["id"].as_str(), Some("vision" | "text" | "big" | "a.gguf" | "b.gguf" | "c.gguf")))
             .map(|m| (m["id"].as_str().unwrap(), m["image"].as_bool().unwrap()))
             .collect();
-        assert_eq!(got, [("vision", true), ("big", false), ("c.gguf", false)], "routed files deduplicated with per-model image flag");
+        assert_eq!(got, [("vision", true), ("text", false), ("big", false), ("c.gguf", false)], "routed files deduplicated with per-model image flag");
+
+        let (_, list) = req("GET", "/v1/models", "");
+        let ids: Vec<_> = list["data"].as_array().unwrap().iter().filter_map(|m| m["id"].as_str()).collect();
+        assert!(ids.starts_with(&["vision", "text", "big"]), "{ids:?}");
+
+        // Same GGUF as vision, but this section accepts two margins and gets as far as opening the file.
+        let (st, v) = req("POST", "/api/load", r#"{"model":"text","options":{"vram_margin":"512,256"}}"#);
+        assert!(st.contains("500"), "expected text to use its own two-device engine, got {st} {v}");
 
         // Loading `big` (`device = [0, 1]`) with a 2-device `vram_margin` must validate against `big`'s engine
         // (proceeding to the GGUF open -> 500, not 400 for 1 device).
@@ -2993,10 +2997,16 @@ fn inline_slots_reply_matches_model_state_and_owner_filter() {
     gpu.busy = 1;
     gpu.slot_list = vec![SlotSnapshot {
         id: 0, n_ctx: 4096, is_processing: false, n_ctx_processed: 42,
-        n_cache_tokens: 42, owner: 7, search_start: 0, n_evaluated_tokens: 0,
+        n_prompt_tokens: 0, n_prompt_tokens_processed: 0, n_cache_tokens: 42, owner: 7, search_start: 0, n_evaluated_tokens: 0,
         n_past: 42, pinned: false,
     }];
+    gpu.slot_list[0].begin(7, 512);
+    gpu.slot_list[0].advance(128);
+    gpu.slot_list[0].advance(64);
     let (st, v) = inline_slots_reply(&gpu, Some(&admin));
+    assert_eq!(v["slots"][0]["n_prompt_tokens"], 512);
+    assert_eq!(v["slots"][0]["n_prompt_tokens_processed"], 128);
+    assert_eq!(v["slots"][0]["n_ctx_processed"], 128);
     assert_eq!(st, "200 OK");
     assert_eq!(v["n_slots"], 1);
     assert_eq!(v["slots"][0]["is_processing"], true);
@@ -3009,6 +3019,18 @@ fn inline_slots_reply_matches_model_state_and_owner_filter() {
     let (st, v) = inline_slots_reply(&gpu, Some(&owner9));
     assert_eq!(st, "200 OK");
     assert!(v["slots"].as_array().unwrap().is_empty());
+
+    let mut second = gpu.slot_list[0].clone();
+    second.id = 1;
+    second.begin(9, 25);
+    second.advance(1024);
+    gpu.slot_list.push(second);
+    let (_, v) = inline_slots_reply(&gpu, Some(&owner9));
+    assert_eq!(v["slots"].as_array().unwrap().len(), 1);
+    assert_eq!(v["slots"][0]["n_cache_tokens"], 0);
+    assert_eq!(v["slots"][0]["n_prompt_tokens_processed"], 25);
+    let (_, v) = inline_slots_reply(&gpu, Some(&owner7));
+    assert_eq!(v["slots"][0]["n_prompt_tokens_processed"], 128);
 }
 
 /// Issue #235 Rule 15 E2E (`--parallel 3 --kv-unified`): two same-owner, unscoped (`conversation_id` absent)
