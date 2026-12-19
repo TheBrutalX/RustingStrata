@@ -1426,7 +1426,7 @@ fn adaptive_pause_after_miss(hits12: u32, hits6: u32, partially_resident: bool, 
 
 /// What a slot keeps while another slot is current (`use_slot`): the `GpuModel` fields of the same names.
 #[derive(Default)]
-struct Seq { pos: usize, rope: i32, saved: Vec<(Buf, Buf)>, saved_pos: usize, saved_ids: Vec<u32>, history: Vec<u32>, live_scope: Scope, saved_scope: Scope,
+struct Seq { pos: usize, rope: i32, saved: Vec<(Buf, Buf)>, saved_pos: usize, saved_ids: Vec<u32>, saved_head: bool, history: Vec<u32>, live_scope: Scope, saved_scope: Scope,
              sys: Option<Stash>, sys_scope: Scope, snap_start: usize, snap_nt: usize,
              saved_owner: u64, sys_owner: u64, reply_kept: bool, ple_prev: [i64; 2], saved_ple_prev: [i64; 2], ple_undo: ([i64; 2], Vec<u32>) }
 
@@ -1488,6 +1488,9 @@ pub struct GpuModel<'a> {
     saved_pos: usize,
     /// The tokens behind the saved state when `prefill_cached` saved it (else empty).
     saved_ids: Vec<u32>,
+    /// Whether the saved state was captured with this part's draft head present: parked snapshots and the text
+    /// draft-head take-back use it to tell head-shaped states from the head-aside image states.
+    saved_head: bool,
     /// The full token history of the current slot (prompt and generated tokens), one per KV row in use.
     history: Vec<u32>,
     /// The prompt of the last `prefill_cached`, which `keep_reply` extends with the reply (empty after another prefill).
@@ -3039,7 +3042,7 @@ impl<'a> GpuModel<'a> {
         let pf_auto = pf.is_some().then_some(PfAuto { min: pf_min, max: pf_max }).filter(|_| auto.is_some() && pf_arena.is_some());
         let _ = &mut ext_draft;
         crate::weights::trim_working_set();
-        let model = GpuModel { m, gpu, layers, output_norm, output_hc, output, ple_ring, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, x, worker, logits, amax, ids, slots, step_buf, rope_buf, rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, snap_start: 0, snap_nt: 0, saved, saved_pos: 0, saved_ids: vec![], history: vec![], reply_base: vec![], reply_mark: 0, reply_kept: false, sys: None, parked: ParkedPool::default(), spill_sink: None, image_preservations: Vec::new(), pending_spills: Default::default(), deferred_spills: Vec::new(), owner: 0, conversation: None, saved_owner: 0, sys_owner: 0, live_scope: Scope::default(), saved_scope: Scope::default(), sys_scope: Scope::default(), cache_ram: 0, cache, adapt_every, adapt_swaps, keep_decode_set, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, dense_pf, host_exp, hc_defer: Default::default(), hc_pend: Default::default(), hc_cnt, cpu_time: Duration::ZERO, resumed: Default::default(), lora_applied: Default::default(), lora_down, lora_tmp, lora_host, lora_host_deltas: lora_host || std::env::var_os("STRATA_LORA_HOST").is_some(), drafts: (0, 0), split_time: Default::default(), k, nsnap, short: 32, pf, pf_auto, pf_arena, prompt_cache_path: None, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), drafts_off: None, mhc_ones, graph_tag: 0, ngram: None, ngrams: (0..ns).map(|_| None).collect(), ngram_cur: 0, first: range.start, next: None, rpc: Vec::new(), vram_margin, kv_per_row, kv_quota_owned,
+        let model = GpuModel { m, gpu, layers, output_norm, output_hc, output, ple_ring, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, x, worker, logits, amax, ids, slots, step_buf, rope_buf, rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, snap_start: 0, snap_nt: 0, saved, saved_pos: 0, saved_ids: vec![], saved_head: false, history: vec![], reply_base: vec![], reply_mark: 0, reply_kept: false, sys: None, parked: ParkedPool::default(), spill_sink: None, image_preservations: Vec::new(), pending_spills: Default::default(), deferred_spills: Vec::new(), owner: 0, conversation: None, saved_owner: 0, sys_owner: 0, live_scope: Scope::default(), saved_scope: Scope::default(), sys_scope: Scope::default(), cache_ram: 0, cache, adapt_every, adapt_swaps, keep_decode_set, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, dense_pf, host_exp, hc_defer: Default::default(), hc_pend: Default::default(), hc_cnt, cpu_time: Duration::ZERO, resumed: Default::default(), lora_applied: Default::default(), lora_down, lora_tmp, lora_host, lora_host_deltas: lora_host || std::env::var_os("STRATA_LORA_HOST").is_some(), drafts: (0, 0), split_time: Default::default(), k, nsnap, short: 32, pf, pf_auto, pf_arena, prompt_cache_path: None, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), drafts_off: None, mhc_ones, graph_tag: 0, ngram: None, ngrams: (0..ns).map(|_| None).collect(), ngram_cur: 0, first: range.start, next: None, rpc: Vec::new(), vram_margin, kv_per_row, kv_quota_owned,
                       cur: 0, seqs, kv_cap: if grow { vec![kv0; ns] } else { vec![] },
                       kv_invalid: if grow { vec![false; ns] } else { vec![] }, kv_recovering: false,
                       #[cfg(test)]
@@ -3058,6 +3061,7 @@ impl<'a> GpuModel<'a> {
     pub fn reset(&mut self) -> anyhow::Result<()> {
         crate::detail!("reset: slot {} drops {} saved ids and its stash", self.cur, self.saved_ids.len());
         self.saved_ids.clear();
+        self.saved_head = false;
         self.history.clear();
         self.snap_nt = 0;
         self.saved_pos = 0;
@@ -3134,6 +3138,11 @@ impl<'a> GpuModel<'a> {
         }
         let prev = self.cur;
         if slot != prev { self.use_slot(slot); }
+        // Keep the image prefix available for the next image turn after the reset below: its saved state is
+        // head-aside shaped and fits the parked pool alongside the text states (kept L2-only, bounded by cache_ram).
+        if let Err(e) = self.preserve_image_saved_state() {
+            crate::detail!("image state: slot {slot} preservation failed: {e:#}");
+        }
         self.kv_clear_request(slot);
         let r = self.reset();
         if slot != prev { self.use_slot(prev); }
@@ -3258,6 +3267,13 @@ impl<'a> GpuModel<'a> {
         if let Err(e) = self.preserve_image_source(slot) {
             crate::detail!("image source: slot {slot} preservation failed: {e:#}");
         }
+        // An image-origin saved state (captured with the draft head aside) survives the head-aside reset below by
+        // moving to the bounded L2 pool in its head-aside shape; the next image turn unparks it via `cache_begin`.
+        if self.tail().mtp.is_some() || self.tail().dflash.is_some() {
+            if let Err(e) = self.preserve_image_saved_state() {
+                crate::detail!("image state: slot {slot} preservation failed: {e:#}");
+            }
+        }
         // The whole expanded image prompt is admitted once before any draft/cache reset or forward (issue #200);
         // the serving path may already have retained this reservation.
         if self.kv_budget > 0 {
@@ -3318,20 +3334,56 @@ impl<'a> GpuModel<'a> {
         Ok((logits, reused))
     }
 
-    /// Take back the drafters an image prompt set aside. The states saved without the head do not fit its buffers,
-    /// so they go: the prompt starts over (`cache_begin` resets the drafters with the rest). An external draft model
-    /// syncs itself (`ext_draft_sync_prompt`).
+    /// Take back the drafters an image prompt set aside. A text state saved with the head present (unshifted,
+    /// stable and fitting) survives: the head is restored and synchronized to the slot and only the live tail
+    /// beyond the saved boundary is rewound, so the next prefill rebuilds the head rows consistently. States
+    /// saved without the head go (`cache_begin` resets the drafters with the rest), after any image-origin state
+    /// is preserved in the bounded L2 pool for a later image turn. An external draft model syncs itself
+    /// (`ext_draft_sync_prompt`).
     pub(super) fn drafts_back(&mut self) -> anyhow::Result<()> {
         let Some((mtp, dflash, ext)) = self.tail_mut().drafts_off.take() else { return Ok(()) };
         let head = mtp.is_some() || dflash.is_some();
-        // Back to the start size first, which the head's KV cache kept.
+        let slot = self.cur;
         if head {
+            let tail = self.tail();
+            // Only the MTP head has per-slot scalar state synchronized by `use_slot`; DFlash keeps its own reset path.
+            let text_state = tail.saved_head && mtp.is_some() && dflash.is_none()
+                && !self.slot_shifted(slot) && !self.windowed(slot)
+                && !self.saved_ids.is_empty() && self.saved_pos == self.saved_ids.len()
+                && self.saved_ids.len() <= self.kv_rows();
+            if text_state {
+                crate::detail!("drafts_back: keeping text state saved with the head ({} tokens, {} parked)",
+                    self.saved_ids.len(), self.parked.len());
+                let t = self.tail_mut();
+                (t.mtp, t.dflash, t.ext_draft) = (mtp, dflash, ext);
+                if let Some(h) = t.mtp.as_mut() { h.use_slot(slot); }
+                // A live tail decoded while the head was aside has no matching head rows: rewind to the saved
+                // boundary so the next prefill fills them from the main rows.
+                let saved_pos = self.saved_pos;
+                let mut p = Some(&mut *self);
+                while let Some(q) = p {
+                    if q.pos > saved_pos { q.pos = saved_pos; q.history.truncate(saved_pos); }
+                    q.snap_start = 0;
+                    q.snap_nt = 0;
+                    p = q.next.as_deref_mut();
+                }
+                return Ok(());
+            }
+            if let Err(e) = self.preserve_image_saved_state() {
+                crate::detail!("image state: slot {slot} preservation failed: {e:#}");
+            }
+            // Back to the start size first, which the head's KV cache kept.
             crate::detail!("forget_saved: taking the drafters back after an image prompt ({} parked, {} saved ids)", self.parked.len(), self.saved_ids.len());
+            let t = self.tail_mut();
+            (t.mtp, t.dflash, t.ext_draft) = (mtp, dflash, ext);
+            if let Some(h) = t.mtp.as_mut() { h.use_slot(slot); }
             self.reset()?;
             self.forget_saved();
+            return Ok(());
         }
         let t = self.tail_mut();
         (t.mtp, t.dflash, t.ext_draft) = (mtp, dflash, ext);
+        if let Some(h) = t.mtp.as_mut() { h.use_slot(slot); }
         Ok(())
     }
 
@@ -3341,8 +3393,9 @@ impl<'a> GpuModel<'a> {
     /// it, and `parked_fits` skips one whose buffers do not match rather than letting `unpark` fail the request.
     fn forget_saved(&mut self) {
         self.saved_ids.clear();
+        self.saved_head = false;
         let mut p = Some(&mut *self);
-        while let Some(q) = p { q.sys = None; p = q.next.as_deref_mut(); }
+        while let Some(q) = p { q.saved_ids.clear(); q.saved_head = false; q.sys = None; p = q.next.as_deref_mut(); }
     }
 
     /// Whether `parts` fits this model's buffers for a state of `n` tokens. `unpark` enforces this before it copies
@@ -3448,6 +3501,7 @@ impl<'a> GpuModel<'a> {
         std::mem::swap(&mut self.saved, &mut q.saved);
         std::mem::swap(&mut self.saved_pos, &mut q.saved_pos);
         std::mem::swap(&mut self.saved_ids, &mut q.saved_ids);
+        std::mem::swap(&mut self.saved_head, &mut q.saved_head);
         std::mem::swap(&mut self.saved_owner, &mut q.saved_owner);
         std::mem::swap(&mut self.history, &mut q.history);
         std::mem::swap(&mut self.live_scope, &mut q.live_scope);
@@ -3888,7 +3942,7 @@ impl<'a> GpuModel<'a> {
         }
         if i == self.cur {
             self.pos = 0; self.rope_offset = 0;
-            self.saved_ids.clear(); self.history.clear(); self.saved.clear(); self.saved_pos = 0;
+            self.saved_ids.clear(); self.saved_head = false; self.history.clear(); self.saved.clear(); self.saved_pos = 0;
             self.saved_ple_prev = [-1, -1];
             self.sys = None;
             self.live_scope = Scope::default(); self.saved_scope = Scope::default(); self.sys_scope = Scope::default();
@@ -3896,7 +3950,7 @@ impl<'a> GpuModel<'a> {
         } else {
             let q = &mut self.seqs[i];
             q.pos = 0; q.rope = 0;
-            q.saved_ids.clear(); q.history.clear(); q.saved.clear(); q.saved_pos = 0;
+            q.saved_ids.clear(); q.saved_head = false; q.history.clear(); q.saved.clear(); q.saved_pos = 0;
             q.sys = None;
             q.live_scope = Scope::default(); q.saved_scope = Scope::default(); q.sys_scope = Scope::default();
             q.saved_owner = 0; q.sys_owner = 0;
@@ -5605,6 +5659,7 @@ impl<'a> GpuModel<'a> {
     /// Save the DeltaNet and conv states (KV needs no copy: rewinding `pos` is enough).
     pub fn save_state(&mut self) -> anyhow::Result<()> {
         self.dflash_commit_ctx()?;
+        self.saved_head = self.mtp.is_some() || self.dflash.is_some();
         let g = &self.gpu;
         if self.saved.is_empty() { self.saved = alloc_saved(&**g, &self.layers, self.seqs.len() > 1)?; }
         let mut it = self.saved.iter();
@@ -5726,14 +5781,18 @@ impl<'a> GpuModel<'a> {
         Ok(())
     }
 
-    /// The buffers `save_state` fills.
-    fn slot(&self) -> Vec<&Buf> {
+    /// The buffers `save_state` fills. With `include_head` false the draft head's saved row is left out, matching
+    /// the head-aside snapshot shape an image prompt parks and restores.
+    fn slot_with_head(&self, include_head: bool) -> Vec<&Buf> {
         let mut v: Vec<&Buf> = self.saved.iter().flat_map(|(c, s)| [c, s]).collect();
-        v.extend(self.mtp.as_ref().map(|h| &h.saved_x));
+        if include_head { v.extend(self.mtp.as_ref().map(|h| &h.saved_x)); }
         v.extend(self.ple_ring.as_ref().map(|pr| &pr[self.cur].1));
         v.extend(self.qsa.as_ref().map(|q| &q.saved[self.cur]));
         v
     }
+
+    /// The buffers `save_state` fills.
+    fn slot(&self) -> Vec<&Buf> { self.slot_with_head(true) }
 
     /// The lengths of `slot`'s buffers. A model that has not saved a state yet has no `saved` buffers (`save_state`
     /// allocates them), so they count as `alloc_saved` will size them: a model just loaded then knows that a state
@@ -5780,23 +5839,38 @@ impl<'a> GpuModel<'a> {
         Ok(())
     }
 
-    /// The KV caches of the attention layers (and of the draft head/DFlash) and their QSA pooled keys, whose rows are
-    /// positions, each with the positions it holds.
-    fn kv_bufs(&self) -> Vec<(&Buf, usize)> {
+    /// The KV caches of the attention layers (and of the draft head/DFlash when `include_head`) and their QSA pooled
+    /// keys, whose rows are positions, each with the positions it holds. `include_head == false` yields the buffer
+    /// shape a snapshot has with the drafters set aside.
+    fn kv_bufs_with_head(&self, include_head: bool) -> Vec<(&Buf, usize)> {
         let (rows, ctx) = (self.kv_rows(), self.ctx);
-        self.layers.iter().map(|l| (l, rows)).chain(self.mtp.as_ref().map(|h| (&h.layer, rows)))
-            .flat_map(|(l, n)| match &l.mixer {
-                Mixer::Attn { kc, vc, qsa, .. } => [(&kc[self.cur], n), (&vc[self.cur], n)].into_iter().chain(qsa.as_ref().map(|a| (&a.pool[self.cur], ctx))).collect(),
-                _ => vec![],
-            })
-            .chain(self.dflash.iter().flat_map(|df| df.layers.iter().flat_map(|dl| [(&dl.kc[self.cur], ctx), (&dl.vc[self.cur], ctx)])))
-            .collect()
+        let mut v = Vec::new();
+        for l in self.layers.iter().chain(if include_head { self.mtp.as_ref().map(|h| &h.layer) } else { None }) {
+            if let Mixer::Attn { kc, vc, qsa, .. } = &l.mixer {
+                v.push((&kc[self.cur], rows));
+                v.push((&vc[self.cur], rows));
+                if let Some(a) = qsa { v.push((&a.pool[self.cur], ctx)); }
+            }
+        }
+        if include_head {
+            if let Some(df) = &self.dflash {
+                for dl in &df.layers {
+                    v.push((&dl.kc[self.cur], ctx));
+                    v.push((&dl.vc[self.cur], ctx));
+                }
+            }
+        }
+        v
     }
 
-    /// Payload size of the current saved state, or `None` when it cannot be parked (no stable saved boundary,
+    /// The KV caches of the attention layers (and of the draft head/DFlash) and their QSA pooled keys, whose rows are
+    /// positions, each with the positions it holds.
+    fn kv_bufs(&self) -> Vec<(&Buf, usize)> { self.kv_bufs_with_head(true) }
+
+    /// Payload size of `kind`'s snapshot shape, or `None` when it cannot be parked (no stable saved boundary,
     /// windowed slot, or `--rpc`). This never copies GPU bytes, so a spill can reserve a bounded queue credit
     /// before deciding whether to snapshot an over-cap state.
-    fn saved_snapshot_size(&self) -> Option<usize> {
+    fn saved_snapshot_size_as(&self, include_head: bool) -> Option<usize> {
         let n = self.saved_ids.len();
         if n == 0 || self.saved_pos != n || self.windowed(self.cur) || !self.rpc.is_empty() {
             return None;
@@ -5805,23 +5879,29 @@ impl<'a> GpuModel<'a> {
         let mut p = Some(self);
         while let Some(q) = p {
             size = size.saturating_add(
-                q.kv_bufs().iter().map(|(b, r)| b.len() / r * n).sum::<usize>()
-                    + q.slot().iter().map(|b| b.len()).sum::<usize>(),
+                q.kv_bufs_with_head(include_head).iter().map(|(b, r)| b.len() / r * n).sum::<usize>()
+                    + q.slot_with_head(include_head).iter().map(|b| b.len()).sum::<usize>(),
             );
             p = q.next.as_deref();
         }
         Some(size)
     }
 
-    /// Snapshot the current saved GPU state into a host-memory `Parked` entry if it fits in `cap`.
-    fn snapshot_saved(&self, cap: usize) -> anyhow::Result<Option<Parked>> {
+    /// Payload size of the current saved state, or `None` when it cannot be parked (no stable saved boundary,
+    /// windowed slot, or `--rpc`).
+    fn saved_snapshot_size(&self) -> Option<usize> { self.saved_snapshot_size_as(true) }
+
+    /// Snapshot the current saved GPU state into a host-memory `Parked` entry if it fits in `cap`, in the buffer
+    /// shape selected by `include_head`. Headless snapshots are L2-only (`spill_meta = None`): an archive entry
+    /// must match the draft-head-present shape of a later warm start.
+    fn snapshot_saved_as(&self, cap: usize, include_head: bool) -> anyhow::Result<Option<Parked>> {
         let n = self.saved_ids.len();
         // A window's rows are not the positions of its ids; a worker's state has no host copy.
         if n == 0 || self.saved_pos != n || self.windowed(self.cur) || !self.rpc.is_empty() {
             crate::detail!("park: nothing to park ({} saved ids at position {}, windowed {})", n, self.saved_pos, self.windowed(self.cur));
             return Ok(None)
         }
-        let size = self.saved_snapshot_size().unwrap_or(0);
+        let size = self.saved_snapshot_size_as(include_head).unwrap_or(0);
         if size > cap {
             crate::detail!("park: a {n}-token state needs {size} B, cache_ram is {cap} B: not parked");
             return Ok(None)
@@ -5830,15 +5910,42 @@ impl<'a> GpuModel<'a> {
         let mut p = Some(self);
         while let Some(q) = p {
             let g = &q.gpu;
-            let slot = q.slot().iter().map(|b| g.get::<u8>(b, 0, b.len())).collect::<anyhow::Result<_>>()?;
-            let kv = q.kv_bufs().iter().map(|(b, r)| g.get::<u8>(b, 0, b.len() / r * n)).collect::<anyhow::Result<_>>()?;
+            let slot = q.slot_with_head(include_head).iter().map(|b| g.get::<u8>(b, 0, b.len())).collect::<anyhow::Result<_>>()?;
+            let kv = q.kv_bufs_with_head(include_head).iter().map(|(b, r)| g.get::<u8>(b, 0, b.len() / r * n)).collect::<anyhow::Result<_>>()?;
             parts.push(PartCopy { ple_prev: q.saved_ple_prev, rows: n, slot, kv });
             p = q.next.as_deref();
         }
         let mut pk = Parked::new(self.saved_ids.clone(), self.saved_scope.clone(), parts, false);
-        pk.spill_meta = Some(SpillMeta { fingerprint: self.slot_fingerprint(), rope_offset: self.rope_offset });
+        if include_head {
+            pk.spill_meta = Some(SpillMeta { fingerprint: self.slot_fingerprint(), rope_offset: self.rope_offset });
+        }
         debug_assert_eq!(pk.bytes(), size, "snapshot payload byte accounting");
         Ok(Some(pk))
+    }
+
+    /// Snapshot the current saved GPU state into a host-memory `Parked` entry if it fits in `cap`.
+    fn snapshot_saved(&self, cap: usize) -> anyhow::Result<Option<Parked>> { self.snapshot_saved_as(cap, true) }
+
+    /// Keep an image-origin saved state in the bounded L2 pool in its head-aside shape, so an image turn after a
+    /// reset (draft head taken aside or back, idle-slot release, interleaved text turn) can restore its prefix.
+    /// Only states whose last `save_state` ran with the draft head absent qualify (`saved_head == false`).
+    fn preserve_image_saved_state(&mut self) -> anyhow::Result<bool> {
+        let n = self.saved_ids.len();
+        if n == 0 || self.saved_pos != n || self.windowed(self.cur) || !self.rpc.is_empty() || self.tail().saved_head {
+            return Ok(false);
+        }
+        if self.cache_ram == 0 { return Ok(false); }
+        let Some(size) = self.saved_snapshot_size_as(false) else { return Ok(false); };
+        if size > self.cache_ram {
+            crate::detail!("park: image state ({n} tokens) needs {size} B, cache_ram is {}: not parked", self.cache_ram);
+            return Ok(false);
+        }
+        let Some(pk) = self.snapshot_saved_as(self.cache_ram, false)? else { return Ok(false); };
+        let ok = self.insert_parked(pk);
+        if ok {
+            crate::detail!("park: preserved image-shifted saved prefix ({n} tokens) with the draft head aside");
+        }
+        Ok(ok)
     }
 
     /// Snapshot the saved state under `cache_ram`; an over-cap state never copies unless the spill queue reserved
@@ -6420,6 +6527,7 @@ impl<'a> GpuModel<'a> {
                 for (b, d) in m.slot().iter().zip(&c.slot) { m.gpu.put(d, b, 0)?; }
                 for ((b, _), d) in m.kv_bufs().iter().zip(&c.kv) { m.gpu.put(d, b, 0)?; }
                 (m.saved_pos, m.saved_ple_prev, m.saved_ids) = (n, c.ple_prev, p.ids.clone());
+                m.saved_head = m.mtp.is_some() || m.dflash.is_some();
                 m.saved_scope = p.scope.clone();
                 m.saved_owner = p.scope.owner;
                 m.live_scope = p.scope.clone();
@@ -6765,6 +6873,7 @@ impl<'a> GpuModel<'a> {
                 for (b, d) in m.slot().iter().zip(&c.slot) { m.gpu.put(d, b, 0)?; }
                 for ((b, _), d) in m.kv_bufs().iter().zip(&c.kv) { m.gpu.put(d, b, 0)?; }
                 (m.saved_pos, m.saved_ple_prev, m.saved_ids) = (n, c.ple_prev, p.ids.clone());
+                m.saved_head = m.mtp.is_some() || m.dflash.is_some();
                 m.saved_scope = p.scope.clone();
                 m.saved_owner = p.scope.owner;
                 m.live_scope = p.scope.clone();
