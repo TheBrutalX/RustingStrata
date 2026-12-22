@@ -2,8 +2,8 @@
 //! (`STRATA_DS_DUMP=dir` writes `l_out-N.f32` and friends in llama.cpp's layout, so they diff against
 //! `llama-eval-callback` dumps). The pass is layer-major over a chunk of tokens: a weight row is read once for all of
 //! them, and a routed expert once for every token that picked it.
-//! The host path runs the prompt chunks (the projections and the experts that fit in VRAM on the GPU, the recurrent core and
-//! the attention on the CPU); `forward_dev` runs one decode token with the streams on the GPU. The K/V and indexer caches
+//! Prompt chunks can offload projections, experts, recurrent state and sparse attention.
+//! `forward_dev` runs one decode token with the streams on the GPU. The K/V and indexer caches
 //! are f32 values rounded to f16, like llama.cpp's f16 cache.
 use super::{HOUSEHOLDER, NemoConfig, RELU_CLAMP};
 use crate::deepseek::mat::{Mat, matvec_rows, matvec_rows_many};
@@ -58,6 +58,9 @@ struct Kv {
     k: Vec<f32>,
     v: Vec<f32>,
     idx: Vec<f32>,
+    // Device mirror for sparse attention. Reset and device-to-host transitions
+    // replace the whole Kv, so a new sequence cannot reuse stale rows.
+    sparse: Option<crate::deepseek::mat::dev::NemoSparse>,
 }
 
 pub struct NemoModel<'a> {
@@ -71,6 +74,9 @@ pub struct NemoModel<'a> {
     kv: Vec<Kv>,
     pub toks: Vec<u32>,
     pub trace: bool,
+    /// CUDA can keep the squared activation between GEMMs on device, with different
+    /// rounding from the old host path. Choose once when loading the model.
+    device_moe: bool,
     /// Device copies of the recurrent layers (`Dev::nemo_gdp_new`), None for an attention layer; empty when a decode
     /// token cannot run them on the GPU (no GPU, or a matrix is not in VRAM).
     gdev: Vec<Option<crate::deepseek::mat::dev::NemoGdp>>,
@@ -107,7 +113,7 @@ fn gpu_ok(ty: crate::quant::GgmlType, backend: &str, expert: bool) -> bool {
 }
 
 /// `Mat::load`, but a weight whose GGUF shape has trailing 1-dims (`[3072, 24, 1, 1]`) goes to VRAM too.
-/// A weight type without kernels on the open backend (MXFP4 on CUDA and HIP, F16 experts) is an error: the expert paths
+/// A weight type without kernels on the open backend (MXFP4 on CUDA, F16 experts) is an error: the expert paths
 /// would hand it to the GPU anyway. A BF16 matrix on the FP8 grid (`repack_fp8`) is loaded as its MXFP8 repack, whose
 /// bytes go to `packs`.
 fn load<'a>(g: &'a Gguf, name: &str, packs: &std::cell::RefCell<Packs>) -> Result<Mat<'a>> {
@@ -170,6 +176,8 @@ static CORE_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new
 static ATT_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Prompt chunks of at least this many tokens run their routed experts through `relu2_chunk`.
+pub(crate) fn fast() -> bool { std::env::var("STRATA_NEMO_FAST").as_deref() == Ok("1") }
+
 fn gpu_moe_min() -> usize { std::env::var("STRATA_NEMO_GPU_MOE_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(48) }
 
 fn hc(g: &Gguf, il: usize, what: &str) -> Result<Hc> {
@@ -211,6 +219,24 @@ fn relu_sqr(x: f32) -> f32 {
 }
 
 fn dot(a: &[f32], b: &[f32]) -> f32 { a.iter().zip(b).map(|(a, b)| a * b).sum() }
+
+// Each key serves all query heads. Pack one query once and vectorize across
+// heads, preserving the original accumulation order within each dot product.
+fn pack_heads<const H: usize>(q: &[f32], width: usize) -> Vec<[f32; H]> {
+    debug_assert_eq!(q.len(), width * H);
+    (0..width).map(|i| std::array::from_fn(|h| q[h * width + i])).collect()
+}
+
+#[inline]
+fn head_dots<const H: usize>(q: &[[f32; H]], key: &[f32]) -> [f32; H] {
+    debug_assert_eq!(q.len(), key.len());
+    let mut scores = [0.0; H];
+    for (row, &k) in q.iter().zip(key) {
+        for h in 0..H { scores[h] += row[h] * k; }
+    }
+    scores
+}
+
 
 fn rows_of(v: &[Vec<f32>]) -> Vec<&[f32]> { v.iter().map(|x| x.as_slice()).collect() }
 
@@ -291,6 +317,9 @@ impl<'a> NemoModel<'a> {
             cfg,
             toks: vec![],
             trace: std::env::var("STRATA_DS_TRACE").is_ok(),
+            device_moe: crate::deepseek::mat::dev_info().is_some_and(|(backend, ..)| {
+                backend != "cuda" || fast() || std::env::var("STRATA_NEMO_CUDA_MOE").as_deref() == Ok("1")
+            }),
             gdev: vec![],
             on_device: false,
             ndev: None,
@@ -365,9 +394,11 @@ impl<'a> NemoModel<'a> {
         if !self.gdev.is_empty() || std::env::var_os("STRATA_NEMO_NOGDP").is_some() { return; }
         let Some(d) = crate::deepseek::mat::dev::get() else { return };
         let d = d.lock().unwrap();
-        // Only Vulkan implements the recurrent kernels. Other backends can
-        // still run the projections while the host maintains recurrent state.
-        if d.info().0 != "vulkan" { return; }
+        let cuda = d.info().0 == "cuda";
+        if cuda {
+            if !fast()
+                || self.cfg.d_state != 128 || self.cfg.d_value != 64 || HOUSEHOLDER != 3 { return; }
+        } else if !matches!(d.info().0, "vulkan" | "hip") { return; }  // the other backends keep the recurrent state on the host
         let cfg = &self.cfg;
         let (h, dv, r) = (cfg.n_group, cfg.d_value, HOUSEHOLDER);
         let ch = h * (cfg.d_state + r * (cfg.d_state + dv));
@@ -382,7 +413,8 @@ impl<'a> NemoModel<'a> {
             }
         }
         self.gdev = out;
-        self.ndev = self.build_ndev(&d);
+        // The attention and residual stream kernels are still Vulkan-only.
+        if !cuda { self.ndev = self.build_ndev(&d); }
     }
 
     /// The device streams, norms and caches of the all-device decode; None unless every attention layer's matrices and the
@@ -433,7 +465,7 @@ impl<'a> NemoModel<'a> {
         for il in 0..self.layers.len() {
             if nd.layers[il].kv.is_none() { continue; }
             let (k, v, idx) = nd.kv_down(&d, il, self.dev_rows, self.attn_dims()).expect("nemochonk: read back a K/V cache");
-            self.kv[il] = Kv { k, v, idx };
+            self.kv[il] = Kv { k, v, idx, sparse: None };
         }
         self.kv_dev = false;
     }
@@ -869,17 +901,43 @@ impl<'a> NemoModel<'a> {
         let scale = 1.0 / (hd as f32).sqrt();
         let (kc, vc, ic) = (&kv.k, &kv.v, &kv.idx);
         let t_core = std::time::Instant::now();
+        if sel_on && fast() && !self.force_host && !self.dumping()
+            && (ih, id, cfg.idx_top_k, nh, hd) == (4, 128, 2048, 16, 256)
+            && std::env::var_os("STRATA_NEMO_NOGPUATT").is_none()
+            && let Some(d) = crate::deepseek::mat::dev::get()
+        {
+            // Release the device lock before projecting the attention output.
+            let got = d.lock().unwrap().nemo_sparse(&mut kv.sparse, kc, vc, ic, &qp, &iq, &iw, nt, n_kv);
+            if let Some(a) = got {
+                ATT_NS.fetch_add(t_core.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+                let y = matvec_rows(o, &a.chunks_exact(nh * hd).collect::<Vec<_>>());
+                return y.chunks_exact(o.rows).map(|c| c.to_vec()).collect();
+            }
+            kv.sparse = None;
+        }
         // The keys each query attends, ascending (None: all that precede it).
-        let picks: Vec<Option<Vec<u32>>> = (0..nt).map(|t| {
+        let picks: Vec<Option<Vec<u32>>> = (0..nt).into_par_iter().map(|t| {
             let valid = p0 + t + 1;
             (sel_on && valid > cfg.idx_top_k).then(|| {
                 let qs = &iq[t * ih * id..(t + 1) * ih * id];
                 let ws = &iw[t * ih..(t + 1) * ih];
-                let mut scored: Vec<(f32, u32)> = (0..valid).into_par_iter().map(|p| {
+                let packed = (ih == 4).then(|| pack_heads::<4>(qs, id));
+                let score = |p: usize| {
                     let key = &ic[p * id..(p + 1) * id];
-                    let s: f32 = (0..ih).map(|h| dot(&qs[h * id..(h + 1) * id], key).max(0.0) * ws[h] * wscale).sum();
+                    let s: f32 = if let Some(q) = &packed {
+                        head_dots(q, key).into_iter().zip(ws).map(|(v, &w)| v.max(0.0) * w * wscale).sum()
+                    } else {
+                        (0..ih).map(|h| dot(&qs[h * id..(h + 1) * id], key).max(0.0) * ws[h] * wscale).sum()
+                    };
                     (s, p as u32)
-                }).collect();
+                };
+                // A prompt has enough independent queries to keep the pool busy. Only
+                // split one query across workers for decode and short prompt tails.
+                let mut scored: Vec<_> = if nt >= 4 {
+                    (0..valid).map(score).collect()
+                } else {
+                    (0..valid).into_par_iter().map(score).collect()
+                };
                 scored.select_nth_unstable_by(cfg.idx_top_k - 1, |a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
                 scored.truncate(cfg.idx_top_k);
                 let mut p: Vec<u32> = scored.into_iter().map(|s| s.1).collect();
@@ -908,15 +966,21 @@ impl<'a> NemoModel<'a> {
                 return y.chunks_exact(o.rows).map(|c| c.to_vec()).collect();
             }
         }
-        att.par_chunks_mut(nh * hd).enumerate().for_each(|(t, out)| {
-            let keys: Vec<u32> = picks[t].clone().unwrap_or_else(|| (0..(p0 + t + 1) as u32).collect());
+        att.par_chunks_mut(nh * hd).zip(picks.into_par_iter()).enumerate().for_each(|(t, (out, picked))| {
+            let keys = picked.unwrap_or_else(|| (0..(p0 + t + 1) as u32).collect());
             let n = keys.len();
             if nt >= 4 {
                 // A chunk has a task for every token; the heads share the keys, so each K and V row is read once for all of them.
                 let mut sc = vec![0f32; nh * n];
+                let query = &qp[t * nh * hd..(t + 1) * nh * hd];
+                let packed = (nh == 16).then(|| pack_heads::<16>(query, hd));
                 for (i, &k) in keys.iter().enumerate() {
                     let kr = &kc[k as usize * hd..(k as usize + 1) * hd];
-                    for h in 0..nh { sc[h * n + i] = dot(&qp[(t * nh + h) * hd..(t * nh + h + 1) * hd], kr) * scale; }
+                    if let Some(q) = &packed {
+                        for (h, v) in head_dots(q, kr).into_iter().enumerate() { sc[h * n + i] = v * scale; }
+                    } else {
+                        for h in 0..nh { sc[h * n + i] = dot(&query[h * hd..(h + 1) * hd], kr) * scale; }
+                    }
                 }
                 for p in sc.chunks_exact_mut(n) {
                     let mx = p.iter().cloned().fold(f32::MIN, f32::max);
@@ -959,7 +1023,20 @@ impl<'a> NemoModel<'a> {
                          sh_act: &[f32], up_exps: &Mat, down_exps: &Mat, down_sh: &Mat, shared: Option<Vec<f32>>) -> (Vec<Vec<f32>>, Vec<f32>) {
         let cfg = &self.cfg;
         let (ne, nl, nt, k) = (cfg.n_expert, cfg.latent, sels.len(), cfg.n_used);
+        let speed = fast() && self.device_moe;
+        let cpumin: usize = std::env::var("STRATA_NEMO_CPUMIN").ok().and_then(|v| v.parse().ok()).unwrap_or(if speed { 4 } else { 24 });
         let exs: Vec<(usize, &Vec<(usize, usize)>, Mat, Mat)> = by_e.iter().map(|(&e, uses)| {
+            // Reserve cache space for hot experts across the model. Otherwise the
+            // first few layers can fill it with experts used only once in the prompt.
+            if speed && uses.len() <= cpumin {
+                let up = up_exps.expert_host(e, ne);
+                let down = down_exps.expert_host(e, ne);
+                let cached = crate::deepseek::mat::dev::get().is_some_and(|d| {
+                    let d = d.lock().unwrap();
+                    d.resident(up.data) && d.resident(down.data)
+                });
+                if !cached { return (e, uses, up.staged(), down.staged()); }
+            }
             let (up, down) = (up_exps.expert_opt(e, ne, false), down_exps.expert_opt(e, ne, false));
             // An expert with only one matrix in VRAM streams both: the call needs them on one device.
             let both = up.gpu.is_some_and(|g| g != crate::deepseek::mat::dev::STAGED) && down.gpu.is_some_and(|g| g != crate::deepseek::mat::dev::STAGED);
@@ -987,7 +1064,6 @@ impl<'a> NemoModel<'a> {
             eprintln!("CHUNK HIST staged experts {} ({} MiB): {}", cnt.iter().sum::<usize>(), tot >> 20, line.join("  "));
         }
         // Staged experts with at most `STRATA_NEMO_CPUMIN` token uses run on the CPU concurrently with the GPU groups.
-        let cpumin: usize = std::env::var("STRATA_NEMO_CPUMIN").ok().and_then(|v| v.parse().ok()).unwrap_or(24);
         let staged = |x: &(usize, &Vec<(usize, usize)>, Mat, Mat)| x.2.gpu == Some(crate::deepseek::mat::dev::STAGED);
         let (cpu_exs, gpu_exs): (Vec<&(usize, &Vec<(usize, usize)>, Mat, Mat)>, Vec<&(usize, &Vec<(usize, usize)>, Mat, Mat)>) =
             exs.iter().partition(|x| cpumin > 0 && staged(x) && x.1.len() <= cpumin);
@@ -1007,7 +1083,9 @@ impl<'a> NemoModel<'a> {
                 let downs: Vec<Mat> = g.iter().map(|x| x.3).collect();
                 let pairs: Vec<Vec<(usize, usize, f32)>> = g.iter().map(|x| x.1.iter().map(|&(t, kk)| (t, kk, sels[t][kk].1)).collect()).collect();
                 let t_r2 = std::time::Instant::now();
-                let got = crate::deepseek::mat::relu2_chunk(&ups, &downs, &pairs, lat, k, RELU_CLAMP);
+                let got = if self.device_moe {
+                    crate::deepseek::mat::relu2_chunk(&ups, &downs, &pairs, lat, k, RELU_CLAMP)
+                } else { None };
                 R2_NS.fetch_add(t_r2.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
                 match got {
                     Some(y) => {
@@ -1090,7 +1168,7 @@ impl<'a> NemoModel<'a> {
         // is the only other one. A prompt chunk (no dump) does the same for the whole chunk (`nemo_moe_chunk_in`).
         // `STRATA_NEMO_NOFUSE=1` keeps the separate trips.
         let flat = |v: &[Vec<f32>]| v.iter().flat_map(|r| r.iter().copied()).collect::<Vec<f32>>();
-        let fused: Option<(Vec<f32>, Vec<f32>, Vec<f32>)> = if !self.dumping() && std::env::var_os("STRATA_NEMO_NOFUSE").is_none() {
+        let fused: Option<(Vec<f32>, Vec<f32>, Vec<f32>)> = if self.device_moe && !self.dumping() && std::env::var_os("STRATA_NEMO_NOFUSE").is_none() {
             let dev = || crate::deepseek::mat::dev::get().map(|d| d.lock().unwrap());
             if nt == 1 && nt < gpu_moe_min() {
                 dev().and_then(|d| d.nemo_moe_in(gate_inp, lat_down, up_sh, down_sh, &routed[0], &curs[0], RELU_CLAMP))
@@ -1292,6 +1370,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn packed_scores_match_scalar_attention_and_indexer() {
+        fn check<const H: usize>(width: usize) {
+            let query: Vec<_> = (0..H * width).map(|i| (i as f32 * 0.031).sin()).collect();
+            let packed = pack_heads::<H>(&query, width);
+            for offset in [0, 1, 23] {
+                let key = &query[offset..offset + width];
+                let scores = head_dots(&packed, key);
+                for (score, q) in scores.iter().zip(query.chunks_exact(width)) {
+                    assert_eq!(score.to_bits(), dot(q, key).to_bits());
+                }
+            }
+        }
+        check::<4>(128);
+        check::<16>(256);
+    }
+
+    #[test]
     fn router_matches_full_sort_at_ties() {
         let p: Vec<_> = (0..256).map(|i| (i * 13 % 16) as f32 / 16.0).collect();
         let b: Vec<_> = (0..256).map(|i| (i % 3) as f32 / 8.0).collect();
@@ -1307,7 +1402,7 @@ mod tests {
         use crate::quant::GgmlType::*;
         assert!(gpu_ok(F16, "vulkan", false) && gpu_ok(F16, "cuda", false));
         assert!(!gpu_ok(F16, "vulkan", true) && !gpu_ok(F16, "cuda", true), "F16 experts have no kernels");
-        assert!(gpu_ok(MXFP4, "vulkan", true) && !gpu_ok(MXFP4, "cuda", true) && !gpu_ok(MXFP4, "hip", false));
+        assert!(gpu_ok(MXFP4, "vulkan", true) && gpu_ok(MXFP4, "hip", true) && !gpu_ok(MXFP4, "cuda", true));
         assert!(gpu_ok(BF16, "vulkan", true) && gpu_ok(Q4K, "cuda", true));
     }
 

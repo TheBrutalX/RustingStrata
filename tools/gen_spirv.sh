@@ -4,12 +4,14 @@
 # toolchain and must NOT be regenerated here: tests/backend.rs::spirv_is_fresh verifies the source
 # and include manifest in src/vulkan/spv/manifest.json instead of byte-comparing compiler output
 # (issue #87). Refresh that manifest explicitly and with review when a shader or artifact changes.
+# Set GLSLC to override the compiler binary (verified with Vulkan SDK 1.4.370.0 / Shaderc v2026.5-rc1, SPIRV-Tools v2026.5).
 set -e
+glslc=${GLSLC:-glslc}
 cd "$(dirname "$0")/../src/vulkan/shaders"
 out=${1:-../spv}
 mkdir -p "$out"
-for f in *.comp; do glslc --target-env=vulkan1.3 -O -o "$out/${f%.comp}.spv" "$f"; done
+for f in *.comp; do "$glslc" --target-env=vulkan1.3 -O -o "$out/${f%.comp}.spv" "$f"; done
 # The kernels that use `double` again without it (`-DNO_FP64`, see common.glsl), for devices without shaderFloat64.
 for n in attn_merge ink_clip kv_store norm_gate qsa_pool quant_q8 quant_xq rms_norm rope_neox situ_q vit_rope; do
-    glslc --target-env=vulkan1.3 -O -DNO_FP64 -o "$out/${n}_nofp64.spv" "$n.comp"
+    "$glslc" --target-env=vulkan1.3 -O -DNO_FP64 -o "$out/${n}_nofp64.spv" "$n.comp"
 done

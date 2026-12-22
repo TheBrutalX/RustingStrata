@@ -13,6 +13,7 @@ pub fn ctx_limit(trained: usize) -> usize {
 }
 pub mod config;
 pub mod rope;
+pub mod kazet;
 pub mod gguf;
 pub mod quant;
 pub mod weights;
@@ -48,6 +49,7 @@ pub mod nemochonk;
 pub mod inkling2;
 pub mod ngram;
 pub mod raon;
+pub mod muse_glimmer;
 pub mod kv_turbo;
 pub mod slot_file;
 pub mod slot_archive;

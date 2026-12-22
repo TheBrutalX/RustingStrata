@@ -14,6 +14,7 @@ Which GGUF files RustingStrata runs, with which command, and what is limited per
 | [MiniCPM5-15B-A2.5B](#minicpm5-15b-a25b) | `minicpm5_moe` | CUDA with `--gpu`, CPU without it | sampling | text; `--mtp 0` |
 | SenseNova-Loop | `sensenova_loop` | same | sampling | |
 | Recursive Flint | `flint` | same | sampling | |
+| [Kaze-T1-10M-A7M](#kaze-t1-10m-a7m) | `kazet` | CPU only | sampling | Chat and Base, text only |
 | [Gemma 4](#gemma-4-26b-a4b-ud-q4_k_xl-17-gb) | `gemma4` | opens the GPU itself | greedy only | attention runs on the CPU |
 | [DeepSeek-V4.1-Flash](#deepseek-v41-flash-iq2_xxs-249-gb) | `deepseek41` | CUDA, Vulkan | greedy only | pass the first shard |
 | [GLM-5.3-Flash](#glm-53-flash-ud-q2_k_xl-119-gb) | `glm5-next` | CUDA | greedy only | pass the first shard |
@@ -22,7 +23,8 @@ Which GGUF files RustingStrata runs, with which command, and what is limited per
 | [GigaChat 4](#gigachat-4-37b-a4b-q4_k_m-23-gb) | `gigachat4` | CUDA, HIP on AMD | greedy only | MTP drafts, Vulkan untested |
 | [Inkling 2 Mini](#inkling-2-mini-iq4_nl-176-gb) | `inkling2_loop`, `inkling2` | CUDA or Vulkan | sampling | |
 | Raon-1 mini | `raon1` | CUDA or Vulkan | greedy only | |
-| [NemoChonk Nano 95B-A7B](#nemochonk-nano-95b-a7b-iq2_m-35-gb-q4_k_m-59-gb-mxfp4-60-gb) | `nemochonk` | Vulkan tested, CUDA and HIP untested | sampling | text only, tool calls |
+| [NemoChonk Nano 95B-A7B](#nemochonk-nano-95b-a7b-iq2_m-35-gb-q4_k_m-59-gb-mxfp4-60-gb) | `nemochonk` | Vulkan, HIP and CUDA tested | sampling | text only, tool calls |
+| [Muse Glimmer 1.5 30B](#muse-glimmer-15-30b) | `muse-glimmer` | CPU with GPU offload | greedy | optional image projector and DFlash2 drafter |
 
 The rows from Gemma 4 down have their own forward:
 
@@ -32,7 +34,7 @@ The rows from Gemma 4 down have their own forward:
 - `rustingstrata calibrate` measures their prefill chunk too, except for DeepSeek. See [CALIBRATION.md](CALIBRATION.md).
 
 Every model runs with `chat`, `generate`, `serve` and `bench`. `score` runs the Qwen-family rows, MiniCPM5, Kolibri 1.1,
-GigaChat 4, NemoChonk Nano and Inkling 2. `check` is in [USAGE.md](USAGE.md). Image input is in [VISION.md](VISION.md).
+GigaChat 4, NemoChonk Nano, Kaze-T1 and Inkling 2. `check` is in [USAGE.md](USAGE.md). Image input is in [VISION.md](VISION.md).
 
 VRAM variables of these models:
 
@@ -58,9 +60,10 @@ a card with less than 8 GB free it is 0.6 for Inkling 2 and 0.8 for DeepSeek and
 | FP4 | MXFP4, NVFP4 |
 | Trellis types of agentionai's llama.cpp fork | TQ2_T, TQK6, TQK7 |
 
-MXFP4 runs on Vulkan and the CPU; CUDA and HIP have no MXFP4 kernels. On Vulkan it matches the CPU decode bit for bit
+MXFP4 runs on Vulkan, HIP and the CPU; CUDA has no MXFP4 kernels. On Vulkan it matches the CPU decode bit for bit
 except for blocks with the two smallest scales (E8M0 exponent 0 or 1, values below 2^-123): their halved scale is an
-f32 subnormal, and a device that flushes subnormals, as RADV does, gives 0 there.
+f32 subnormal, and a device that flushes subnormals, as RADV does, gives 0 there. HIP keeps those subnormals
+(`mxfp4_scale_exponents_match_cpu` passes on both GPU backends).
 
 The Gyro files of agentionai load too. Their names say TQ1_0 and TQ2_0, but the experts are stored in the trellis
 types.
@@ -107,6 +110,29 @@ median 303 against 281 to 291, decode 31.9 to 32.4 against 32.0 to 33.4. With 8 
 tokens through `serve` (2 rounds), only 37 to 50% of the staged bytes came from the 8 GB tier, and prefill fell from
 163 to 320 tok/s to 106 to 237 (8 GB) and 108 to 270 (4 GB); decode was unchanged. The tier takes its RAM from the
 page cache of a model that already does not fit, so the misses are read from disk more often.
+
+## Kaze-T1-10M-A7M
+
+Use the Chat GGUF for interactive chat and the server. It includes the tokenizer, template and n-gram memory.
+The Base model works with raw prompts in `generate`, `score` and `perplexity`. Its auxiliary MTP head is unused.
+
+```bash
+M=Kaze-T1-10M-A7M-chat-F32.gguf
+rustingstrata check --model "$M"
+rustingstrata chat --model "$M" --temp 0
+rustingstrata serve --model "$M" --addr 127.0.0.1:8080
+rustingstrata bench --model "$M" --pp 32,384 --tg 128
+```
+
+With F32 and greedy decoding, asking `Tell me something cool` gives `A day on Venus is longer than its year.`
+F8, Q6_K and Q4_K can give different replies. The CPU forward expands the transformer weights to F32 once
+and reads only the needed rows of the memory tables from the GGUF. Passing `--gpu` still runs KazeT on the CPU.
+
+The default context is 512 tokens including the reply. Explicit `--ctx` values up to 2048 are supported,
+but the model was trained at 512. The benchmark counts all requested decode steps even across end markers.
+
+To check all four Chat files against native reference results, set `STRATA_KAZET_DIR` to their folder and run
+`cargo test --release --lib kazet:: -- --include-ignored`.
 
 ## MiniCPM5-15B-A2.5B
 
@@ -348,15 +374,31 @@ rustingstrata serve --model Kolibri-1.1-Q4_K_M.gguf --addr 127.0.0.1:8080
 Quality: same top token as llama.cpp at 45, 46, 44 and 46 of 48 steps after prompts of 2k, 3.8k, 16k and 32k tokens.
 Two llama.cpp runs of the same file agree with each other at 40-45 of 48. Speed is in [BENCHMARKS.md](BENCHMARKS.md).
 
+## Muse Glimmer 1.5 30B
+
+Use the target GGUF on its own for text. The model uses a sliding window on three out of every four layers.
+The remaining layers attend to the full history. Generation is greedy.
+
+```sh
+rustingstrata generate --backend cuda --model Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf --prompt "The capital of France is" -n 8
+rustingstrata serve --backend vulkan --model Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf
+```
+
+Text generation was tested on CUDA and Vulkan with the INT4-Q4_K GGUF. Image input and DFlash2 are experimental and unverified.
+For images, add a matching `--mmproj`. For speculative decoding, pass the matching DFlash2 GGUF
+with `--draft-model`. The target does not have an MTP head. Use the chat completions endpoint for serving.
+
 ## NemoChonk Nano 95B-A7B (IQ2_M 35 GB, Q4_K_M 59 GB, MXFP4 60 GB)
 
 A Mistral hybrid model: recurrent layers and attention layers over three residual streams, a latent MoE with 512
 experts. The loader follows llama.cpp PR 35028. The model's own precision is MXFP4: the file llama.cpp's converter
-makes from Mistral's weights (MXFP4 experts, the rest BF16, with the MTP block, which is not run) runs on Vulkan and on
-the CPU. CUDA and HIP have no MXFP4 kernels and stop at load with that message; `STRATA_DS_GPU=0` runs it on the CPU.
+makes from Mistral's weights (MXFP4 experts, the rest BF16, with the MTP block, which is not run) runs on Vulkan, HIP
+and the CPU (HIP also runs AtomicChat's MXFP4_MOE build: MXFP4 experts, the rest Q8_0). CUDA has no MXFP4 kernels and
+stops at load with that message; `STRATA_DS_GPU=0` runs it on the CPU.
 
 ```bash
 rustingstrata serve --backend vulkan --model NemoChonk-Nano-IQ2_M.gguf
+rustingstrata serve --backend cuda --model NemoChonk-Nano-95B-A7B-Preview-UD-IQ2_XXS.gguf
 ```
 
 - Text only: there is no vision and no MTP head; a request with images is refused.
@@ -381,25 +423,49 @@ rustingstrata serve --backend vulkan --model NemoChonk-Nano-IQ2_M.gguf
   every token fed before, otherwise the prompt is read again from the start. The template leaves the thinking out of
   an earlier answer, so a second turn in `serve` usually reads the whole conversation again; `chat` keeps the
   cache and the thinking.
-- Vulkan was run; CUDA and HIP were not.
+- The UD-IQ2_XXS GGUF was tested on an RTX 3060 with CUDA and Vulkan. The Q4_K_M file was run on an RX 9070 XT with Vulkan and HIP.
 - A BF16 matrix outside the routed experts whose values all lie on an FP8 grid (each block of 32 values an E4M3 value
   times one power of two) is repacked at load as MXFP8, 33 bytes a block instead of 64, bit-exact or not at all; a
   matrix with one block off the grid stays BF16. With `STRATA_VERBOSE=1` a line gives the count and sizes. CPU and
   Vulkan only (CUDA and HIP have no MXFP8 kernels); `STRATA_NEMO_NOFP8=1` turns it off.
 
-How it runs on the GPU:
+On CUDA, `STRATA_NEMO_CUDA_MOE=1` runs the clamped squared ReLU between the expert projections on the GPU.
+It also enables grouped GPU experts for prompt chunks. GPU rounding can change the selected tokens.
+The default keeps the original routing and activation behavior and skips unsupported GPU work.
+CUDA attention stays on the host by default.
+
+Set `STRATA_NEMO_FAST=1` to try the faster paths on CUDA or Vulkan. Both favor prompt experts used
+more than four times when filling the GPU cache. During decode, resident experts use grouped
+matrix-vector products when their addresses fit the kernel. CUDA also enables expert fusion and
+keeps the recurrent state on the GPU when its weights fit. `STRATA_NEMO_NOGDP=1` keeps that state on
+the CPU. These changes can alter token choices. Leave fast mode unset for baseline comparisons.
+
+Past 2,048 keys, fast mode can run Nano's indexer and sparse attention on either GPU backend.
+Each query scores only the keys it can see. The best 2,048 positions are kept in sequence order,
+with earlier positions winning ties. Each attention layer keeps a GPU copy of its key, value and
+indexer rows. Decode uploads only new rows until the buffer grows. The host still holds the full cache.
+The GPU path handles Nano's 16 attention heads of width 256 and four index heads of width 128,
+up to 32,768 keys, 1,024 queries per chunk and 16,777,216 query-key pairs per chunk. Larger shapes
+or insufficient device memory use CPU attention. Set `STRATA_NEMO_NOGPUATT=1` to disable this path.
+
+```bash
+STRATA_NEMO_FAST=1 rustingstrata bench --backend cuda --model "$MODEL" --ctx 9216 --pp 256,2048,4096,8192 --tg 65 --reps 2 --threads 6
+STRATA_NEMO_FAST=1 rustingstrata bench --backend vulkan --model "$MODEL" --ctx 9216 --pp 256,2048,4096,8192 --tg 65 --reps 2 --threads 6
+```
+
+### Vulkan execution
 
 - A prompt chunk (48 tokens or more, 1024 by default) runs on the GPU except for the routing and the streams. A
   recurrent layer is one device chain: the six projections, the conv, the delta-net scan over the chunk and the
   output projection, with the state staying on the GPU. The attention of a chunk runs on the GPU while the context is
-  within the indexer's `top_k` (2048 keys), on the CPU beyond. The router, the latent projection and the shared
+  within the indexer's `top_k` (2048 keys). Beyond that it uses the CPU unless fast mode offloads sparse attention. The router, the latent projection and the shared
   expert go in one round trip. The routed experts run in groups, the ones not in VRAM streamed up; the staged ones
   that get at most `STRATA_NEMO_CPUMIN` tokens in the chunk run on the CPU instead, at the same time, so their
   weights do not cross PCIe.
 - A decode token keeps the three streams, the recurrent state and the K/V on the GPU, so a mixer layer costs no
   round trip. Each MoE layer reads its router and block input back once, the experts in VRAM run as one grouped call,
   and the others on the CPU at the same time. This path holds for contexts up to 2048 tokens (the indexer's `top_k`);
-  a longer context reads the caches back and decodes through the host path.
+  a longer context reads the caches back. Fast mode can still offload sparse attention as above.
 - The expert cache follows the text: the most used expert that missed takes the slots of a less used one, at most one
   a layer a token. With a 14 GB budget a decode token had 57% of its experts in VRAM, against 24% without it.
 
@@ -407,15 +473,17 @@ How it runs on the GPU:
 |---|---|---|
 | `STRATA_DS_GPU_EXPERTS` | unset (a share of the free VRAM) | VRAM budget in GB for the weights and the expert cache |
 | `STRATA_NEMO_CHUNK` | `1024` | Prompt chunk in tokens |
-| `STRATA_NEMO_GPU_MOE_MIN` | `48` | Chunks of at least this many tokens run their experts on the GPU |
+| `STRATA_NEMO_FAST` | unset | `1` enables the experimental Nano GPU paths described above |
+| `STRATA_NEMO_CUDA_MOE` | unset | `1` enables CUDA expert fusion and grouped expert GEMMs for Nano |
+| `STRATA_NEMO_GPU_MOE_MIN` | `48` | Minimum chunk size for grouped GPU experts on Vulkan or with CUDA fusion enabled |
 | `STRATA_NEMO_NOADMIT` | unset | `1` keeps the expert cache as filled first |
-| `STRATA_NEMO_NODEV` | unset | `1` keeps the streams and the attention on the host (the recurrent layers stay on the GPU) |
+| `STRATA_NEMO_NODEV` | unset | `1` disables all-device stream decoding. Sparse attention and recurrent layers may still run on the GPU |
 | `STRATA_NEMO_NOGDP` | unset | `1` runs the recurrent layers of a decode token on the CPU |
 | `STRATA_NEMO_NOFUSE` | unset | `1` reads the router, the latent projection and the shared expert back in separate trips |
 | `STRATA_NEMO_NOFP8` | unset | `1` keeps the BF16 matrices on an FP8 grid as BF16 instead of repacking them as MXFP8 |
-| `STRATA_NEMO_CPUMIN` | `24` | A prompt chunk runs the staged experts that get at most this many tokens on the CPU; `0` streams them all |
+| `STRATA_NEMO_CPUMIN` | `24` (`4` in fast mode) | A prompt chunk runs the staged experts that get at most this many tokens on the CPU; `0` streams them all |
 | `STRATA_NEMO_NOGDPCHUNK` | unset | `1` runs the recurrent layers of a prompt chunk on the CPU |
-| `STRATA_NEMO_NOGPUATT` | unset | `1` runs the attention of a prompt chunk on the CPU |
+| `STRATA_NEMO_NOGPUATT` | unset | `1` uses CPU attention for prompt chunks and sparse decode |
 
 Speed of the Q4_K_M file on an RX 9070 XT (16 GB), Vulkan, `--vram-margin 2048`, 64 tokens generated, mean of two runs:
 a prompt of 512 tokens prefills at 189 tokens/s and decodes at 21; a prompt of 2048 tokens prefills at 186 and decodes
@@ -423,8 +491,26 @@ at 15.5 (226 and 16.5 with `STRATA_VK_GFX_QUEUE=1`, the graphics queue family: o
 family so that a long prefill does not hold back the desktop, and this workload runs about 18% slower there). With
 the recurrent layers and the attention of a chunk on the CPU, and a chunk of 256 tokens, the same prompts prefilled at
 55 and 54 tokens/s. What is left of a 1024-token chunk is the experts: the ones not in VRAM stream through PCIe once a
-chunk, 2 s of its 4.5 s at the link's 12 GB/s on the test machine's PCIe 3.0 x16. These are RustingStrata numbers
-only; the model has not been measured against llama.cpp yet.
+chunk, 2 s of its 4.5 s at the link's 12 GB/s on the test machine's PCIe 3.0 x16. These figures cover RustingStrata on the RX 9070 XT.
+
+On the same card with `--backend hip` (`--gpu --pp 512 --tg 64 --vram-margin 3000`, the `leo-ab` run
+`runs/nemochonk-hip/20261219-044627`): prefill 111 tokens/s and decode 14.85 tokens/s against Vulkan's 161.7 and 19.2.
+The HIP kernels are the same shapes as the Vulkan shaders (`nemo_read`, `nemo_write`, `nemo_kv`, `nemo_attn`,
+`nemo_attn_chunk`, `nemo_gdp`, `nemo_conv_chunk`, `nemo_gdp_scan`, `nemo_gdp_norm`, `relu_sqr`). The gap was the
+expert budget: `hipMalloc` rounds every allocation up to 2 MiB, so HIP fitted 3658 expert slots in 11861 MiB and left
+1927 MiB of the budget unused, against Vulkan's 4878 slots in 12049 MiB with 0 MiB left. A Q4_K expert matrix
+(1.69 MiB) took 2 MiB, a Q6_K one (2.46 MiB) took 4 MiB, the 428 dense matrices took 2576 MiB for 2091 MiB of data, and
+the ~480 small per-layer vectors of the recurrent and attention layers took ~870 MiB for 84 MiB. On HIP the expert cache, the
+dense matrices and those vectors now come from shared chunks (64 MiB, 64 MiB and 4 MiB; Vulkan is unchanged, and
+`STRATA_DS_ARENA=0` goes back to one allocation each on HIP). Same command with `STRATA_MLOCK_EXPERTS=1`, three reps,
+arenas off then on: 4110 expert slots with 1662 MiB of the budget unused, then 4812 slots with none unused; peak VRAM
+15026 then 13792 MiB; prefill 122 then 230 tokens/s and decode 19.3 then 26.5 (Vulkan, same file and flags: 186.7 and
+24.5 with 5070 slots). Prefill follows the unused budget rather than the slot count: with arenas off, `--vram-margin
+6000` fits only 3387 slots but prefills at 234 tokens/s, because none of the budget is left over; the cause is not
+found. The arenas change nothing a kernel computes: `STRATA_NEMO_CHECK_DEV=1` gives the same logit differences with
+them on and off, and the argmax of every checked token matches the host path. The MXFP4 file runs on HIP too: on AtomicChat's MXFP4_MOE build (`--gpu --pp 512 --tg 64
+--vram-margin 3000`, one run each) HIP prefills 85.1 tokens/s and decodes 15.8 against Vulkan's 176.3 and 18.9;
+`score` on the Rome prompt gives the same top token " Rome" on both (-0.0078 against -0.0074 and the CPU's -0.0087).
 
 Checks: the CPU forward agrees with llama.cpp to quantization noise. The GPU paths are compared with the CPU: on a
 random-token input the logprob gap to the CPU run is the same (0.12 mean) for every GPU path of this engine, the older

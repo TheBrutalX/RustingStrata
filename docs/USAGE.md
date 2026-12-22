@@ -12,7 +12,7 @@ A server for other people: [HOSTING.md](HOSTING.md). Measured speeds: [BENCHMARK
 | `chat --model M` | Chat in the terminal. `-n` limits a reply (default 2048 tokens). |
 | `generate --model M --prompt TEXT` | Generates `-n` tokens (default 32). `--prompt -` reads stdin. |
 | `serve` | Chat page and API server. See [Server API](#server-api). |
-| `bench --model M` | Speed test. Defaults: `--pp 512,4096`, `--tg 128`, `--reps 3`. |
+| `bench --model M` | Speed test. One untimed prefill at the first prompt length warms up the model. Each measured run starts with a reset. Defaults: `--pp 512,4096`, `--tg 128`, `--reps 3`. |
 | `calibrate --model M` | Measures the best settings for this machine. See [Calibration](#calibration). |
 | `stats` | Prints what `serve` answered over all runs, by model and by API key name. |
 | `update` | Replaces the binary with the newest release. `update --check` only checks. |
@@ -22,7 +22,8 @@ A failed command prints one `error: ...` line and exits with status 1. Colours g
 turns them off.
 
 `serve` adds each answered chat to `usage.json` next to the default models folder
-(`~/.local/share/rusting_strata/usage.json` on Linux). Delete the file to start `stats` again.
+(`~/.local/share/rusting_strata/usage.json` on Linux). Servers sharing that folder use `usage.json.lock` to take turns
+updating the totals. To reset `stats`, stop the servers and delete only `usage.json`.
 
 ## Terminal
 
@@ -166,7 +167,7 @@ settings: ctx 32768, kv q8, chunk 2048 (calibration), mtp 1 (preset), short 32 (
   text can differ from the CPU reference at a near tie.
 - DeepSeek, GLM, Hy4, Inkling 2, Kolibri and Gemma 4 ignore `--fast-cpu`. Models with multiple PLE layers and
   SenseNova-Loop (`sensenova_loop`) prefill token by token.
-- Q1_0, PQ2_0, Q8_1 and Q8_K files run only on the CPU, MXFP4 files on the CPU and Vulkan. PTQ1_0 weights (Ternary Bonsai from PrismML) are copied
+- Q1_0, PQ2_0, Q8_1 and Q8_K files run only on the CPU, MXFP4 files on the CPU, Vulkan and HIP. PTQ1_0 weights (Ternary Bonsai from PrismML) are copied
   at load: 34/28 of the file's size in RAM, 6.3 GB for the 27B.
 - `--ple`: a model file with no table (`per_layer_token_embd.weight`, a `-noPLE` file) takes the one `.gguf` next to
   it whose name has `PLE` in it. With none or several, the load stops and asks for `--ple`. The flag also names the
@@ -495,8 +496,8 @@ naming the flag, regardless of which name was used.
 | `--api-keys FILE`, `--usage-log FILE` | none | Customer keys and the request log. See [HOSTING.md](HOSTING.md). |
 
 - `--auto-unload 600` frees the VRAM and the process memory after 600 seconds. The next chat request loads the model
-  again and prefills its whole prompt. Meanwhile the model stays in `/v1/models`, and `/health` answers `200 {"status":
-  "ok", "unloaded": true}`.
+  again and prefills its whole prompt. Meanwhile the model stays in `/v1/models` with its last effective context
+  limit. `/health` reports the same limit in `max_context` and answers `200` with `"unloaded": true`.
 - `--cors-origin http://127.0.0.1:9999` answers a preflight `OPTIONS` with `204` before the key check. Set `--api-key`
   with it: without a key any page the browser opens may use the server.
 
@@ -690,7 +691,9 @@ reply comes after the model is freed: `{"status":"ok","success":true,"unloaded":
   soon as the model writes it. Models with `<function=..>` calls (Qwen3.5, Qwen3.6, Qwen3 Coder) also stream a string
   argument as it is written. Other formats and the Messages API send the arguments when the call is complete.
 - Each reply carries `usage` and llama-server's `timings` block: `prompt_n`, `prompt_ms`, `prompt_per_second`,
-  `predicted_n`, `predicted_ms`, `predicted_per_second`, `cache_n`. llama-swap shows the speeds from it.
+  `predicted_n`, `predicted_ms`, `predicted_per_second`, `cache_n`, and `draft_n` and `draft_n_accepted` when the
+  reply proposed speculative drafts (drafted and accepted tokens, under the names llama-server uses). llama-swap
+  shows the speeds and the draft acceptance from it.
 - A streamed reply sends its response head before the prompt runs. While the prompt runs, and while a tool call is
   held back, it sends the SSE comment `: keep-alive` every 15 s.
 
@@ -1157,7 +1160,10 @@ Experts that do not fit in VRAM are read from the GGUF through the page cache.
 |---|---|
 | `STRATA_VK_F16_TRUNC=1` | Only `tests/kernels.rs` reads this. It makes the reference round f16 values toward zero for Vulkan drivers that do so. Any value enables it, including `0`. Unset it to turn it off. It has no effect on inference. |
 | `STRATA_ATT_GQA_MIN=N` | GPU decode attention switches to its long-context kernel at position N (default 2048; 0 = always). A test for drivers that print garbage from about 2048 tokens on. On AMD cards with the AMD driver (not RADV) decode never switches to the long-context kernel; setting this variable turns that off. |
+| `STRATA_CUDA_QSA_GATHER=N`, `STRATA_CUDA_QSA_GATHER=auto` | CUDA QSA prefill only: from prompt position N on, eligible selected cells go through the gather kernel instead of the tile sweep. Unset or `0` keeps masked attention. `auto` resolves the model's QSA `idx_top_k` times `STRATA_CUDA_QSA_GATHER_FACTOR`; a missing top-k or overflow keeps gather off. Experimental, measure other models and GPUs before use. |
+| `STRATA_CUDA_QSA_GATHER_FACTOR=N` | The `auto` multiplier (default 50), read only when the gather threshold is `auto`. A numeric threshold keeps precedence. |
 | `STRATA_CHUNK_MIN=N`, `STRATA_CHUNK_MAX=N` | `--chunk dynamic`: tokens the buffer holds at rest (default 256, at most `--ctx`) and the most it grows to for a prompt (default 16384, at most `--ctx`); values under 64 are ignored. A longer prompt is prefilled in several passes, and more of them when the host buffer caps the growth. |
+| `STRATA_STAGE_EARLY=N`, `STRATA_STAGE_EARLY_SCALE=1` | Prefill (HIP): copy up to N of the next layer's predicted missed experts on a copy queue of their own while its attention or DeltaNet runs; with `_SCALE`, N is the window at a 16384-token chunk and shrinks with the chunk. `448` with `_SCALE` gave +5 % prefill on Qwen3.8-Flash-Next with `--chunk dynamic` (8K and 32K); without `_SCALE`, 448 slowed a `--chunk 4096` run by 4-6 %. Unset: no early copies on HIP. |
 | `STRATA_CPU_PREFILL_CHUNK` | Tokens per `--fast-cpu` prefill chunk (default 32). |
 | `STRATA_CPU_SHARED_INT=1` | `--fast-cpu`: the shared integer path also for the Q and IQ types with their own kernels. |
 | `STRATA_PTQ1_REPACK=0` | Keeps the file's PTQ1_0 layout: no RAM copy, slower. |
@@ -1172,6 +1178,9 @@ Experts that do not fit in VRAM are read from the GGUF through the page cache.
 | `STRATA_WARMUP=0` | Skips the warm-up prefill of `serve`. |
 | `STRATA_PRELOAD` | `1` forces the background read of the model files, `0` turns it off. |
 | `STRATA_PRELOAD_PLE=1` | Reads a separate PLE n-gram table shard sequentially into the evictable OS page cache in the background when the model and the table fit in RAM with 4 GB to spare, so decode does not wait on the drive for table rows. |
+| `STRATA_PLE_RANDOM=0` | Keeps the old rule for the n-gram table: `MADV_RANDOM` only when the model does not fit in RAM. By default the table always gets it (not with `STRATA_PRELOAD_PLE`), because each row fault read a read-ahead window and pushed the prompt's rows out of the page cache. |
+| `STRATA_PLE_AHEAD=0` | Does not read the n-gram table rows of a whole prompt ahead of its prefill chunks. By default a background thread pulls them into the page cache while the chunks run. |
+| `STRATA_PLE_TILE=N` | Qwen3.8 Flash-Next prefill: runs the PLE block N rows at a time, so its temporaries take N rows of the prefill buffer instead of the whole chunk (about 34 % less buffer per token). With `--chunk dynamic` the saved VRAM becomes expert slots. The output is bit-identical. Default 0 (off); 1024 was the value measured. |
 | `STRATA_MLOCK=1` | Umbrella: asks for both page locks at once — `STRATA_MLOCK_PLE` (n-gram table) and `STRATA_MLOCK_EXPERTS` (routed experts). Off by default. Set and not `0` (for example `1`) means both are asked for; unset or `0` does nothing and the two specific flags stay independent. The umbrella wins over an explicit specific `0`: `STRATA_MLOCK=1` with `STRATA_MLOCK_PLE=0` and/or `STRATA_MLOCK_EXPERTS=0` still asks for both locks, while with the umbrella unset or `0` each specific flag alone asks for only its own lock. Linux only (a documented no-op with a log line elsewhere), and best effort: each lock keeps its own RAM-fit guard and lock lifetime, both share the same `RLIMIT_MEMLOCK` (`ulimit -l` / `LimitMEMLOCK`) and can make each other fail, PLE is attempted before the experts, and a failure only warns with that lock's specific flag name and errno without aborting the model load. See the two specific rows below. |
 | `STRATA_MLOCK_PLE=1` | Off by default; Linux only elsewhere it is a no-op with a log line. `STRATA_MLOCK=1` asks for this lock too. Pins only the page-aligned byte range of `per_layer_token_embd.weight` in whichever shard or `--ple` file holds it, from model load until the mapping is dropped; dense weights and the whole shard are not locked. The whole page-rounded span is locked, including the final partial page of the file. Needs a raised `ulimit -l` / `LimitMEMLOCK` (`RLIMIT_MEMLOCK`) and shares that limit with `STRATA_MLOCK_EXPERTS`, so the two flags can make each other fail. On `ENOMEM` or any other `mlock` error the warning names `STRATA_MLOCK_PLE` and the errno, the attempted range is released and the model still loads. Like `STRATA_PRELOAD_PLE` and `STRATA_MLOCK_EXPERTS`, the lock is skipped with a warning when the model plus the PLE's additional RAM charge do not fit the RAM budget with 4 GB to spare, so pinning PLE does not push host expert pages out of the page cache. For an embedded table the additional charge is zero: the containing GGUF is already counted in full and the tensor's bytes are inside it, so only the model plus 4 GB is needed. For a separate PLE shard (`--ple` or a PLE-only file) the whole shard is still charged, so the model plus that shard plus 4 GB is needed. `STRATA_PRELOAD_PLE` only warms evictable pages while this pins them: both may be set and preload semantics are unchanged. `STRATA_DIRECT_ROWS=1` reads rows with `O_DIRECT` and bypasses the mapped-row path, so pinning the map does not pin those reads. With the flag and `STRATA_MLOCK` unset or `0` nothing is locked and timings/numbers are unchanged. |
 | `STRATA_MLOCK_EXPERTS=1` | Off by default; Linux only, a no-op with a log line elsewhere. `STRATA_MLOCK=1` asks for this lock too. Pins the page-aligned byte ranges of the routed-expert tensors (`*_exps.weight`) of the main model file, from model load until the process exits; dense weights and the n-gram table are not locked. Needs a raised `ulimit -l` / `LimitMEMLOCK` (`RLIMIT_MEMLOCK`) and shares that limit with `STRATA_MLOCK_PLE`: both locks compete for the same allowance, so one can make the other fail. On `ENOMEM` or any other `mlock` error the warning names `STRATA_MLOCK_EXPERTS` and the errno, the ranges locked before it are released and the model still loads. Skipped with a warning when the model does not fit in RAM with 4 GB to spare. With the flag and the umbrella unset or `0`, nothing is locked and timings/numbers are unchanged. |

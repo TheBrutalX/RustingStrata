@@ -1870,9 +1870,21 @@ fn moe_mailbox_round_trip() {
             std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
             unsafe { at(DONE).write_volatile(seq) };
         };
-        let ops = |step: &rusting_strata::backend::Buf| {
+        // Match the model's handoff policy. A polling combine cannot reliably see
+        // the worker's writes on non-coherent integrated Vulkan devices.
+        let explicit = gpu.moe_explicit_handoff();
+        let waiter = if explicit { gpu.signal_waiter() } else { None };
+        let sig_seq = std::sync::atomic::AtomicU32::new(0);
+        let sig_val = std::sync::Mutex::new(None);
+        let ops = |step: &rusting_strata::backend::Buf, s: u32| {
             gpu.moe_route(dlog.addr(), 4, k, 0.0, dtable.addr(), dids.addr(), dwts.addr(), slots.addr(), wh.addr(), dh.addr(), mb.addr(), n, lay.h, step.addr(), t, 0, false, 0, 0)?;
-            gpu.moe_combine(dx.addr(), dye.addr(), wh.addr(), k, dsh.addr(), dsg.addr(), mb.addr(), lay.y, step.addr(), slots.addr(), n, t)?;
+            if explicit {
+                let sig = gpu.kick_signal()?;
+                *sig_val.lock().unwrap() = sig;
+                sig_seq.store(s, std::sync::atomic::Ordering::Release);
+            }
+            let combine_mb = if explicit { 0 } else { mb.addr() };
+            gpu.moe_combine(dx.addr(), dye.addr(), wh.addr(), k, dsh.addr(), dsg.addr(), combine_mb, lay.y, step.addr(), slots.addr(), n, t)?;
             gpu.sync()
         };
         // Rounds with new activations: stale mailbox reads would show.
@@ -1882,9 +1894,25 @@ fn moe_mailbox_round_trip() {
             gpu.put(&hs, &dh, 0).unwrap();
             gpu.put(&[0i32, seq], &step, 0).unwrap();
             std::thread::scope(|s| {
-                s.spawn(|| answer(seq as u32));
-                ops(&step).unwrap();
+                s.spawn(|| {
+                    if let Some(w) = &waiter {
+                        while sig_seq.load(std::sync::atomic::Ordering::Acquire) != seq as u32 {
+                            std::hint::spin_loop();
+                        }
+                        w(sig_val.lock().unwrap().take().unwrap()).unwrap();
+                    }
+                    answer(seq as u32);
+                });
+                ops(&step, seq as u32).unwrap();
             });
+            if explicit {
+                assert_eq!(unsafe { at(DONE).read_volatile() }, seq as u32);
+                let cpu: Vec<f32> = (0..n * t).map(|i| f32::from_bits(unsafe { at(lay.y + i).read_volatile() })).collect();
+                let y = up(gpu, &cpu);
+                gpu.add(dx.addr(), y.addr(), n * t).unwrap();
+                gpu.sync().unwrap();
+                assert!(!gpu.stalled());
+            }
             let got = down::<f32>(gpu, &dx);
             let (gi, gs, gw) = (down::<i32>(gpu, &dids), down::<i32>(gpu, &slots), down::<f32>(gpu, &wh));
             for j in 0..k * t {
@@ -1905,7 +1933,7 @@ fn moe_mailbox_round_trip() {
         // request flag: no gain there, #128).
         gpu.put(&[5i32, 1, 2, 3], &dtable, 0).unwrap();
         gpu.put(&[0i32, 4], &step, 0).unwrap();
-        ops(&step).unwrap();
+        ops(&step, 4).unwrap();
         let want = if bk == "vulkan" { (0, 4) } else { (4, 3) };
         assert_eq!(unsafe { (at(SKIP).read_volatile(), at(REQ).read_volatile()) }, want);
         gpu.put(&table, &dtable, 0).unwrap();
@@ -1948,6 +1976,98 @@ fn moe_mailbox_round_trip() {
             assert!(!gpu.stalled());
             assert_eq!(down::<f32>(gpu, &dx), before.iter().enumerate().map(|(i, v)| if i < n { v + v } else { *v }).collect::<Vec<_>>());
         }
+    }
+}
+
+/// Stress test for explicit Vulkan MoE mailbox handoff: 10,000 consecutive sequence-dependent
+/// round trips across 64-byte (`nonCoherentAtomSize`) cache-line boundaries.
+#[test]
+#[ignore]
+fn moe_mailbox_stress_10k() {
+    use rusting_strata::cpu_worker::{DONE, IDS, Mailbox, NTOK};
+    for (bk, gpu) in common::backends() {
+        let gpu = &*gpu;
+        if !gpu.moe_explicit_handoff() { continue; }
+        let waiter = gpu.signal_waiter().expect("explicit handoff requires signal_waiter");
+        let (k, n, t) = (4, 300, 2);
+        let lay = Mailbox::new(k, n);
+        let logits = [4f32, 3.0, 2.0, 1.0, 1.0, 2.0, 3.0, 4.0];
+        let ids = [0, 1, 2, 3, 3, 2, 1, 0];
+        let table = [5, -1, 2, -1];
+        let wts: Vec<f32> = logits.chunks(k).zip(ids.chunks(k)).flat_map(|(l, id)| {
+            let mut p = l.to_vec();
+            rusting_strata::ops::softmax(&mut p);
+            id.iter().map(move |&i| p[i as usize]).collect::<Vec<_>>()
+        }).collect();
+        let h: Vec<f32> = (0..n * t).map(|i| ((i % 31) as f32 - 15.0) * 0.05).collect();
+        let (dlog, dtable, dh, dye, dsh, dsg, dx) = (
+            up(gpu, &logits), up(gpu, &table), up(gpu, &h),
+            gpu.zeros::<f32>(k * t * n).unwrap(), gpu.zeros::<f32>(n * t).unwrap(),
+            gpu.zeros::<f32>(2).unwrap(), gpu.zeros::<f32>(n * t).unwrap(),
+        );
+        let (dids, slots) = (gpu.zeros::<i32>(k * t).unwrap(), gpu.zeros::<i32>(k * t).unwrap());
+        let (dwts, wh) = (gpu.zeros::<f32>(k * t).unwrap(), gpu.zeros::<f32>(k * t).unwrap());
+        let (mb, host) = gpu.host_mailbox(lay.stride).unwrap();
+        let step = gpu.zeros::<i32>(2).unwrap();
+        let y_dev = gpu.zeros::<f32>(n * t).unwrap();
+        let hp = host as usize;
+        let at = move |o: usize| (hp + 4 * o) as *mut u32;
+        let mut cpu_y = vec![0f32; n * t];
+        let mut want = vec![0f32; n * t];
+        let sig_seq = std::sync::atomic::AtomicU32::new(0);
+        let sig_val = std::sync::Mutex::new(None);
+        for seq in 1u32..=10_000 {
+            let scale = ((seq % 97) + 1) as f32 * 0.01;
+            let hs: Vec<f32> = h.iter().map(|&v| v * scale).collect();
+            gpu.put(&hs, &dh, 0).unwrap();
+            gpu.put(&[0i32, seq as i32], &step, 0).unwrap();
+            std::thread::scope(|s| {
+                s.spawn(|| {
+                    while sig_seq.load(std::sync::atomic::Ordering::Acquire) != seq {
+                        std::hint::spin_loop();
+                    }
+                    waiter(sig_val.lock().unwrap().take().unwrap()).unwrap();
+                    let rd = |o: usize| unsafe { at(o).read_volatile() };
+                    assert_eq!(rd(NTOK) as usize, t);
+                    for tk in 0..t {
+                        let dst = &mut cpu_y[tk * n..(tk + 1) * n];
+                        dst.fill(0.0);
+                        for j in tk * k..(tk + 1) * k {
+                            if (rd(IDS + 2 * k * t + j) as i32) < 0 {
+                                let wj = f32::from_bits(rd(IDS + k * t + j));
+                                for i in 0..n { dst[i] += wj * f32::from_bits(rd(lay.h + tk * n + i)); }
+                            }
+                        }
+                    }
+                });
+                gpu.moe_route(dlog.addr(), 4, k, 0.0, dtable.addr(), dids.addr(), dwts.addr(), slots.addr(), wh.addr(), dh.addr(), mb.addr(), n, lay.h, step.addr(), t, 0, false, 0, 0).unwrap();
+                let sig = gpu.kick_signal().unwrap();
+                *sig_val.lock().unwrap() = sig;
+                sig_seq.store(seq, std::sync::atomic::Ordering::Release);
+                gpu.moe_combine(dx.addr(), dye.addr(), wh.addr(), k, dsh.addr(), dsg.addr(), 0, lay.y, step.addr(), slots.addr(), n, t).unwrap();
+                gpu.sync().unwrap();
+            });
+            gpu.put(&cpu_y, &y_dev, 0).unwrap();
+            gpu.add(dx.addr(), y_dev.addr(), n * t).unwrap();
+            gpu.sync().unwrap();
+            for tk in 0..t {
+                for i in 0..n {
+                    for j in tk * k..(tk + 1) * k {
+                        if table[ids[j] as usize] < 0 { want[tk * n + i] += wts[j] * hs[tk * n + i]; }
+                    }
+                }
+            }
+            if seq % 250 == 0 || seq == 10_000 {
+                let got = down::<f32>(gpu, &dx);
+                for (idx, (&g, &w)) in got.iter().zip(&want).enumerate() {
+                    assert!((g - w).abs() < 1e-3, "{bk} seq {seq} idx {idx}: {g} vs {w}");
+                }
+                let _ = unsafe { at(DONE).read_volatile() };
+                gpu.put(&vec![0f32; n * t], &dx, 0).unwrap();
+                want.fill(0.0);
+            }
+        }
+        eprintln!("{bk}: 10,000 mailbox round trips passed");
     }
 }
 
@@ -2102,7 +2222,7 @@ fn gemv_partial_superblocks_and_q2_0() {
     for (bk, gpu) in common::backends_except(&[]) {
         let gpu = &*gpu;
         for ty in [GgmlType::Q2_0, GgmlType::TQ1_0, GgmlType::TQ2_0, GgmlType::PTQ1_0, GgmlType::TQ2T, GgmlType::TQK6, GgmlType::TQK7, GgmlType::Q8_0, GgmlType::IQ4NL, GgmlType::NVFP4, GgmlType::MXFP4, GgmlType::MXFP8, GgmlType::Q4_0, GgmlType::Q5_0, GgmlType::Q4_1, GgmlType::Q5_1, GgmlType::BF16, GgmlType::F8E4M3, GgmlType::F32] {
-            if !ty.gpu(bk) { continue; }  // MXFP4, MXFP8: Vulkan only
+            if !ty.gpu(bk) { continue; }  // MXFP8: Vulkan only; MXFP4: Vulkan and HIP
             for cols in [640, 320, 2560] {
                 if cols % ty.block_elems() != 0 { continue; }
                 let (rows, nt, ne) = (42, 3, 4);  // ne experts of `rows` rows for moe_gemv (42: a partial 4-row warp)
@@ -2230,7 +2350,8 @@ fn q6_k_rows_off_a_word_match_reference() {
 fn int8_gemm_dense_matches_reference() {
     for (bk, gpu) in common::backends_except(&[]) {
         let gpu = &*gpu;
-        for ty in [GgmlType::Q4K, GgmlType::Q6K, GgmlType::Q8_0, GgmlType::Q2_0] {
+        for ty in [GgmlType::Q4K, GgmlType::Q6K, GgmlType::Q8_0, GgmlType::Q2_0, GgmlType::MXFP4] {
+            if !ty.gpu(bk) { continue; }  // MXFP4 has no CUDA kernel.
             if !gpu.int8_gemm(ty) { eprintln!("{bk} {}: f16 path, int8_gemm false", ty.name()); continue; }
             for cols in [640, 2560] {
                 if cols % ty.block_elems() != 0 || cols % 128 != 0 { continue; }
@@ -2259,6 +2380,41 @@ fn int8_gemm_dense_matches_reference() {
             }
         }
     }
+}
+
+/// STRATA_Q6K_REPACK=1 (HIP): the dense Q6_K int8 GEMM reads the repacked weights (`gemmi_q6_k_r`/`gemmis_q6_k_r`)
+/// and must give the same bits as `gemmi_q6_k`/`gemmis_q6_k` on the same weights and activations. 130 positions
+/// take the tiled kernel, 20 the small-batch one. Other backends have no repack and are skipped.
+#[test]
+fn q6k_repack_is_bit_identical() {
+    let _lock = common::gpu_lock();
+    let old = std::env::var_os("STRATA_Q6K_REPACK");
+    let mut ran = false;
+    for (bk, gpu) in common::backends_except(&["cuda", "vulkan"]) {
+        let ty = GgmlType::Q6K;
+        if !gpu.int8_gemm(ty) { eprintln!("{bk}: int8_gemm false, skipped"); continue; }
+        let (cols, rows) = (2560usize, 130usize);
+        let data = random_tensor(ty, rows, cols, 2560 + ty as u32 + 11);
+        let b = gpu.alloc(data.len()).unwrap();
+        gpu.htod(&data, &b, 0).unwrap();
+        let dt = GpuTensor::new(ty, rows, cols, b);
+        for m in [130usize, 20] {
+            let dxm = up(&*gpu, &xs(m * cols));
+            let mut y = vec![];
+            for repack in [false, true] {
+                if repack { unsafe { std::env::set_var("STRATA_Q6K_REPACK", "1") } } else { unsafe { std::env::remove_var("STRATA_Q6K_REPACK") } }
+                let dym = gpu.zeros::<f32>(m * rows).unwrap();
+                gpu.gemm_dense(&dt, m, dxm.addr(), cols, dym.addr(), rows, 0).unwrap();
+                y.push(down::<f32>(&*gpu, &dym));
+            }
+            assert!(y[0].iter().any(|v| *v != 0.0), "{bk} m {m}: GEMM produced zeros");
+            let bad = y[0].iter().zip(&y[1]).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+            assert_eq!(bad, 0, "{bk} m {m}: {bad} of {} outputs differ with the repack", y[0].len());
+            ran = true;
+        }
+    }
+    unsafe { match old { Some(v) => std::env::set_var("STRATA_Q6K_REPACK", v), None => std::env::remove_var("STRATA_Q6K_REPACK") } }
+    if !ran { eprintln!("SKIP: no HIP backend with the int8 GEMM"); }
 }
 
 /// Per-type Vulkan pass/fail matrix over all `GgmlType` variants: dequant, GEMV/GEMV-N/GEMV-Q, MoE GEMV, dense
@@ -2513,6 +2669,40 @@ fn hc_and_ple_kernels_match_reference() {
                 got.extend(down::<f32>(gpu, &rb));
             }
             near(&format!("ple_conv chunk {chunk}"), &got, &want);
+        }
+    }
+}
+
+/// PLE conv tiled in slices across the slice boundary gives the bits of one whole chunk (ring state carries over).
+#[test]
+fn ple_conv_tiled_matches_whole_bits() {
+    let (d, npos) = (64, 2500);
+    let kw = xs(4 * d + 19)[19..].to_vec();
+    let (gall, nall, rall) = (xs(npos * d + 23)[23..].to_vec(), xs(npos * d + 29)[29..].to_vec(), xs(npos * d + 31)[31..].to_vec());
+    let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<u32>>();
+    for (bk, gpu) in common::backends() {
+        let gpu = &*gpu;
+        let kb = up(gpu, &kw);
+        let run = |tile: usize| -> Vec<f32> {
+            let ring = gpu.zeros::<f32>(16 * d).unwrap();
+            let rb = up(gpu, &rall);
+            let gb = up(gpu, &gall);
+            let nb = up(gpu, &nall);
+            if tile == 0 {
+                gpu.ple_conv(rb.addr(), gb.addr(), nb.addr(), kb.addr(), ring.addr(), up(gpu, &[0i32]).addr(), d, npos).unwrap();
+            } else {
+                for r0 in (0..npos).step_by(tile) {
+                    let cnt = tile.min(npos - r0);
+                    gpu.ple_conv(rb.addr() + 4 * (r0 * d) as u64, gb.addr() + 4 * (r0 * d) as u64, nb.addr() + 4 * (r0 * d) as u64,
+                                 kb.addr(), ring.addr(), up(gpu, &[r0 as i32]).addr(), d, cnt).unwrap();
+                }
+            }
+            down::<f32>(gpu, &rb)
+        };
+        let whole = run(0);
+        for tile in [1024, 333, 1] {
+            let tiled = run(tile);
+            assert!(bits(&whole) == bits(&tiled), "{bk}: ple_conv tiled in {tile} rows differs from one chunk");
         }
     }
 }
