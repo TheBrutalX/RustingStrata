@@ -121,7 +121,7 @@ fn local_hms() -> (i32, i32, i32) {
 
 use console::Term;
 use indicatif::{MultiProgress, ProgressBar, ProgressDrawTarget, ProgressStyle};
-use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::{Acquire, Relaxed, Release}};
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -205,10 +205,55 @@ fn settings() -> &'static Mutex<(bool, Duration, bool, bool)> {
 /// Counts `n` prompt tokens that ran through the model.
 pub fn prefilled(n: usize) {
     PREFILLED.fetch_add(n, Relaxed);
+    if progress_owner() == ACTIVE_REUSE.load(Acquire) && ACTIVE_REUSE.load(Acquire) != 0 {
+        REUSE_READ.fetch_add(n, Relaxed);
+    }
 }
 
 /// The number of prompt tokens processed so far (`prefilled`'s counter), for live per-request progress.
 pub fn prefilled_count() -> usize { PREFILLED.load(Relaxed) }
+
+/// For `return_progress`: the tokens the running prompt took from the cache (`MAX`: not known yet), and the tokens
+/// read since `reused` on the same thread. One prompt at a time only, so `serve` does not report progress under
+/// `--parallel`. The owner token keeps concurrent prefill work (separate requests, tests) from overwriting a live
+/// progress report.
+static REUSED: AtomicUsize = AtomicUsize::new(usize::MAX);
+static REUSE_READ: AtomicUsize = AtomicUsize::new(0);
+static ACTIVE_REUSE: AtomicU64 = AtomicU64::new(0);
+static NEXT_REUSE: AtomicU64 = AtomicU64::new(1);
+thread_local! { static REUSE_OWNER: std::cell::Cell<u64> = const { std::cell::Cell::new(0) }; }
+
+fn progress_owner() -> u64 { REUSE_OWNER.with(|o| o.get()) }
+
+/// Forgets the previous prompt's cache count, before a new one starts. Called on the prompt's own thread, which
+/// then owns the progress counters until `reuse_done`.
+pub fn reuse_reset() {
+    let token = NEXT_REUSE.fetch_add(1, Relaxed);
+    REUSE_OWNER.with(|o| o.set(token));
+    REUSE_READ.store(0, Relaxed);
+    REUSED.store(usize::MAX, Release);
+    ACTIVE_REUSE.store(token, Release);
+}
+
+/// Releases the progress owner after the prompt and its progress reporter finished.
+pub fn reuse_done() {
+    REUSE_OWNER.with(|o| o.set(0));
+    ACTIVE_REUSE.store(0, Release);
+}
+
+/// The running prompt takes `n` tokens from the cache; call before the rest runs.
+pub fn reused(n: usize) {
+    if progress_owner() == ACTIVE_REUSE.load(Acquire) && ACTIVE_REUSE.load(Acquire) != 0 {
+        REUSE_READ.store(0, Relaxed);
+        REUSED.store(n, Release);
+    }
+}
+
+/// `(cached, read since)` of the running prompt, once its cache count is known.
+pub fn reuse_progress() -> Option<(usize, usize)> {
+    let cached = REUSED.load(Acquire);
+    (cached != usize::MAX).then(|| (cached, REUSE_READ.load(Relaxed)))
+}
 
 
 /// Counts `n` reply tokens.

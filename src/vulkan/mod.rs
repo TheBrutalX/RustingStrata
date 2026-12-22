@@ -3,7 +3,7 @@
 //! command buffer, which a host copy or `sync` submits and waits for. Every op ends with a full compute and transfer
 //! barrier, which also orders it before the work of later submissions.
 
-use crate::backend::{BATCHED, ATT_SPLITS, ATT_SPLITS_1, Backend, Buf, GpuTensor, KvQuota, SAME_X, device_kv_quota};
+use crate::backend::{BATCHED, ATT_SPLITS, ATT_SPLITS_1, Backend, Buf, GpuTensor, HostSignal, KvQuota, SAME_X, SignalWaiter, device_kv_quota};
 use crate::quant::GgmlType;
 use crate::rope::RopeParams;
 
@@ -118,6 +118,9 @@ const SPV: &[(&str, &[u8])] = &[
     ("nemo_write", include_bytes!("spv/nemo_write.spv")),
     ("nemo_kv", include_bytes!("spv/nemo_kv.spv")),
     ("nemo_attn", include_bytes!("spv/nemo_attn.spv")),
+    ("nemo_scores", include_bytes!("spv/nemo_scores.spv")),
+    ("nemo_select", include_bytes!("spv/nemo_select.spv")),
+    ("nemo_attend", include_bytes!("spv/nemo_attend.spv")),
     ("nemo_attn_chunk", include_bytes!("spv/nemo_attn_chunk.spv")),
     // quant_xq under another name, so that it gets no barrier inside a batch: its output is read after the batch.
     ("swiglu_q", include_bytes!("spv/quant_xq.spv")),
@@ -228,6 +231,7 @@ const GIVE_UP: std::time::Duration = std::time::Duration::from_secs(1);
 const XQ: usize = 4 << 20;
 
 struct Inner {
+    timeline: Arc<()>,
     _entry: ash::Entry,
     instance: ash::Instance,
     pd: vk::PhysicalDevice,
@@ -363,6 +367,8 @@ struct State {
     twait: u64,
     /// `tval` after the last `beside`: the compute submit after the next `beside` waits for it.
     tlag: u64,
+    /// `tval` after the last `copy_beside` / `copy_independent`: `copy_join` folds it into `twait`.
+    cwait: u64,
     pipes: HashMap<(&'static str, Vec<u32>), vk::Pipeline>,
     fence: vk::Fence,
     staging: (vk::Buffer, vk::DeviceMemory),
@@ -677,7 +683,7 @@ impl Vk {
         let pc = [vk::PushConstantRange::default().stage_flags(vk::ShaderStageFlags::COMPUTE).size(128)];
         let layout = unsafe { dev.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().push_constant_ranges(&pc), None) }?;
         let st = State { pool, spare: vec![], used: vec![], queued: vec![], cur: None, cond: None, no_cond: false, need_cond: false, stalled: false, busy: false, gpool, graphs: HashMap::new(), rec: None, batch: false, beside: false, tpool, tcur: None,
-            tspare: vec![], tused: vec![], tbytes: 0, tstart: 0, tring: Default::default(), cstaged: false, cval: 0, tval: 0, bwait: 0, twait: 0, tlag: 0,
+            tspare: vec![], tused: vec![], tbytes: 0, tstart: 0, tring: Default::default(), cstaged: false, cval: 0, tval: 0, bwait: 0, twait: 0, tlag: 0, cwait: 0,
             pipes: HashMap::new(), fence, staging: Default::default(), map: 0, staged: 0, ops: 0, copied: (0, 0), bufs: BTreeMap::new(), err: Default::default(),
             prof: if std::env::var_os("STRATA_VK_PROF").is_some() { Some((unsafe { dev.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(65536), None) }?, vec![], HashMap::new())) } else { None }, step_pos: None };
         let cr = cond.then(|| ash::ext::conditional_rendering::Device::new(&instance, &dev));
@@ -694,7 +700,7 @@ impl Vk {
         let drm = if cfg!(target_os = "linux") && dev_props.vendor_id == 0x1002 && dev_props.device_type == vk::PhysicalDeviceType::DISCRETE_GPU {
             drm_device(dev_props.vendor_id, dev_props.device_id, std::path::Path::new("/sys/class/drm"))
         } else { None };
-        let inner = Inner { _entry: entry, instance, pd, dev, queue, tq, qfs: [qf, tf.unwrap_or(qf)], csem, tsem, mem, budget, drm, freed: Default::default(), margin: Default::default(), kv_quota: device_kv_quota("vulkan", device), igpu, gfx11, wave64, request_sg, rcp_d, delta_nc, mm, mm_sg, delta_sg, gemv_wgs, fp64, gqa1, coop, dp_tile, coop_i8, dp4, amd_coherent, amd_plain, cr, llama: crate::cuda::llama_numerics() as u32, kv_k_mode, kv_v_mode, smem_limit, ts_period, stats, layout, st: Mutex::new(st) };
+        let inner = Inner { timeline: Arc::new(()), _entry: entry, instance, pd, dev, queue, tq, qfs: [qf, tf.unwrap_or(qf)], csem, tsem, mem, budget, drm, freed: Default::default(), margin: Default::default(), kv_quota: device_kv_quota("vulkan", device), igpu, gfx11, wave64, request_sg, rcp_d, delta_nc, mm, mm_sg, delta_sg, gemv_wgs, fp64, gqa1, coop, dp_tile, coop_i8, dp4, amd_coherent, amd_plain, cr, llama: crate::cuda::llama_numerics() as u32, kv_k_mode, kv_v_mode, smem_limit, ts_period, stats, layout, st: Mutex::new(st) };
         let staging = inner.buffer(STAGING, HOST)?;
         let map = unsafe { inner.dev.map_memory(staging.1, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()) };
         let mut st = inner.st();
@@ -755,6 +761,34 @@ impl Vk {
         self.sync()?;
         Ok(skipped && unsafe { p.add(2).read_volatile() } == 1.0 && !self.stalled())
     }
+}
+
+// Adapted from Andrey Svininykh's #472 (6354065e).
+// Only submitted signals are safe to wait on during recovery.
+fn submit_signal(value: &mut u64, submit: impl FnOnce(u64) -> Result<(), vk::Result>) -> Result<(), vk::Result> {
+    let next = value.checked_add(1).ok_or(vk::Result::ERROR_TOO_MANY_OBJECTS)?;
+    submit(next)?;
+    *value = next;
+    Ok(())
+}
+
+#[test]
+fn failed_submit_preserves_last_waitable_signal() {
+    let mut value = 7;
+    let result = submit_signal(&mut value, |signal| {
+        assert_eq!(signal, 8);
+        Err(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY)
+    });
+    assert!(result.is_err());
+    assert_eq!(value, 7);
+    submit_signal(&mut value, |signal| { assert_eq!(signal, 8); Ok(()) }).unwrap();
+    assert_eq!(value, 8);
+}
+
+fn check_readback(graph: bool, batch: bool, beside: bool, pending: bool) -> anyhow::Result<()> {
+    ensure!(!graph && !batch && !beside, "host readback inside a graph, batch or beside operation");
+    ensure!(pending, "host readback requires pending compute work");
+    Ok(())
 }
 
 impl Inner {
@@ -875,19 +909,33 @@ impl Inner {
         Ok(())
     }
 
+    /// Wait on the compute timeline semaphore without locking `State` (Vulkan `vkWaitSemaphores` is thread-safe).
+    fn wait_signal(&self, signal: HostSignal) -> anyhow::Result<()> {
+        ensure!(Arc::ptr_eq(&signal.timeline, &self.timeline), "host signal belongs to another timeline");
+        let val = signal.value();
+        unsafe {
+            self.dev.wait_semaphores(
+                &vk::SemaphoreWaitInfo::default().semaphores(&[self.csem]).values(&[val]),
+                u64::MAX,
+            )?;
+        }
+        Ok(())
+    }
+
     /// Submit the open command buffer, then `graph`; with `wait`, wait for all submitted work.
     fn submit(&self, st: &mut State, graph: Option<vk::CommandBuffer>, wait: bool) -> anyhow::Result<()> {
         self.enqueue_cb(st, graph)?;
         let cbs = std::mem::take(&mut st.queued);
         if cbs.is_empty() && !(wait && st.busy) { return Ok(()); }
         let fence = if wait { st.fence } else { vk::Fence::null() };
-        st.cval += 1;
-        let (wv, sv, ws, ss, wst) = ([st.twait], [st.cval], [self.tsem], [self.csem], [vk::PipelineStageFlags::ALL_COMMANDS]);
-        let n = (st.twait > 0) as usize;
-        let mut tl = vk::TimelineSemaphoreSubmitInfo::default().wait_semaphore_values(&wv[..n]).signal_semaphore_values(&sv);
-        let si = vk::SubmitInfo::default().command_buffers(&cbs).wait_semaphores(&ws[..n]).wait_dst_stage_mask(&wst[..n])
-            .signal_semaphores(&ss).push_next(&mut tl);
-        unsafe { self.dev.queue_submit(self.queue, &[si], fence) }?;
+        submit_signal(&mut st.cval, |signal| {
+            let (wv, sv, ws, ss, wst) = ([st.twait], [signal], [self.tsem], [self.csem], [vk::PipelineStageFlags::ALL_COMMANDS]);
+            let n = (st.twait > 0) as usize;
+            let mut tl = vk::TimelineSemaphoreSubmitInfo::default().wait_semaphore_values(&wv[..n]).signal_semaphore_values(&sv);
+            let si = vk::SubmitInfo::default().command_buffers(&cbs).wait_semaphores(&ws[..n]).wait_dst_stage_mask(&wst[..n])
+                .signal_semaphores(&ss).push_next(&mut tl);
+            unsafe { self.dev.queue_submit(self.queue, &[si], fence) }
+        })?;
         st.twait = 0;
         st.busy = true;
         if wait {
@@ -919,6 +967,7 @@ impl Inner {
                 }
                 st.tring.clear();
                 st.cstaged = false;
+                st.cwait = 0;
             }
             if let Some((qp, names, tot)) = &mut st.prof { if !names.is_empty() {
                 let mut t = vec![0u64; 2 * names.len()];
@@ -966,16 +1015,18 @@ impl Inner {
         let (Some(c), Some(q)) = (st.tcur.take(), self.tq) else { return Ok(()) };
         unsafe { self.dev.end_command_buffer(c) }?;
         st.tused.push(c);
-        st.tval += 1;
-        let (a, b, v) = (st.tstart, st.staged, st.tval);
-        st.tring.push_back((a, b, v));
+        let (a, b) = (st.tstart, st.staged);
         st.tbytes = 0;
-        let (wv, sv, ws, ss, wst) = ([st.bwait], [st.tval], [self.csem], [self.tsem], [vk::PipelineStageFlags::TRANSFER]);
-        let mut tl = vk::TimelineSemaphoreSubmitInfo::default().wait_semaphore_values(&wv).signal_semaphore_values(&sv);
-        let cs = [c];
-        let si = vk::SubmitInfo::default().command_buffers(&cs).wait_semaphores(&ws).wait_dst_stage_mask(&wst)
-            .signal_semaphores(&ss).push_next(&mut tl);
-        unsafe { self.dev.queue_submit(q, &[si], vk::Fence::null()) }?;
+        submit_signal(&mut st.tval, |signal| {
+            let (wv, sv, ws, ss, wst) = ([st.bwait], [signal], [self.csem], [self.tsem], [vk::PipelineStageFlags::TRANSFER]);
+            let nw = (st.bwait > 0) as usize;
+            let mut tl = vk::TimelineSemaphoreSubmitInfo::default().wait_semaphore_values(&wv[..nw]).signal_semaphore_values(&sv);
+            let cs = [c];
+            let si = vk::SubmitInfo::default().command_buffers(&cs).wait_semaphores(&ws[..nw]).wait_dst_stage_mask(&wst[..nw])
+                .signal_semaphores(&ss).push_next(&mut tl);
+            unsafe { self.dev.queue_submit(q, &[si], vk::Fence::null()) }
+        })?;
+        st.tring.push_back((a, b, st.tval));
         st.busy = true;
         Ok(())
     }
@@ -1406,7 +1457,7 @@ impl Backend for Vk {
         if st.step_pos.is_some_and(|(a, _)| dst.addr() + off as u64 == a) { st.step_pos = None; }
         // A small copy goes inline into the open command buffer, with no staging round trip and no wait: the next
         // submit (a graph replay or a flush) carries it.
-        if !src.is_empty() && src.len() <= 65536 && src.len() % 4 == 0 && st.rec.is_none() {
+        if !src.is_empty() && src.len() <= 65536 && src.len() % 4 == 0 && st.rec.is_none() && !st.beside {
             let (b, o) = st.find(dst.addr() + off as u64, src.len())?;
             if o % 4 == 0 {
                 let cb = self.0.open_cb(&mut st)?;
@@ -1584,7 +1635,7 @@ impl Backend for Vk {
         self.0.tsubmit(&mut st)?;
         self.0.submit(&mut st, None, false)?;
         let tv = st.tval;
-        st.twait = std::mem::replace(&mut st.tlag, tv);
+        st.twait = st.twait.max(std::mem::replace(&mut st.tlag, tv));
         r
     }
     fn kick(&self) -> anyhow::Result<()> {
@@ -1592,11 +1643,83 @@ impl Backend for Vk {
         if st.rec.is_some() || st.batch || st.beside { return Ok(()); }
         self.0.submit(&mut st, None, false)
     }
+    fn kick_signal(&self) -> anyhow::Result<Option<HostSignal>> {
+        let mut st = self.0.st();
+        check_readback(st.rec.is_some(), st.batch, st.beside, st.cur.is_some() || !st.queued.is_empty())?;
+        // Include queued command buffers too. All HOST, BAR and BAR_AMD choices require
+        // HOST_COHERENT, so the host needs no mapped-range invalidation after the wait.
+        let cb = self.0.open_cb(&mut st)?;
+        self.0.barrier(cb, true);
+        self.0.submit(&mut st, None, false)?;
+        let value = std::num::NonZeroU64::new(st.cval).ok_or_else(|| anyhow::anyhow!("missing compute signal"))?;
+        Ok(Some(HostSignal { timeline: self.0.timeline.clone(), value }))
+    }
+    fn signal_waiter(&self) -> Option<SignalWaiter> {
+        let inner = Arc::clone(&self.0);
+        Some(Arc::new(move |signal| inner.wait_signal(signal)))
+    }
     fn beside_join(&self) -> anyhow::Result<()> {
         if self.0.tq.is_none() { return Ok(()); }
         let mut st = self.0.st();
-        st.twait = st.tval;
+        st.twait = st.twait.max(st.tval);
         st.tlag = 0;
+        Ok(())
+    }
+    fn copy_beside_overlaps(&self) -> bool { self.0.tq.is_some() && std::env::var_os("STRATA_VK_NO_COPY_BESIDE").is_none() }
+    fn copy_beside(&self, f: &mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()> {
+        if !self.copy_beside_overlaps() { return f(); }
+        let (prev, prev_tval) = {
+            let mut st = self.0.st();
+            ensure!(st.rec.is_none() && !st.batch, "copy_beside inside a graph or batch");
+            self.0.submit(&mut st, None, false)?;
+            st.bwait = st.cval;
+            (std::mem::replace(&mut st.beside, true), st.tval)
+        };
+        struct Off<'a>(&'a Inner, bool);
+        impl Drop for Off<'_> {
+            fn drop(&mut self) { self.0.st().beside = self.1; }
+        }
+        let r = {
+            let _off = Off(&self.0, prev);
+            f()
+        };
+        let mut st = self.0.st();
+        self.0.tsubmit(&mut st)?;
+        if st.tval > prev_tval {
+            st.cwait = st.cwait.max(st.tval);
+        }
+        r
+    }
+    fn copy_independent(&self, f: &mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()> {
+        if !self.copy_beside_overlaps() { return f(); }
+        let (prev, prev_tval) = {
+            let mut st = self.0.st();
+            ensure!(st.rec.is_none() && !st.batch, "copy_independent inside a graph or batch");
+            st.bwait = 0;
+            (std::mem::replace(&mut st.beside, true), st.tval)
+        };
+        struct Off<'a>(&'a Inner, bool);
+        impl Drop for Off<'_> {
+            fn drop(&mut self) { self.0.st().beside = self.1; }
+        }
+        let r = {
+            let _off = Off(&self.0, prev);
+            f()
+        };
+        let mut st = self.0.st();
+        self.0.tsubmit(&mut st)?;
+        if st.tval > prev_tval {
+            st.cwait = st.cwait.max(st.tval);
+        }
+        r
+    }
+    fn copy_join(&self) -> anyhow::Result<()> {
+        if !self.copy_beside_overlaps() { return Ok(()); }
+        let mut st = self.0.st();
+        if st.cwait > 0 {
+            st.twait = st.twait.max(st.cwait);
+            st.cwait = 0;
+        }
         Ok(())
     }
     fn graph(&self, key: u64, f: &mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()> {
@@ -1637,6 +1760,7 @@ impl Backend for Vk {
     }
 
     fn moe_mailbox_optional(&self) -> bool { true }
+    fn moe_explicit_handoff(&self) -> bool { self.0.igpu && !self.0.amd_coherent }
     fn verify_rows(&self) -> usize { crate::cpu_worker::TMAX }
 
     /// Device memory mapped through the BAR (`BAR`, or `BAR_AMD`).
@@ -1802,7 +1926,16 @@ impl Backend for Vk {
     fn rope_pairs_with_params(&self, x: u64, stride: usize, heads: usize, per: usize, n_rot: usize, step: u64, rope: &RopeParams, lo: usize, hi: usize) -> anyhow::Result<()> {
         let ts = (rope.base as f64).powf(-2.0 / n_rot as f64);
         let (y0, y1) = rope_push(rope);
-        self.run("rope_neox", &[], [heads / per, 1, 1], &[&x, &step, &Ts(ts, self.0.fp64), &(stride as u32), &(per as u32), &(n_rot as u32), &(lo as u32), &(hi as u32), &y0, &y1])
+        self.run("rope_neox", &[], [heads / per, 1, 1], &[&x, &step, &Ts(ts, self.0.fp64), &(stride as u32), &(per as u32), &(n_rot as u32), &(lo as u32), &(hi as u32), &y0, &y1, &0u32, &0u32, &0u32, &0u32, &0u32])
+    }
+    // Upstream interleaved M-RoPE with the fork's YaRN/linear plan in the same launch.
+    fn rope_interleaved_with_params(&self, x: u64, stride: usize, heads: usize, per: usize, n_rot: usize, pos: u64, rope: &RopeParams, sections: [usize; 4], inc: [bool; 4]) -> anyhow::Result<()> {
+        let [t, y, z, _] = sections.map(|n| n as u32);
+        let period = sections.iter().sum::<usize>() as u32;
+        let mask = inc.iter().enumerate().fold(0u32, |m, (i, &v)| m | ((v as u32) << i));
+        let ts = (rope.base as f64).powf(-2.0 / n_rot as f64);
+        let (y0, y1) = rope_push(rope);
+        self.run("rope_neox", &[], [heads / per, 1, 1], &[&x, &pos, &Ts(ts, self.0.fp64), &(stride as u32), &(per as u32), &(n_rot as u32), &0u32, &((n_rot / 2) as u32), &y0, &y1, &t, &y, &z, &period, &mask])
     }
     fn add(&self, x: u64, y: u64, n: usize) -> anyhow::Result<()> { self.run("add", &[], [n.div_ceil(256), 1, 1], &[&x, &y, &(n as u32)]) }
     fn swiglu(&self, g: u64, u: u64, n: usize) -> anyhow::Result<()> { self.run("swiglu", &[], [n.div_ceil(256), 1, 1], &[&g, &u, &(n as u32)]) }
@@ -1821,6 +1954,15 @@ impl Backend for Vk {
         anyhow::ensure!(n <= 2048 && hd <= 256, "nemo_attn: {n} keys of {hd} are over the kernel's limits");
         self.run("nemo_attn", &[], [nh, 1, 1], &[&q, &kc, &vc, &o, &(n as u32), &(hd as u32), &scale])
     }
+    fn nemo_select(&self, q: u64, w: u64, k: u64, scratch: u64, ids: u64, nt: usize, nk: usize, scale: f32) -> anyhow::Result<()> {
+        self.run("nemo_scores", &[], [nk.div_ceil(8), nt, 1], &[&q, &w, &k, &scratch, &(nt as u32), &(nk as u32), &scale])?;
+        self.run("nemo_select", &[], [nt, 1, 1], &[&scratch, &ids, &(nt as u32), &(nk as u32)])
+    }
+
+    fn nemo_attend(&self, q: u64, k: u64, v: u64, ids: u64, out: u64, p0: usize, nt: usize, nh: usize, scale: f32) -> anyhow::Result<()> {
+        self.run("nemo_attend", &[], [nh, nt, 1], &[&q, &k, &v, &ids, &out, &(p0 as u32), &(nh as u32), &scale])
+    }
+
     fn nemo_attn_chunk(&self, q: u64, kc: u64, vc: u64, o: u64, p0: usize, nt: usize, nh: usize, hd: usize, scale: f32) -> anyhow::Result<()> {
         anyhow::ensure!(p0 + nt <= 2048 && hd <= 256, "nemo_attn_chunk: {} keys of {hd} are over the kernel's limits", p0 + nt);
         self.run("nemo_attn_chunk", &[], [nh, nt, 1], &[&q, &kc, &vc, &o, &(p0 as u32), &(nh as u32), &(hd as u32), &scale])
@@ -2434,4 +2576,130 @@ mod tests {
             assert_eq!(actual, expect, "row {r} mismatch");
         }
     }
+}
+
+#[test]
+fn host_readback_requires_pending_work_outside_recording() {
+    assert!(check_readback(false, false, false, true).is_ok());
+    assert!(check_readback(false, false, false, false).is_err());
+    assert!(check_readback(true, false, false, true).is_err());
+    assert!(check_readback(false, true, false, true).is_err());
+    assert!(check_readback(false, false, true, true).is_err());
+}
+
+/// Hold the second submission behind the unused transfer timeline. Even if the
+/// waiter regresses to waiting for all work, release the gate before asserting.
+#[test]
+#[ignore = "requires Vulkan hardware"]
+fn host_readback_waits_only_for_the_requested_submission() -> anyhow::Result<()> {
+    let gpu = Vk::new(0)?;
+    gpu.sync()?;
+    assert!(gpu.kick_signal().is_err());
+    gpu.batch(&mut || { assert!(gpu.kick_signal().is_err()); Ok(()) })?;
+    gpu.graph(42, &mut || { assert!(gpu.kick_signal().is_err()); Ok(()) })?;
+    if gpu.beside_overlaps() {
+        gpu.beside(&mut || { assert!(gpu.kick_signal().is_err()); Ok(()) })?;
+    }
+    if gpu.copy_beside_overlaps() {
+        gpu.copy_beside(&mut || { assert!(gpu.kick_signal().is_err()); Ok(()) })?;
+        gpu.copy_independent(&mut || { assert!(gpu.kick_signal().is_err()); Ok(()) })?;
+        gpu.copy_join()?;
+    }
+    let (a, pa) = gpu.host_mailbox(64)?;
+    let (b, pb) = gpu.host_mailbox(64)?;
+    let ones = (&gpu as &dyn Backend).zeros::<f32>(64)?;
+    (&gpu as &dyn Backend).put(&[1.0f32; 64], &ones, 0)?;
+    gpu.add(a.addr(), ones.addr(), 64)?;
+    let first = gpu.kick_signal()?.unwrap();
+    let wait = gpu.signal_waiter().unwrap();
+    let foreign = HostSignal { timeline: Arc::new(()), value: first.value };
+    assert!(wait(foreign).is_err());
+    gpu.add(b.addr(), ones.addr(), 64)?;
+    let gate = gpu.0.st().tval + 1;
+    gpu.0.st().twait = gate;
+    let second = gpu.kick_signal()?.unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let value = first.value();
+    let worker = wait.clone();
+    std::thread::spawn(move || { let _ = tx.send(worker(first)); });
+    let result = rx.recv_timeout(std::time::Duration::from_secs(5));
+    unsafe {
+        gpu.0.dev.signal_semaphore(&vk::SemaphoreSignalInfo::default().semaphore(gpu.0.tsem).value(gate))?;
+    }
+    result??;
+    assert!(second.value() > value && value > 0);
+    for i in 0..64 { assert_eq!(unsafe { pa.cast::<f32>().add(i).read_volatile() }, 1.0); }
+    drop(gpu);
+    wait(second)?;
+    for i in 0..64 { assert_eq!(unsafe { pb.cast::<f32>().add(i).read_volatile() }, 1.0); }
+    Ok(())
+}
+
+#[test]
+fn vulkan_copy_beside_and_independent_round_trip() {
+    let Ok(vk) = Vk::new(0) else { eprintln!("SKIP: no Vulkan device"); return; };
+    let overlaps = vk.copy_beside_overlaps();
+    eprintln!("vulkan_copy_beside_and_independent_round_trip: copy_beside_overlaps={overlaps} tq={}", vk.0.tq.is_some());
+    let to_bytes = |v: &[f32]| unsafe { std::slice::from_raw_parts(v.as_ptr().cast::<u8>(), v.len() * 4) };
+    let read_f32 = |vk: &Vk, b: &Buf, n: usize| -> Vec<f32> {
+        let mut out = vec![0f32; n];
+        let dst = unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr().cast::<u8>(), n * 4) };
+        vk.dtoh(b, 0, dst).unwrap();
+        out
+    };
+    // Small (<= 64 KB, would otherwise inline via cmd_update_buffer) and large (> 64 KB, staged).
+    let n_small = 1024usize;
+    let n_large = 32768usize;
+    let small_src: Vec<f32> = (0..n_small).map(|i| (i as f32) * 0.25 + 1.0).collect();
+    let large_src: Vec<f32> = (0..n_large).map(|i| ((i % 97) as f32) * 0.5 - 10.0).collect();
+    let ones_s = vec![2.0f32; n_small];
+    let ones_l = vec![3.0f32; n_large];
+    let dst_s = vk.alloc(n_small * 4).unwrap();
+    let dst_l = vk.alloc(n_large * 4).unwrap();
+    let acc_s = vk.alloc(n_small * 4).unwrap();
+    let acc_l = vk.alloc(n_large * 4).unwrap();
+    vk.htod(to_bytes(&ones_s), &acc_s, 0).unwrap();
+    vk.htod(to_bytes(&ones_l), &acc_l, 0).unwrap();
+    // 1. copy_beside orders after prior compute and routes both small (<= 64 KB) and large copies to the transfer queue.
+    let t0 = vk.0.st().tval;
+    vk.add(acc_s.addr(), acc_s.addr(), n_small).unwrap();
+    vk.copy_beside(&mut || vk.htod(to_bytes(&small_src), &dst_s, 0)).unwrap();
+    let (t1, cw1) = { let st = vk.0.st(); (st.tval, st.cwait) };
+    vk.copy_beside(&mut || vk.htod(to_bytes(&large_src), &dst_l, 0)).unwrap();
+    let (t2, cw2) = { let st = vk.0.st(); (st.tval, st.cwait) };
+    vk.copy_join().unwrap();
+    let tw1 = vk.0.st().twait;
+    if overlaps {
+        assert!(t1 > t0 && cw1 == t1, "small copy_beside did not submit to transfer queue: t0={t0} t1={t1} cw1={cw1}");
+        assert!(t2 > t1 && cw2 == t2 && tw1 >= t2, "large copy_beside/copy_join did not arm twait: t1={t1} t2={t2} cw2={cw2} tw1={tw1}");
+    }
+    vk.add(acc_s.addr(), dst_s.addr(), n_small).unwrap();
+    vk.add(acc_l.addr(), dst_l.addr(), n_large).unwrap();
+    let got_s = read_f32(&vk, &acc_s, n_small);
+    let got_l = read_f32(&vk, &acc_l, n_large);
+    for i in 0..n_small { assert_eq!(got_s[i], 4.0 + small_src[i], "copy_beside small[{i}]"); }
+    for i in 0..n_large { assert_eq!(got_l[i], 3.0 + large_src[i], "copy_beside large[{i}]"); }
+
+    // 2. copy_independent overlaps independent transfers with queued compute and preserves twait across copy_join.
+    let small2: Vec<f32> = (0..n_small).map(|i| (i as f32) * 0.125 - 5.0).collect();
+    let large2: Vec<f32> = (0..n_large).map(|i| ((i % 53) as f32) * 0.25 + 7.0).collect();
+    let t3 = vk.0.st().tval;
+    vk.add(acc_s.addr(), acc_s.addr(), n_small).unwrap();
+    vk.copy_independent(&mut || {
+        vk.htod(to_bytes(&small2), &dst_s, 0)?;
+        vk.htod(to_bytes(&large2), &dst_l, 0)
+    }).unwrap();
+    let (t4, cw4) = { let st = vk.0.st(); (st.tval, st.cwait) };
+    vk.copy_join().unwrap();
+    let tw2 = vk.0.st().twait;
+    if overlaps {
+        assert!(t4 > t3 && cw4 == t4 && tw2 >= t4, "copy_independent/copy_join did not arm twait: t3={t3} t4={t4} cw4={cw4} tw2={tw2}");
+    }
+    eprintln!("vulkan_copy_beside_and_independent_round_trip: tval={t0}->{t1}->{t2}->{t4} twait=({tw1},{tw2})");
+    vk.add(acc_s.addr(), dst_s.addr(), n_small).unwrap();
+    vk.add(acc_l.addr(), dst_l.addr(), n_large).unwrap();
+    let got_s2 = read_f32(&vk, &acc_s, n_small);
+    let got_l2 = read_f32(&vk, &acc_l, n_large);
+    for i in 0..n_small { assert_eq!(got_s2[i], 2.0 * (4.0 + small_src[i]) + small2[i], "copy_independent small[{i}]"); }
+    for i in 0..n_large { assert_eq!(got_l2[i], (3.0 + large_src[i]) + large2[i], "copy_independent large[{i}]"); }
 }
