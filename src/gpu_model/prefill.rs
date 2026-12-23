@@ -4859,6 +4859,11 @@ mod tests {
         assert_eq!(r1, keep, "the repeated image prompt must reuse the saved image prefix from L2");
         assert_eq!(gm.slot_saved(0).0, &keys[..keep]);
         assert_eq!(gm.slot_saved_scope(0), &scope);
+        assert_eq!(
+            gm.slot_tokens(0),
+            &p.ids[..],
+            "the restored live history must keep the original image_pad token ids, not the saved cache keys"
+        );
         assert!(gm.mtp.is_none() && gm.drafts_off.is_some());
         let snapshot = gm.parked_cache_snapshot();
         assert!(snapshot.hits >= 1 && snapshot.restores >= 1, "the restored image prefix must count as an L2 restore");
@@ -6316,6 +6321,53 @@ mod tests {
         // The next turn renders the reply as 6, not 5: only the history before it is a prefix.
         let (_, reused) = gm.prefill_cached(&[1, 2, 3, 6, 7, 8], 0, 5).unwrap();
         assert_eq!(reused, 3, "the history before the kept reply must survive a unified reload");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Issue #243: the prompt cache v3 persists the original live token history alongside the cache-key ids, so a
+    /// warm-started image prefix restores `<|image_pad|>` rows into the live history while its saved boundary keeps
+    /// the image hash key for matching.
+    #[test]
+    fn prompt_cache_v3_round_trips_image_history() {
+        let path = write_tiny_mtp_gguf("pc_image_history", 0);
+        let gg = Gguf::open(&path.0).unwrap();
+        let m = Model::load(&gg).unwrap();
+        let dir = std::env::temp_dir().join(format!("strata_pc_image_history_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let file = dir.join("image.stratapc");
+        let mut base_ids = vec![4u32; 4];
+        base_ids.extend([1, 2, 3]); // vision_start, image_pad, vision_end
+        base_ids.extend(vec![5u32; 4]);
+        let p = crate::vision::expand_images(&base_ids, 1, 3, 2, &[(2, 2)]).unwrap();
+        let embs = vec![vec![vec![0.1f32; 64]; p.images[0].n_tokens()]];
+        let hashes = [7u64];
+        let keys = p.cache_keys(&hashes);
+        let keep = p.ids.len() - 1;
+        {
+            let mut gm = GpuModel::load(&m, StubBackend::new(), 64, 4, 0, 0).unwrap();
+            gm.short = 1;
+            gm.cache_ram = 8 << 20;
+            gm.load_prompt_cache(&file).unwrap();
+            let (_, reused) = gm.prefill_image_cached_with(&p, &embs, &hashes, 0, keep, &mut |_| Ok(()))
+                .unwrap_or_else(|e| panic!("image prompt failed: {e:#}"));
+            assert_eq!(reused, 0);
+            assert_eq!(gm.slot_saved(0).0, &keys[..keep]);
+            gm.sync_saved_to_prompt_cache().unwrap();
+            assert!(file.exists());
+        }
+        let mut gm = GpuModel::load(&m, StubBackend::new(), 64, 4, 0, 0).unwrap();
+        gm.short = 1;
+        gm.cache_ram = 8 << 20;
+        gm.load_prompt_cache(&file).unwrap();
+        let loaded = gm.parked.iter().find(|pk| pk.ids == keys[..keep])
+            .expect("the image prefix must load from the prompt cache");
+        assert_eq!(loaded.history, p.ids[..keep], "v3 must persist the original live token history");
+        assert!(loaded.ids[p.images[0].start] & (1 << 31) != 0, "the saved boundary must keep the image cache key");
+        let (_, reused) = gm.prefill_image_cached_with(&p, &embs, &hashes, 0, keep, &mut |_| Ok(()))
+            .unwrap_or_else(|e| panic!("reloaded image prompt failed: {e:#}"));
+        assert_eq!(reused, keep, "the warm-started image prefix must be reused");
+        assert_eq!(gm.slot_saved(0).0, &keys[..keep]);
+        assert_eq!(gm.slot_tokens(0), &p.ids[..], "warm start must restore original image_pad ids into live history");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
