@@ -476,7 +476,11 @@ pub enum ImagePreservationRestore {
 /// `scope` keeps the API-key owner and the optional conversation id, so a cached state cannot cross conversations.
 #[derive(Clone)]
 struct Parked {
+    /// Prompt-cache keys for prefix matching and as the restored saved boundary (`Prompt::cache_keys` marks an
+    /// image's first row with a top-bit hash).
     ids: Vec<u32>,
+    /// Original live token ids for the same `ids.len()` rows (no image cache markers), restored into `history`.
+    history: Vec<u32>,
     scope: Scope,
     parts: Vec<PartCopy>,
     sys: bool,
@@ -499,14 +503,23 @@ struct PartCopy { ple_prev: [i64; 2], rows: usize, slot: Vec<Vec<u8>>, kv: Vec<V
 impl Parked {
     fn new(ids: Vec<u32>, scope: Scope, parts: Vec<PartCopy>, sys: bool) -> Parked {
         let bytes = parts.iter().flat_map(|p| p.slot.iter().chain(&p.kv)).map(Vec::len).sum();
-        Parked { ids, scope, parts, sys, bytes, handle: 0, last_used: 0, pinned: false, spill_meta: None }
+        let history = ids.clone();
+        Parked { ids, history, scope, parts, sys, bytes, handle: 0, last_used: 0, pinned: false, spill_meta: None }
+    }
+
+    /// Attach the original live token history for the same rows as `ids`.
+    fn with_history(mut self, history: Vec<u32>) -> Parked {
+        debug_assert_eq!(history.len(), self.ids.len(), "parked history length must match ids");
+        self.history = history;
+        self
     }
 
     fn bytes(&self) -> usize { self.bytes }
 
     /// A payload copy for another pool entry (fresh handle/recency/pin assigned on insertion).
     fn clone_entry(&self) -> Parked {
-        let mut pk = Parked::new(self.ids.clone(), self.scope.clone(), self.parts.clone(), self.sys);
+        let mut pk = Parked::new(self.ids.clone(), self.scope.clone(), self.parts.clone(), self.sys)
+            .with_history(self.history.clone());
         pk.spill_meta = self.spill_meta;
         pk
     }
@@ -5947,6 +5960,18 @@ impl<'a> GpuModel<'a> {
     /// windowed slot, or `--rpc`).
     fn saved_snapshot_size(&self) -> Option<usize> { self.saved_snapshot_size_as(true) }
 
+    /// Original live token ids for the saved boundary: the first `saved_ids.len()` tokens of the live history,
+    /// which keep the real image placeholder ids where `saved_ids` holds top-bit cache markers. Falls back to
+    /// `saved_ids` when the live history is shorter or does not correspond to the saved keys.
+    fn saved_history_prefix(&self) -> Vec<u32> {
+        let n = self.saved_ids.len();
+        match self.history.get(..n) {
+            Some(live) if live.iter().zip(&self.saved_ids)
+                .all(|(&h, &id)| h == id || id & (1 << 31) != 0) => live.to_vec(),
+            _ => self.saved_ids.clone(),
+        }
+    }
+
     /// Snapshot the current saved GPU state into a host-memory `Parked` entry if it fits in `cap`, in the buffer
     /// shape selected by `include_head`. Headless snapshots are L2-only (`spill_meta = None`): an archive entry
     /// must match the draft-head-present shape of a later warm start.
@@ -5971,7 +5996,9 @@ impl<'a> GpuModel<'a> {
             parts.push(PartCopy { ple_prev: q.saved_ple_prev, rows: n, slot, kv });
             p = q.next.as_deref();
         }
-        let mut pk = Parked::new(self.saved_ids.clone(), self.saved_scope.clone(), parts, false);
+        let history = self.saved_history_prefix();
+        let mut pk = Parked::new(self.saved_ids.clone(), self.saved_scope.clone(), parts, false)
+            .with_history(history);
         if include_head {
             pk.spill_meta = Some(SpillMeta { fingerprint: self.slot_fingerprint(), rope_offset: self.rope_offset });
         }
@@ -6587,7 +6614,7 @@ impl<'a> GpuModel<'a> {
                 m.saved_scope = p.scope.clone();
                 m.saved_owner = p.scope.owner;
                 m.live_scope = p.scope.clone();
-                m.history = p.ids.clone();
+                m.history = p.history.clone();
                 q = m.next.as_deref_mut();
             }
             Ok(())
@@ -6712,7 +6739,7 @@ impl<'a> GpuModel<'a> {
         let f = std::fs::File::create(&tmp)?;
         let mut w = std::io::BufWriter::with_capacity(8 << 20, f);
         w.write_all(b"STRATAPC")?;
-        w.write_all(&2u32.to_le_bytes())?;
+        w.write_all(&3u32.to_le_bytes())?;
         w.write_all(&self.prompt_cache_fingerprint().to_le_bytes())?;
         w.write_all(&(entries.len() as u32).to_le_bytes())?;
         for pk in entries {
@@ -6728,6 +6755,11 @@ impl<'a> GpuModel<'a> {
             }
             w.write_all(&(pk.ids.len() as u32).to_le_bytes())?;
             for &id in &pk.ids {
+                w.write_all(&id.to_le_bytes())?;
+            }
+            // Version 3 adds the original live token history alongside the cache-key ids.
+            w.write_all(&(pk.history.len() as u32).to_le_bytes())?;
+            for &id in &pk.history {
                 w.write_all(&id.to_le_bytes())?;
             }
             w.write_all(&(pk.parts.len() as u32).to_le_bytes())?;
@@ -6805,7 +6837,7 @@ impl<'a> GpuModel<'a> {
         let mut u8b = [0u8; 8];
         r.read_exact(&mut u4)?;
         let ver = u32::from_le_bytes(u4);
-        ensure!(ver == 1 || ver == 2, "unsupported prompt cache version {ver}");
+        ensure!(matches!(ver, 1..=3), "unsupported prompt cache version {ver}");
         r.read_exact(&mut u8b)?;
         let fp = u64::from_le_bytes(u8b);
         let expected_fp = self.prompt_cache_fingerprint();
@@ -6844,6 +6876,20 @@ impl<'a> GpuModel<'a> {
                 r.read_exact(&mut u4)?;
                 ids.push(u32::from_le_bytes(u4));
             }
+            let history = if ver >= 3 {
+                r.read_exact(&mut u4)?;
+                let n_history = u32::from_le_bytes(u4) as usize;
+                ensure!(n_history == n_ids, "prompt cache history length {n_history} != {n_ids}");
+                let mut history = Vec::with_capacity(n_history);
+                for _ in 0..n_history {
+                    r.read_exact(&mut u4)?;
+                    history.push(u32::from_le_bytes(u4));
+                }
+                history
+            } else {
+                // Versions 1 and 2 stored only cache-key ids, so older files restore history as those ids.
+                ids.clone()
+            };
             r.read_exact(&mut u4)?;
             let n_parts = u32::from_le_bytes(u4) as usize;
             ensure!(n_parts == n_parts_expected, "prompt cache part count {n_parts} != {n_parts_expected}");
@@ -6877,7 +6923,7 @@ impl<'a> GpuModel<'a> {
                 }
                 parts.push(PartCopy { ple_prev: [p0, p1], rows: n_ids, slot, kv });
             }
-            loaded.push(Parked::new(ids, Scope { owner, conversation }, parts, false));
+            loaded.push(Parked::new(ids, Scope { owner, conversation }, parts, false).with_history(history));
         }
         Ok(loaded)
     }
@@ -6899,7 +6945,9 @@ impl<'a> GpuModel<'a> {
             parts.push(PartCopy { ple_prev: s.2, rows: n, slot: s.0.clone(), kv });
             p = q.next.as_deref();
         }
-        let mut st = Parked::new(s.3.clone(), pk.scope.clone(), parts, false);
+        let history = pk.history.get(..n).filter(|h| *h == &s.3[..]).map(<[u32]>::to_vec)
+            .unwrap_or_else(|| s.3.clone());
+        let mut st = Parked::new(s.3.clone(), pk.scope.clone(), parts, false).with_history(history);
         st.spill_meta = pk.spill_meta;
         Ok(Some(st))
     }
@@ -6933,7 +6981,7 @@ impl<'a> GpuModel<'a> {
                 m.saved_scope = p.scope.clone();
                 m.saved_owner = p.scope.owner;
                 m.live_scope = p.scope.clone();
-                m.history = p.ids.clone();
+                m.history = p.history.clone();
                 q = m.next.as_deref_mut();
             }
             Ok(parked_out)
