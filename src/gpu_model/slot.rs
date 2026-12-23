@@ -1403,8 +1403,10 @@ impl GpuModel<'_> {
                 p.saved_pos = n;
                 p.saved_ids = tokens.clone();
                 p.history = tokens.clone();
-                p.saved_scope = Scope::new(header.owner, None);
-                p.live_scope = Scope::new(header.owner, None);
+                let cvec = header.flags & slot_file::FLAG_CVEC != 0;
+                let scope = Scope::new(header.owner, None).with_cvec(cvec);
+                p.saved_scope = scope.clone();
+                p.live_scope = scope;
                 p.rope_offset = header.rope_offset;
             }
             let payload = inp.count();
@@ -1447,7 +1449,8 @@ impl GpuModel<'_> {
                 | (self.kv_budget > 0).then_some(slot_file::FLAG_UNIFIED).unwrap_or(0)
                 // Informational: the model has MTP/PLE/QSA buffers, not whether `saved` happens to be allocated
                 // yet. Computing this from `slot()` made the flags depend on whether an earlier save had run.
-                | (self.mtp.is_some() || self.ple_ring.is_some() || self.qsa.is_some()).then_some(slot_file::FLAG_AUX).unwrap_or(0),
+                | (self.mtp.is_some() || self.ple_ring.is_some() || self.qsa.is_some()).then_some(slot_file::FLAG_AUX).unwrap_or(0)
+                | (self.saved_scope.cvec || self.live_scope.cvec).then_some(slot_file::FLAG_CVEC).unwrap_or(0),
             n_parts: self.parts().count() as u32,
         };
         Ok((tokens, header))
