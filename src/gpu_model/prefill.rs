@@ -2252,6 +2252,8 @@ mod tests {
         trim_log: std::sync::Arc<std::sync::Mutex<Vec<usize>>>,
         /// Report the growth-safety capability as unknown (`None`), exercising the fail-closed refusal.
         driver_free_unknown: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        /// Whether `growth_can_trim` is proven (`trim_pool` returns freed pool blocks to the driver).
+        trim_capable: std::sync::Arc<std::sync::atomic::AtomicBool>,
         track_live: std::sync::Arc<std::sync::atomic::AtomicBool>,
         base_live: std::sync::Arc<AtomicUsize>,
         alloc_log: std::sync::Arc<std::sync::Mutex<Vec<usize>>>,
@@ -2274,6 +2276,9 @@ mod tests {
         fn trim_count(&self) -> usize { self.trim_log.lock().unwrap().len() }
         /// Make `growth_driver_free` return `None` (backend cannot prove a driver-free bound).
         fn set_driver_free_unknown(&self, yes: bool) { self.driver_free_unknown.store(yes, Ordering::Relaxed); }
+        /// Enable/disable the proven pool-trim capability (`growth_can_trim`); disabled by default to preserve the
+        /// fail-closed precheck on non-trim backends.
+        fn set_trim_capable(&self, yes: bool) { self.trim_capable.store(yes, Ordering::Relaxed); }
         /// Fail any allocation of at least `bytes`; `0` disables. The shrink's placeholders are tiny, so a
         /// threshold above them targets only the real replacement buffers allocated after the old set is freed.
         fn arm_fail_min(&self, bytes: usize) { self.fail_min.store(bytes, Ordering::Relaxed); }
@@ -2321,6 +2326,7 @@ mod tests {
         trim_fail: std::sync::Arc<AtomicUsize>,
         trim_log: std::sync::Arc<std::sync::Mutex<Vec<usize>>>,
         driver_free_unknown: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        trim_capable: std::sync::Arc<std::sync::atomic::AtomicBool>,
         track_live: std::sync::Arc<std::sync::atomic::AtomicBool>,
         base_live: std::sync::Arc<AtomicUsize>,
         alloc_log: std::sync::Arc<std::sync::Mutex<Vec<usize>>>,
@@ -2342,6 +2348,7 @@ mod tests {
             let trim_fail = std::sync::Arc::new(AtomicUsize::new(0));
             let trim_log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
             let driver_free_unknown = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let trim_capable = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             let track_live = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             let base_live = std::sync::Arc::new(AtomicUsize::new(0));
             let alloc_log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -2360,6 +2367,7 @@ mod tests {
                 trim_fail: std::sync::Arc::clone(&trim_fail),
                 trim_log: std::sync::Arc::clone(&trim_log),
                 driver_free_unknown: std::sync::Arc::clone(&driver_free_unknown),
+                trim_capable: std::sync::Arc::clone(&trim_capable),
                 track_live: std::sync::Arc::clone(&track_live),
                 base_live: std::sync::Arc::clone(&base_live),
                 alloc_log: std::sync::Arc::clone(&alloc_log),
@@ -2368,7 +2376,7 @@ mod tests {
                 quota: std::sync::Arc::clone(&quota),
             });
             (backend, StubControl { live, ceiling, fail_min, fail_once_min, mem_free, pool_cached, alloc_limit,
-                trim_fail, trim_log, driver_free_unknown, track_live, base_live, alloc_log, ops, dtoh_count, quota })
+                trim_fail, trim_log, driver_free_unknown, trim_capable, track_live, base_live, alloc_log, ops, dtoh_count, quota })
         }
 
         /// Raw driver-free bytes: the reported `mem_free`, minus net allocations since tracking started. The
@@ -2461,6 +2469,7 @@ mod tests {
             if self.driver_free_unknown.load(Ordering::Relaxed) { return Ok(None); }
             Ok(Some(self.raw_free()))
         }
+        fn growth_can_trim(&self) -> bool { self.trim_capable.load(Ordering::Relaxed) }
         fn sync(&self) -> anyhow::Result<()> { Ok(()) }
         fn trim_pool(&self) -> anyhow::Result<()> {
             self.trim_log.lock().unwrap().push(self.alloc_log.lock().unwrap().len());
@@ -4290,6 +4299,257 @@ mod tests {
         assert_eq!(control.live_bytes(), live_before, "no allocation may have happened");
     }
 
+    /// Issue #245: crossing 90% of the current capacity triggers proactive decode growth, but when that growth cannot
+    /// be proven/allocated (production: slot 1 at 314,664 of 349,525 with 599 MiB driver-free), the position still fits
+    /// the current capacity. The refusal must be ignored and the decode must continue at the unchanged capacity, with
+    /// no allocation, mutation, poisoning or stale request/quota state. On base 50f795b2 `step` returns the headroom
+    /// error and the request fails even though `pos + 1 <= cap`.
+    #[test]
+    fn unified_kv_proactive_growth_refusal_keeps_serving_at_current_capacity() {
+        let path = write_tiny_qwen3_gguf("kv245_proactive_refusal");
+        let gg = Gguf::open(&path.0).unwrap();
+        let m = Model::load(&gg).unwrap();
+        let (backend, control) = StubBackend::new_with_control();
+        let mut gm = GpuModel::load_slots_kv(&m, backend, 4096, 4, 0, 2, true).unwrap();
+        assert!(gm.kv_unified());
+        assert_eq!(gm.kv_caps(), &[2048, 2048]);
+        let per_row = per_row_bytes(&gm);
+        let prompt: Vec<u32> = (0..1900).map(|i| ((i % 100) + 1) as u32).collect();
+        gm.use_slot(0);
+        gm.set_active(&[true, false]);
+        let (logits, reused) = gm.prefill_cached(&prompt, 0, 1000).unwrap();
+        assert_eq!(reused, 0);
+        assert!(logits.iter().all(|x| x.is_finite()));
+        assert_eq!(gm.kv_caps(), &[2048, 2048], "a fitting prompt must not grow during prefill");
+        assert_eq!(gm.slot_pos(0), prompt.len());
+
+        // Low guaranteed driver-free memory after prefill: the next decode token crosses 90% of 2048 and the
+        // proactive plan (target 4095, victim slot 1) cannot pass the #235 headroom precheck.
+        control.set_mem_free(100 * per_row);
+        let caps_before = gm.kv_caps().to_vec();
+        let installed_before = installed_kv_bytes(&gm);
+        let live_before = control.live_bytes();
+        let allocs_before = control.alloc_count();
+        let pos_before = gm.slot_pos(0);
+        let tokens_before = gm.slot_tokens(0).to_vec();
+        let logits = gm.step(7).unwrap_or_else(|e| {
+            panic!("decode at {pos_before}/{caps_before:?} must continue at the current capacity: {e:#}")
+        });
+        assert!(logits.iter().all(|x| x.is_finite()));
+        assert_eq!(gm.kv_caps(), &caps_before[..], "a skipped proactive growth must keep capacities unchanged");
+        assert_eq!(installed_kv_bytes(&gm), installed_before, "no K/V buffer may be replaced");
+        assert_eq!(control.live_bytes(), live_before, "no allocation may happen");
+        assert_eq!(control.allocations_since(allocs_before), Vec::<usize>::new());
+        assert!(gm.kv_invalid.iter().all(|&v| !v), "the refusal must not poison any slot");
+        assert!(gm.kv_request.iter().all(Option::is_none), "no request reservation or claim may leak");
+        assert_eq!(gm.slot_pos(0), pos_before + 1, "the decoded token must advance the slot");
+        assert_eq!(gm.slot_tokens(0).len(), tokens_before.len() + 1);
+        assert_eq!(&gm.slot_tokens(0)[..tokens_before.len()], &tokens_before[..]);
+        assert_coherent_slot(&gm, 0, 2048);
+        assert_coherent_slot(&gm, 1, 2048);
+        assert_quota_clean(&gm, &control);
+    }
+
+    /// Issue #245: proactive `kv_plan`/`kv_grow_unified` refusals are swallowed only on the fresh (`plan == None`)
+    /// path when `upto <= cap`; an explicit S1/restore plan keeps its fail-closed behavior even inside the capacity.
+    /// The planner refusal fixture has no idle victim (slot 1 is at one row), so `kv_plan` itself fails headroom.
+    #[test]
+    fn unified_kv_proactive_plan_refusal_is_best_effort_but_explicit_plan_stays_fail_closed() {
+        let path = write_tiny_qwen3_gguf("kv245_proactive_plan_refusal");
+        let gg = Gguf::open(&path.0).unwrap();
+        let m = Model::load(&gg).unwrap();
+        let (backend, control) = StubBackend::new_with_control();
+        let mut gm = GpuModel::load_slots_kv(&m, backend, 4096, 4, 0, 2, true).unwrap();
+        let per_row = per_row_bytes(&gm);
+        gm.kv_resize(1, 1, false).unwrap();
+        gm.set_active(&[true, false]);
+        gm.use_slot(0);
+        control.set_mem_free(100 * per_row);
+        let caps_before = gm.kv_caps().to_vec();
+        let installed_before = installed_kv_bytes(&gm);
+        let live_before = control.live_bytes();
+        let allocs_before = control.alloc_count();
+
+        // The proactive planner cannot prove a 4,095-row target; the position still fits 2,048, so it is skipped.
+        gm.kv_need(0, 1900).unwrap_or_else(|e| panic!("proactive plan refusal must not fail a fitting position: {e:#}"));
+        assert_eq!(gm.kv_caps(), &caps_before[..]);
+        assert_eq!(installed_kv_bytes(&gm), installed_before);
+        assert_eq!(control.live_bytes(), live_before);
+        assert_eq!(control.allocations_since(allocs_before), Vec::<usize>::new());
+        assert!(gm.kv_invalid.iter().all(|&v| !v));
+        assert!(gm.kv_request.iter().all(Option::is_none));
+        assert_eq!(control.trim_count(), 0);
+        assert_quota_clean(&gm, &control);
+
+        // The same failing growth requested through an explicit plan (S1 admission/restore) must stay fail-closed.
+        let explicit = crate::gpu_model::KvPlan { target: 3072, victims: Vec::new() };
+        let err = gm.kv_need_plan(0, 1900, Some(&explicit))
+            .expect_err("an explicit plan must propagate its headroom error");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("headroom") && msg.contains("guaranteed driver-free"), "{msg}");
+        assert_eq!(gm.kv_caps(), &caps_before[..]);
+        assert_eq!(installed_kv_bytes(&gm), installed_before);
+        assert_eq!(control.live_bytes(), live_before);
+        assert_eq!(control.allocations_since(allocs_before), Vec::<usize>::new());
+        assert!(gm.kv_invalid.iter().all(|&v| !v));
+        assert!(gm.kv_request.iter().all(Option::is_none));
+        assert_quota_clean(&gm, &control);
+    }
+
+    /// Issue #245: a non-trim backend still fails closed with only guaranteed driver-free bytes even when the plan
+    /// names a victim; enabling `growth_can_trim` credits the target's old rows and the victim's reclaimable bytes,
+    /// trims the pool before the fresh allocation, and grows coherently with clean quota accounting. The opaque pool
+    /// bytes are not needed for the credit and are returned to the driver by the trim.
+    #[test]
+    fn unified_kv_growth_trim_capability_credits_target_and_victim_releases() {
+        let path = write_tiny_qwen3_gguf("kv245_trim_credit");
+        let gg = Gguf::open(&path.0).unwrap();
+        let m = Model::load(&gg).unwrap();
+        let (backend, control) = StubBackend::new_with_control();
+        let mut gm = GpuModel::load_slots_kv(&m, backend, 4096, 4, 0, 2, true).unwrap();
+        let per_row = per_row_bytes(&gm);
+        gm.kv_resize(1, 1024, false).unwrap();
+        gm.set_active(&[true, false]);
+        gm.use_slot(0);
+        control.set_mem_free(100 * per_row);
+        let caps_before = gm.kv_caps().to_vec();
+        let installed_before = installed_kv_bytes(&gm);
+        let live_before = control.live_bytes();
+
+        // Capability off: driver-free alone (100 rows) cannot cover the 3,072-row replacement; fail before mutation.
+        let plan = gm.kv_admit_request(0, 3000).unwrap();
+        assert_eq!(plan.target, 3072);
+        assert_eq!(plan.victims, vec![1], "the idle 1,024-row slot must be reclaimed for physical headroom");
+        let err = gm.kv_apply_request(0, false).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("headroom") && msg.contains("guaranteed driver-free"), "{msg}");
+        assert_eq!(gm.kv_caps(), &caps_before[..]);
+        assert_eq!(installed_kv_bytes(&gm), installed_before);
+        assert_eq!(control.live_bytes(), live_before);
+        assert_eq!(control.trim_count(), 0);
+        assert!(gm.kv_invalid.iter().all(|&v| !v));
+        assert!(gm.kv_request.iter().all(Option::is_none));
+        assert_quota_clean(&gm, &control);
+
+        // Capability on: 100 MiB-equivalent free + 2,048 target rows + 1,023 victim rows >= 3,072 needed. Pool bytes
+        // are opaque and must be cleared by the trim rather than needed for the precheck.
+        control.set_trim_capable(true);
+        control.set_pool_cached(500 * per_row);
+        control.set_ceiling(control.live_bytes() + 2 * per_row + 1024);
+        let allocs_before = control.alloc_count();
+        let trims_before = control.trim_count();
+        let plan = gm.kv_admit_request(0, 3000).unwrap();
+        assert_eq!(plan.target, 3072);
+        assert_eq!(plan.victims, vec![1]);
+        gm.kv_apply_request(0, false).unwrap_or_else(|e| panic!("trim-credited growth failed: {e:#}"));
+        assert_eq!(gm.kv_caps(), &[3072, 1]);
+        assert_coherent_slot(&gm, 0, 3072);
+        assert_coherent_slot(&gm, 1, 1);
+        assert_eq!(control.trim_count(), trims_before + 1, "exactly one staged-growth trim");
+        let log = control.allocations_since(allocs_before);
+        let fresh_buf = per_row / 2 * 3072;
+        let fresh_positions: Vec<usize> = log.iter().enumerate()
+            .filter_map(|(i, &b)| (b == fresh_buf).then_some(i)).collect();
+        assert_eq!(fresh_positions.len(), 2, "two fresh K/V buffers at the 3,072-row target: {log:?}");
+        let mark = control.trim_marks()[trims_before] - allocs_before;
+        assert_eq!(mark, fresh_positions[0], "the trim must precede the fresh allocation set with nothing between: {log:?}");
+        assert_eq!(control.pool_cached_bytes(), 0, "the trim returns opaque cached pool bytes to the driver");
+        assert_eq!(control.live_bytes(), live_before + per_row, "the target grew by exactly one row net; victim released");
+        assert!(gm.kv_invalid.iter().all(|&v| !v));
+        assert!(gm.kv_request[0].as_ref().is_some_and(|r| r.claim == 0),
+            "a successful apply keeps the reservation with no pending quota claim");
+        gm.kv_clear_request(0);
+        assert!(gm.kv_request.iter().all(Option::is_none));
+        assert_quota_clean(&gm, &control);
+    }
+
+    /// Issue #245: even on a trim-capable backend the opaque aggregate pool bytes are never credited: with tiny raw
+    /// driver-free, target rows and victim rows alone below the replacement, a large cached pool must still refuse
+    /// before any allocation, trim or mutation.
+    #[test]
+    fn unified_kv_trim_capable_growth_still_refuses_opaque_pool_headroom() {
+        let path = write_tiny_qwen3_gguf("kv245_opaque_pool_refusal");
+        let gg = Gguf::open(&path.0).unwrap();
+        let m = Model::load(&gg).unwrap();
+        let (backend, control) = StubBackend::new_with_control();
+        let mut gm = GpuModel::load_slots_kv(&m, backend, 4096, 4, 0, 2, true).unwrap();
+        let per_row = per_row_bytes(&gm);
+        gm.kv_resize(1, 2, false).unwrap();
+        gm.set_active(&[true, false]);
+        gm.use_slot(0);
+        control.set_trim_capable(true);
+        control.set_mem_free(10 * per_row);
+        control.set_pool_cached(2000 * per_row);
+        let caps_before = gm.kv_caps().to_vec();
+        let installed_before = installed_kv_bytes(&gm);
+        let live_before = control.live_bytes();
+        let allocs_before = control.alloc_count();
+        let plan = gm.kv_admit_request(0, 3000).unwrap();
+        assert_eq!(plan.target, 3072);
+        assert!(plan.victims.is_empty(), "the aggregate pool let the planner skip victims; precheck must still refuse");
+        let err = gm.kv_apply_request(0, false).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("headroom") && msg.contains("guaranteed driver-free"), "{msg}");
+        assert_eq!(gm.kv_caps(), &caps_before[..]);
+        assert_eq!(installed_kv_bytes(&gm), installed_before);
+        assert_eq!(control.live_bytes(), live_before);
+        assert_eq!(control.allocations_since(allocs_before), Vec::<usize>::new());
+        assert_eq!(control.trim_count(), 0, "a refused precheck must not trim");
+        assert_eq!(control.pool_cached_bytes(), 2000 * per_row, "the opaque pool is neither credited nor touched");
+        assert!(gm.kv_invalid.iter().all(|&v| !v));
+        assert!(gm.kv_request.iter().all(Option::is_none));
+        assert_quota_clean(&gm, &control);
+    }
+
+    /// Issue #245: a trim failure in the staged growth path propagates through the existing rollback/cleanup path:
+    /// the original error surfaces, the previous target caches are restored coherently, the request claim clears and
+    /// the quota ledger settles on the installed bytes; a later retry without the fault succeeds.
+    #[test]
+    fn unified_kv_growth_trim_failure_rolls_back_and_clears_claim() {
+        let path = write_tiny_qwen3_gguf("kv245_trim_failure_rollback");
+        let gg = Gguf::open(&path.0).unwrap();
+        let m = Model::load(&gg).unwrap();
+        let (backend, control) = StubBackend::new_with_control();
+        let mut gm = GpuModel::load_slots_kv(&m, backend, 4096, 4, 0, 2, true).unwrap();
+        let per_row = per_row_bytes(&gm);
+        gm.kv_resize(1, 1, false).unwrap();
+        gm.set_active(&[true, false]);
+        gm.use_slot(0);
+        // 1,100 driver-free + 2,048 target rows cover 3,072 only with the trim-capable target credit; no victim.
+        control.set_trim_capable(true);
+        control.set_mem_free(1100 * per_row);
+        let caps_before = gm.kv_caps().to_vec();
+        let installed_before = installed_kv_bytes(&gm);
+        // The 1,024-row net growth plus the transient placeholders/rollback must fit the synthetic physical ceiling.
+        control.set_ceiling(control.live_bytes() + 1024 * per_row + 2 * per_row + 1024);
+        let plan = gm.kv_admit_request(0, 3000).unwrap();
+        assert_eq!(plan.target, 3072);
+        assert!(plan.victims.is_empty());
+        control.arm_trim_failure(1);
+        let err = gm.kv_apply_request(0, false).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("injected pool trim failure") && msg.contains("kept the previous 2048-token caches"), "{msg}");
+        assert_eq!(gm.kv_caps(), &caps_before[..], "the rollback restores the previous capacity");
+        assert_eq!(installed_kv_bytes(&gm), installed_before, "the rollback restores the previous caches");
+        assert_coherent_slot(&gm, 0, 2048);
+        assert_coherent_slot(&gm, 1, 1);
+        assert!(gm.kv_invalid.iter().all(|&v| !v));
+        assert!(gm.kv_request.iter().all(Option::is_none), "the failed apply must clear the request claim");
+        assert_eq!(control.trim_count(), 1, "only the failed trim ran");
+        assert_quota_clean(&gm, &control);
+
+        // Without the injected fault the same admitted growth succeeds with one trim.
+        let plan = gm.kv_admit_request(0, 3000).unwrap();
+        assert_eq!(plan.target, 3072);
+        gm.kv_apply_request(0, false).unwrap_or_else(|e| panic!("retry after trim failure failed: {e:#}"));
+        assert_eq!(gm.kv_caps(), &[3072, 1]);
+        assert_coherent_slot(&gm, 0, 3072);
+        assert_coherent_slot(&gm, 1, 1);
+        assert_eq!(control.trim_count(), 2);
+        assert!(gm.kv_invalid.iter().all(|&v| !v));
+        assert_quota_clean(&gm, &control);
+    }
+
     /// Plenty of headroom: the token-fitting growth needs no victim and leaves the idle slot alone.
     #[test]
     fn unified_kv_growth_with_headroom_reclaims_no_victim() {
@@ -5672,9 +5932,10 @@ mod tests {
         assert_quota_clean(&gm, &control);
     }
 
-    /// Issue #235: a late injected allocation failure after the old buffers were released reaches baseline recovery.
-    /// The stub records the allocation-log index at each pool trim: one trim must run before the first base rebuild
-    /// attempt, and a second after the single emergency-reclaim pass before the one retry. The bounded recovery
+    /// Issue #235 / #245: a late injected allocation failure after the old buffers were released reaches baseline
+    /// recovery. The stub records the allocation-log index at each pool trim: the staged growth trims after releasing
+    /// the old target rows before its fresh allocation, then baseline recovery trims once before the first base
+    /// rebuild attempt and once after the single emergency-reclaim pass before the one retry. The bounded recovery
     /// restores coherent base slots with exact quota accounting and no unbounded retries.
     #[test]
     fn unified_kv_recovery_trims_pool_before_first_rebuild_and_before_retry() {
@@ -5735,9 +5996,12 @@ mod tests {
         assert_eq!(base_positions.len(), 3, "one failed baseline attempt then the retried pair: {log:?}");
         let trims: Vec<usize> = control.trim_marks().into_iter()
             .map(|abs| abs.saturating_sub(allocs_before)).collect();
-        assert_eq!(trims.len(), 2, "exactly two trims on the bounded recovery path: {trims:?}");
-        assert_eq!(trims[0], base_positions[0], "the first trim must precede the first baseline rebuild allocation");
-        assert_eq!(trims[1], base_positions[1], "the second trim must follow the reclaim pass and precede the retry");
+        assert_eq!(trims.len(), 3, "the staged-growth trim plus two recovery trims: {trims:?}");
+        let failed_growth = log.iter().position(|&b| b == per_row / 2 * 1024)
+            .expect("the failed 1,024-row growth allocation must be logged");
+        assert_eq!(trims[0], failed_growth, "the staged-growth trim must precede its fresh replacement allocation");
+        assert_eq!(trims[1], base_positions[0], "the second trim must precede the first baseline rebuild allocation");
+        assert_eq!(trims[2], base_positions[1], "the third trim must follow the reclaim pass and precede the retry");
         assert_eq!(control.pool_cached_bytes(), 0, "trim returns cached pool bytes to the driver");
         assert_eq!(control.live_bytes(), live_before, "the rebuilt base slot replaces slot 0's one old row exactly");
         let st = control.kv_stats();
@@ -5748,9 +6012,10 @@ mod tests {
         assert_eq!(st.quota, 6144 * per_row);
     }
 
-    /// Issue #235: a trim error on the recovery path is surfaced, not ignored: the error precedes any baseline
+    /// Issue #235 / #245: a trim error on the recovery path is surfaced, not ignored: the error precedes any baseline
     /// rebuild allocation, the slot stays explicitly invalid with its placeholders exactly accounted, and the next
-    /// recovery after the trim failure succeeds with a coherent base slot. No healthy path calls trim.
+    /// recovery after the trim failure succeeds with a coherent base slot. The healthy staged growth now trims once
+    /// before its fresh allocation; failed shrinks without recovery do not trim.
     #[test]
     fn unified_kv_recovery_surfaces_pool_trim_failure_and_keeps_slot_invalid() {
         let path = write_tiny_qwen3_gguf("kv235_trim_failure");
@@ -5761,7 +6026,7 @@ mod tests {
         let per_row = per_row_bytes(&gm);
         gm.kv_resize(1, 1, false).unwrap();
         gm.kv_resize(0, 3072, true).unwrap();
-        assert_eq!(control.trim_count(), 0, "the healthy growth path must not trim");
+        assert_eq!(control.trim_count(), 1, "the healthy staged growth must trim once before its fresh allocation");
 
         // Shrink failure after release poisons slot 0 with two 1-byte placeholders.
         control.arm_fail_min(1024);
@@ -5775,7 +6040,7 @@ mod tests {
         assert_eq!(poisoned_live, installed_kv_bytes(&gm));
         assert_eq!(poisoned_live, per_row + 2);
         control.disarm();
-        assert_eq!(control.trim_count(), 0, "a failed shrink without recovery must not trim");
+        assert_eq!(control.trim_count(), 1, "a failed shrink without recovery must not trim");
 
         // Inject a trim failure on the invalid slot's recovery.
         control.arm_trim_failure(1);
@@ -5785,7 +6050,7 @@ mod tests {
         assert!(msg.contains("pool trim") && msg.contains("injected pool trim failure"), "{msg}");
         assert_eq!(control.allocations_since(allocs_before), Vec::<usize>::new(),
             "the trim failure must return before any baseline rebuild allocation");
-        assert_eq!(control.trim_count(), 1);
+        assert_eq!(control.trim_count(), 2);
         assert!(gm.kv_invalid[0], "the slot must stay explicitly invalid when its recovery failed");
         assert_eq!(gm.kv_caps(), &[1, 1]);
         assert_eq!(gm.kv_slot_installed_bytes(0), 2, "the placeholders must stay installed until a rebuild succeeds");
@@ -5802,7 +6067,7 @@ mod tests {
         assert_coherent_slot(&gm, 0, 2048);
         assert_coherent_slot(&gm, 1, 1);
         assert!(gm.kv_invalid.iter().all(|&v| !v));
-        assert_eq!(control.trim_count(), 2, "the failing trim and the successful recovery trim only");
+        assert_eq!(control.trim_count(), 3, "the healthy growth trim, the failing trim and the successful recovery trim only");
         assert_quota_clean(&gm, &control);
     }
 

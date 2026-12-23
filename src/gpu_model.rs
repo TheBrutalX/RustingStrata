@@ -4067,21 +4067,60 @@ impl<'a> GpuModel<'a> {
             // The proactive policy needs the plan even while `upto` is still inside the capacity; only the 90% fast
             // path (and the planner's final `target <= cap`) skip the copy. Decode and unadmitted callers keep it.
             if upto <= cap.saturating_mul(9) / 10 { return Ok(()); }
+            let explicit = plan.is_some();
+            // Proactive growth is an optimization: while `upto` still fits the published capacity, a planning or
+            // growth refusal (headroom, budget, victim save, pool...) must not fail a request the current slot can
+            // serve. Continue at the current capacity after ensuring no mutation, poison or claim was left behind;
+            // explicit S1 admission/reservation/restore plans stay fail-closed (issue #245).
+            let proactive = !explicit && upto <= cap;
             let plan = match plan {
                 Some(p) => p.clone(),
-                None => {
-                    // A fresh plan can name a victim the scheduler never preflighted: `kv_grow_unified` saves and
-                    // verifies a pinned exact-scope L2 copy of every non-empty victim before any shrink (S5b); a
-                    // miss is a clean error, not a reason to discard an uncached prefix.
-                    self.kv_plan(s, upto)?
-                }
+                None => match self.kv_plan(s, upto) {
+                    Ok(p) => p,
+                    Err(e) if proactive => {
+                        self.kv_clear_request(s);
+                        crate::detail!("unified KV: slot {s} at {upto} of {cap}: proactive growth skipped ({e:#})");
+                        return Ok(());
+                    }
+                    Err(e) => return Err(e),
+                },
             };
             if plan.target <= cap { return Ok(()); }
-            crate::say!("unified KV: slot {s} at {upto} of {cap} (growing to {})", plan.target);
-            if require_saved {
+            // Do not announce a proactive growth before knowing it is accepted: when the precheck refuses it, the
+            // request now continues at the current capacity and repeating a "growing to" line on every token would be
+            // misleading (issue #245). Successful proactive growth still logs in `kv_grow_unified_execute`.
+            if !proactive {
+                crate::say!("unified KV: slot {s} at {upto} of {cap} (growing to {})", plan.target);
+            }
+            let pos_before = self.slot_pos(s);
+            let history_len_before = self.slot_tokens(s).len();
+            let grown = if require_saved {
                 self.kv_grow_unified(s, &plan)
             } else {
                 self.kv_grow_unified_manual_restore(s, &plan)
+            };
+            match grown {
+                Ok(()) => Ok(()),
+                Err(e) if proactive => {
+                    // The growth error paths already cleared the slot's request/quota claim; clear again so a
+                    // failure before `kv_apply_request` cannot leave any reservation behind. Swallow the error only
+                    // when the slot still holds the previous capacity, buffers, rows and history coherently: a
+                    // failed rollback that rebuilt/poisoned the slot must propagate instead of writing over lost
+                    // rows or past a smaller capacity.
+                    self.kv_clear_request(s);
+                    let intact = self.kv_cap.get(s).copied() == Some(cap)
+                        && !self.kv_invalid.get(s).copied().unwrap_or(true)
+                        && self.kv_cap_matches_buffers(s)
+                        && self.slot_pos(s) == pos_before
+                        && self.slot_tokens(s).len() == history_len_before;
+                    if intact {
+                        crate::detail!("unified KV: slot {s} at {upto} of {cap}: proactive growth skipped ({e:#})");
+                        Ok(())
+                    } else {
+                        Err(e)
+                    }
+                }
+                Err(e) => Err(e),
             }
         } else {
             // A windowed slot asked for a shorter prompt (`prefill_slots` before `cache_begin` resets it) needs no rows.
@@ -4531,11 +4570,12 @@ impl<'a> GpuModel<'a> {
         }
         // Revalidate physical headroom for exactly this plan before touching a victim or any buffer. The snapshot
         // used to plan may have moved; never add a victim here, because a slot nominated after parking would lose
-        // its prefix. The staged replacement allocates each larger K/V buffer afresh, while `mem_info` includes
-        // opaque pool blocks whose per-block size is unknown and the old target/victim buffers are smaller than the
-        // replacement (freed only into that pool): credit neither the pool nor installed/released bytes without a
-        // per-size proof. Fail closed on guaranteed driver-free bytes; a backend reporting unknown refuses. A
-        // snapshot that no longer fits fails cleanly before any mutation instead of OOM-ing mid-resize.
+        // its prefix. The staged replacement allocates each larger K/V buffer afresh; `mem_info` includes opaque pool
+        // blocks whose per-block size is unknown, so those aggregate bytes are never credited. The target's old
+        // buffers and each reclaimed victim's bytes above its one-row floor are released before the fresh allocation
+        // runs; only a backend whose `trim_pool` provably returns them to the driver (`growth_can_trim`) may have
+        // them credited -- otherwise only guaranteed driver-free bytes count and a backend reporting unknown refuses.
+        // A snapshot that no longer fits fails cleanly before any mutation instead of OOM-ing mid-resize (#235).
         let h = self.kv_headroom(s)?;
         let need = h.bytes_at(s, new);
         if need > 0 {
@@ -4546,10 +4586,27 @@ impl<'a> GpuModel<'a> {
                      memory; slot {s} cannot prove its {new}-token replacement ({} MiB needed) can be allocated",
                     self.gpu.name(), need >> 20),
             };
-            crate::backend::check_margin(need, driver_free, h.margin).map_err(|e| anyhow::anyhow!(
-                "unified KV headroom insufficient: slot {s} cannot prove its {new}-token replacement \
-                 ({} MiB needed, {} MiB guaranteed driver-free) can be allocated: {e:#}",
-                need >> 20, driver_free >> 20))?;
+            let freed = if self.gpu.growth_can_trim() {
+                let victims = plan.victims.iter().map(|&v| h.reclaimable(v)).sum::<usize>();
+                h.installed(s).saturating_add(victims)
+            } else {
+                0
+            };
+            let available = driver_free.saturating_add(freed);
+            crate::backend::check_margin(need, available, h.margin).map_err(|e| {
+                if freed > 0 {
+                    anyhow::anyhow!(
+                        "unified KV headroom insufficient: slot {s} cannot prove its {new}-token replacement \
+                         ({} MiB needed, {} MiB guaranteed driver-free + {} MiB provably freed by the target/victims) \
+                         can be allocated: {e:#}",
+                        need >> 20, driver_free >> 20, freed >> 20)
+                } else {
+                    anyhow::anyhow!(
+                        "unified KV headroom insufficient: slot {s} cannot prove its {new}-token replacement \
+                         ({} MiB needed, {} MiB guaranteed driver-free) can be allocated: {e:#}",
+                        need >> 20, driver_free >> 20)
+                }
+            })?;
         }
         let fits = |caps: &[usize]| caps.iter().sum::<usize>() - caps[s] + new <= budget;
         // Recheck the planned end state on the live capacities: the caller may only apply the plan it received.
@@ -5035,6 +5092,11 @@ impl<'a> GpuModel<'a> {
             if let Some(v) = self.kv_invalid.get_mut(s) { *v = true; }
             let install = (|| -> anyhow::Result<Vec<(KvTarget, Buf, Buf)>> {
                 self.gpu.sync()?;
+                // The old target buffers (dropped above) and reclaimed victims (dropped by earlier shrinks) are in
+                // the allocator's pool now: return them to the driver so the fresh replacement set uses the memory
+                // credited by the trim-capable precheck (issue #245). A trim failure takes the existing post-release
+                // failure path (rollback or baseline recovery); it is never ignored.
+                self.gpu.trim_pool()?;
                 // Allocate the whole set first: an allocation failure drops only zeroed buffers, no queued copies.
                 let mut fresh = Vec::with_capacity(staged.len());
                 for (t, khost, vhost) in &staged {
