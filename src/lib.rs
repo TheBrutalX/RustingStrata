@@ -46,6 +46,7 @@ pub mod hy4;
 pub mod gigachat4;
 pub mod kolibri;
 pub mod nemochonk;
+pub mod cascade;
 pub mod inkling2;
 pub mod ngram;
 pub mod raon;
@@ -54,6 +55,8 @@ pub mod kv_turbo;
 pub mod slot_file;
 pub mod slot_archive;
 pub mod slot_segments;
+#[cfg(feature = "cvec")]
+pub mod cvec;
 
 /// Fixtures shared by the unit tests (a tiny GGUF built in a temp file).
 #[cfg(test)]

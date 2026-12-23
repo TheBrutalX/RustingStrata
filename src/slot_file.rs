@@ -20,9 +20,11 @@ pub const FLAG_IMAGE: u32 = 1 << 0;
 pub const FLAG_UNIFIED: u32 = 1 << 1;
 /// Flag bit 2: MTP/PLE/QSA buffers present (informational).
 pub const FLAG_AUX: u32 = 1 << 2;
+/// Flag bit 3: the saved state was produced with a runtime control vector active.
+pub const FLAG_CVEC: u32 = 1 << 3;
 
-/// Bits 3..31 are reserved and must be zero in v1.
-const FLAG_KNOWN_MASK: u32 = FLAG_IMAGE | FLAG_UNIFIED | FLAG_AUX;
+/// Bits 4..31 are reserved and must be zero in v1.
+const FLAG_KNOWN_MASK: u32 = FLAG_IMAGE | FLAG_UNIFIED | FLAG_AUX | FLAG_CVEC;
 
 /// Fixed portion of the header, before the token ids.
 pub const HEADER_LEN: u64 = 56;
@@ -342,7 +344,7 @@ mod tests {
 
     #[test]
     fn unknown_flag_is_rejected() {
-        let buf = raw_header(VERSION, 1 << 3, 0);
+        let buf = raw_header(VERSION, 1 << 4, 0);
         let err = read_header(&mut &buf[..]).unwrap_err();
         assert!(err.to_string().contains("unknown slot flags"), "{err}");
 
