@@ -96,6 +96,15 @@
       },
       "spv_sha256": "96320b7e71ecc97a670abf37f31eaf247c9df83298546db58b841cd847fdbca5"
     },
+    "attn_prefill_gather": {
+      "root": "attn_prefill_gather.comp",
+      "sources": {
+        "attn_prefill_gather.comp": "687031165eb5e49579fac405236f5166faca2c0003790adf41fa028c46188b68",
+        "common.glsl": "996e8034014f51ebd41d1cb24b01193a56c62acc2fffd824fdd3b05a6014f96b",
+        "tq.glsl": "cee5f0fda6208e22f0ee10f128d07a0dfb9deb956d9cd031b7e7849bdafd1a23"
+      },
+      "spv_sha256": "1e5969015300a2851f6c10dbc5e812497a69ced60a3a1c9683e7ab5ed5d53973"
+    },
     "attn_prefill_llama": {
       "root": "attn_prefill_llama.comp",
       "sources": {
@@ -149,6 +158,15 @@
         "tq.glsl": "cee5f0fda6208e22f0ee10f128d07a0dfb9deb956d9cd031b7e7849bdafd1a23"
       },
       "spv_sha256": "a6e10ed8308d99e90535709794d83c7016cc34f342df5b90f34daf7f0d51578e"
+    },
+    "cvec_apply": {
+      "root": "cvec_apply.comp",
+      "sources": {
+        "common.glsl": "996e8034014f51ebd41d1cb24b01193a56c62acc2fffd824fdd3b05a6014f96b",
+        "cvec_apply.comp": "2be9395b4f36626db76a5ec06bedbfa8efa15f96655fd9b3977ea511264cb232",
+        "tq.glsl": "cee5f0fda6208e22f0ee10f128d07a0dfb9deb956d9cd031b7e7849bdafd1a23"
+      },
+      "spv_sha256": "4c010fc45ca683a7f2b8fe2c282bb6d5d279dcfa88f7b21cba97273d559b0a85"
     },
     "deltanet": {
       "root": "deltanet.comp",
