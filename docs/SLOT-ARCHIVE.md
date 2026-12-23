@@ -453,7 +453,9 @@ where that behavior is wanted; its preflight and eviction contract are unchanged
 
 - A restored slot may need to grow. `GpuModel::kv_plan_exact(slot, n)` (§9.3) reports which slots would be
   reclaimed, now requiring both the shared token budget and the physical VRAM headroom to fit; an infeasible plan
-  is an error before anything is mutated.
+  is an error before anything is mutated. On a trim-capable backend (CUDA), the growth precheck may credit the
+  target's old buffers and the reclaimed victims' releases after the staged growth trims the allocator pool before
+  its fresh allocation; opaque aggregate pool bytes are never credited and non-trim backends stay fail-closed.
 - Separate from the point-in-time headroom check, the unified budget is a persistent per-device byte quota: the
   unallocated `quota - live` bytes are reserved from non-KV allocations, a pending whole-prompt reservation claims
   its net unallocated draw (and its victims) so another reservation cannot double-commit the same bytes, and a K/V
@@ -565,7 +567,10 @@ if !extends { archive.checkpoint(slot, "divergence"); }
   While the reservation covers a position (`upto <= prompt`), `kv_need_plan` does not apply the 90% proactive
   policy. If state changes during cache setup, the same full prompt length is revalidated/recomputed and every
   victim of a fresh plan goes through the same save-first helper before any shrink; if the preflighted plan's
-  headroom no longer fits, growth fails before any victim is touched and the parked prefix stays in RAM. The
+  headroom no longer fits, growth fails before any victim is touched and the parked prefix stays in RAM. Decode
+  proactive growth outside a reservation is best-effort while the position still fits the current capacity: a
+  failed plan/growth is logged and skipped, and the request continues at the unchanged capacity (a position past
+  the capacity still fails, and explicit plans stay fail-closed). The
   admission reservation also holds a ledger claim on the unallocated unified-KV quota: replanning replaces it,
   `kv_clear_request` or a completed growth releases it, and a second overlapping reservation is refused before
   parking or shrinking. Manual explicit `force=1` restores keep their exact-prefix planning and best-effort
@@ -607,7 +612,9 @@ through the same helper before any shrink, while a plan whose headroom no longer
 fails before mutation. Admission also records the plan's net claim in the shared quota ledger (`KvQuota`) so
 competing reservations cannot claim the same protected unallocated bytes; apply surrenders the claim to the resize
 transaction, and clearing the reservation or rollback/rebuild returns the ledger to the actual installed K/V bytes.
-Decode after `kv_clear_request` uses the proactive `kv_need` path unchanged.
+Decode after `kv_clear_request` uses the proactive `kv_need` path, with best-effort growth while the token fits the
+current capacity (a refused proactive plan/growth is logged and skipped, keeping the current capacity; explicit
+plans and positions past the capacity stay fail-closed).
 
 ### 9.4 Minimum work
 

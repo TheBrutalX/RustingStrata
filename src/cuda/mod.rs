@@ -2261,6 +2261,10 @@ impl Backend for Gpu {
         Ok(Some(free))
     }
 
+    /// `trim_pool` synchronizes the queued frees and trims the stream-ordered pool to zero, returning its unused
+    /// blocks to the driver (a backend without async allocations already frees dropped buffers through `sync_freed`).
+    fn growth_can_trim(&self) -> bool { true }
+
     fn sync(&self) -> anyhow::Result<()> { self.wait() }
     // Dropped buffers are freed into CUDA's memory pool, which gives them back at a stream sync, not at `wait`'s event.
     // The copy queues too: a copy still queued there must not write into a buffer that is dropped next.
@@ -2270,9 +2274,10 @@ impl Backend for Gpu {
         Ok(self.stream.synchronize()?)
     }
 
-    /// Synchronize queued frees, then return every unused stream-ordered pool block to the driver. Used only by the
-    /// bounded unified-KV baseline recovery: a failed staged resize leaves the old buffers cached in the pool where
-    /// they cannot satisfy the fresh base allocation. Errors propagate to the recovery caller.
+    /// Synchronize queued frees, then return every unused stream-ordered pool block to the driver. Used by the
+    /// unified-KV staged growth path before allocating the fresh replacement set (after the old target buffers and
+    /// reclaimed victims have been dropped, so the precheck can credit those releases) and by the bounded baseline
+    /// recovery. Errors propagate to the caller.
     fn trim_pool(&self) -> anyhow::Result<()> {
         self.sync_freed()?;
         if !self.ctx.has_async_alloc() { return Ok(()); }

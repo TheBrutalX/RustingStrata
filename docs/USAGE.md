@@ -217,15 +217,23 @@ settings: ctx 32768, kv q8, chunk 2048 (calibration), mtp 1 (preset), short 32 (
   remains proactive: once a slot passes 90% of its current capacity it grows to at least `cap + 2% of --ctx`
   (minimum 2K, rounded to 1 KiB) and enough for 10% headroom, so a long reply pays the whole-KV staging copy once
   per step instead of every 1K tokens. A standalone explicit restore is exact and grows only to the restored token
-  count. `--ctx` must be at least `256 * N`; a smaller budget
-  is rejected with an error naming `--ctx` and `--parallel`. Growth also checks **physical VRAM headroom**, not
-  just the shared token budget: the replacement K/V set is sized from the installed buffers (so it follows
-  `--kv`/`--k`/`--v` and the layout) and must fit the device's free memory after counting the target's old rows
-  released before the copy, the `--vram-margin` floor and the bytes each idle slot frees down to one row. Idle
-  slots are reclaimed largest-first until both constraints hold. A growth whose token budget fits is no longer
+  count. `--ctx` must be at least `256 * N`; a smaller budget is rejected with an error naming `--ctx` and
+  `--parallel`. Growth also checks **physical VRAM headroom**, not just the shared token budget: the replacement K/V
+  set is sized from the installed buffers (so it follows `--kv`/`--k`/`--v` and the layout) and must fit the device's
+  free memory after counting the target's old rows released before the copy, the `--vram-margin` floor and the bytes
+  each idle slot frees down to one row. Idle slots are reclaimed largest-first until both constraints hold. On a
+  backend whose pool trim provably returns freed blocks to the driver (CUDA), the precheck credits those target and
+  victim releases after the staged growth trims the allocator pool before allocating the fresh set; opaque aggregate
+  pool bytes are never credited, and other backends require guaranteed driver-free bytes only. A required growth
+  (whole-prompt admission, explicit restore, or a position past the current capacity) whose token budget fits is not
   started when the bytes do not fit; with no eligible idle victim (for example, all other slots hold active
-  conversations) it fails before any allocation or victim shrink with an error reporting the needed and
-  allocatable MiB, leaving the slot valid. Independently of that point-in-time headroom check, the unified budget is
+  conversations) it fails before any allocation or victim shrink with an error reporting the needed and allocatable
+  MiB, leaving the slot valid. **Proactive decode growth is best-effort**: while the position still fits the current
+  capacity, a planning or growth refusal (headroom, victim preservation, pool trim, ...) is logged and skipped, and
+  the request continues at the unchanged capacity; only a position past the current capacity propagates the error,
+  and explicit admission/restore plans stay fail-closed. A pool-trim failure on the required staged-growth path goes
+  through the existing rollback/baseline-recovery handling below. Independently of that point-in-time headroom check,
+  the unified budget is
   a persistent per-device byte quota: the exact byte size of the shared K/V layout is derived from the installed
   buffers, installed K/V counts as live, and the unallocated remainder (`quota - live`) is reserved from every
   RustingStrata non-KV allocation after load (expert pool creation and resize, `/v1/vram`, lazy scratch, cuBLASLt and

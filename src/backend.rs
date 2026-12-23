@@ -535,12 +535,17 @@ pub trait Backend: Send {
     /// precheck then refuses fail-closed. This is deliberately narrower than `mem_info`, whose aggregate figure keeps
     /// its placement semantics for other callers.
     fn growth_driver_free(&self) -> anyhow::Result<Option<usize>> { Ok(None) }
+    /// Whether [`Self::trim_pool`] provably returns freed allocator-pool blocks to the driver. Only such a backend may
+    /// credit the target's old buffers and reclaimed victims (freed before the trim) in the unified-KV headroom
+    /// precheck; the opaque aggregate pool bytes are never credited. Default false keeps the precheck fail-closed.
+    fn growth_can_trim(&self) -> bool { false }
     /// Wait for all queued device work.
     fn sync(&self) -> anyhow::Result<()>;
     /// `sync`, and the memory of dropped buffers is free for other programs after it.
     fn sync_freed(&self) -> anyhow::Result<()> { self.sync() }
     /// Return unused allocator-pool blocks to the driver after queued frees complete. Backends without a reusable
-    /// pool no-op; only the unified-KV failure-recovery path calls this, never the healthy allocation path.
+    /// pool no-op. Called by the unified-KV staged growth path after the old target buffers and reclaimed victims are
+    /// dropped (before allocating the fresh replacement set) and by the failure-recovery path.
     fn trim_pool(&self) -> anyhow::Result<()> { Ok(()) }
     /// Time work queued on the main stream. Record a stop after joining any dependent streams.
     fn device_timer(&self) -> anyhow::Result<Option<Box<dyn DeviceTimer>>> { Ok(None) }
