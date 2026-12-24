@@ -218,7 +218,8 @@ pub struct Gpu {
     cs: std::sync::OnceLock<CudaSlice<f32>>,
     /// `mla_attn`'s split partials, grow-only (not for a graph capture: a grown buffer frees the old one).
     mla_part: std::sync::Mutex<Option<Buf>>,
-    /// cuBLASLt f16 prefill path for IQ4_XS/Q5_K, `None` when off, unsupported or the library is missing.
+    /// cuBLASLt f16 prefill path for CUDA-supported integer quant types, `None` when off, unsupported or the library
+    /// is missing.
     cb: Option<CublasPrefill>,
     /// Host allocations and arena mappings held by this handle (address, length, kind).
     pinned: std::sync::Mutex<Vec<(usize, usize, host_share::Pin)>>,
@@ -416,9 +417,30 @@ pub(crate) const GEMM_BK: usize = 64;
 /// Positions below which the cuBLASLt prefill path (a whole-matrix dequant plus a GEMM) is not worth its weight read.
 const CUBLAS_MIN_ROWS: usize = 64;
 
+/// Whether `ty` can use the cuBLASLt dense prefill path: every CUDA-supported integer quant type (`ITYPES` in
+/// kernels.cu, i.e. all CUDA GPU types that do not read x as floats). Excludes the float/trellis types and the types
+/// without CUDA kernels (`Q1_0`, `PQ2_0`, `PTQ1R`, `Q8_1`, `Q8_K`, `MXFP8`).
+fn cublas_prefill_type(ty: GgmlType) -> bool {
+    ty.gpu("cuda") && !ty.float_x()
+}
+
+/// Kernel that dequantizes `ty`'s weights to a tight f16 `[rows, cols]` matrix for the cuBLASLt prefill path: the
+/// vectorized 3-argument helper for IQ4_XS/Q5_K, the generic 4-argument `dequant_h_<name>` for every other eligible
+/// type (`None` when `cublas_prefill_type` is false). The generic kernel takes a scale as its fourth argument; the
+/// cuBLASLt GEMM keeps the tensor `w_scale` as its alpha, so the dequantizer gets `1.0`.
+fn cublas_dequant_kernel(ty: GgmlType) -> Option<String> {
+    if !cublas_prefill_type(ty) { return None; }
+    Some(match ty {
+        GgmlType::IQ4XS => "cublas_dequant_h_iq4_xs".to_string(),
+        GgmlType::Q5K => "cublas_dequant_h_q5_k".to_string(),
+        _ => kname("dequant_h", ty),
+    })
+}
+
 /// `STRATA_PREFILL_CUBLAS`: unset/`auto` keeps the fused m8n8k4 prefill GEMM everywhere. `1` (or any other value)
-/// enables the cuBLASLt f16 prefill GEMM for the dense IQ4_XS/Q5_K matrix multiplies (sm_70 and newer arches);
-/// `0` disables it. The fused kernel is always the fallback when the library, arch or shape is unsupported.
+/// enables the cuBLASLt f16 prefill GEMM for the dense CUDA-supported integer-quant matrix multiplies (sm_70 and
+/// newer arches); `0` disables it. The fused kernel is always the fallback when the library, arch or shape is
+/// unsupported.
 fn cublas_prefill_enabled(_cc: (i32, i32)) -> bool {
     match std::env::var("STRATA_PREFILL_CUBLAS").ok().as_deref() {
         None | Some("auto") => false,
@@ -1299,8 +1321,8 @@ impl Gpu {
         let moe_gate = act & MOE_GATE_X != 0;
         let (same, batched, act) = (act & SAME_X != 0, act & BATCHED != 0, act & 3);
         // Without SAME_X x may hold new rows. Invalidate every cached x representation (f16 xk/cb.x and int8 q8)
-        // before any dispatch or early return: a SAME_X producer that does not take the cuBLAS path (another type,
-        // a tile list, a batch) still changes what a later IQ4_XS/Q5_K SAME_X consumer must read. In particular the
+        // before any dispatch or early return: a SAME_X producer that does not take the cuBLAS path (a float type,
+        // a tile list, a batch) still changes what a later cuBLAS-eligible SAME_X consumer must read. In particular the
         // cuBLASLt dispatch below returns before the q8 mutex is taken, so a stale q8 key would survive it and be
         // accepted by the next SAME_X MMQ consumer. Each guard is temporary and dropped at the end of its statement,
         // so no lock is held across the early returns or into the q8 lock below.
@@ -1323,9 +1345,9 @@ impl Gpu {
         let n0 = self.nb.load(Relaxed);
         let odd = n0 < BESIDE && n0 % 2 == 1;
         let pin = || if n0 < BESIDE { self.nb.store(n0, Relaxed) };
-        // cuBLASLt f16 prefill: dequantize IQ4_XS/Q5_K into an f16 scratch matrix, then one tensor-core GEMM.
-        // Dense prefill calls only (no tile list, no gathered x, outside `batch`); the fused kernels below remain the
-        // fallback for everything else and for any failure of the library call.
+        // cuBLASLt f16 prefill: dequantize a CUDA-supported integer weight into an f16 scratch matrix, then one
+        // tensor-core GEMM. Dense prefill calls only (no tile list, no gathered x, outside `batch`); the fused kernels
+        // below remain the fallback for everything else and for any failure of the library call.
         if let Some(cb) = &self.cb {
             // Not inside `batch`/`beside` (the multi-launch op must stay on one stream) and not while a graph is being
             // captured (the scratches allocate on first use; a captured graph would replay the GEMM with its pointers
@@ -1333,7 +1355,7 @@ impl Gpu {
             let capture_ok = matches!(self.stream.capture_status(),
                 Ok(sys::CUstreamCaptureStatus::CU_STREAM_CAPTURE_STATUS_NONE));
             if tiles == 0 && xrow == 0 && !batched && n0 == usize::MAX && capture_ok && nd >= CUBLAS_MIN_ROWS
-                && matches!(ty, GgmlType::IQ4XS | GgmlType::Q5K) && cols % 256 == 0
+                && cublas_prefill_type(ty) && cols % 256 == 0
                 && self.cublas_prefill(cb, ty, wd, rows, cols, x, x_stride, nd, y, y_stride, act, w_scale, same)?
             {
                 return Ok(());
@@ -1460,8 +1482,11 @@ impl Gpu {
     /// into `out` (f16) without a GEMM. Not used by the engine.
     #[doc(hidden)]
     pub fn test_dequant_h(&self, ty: GgmlType, wd: u64, rows: usize, cols: usize, out: u64) -> anyhow::Result<()> {
-        let kn = match ty { GgmlType::IQ4XS => "cublas_dequant_h_iq4_xs", GgmlType::Q5K => "cublas_dequant_h_q5_k", _ => bail!("unsupported") };
-        launch!(self, kn, cfg((rows as u32, 1), 256, 0), wd, out, cols as i32);
+        let Some(kn) = cublas_dequant_kernel(ty) else { bail!("unsupported") };
+        match ty {
+            GgmlType::IQ4XS | GgmlType::Q5K => launch!(self, &kn, cfg((rows as u32, 1), 256, 0), wd, out, cols as i32),
+            _ => launch!(self, &kn, cfg((rows as u32, 1), 256, 0), wd, out, cols as i32, 1.0f32),
+        }
         Ok(())
     }
 
@@ -1502,8 +1527,9 @@ impl Gpu {
         self.q8.lock().unwrap().1 = key;
     }
 
-    /// One dense prefill GEMM through cuBLASLt: dequantize the IQ4_XS/Q5_K matrix to f16 in `cb.w`, convert x to f16
-    /// once (cached across `SAME_X`), and run `y = W x^T` with f32 accumulation. `act` is already masked to 0/1/2.
+    /// One dense prefill GEMM through cuBLASLt: dequantize the CUDA-supported integer weight matrix to f16 in `cb.w`,
+    /// convert x to f16 once (cached across `SAME_X`), and run `y = W x^T` with f32 accumulation. `act` is already
+    /// masked to 0/1/2.
     /// Returns `false` when the call cannot run (too large for the scratch cap, allocation failure, unsupported
     /// shape), so the caller takes the fused kernel instead of aborting the request.
     #[allow(clippy::too_many_arguments)]
@@ -1564,8 +1590,11 @@ impl Gpu {
                 };
             }
             let p = self.ptr(slot.as_ref().unwrap());
-            let kn = match ty { GgmlType::IQ4XS => "cublas_dequant_h_iq4_xs", GgmlType::Q5K => "cublas_dequant_h_q5_k", _ => return Ok(false) };
-            launch!(self, kn, cfg((rows as u32, 1), 256, 0), wd, p, cols as i32);
+            let Some(kn) = cublas_dequant_kernel(ty) else { return Ok(false) };
+            match ty {
+                GgmlType::IQ4XS | GgmlType::Q5K => launch!(self, &kn, cfg((rows as u32, 1), 256, 0), wd, p, cols as i32),
+                _ => launch!(self, &kn, cfg((rows as u32, 1), 256, 0), wd, p, cols as i32, 1.0f32),
+            }
             p
         };
 
@@ -4074,6 +4103,39 @@ mod tests {
         assert!(super::cublas_scratch_fits(17408 * 5120 * 2, 256 << 20));
         assert!(!super::cublas_scratch_fits(151936 * 5120 * 2, 256 << 20));
         assert!(super::cublas_scratch_fits(usize::MAX, usize::MAX));
+    }
+
+    /// CPU-only: the cuBLASLt dense prefill path accepts every CUDA-supported integer quant type (`ITYPES`) and
+    /// rejects the float/trellis types and the types without CUDA kernels; the dequantizer mapping uses the
+    /// vectorized kernels for IQ4_XS/Q5_K and the generic `dequant_h_<name>` otherwise, all loaded in the cubin list.
+    #[test]
+    fn cublas_prefill_types_and_kernels() {
+        use GgmlType::*;
+        let accepted = [Q8_0, Q2K, Q3K, Q4K, Q5K, Q6K, IQ1S, IQ1M, IQ2XXS, IQ2XS, IQ2S, IQ3XXS, IQ3S, IQ4XS,
+                        IQ4NL, Q2_0, TQ1_0, PTQ1_0, TQ2_0, Q4_0, Q4_1, Q5_0, Q5_1, NVFP4, MXFP4];
+        let rejected = [F32, BF16, F8E4M3, MXFP8, TQ2T, TQK6, TQK7, F16, Q1_0, PQ2_0, PTQ1R, Q8_1, Q8K];
+        assert_eq!(accepted.len(), 25);
+        assert_eq!(rejected.len(), 13);
+        let names = super::kernel_names_with(true, false);
+        for ty in accepted {
+            assert!(super::cublas_prefill_type(ty), "{} must be cuBLASLt-eligible", ty.name());
+            let kn = super::cublas_dequant_kernel(ty).unwrap_or_else(|| panic!("{} has no dequant kernel", ty.name()));
+            let want = if matches!(ty, IQ4XS | Q5K) {
+                format!("cublas_dequant_h_{}", ty.name().to_lowercase())
+            } else {
+                format!("dequant_h_{}", ty.name().to_lowercase())
+            };
+            assert_eq!(kn, want, "{}: dequant kernel", ty.name());
+            assert!(names.contains(&kn), "{}: {} is not in the loaded kernel list", ty.name(), kn);
+        }
+        for ty in rejected {
+            assert!(!super::cublas_prefill_type(ty), "{} must stay on the fused path", ty.name());
+            assert!(super::cublas_dequant_kernel(ty).is_none(), "{}: unexpected dequant kernel", ty.name());
+        }
+        // Every generated QTYPES type is accepted exactly when it is CUDA-supported and not a float/trellis type.
+        for &ty in &super::QTYPES {
+            assert_eq!(super::cublas_prefill_type(ty), !ty.float_x(), "{}", ty.name());
+        }
     }
 
     /// M1-T5, CPU-only: the loaded name list drops `gemmi_*`/`gemmis_*` only on a device where kernels.cu compiles
