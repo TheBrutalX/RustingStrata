@@ -1,6 +1,7 @@
 use clap::{Args, Parser, Subcommand};
 use anyhow::Context;
-use rusting_strata::{kazet, memory};
+mod score;
+use rusting_strata::{spark, memory};
 use rusting_strata::calibrate::{self, KnobSpec, Knobs, Measurement, Objective, SearchConfig, Workload};
 use std::cell::RefCell;
 use std::process::{Command, Stdio};
@@ -8,7 +9,7 @@ use std::sync::atomic::AtomicUsize;
 use rusting_strata::{detail, say, term};
 use rusting_strata::model::{Model, State};
 use rusting_strata::{backend, gpu_model::{GpuModel, ImagePreservationRestore, KvPlan, ParkedMissReason, ParkedSpillJob, ParkedSpillSink, SavedStateProof, Scope, SegmentSink, SpillCompletion, write_parked_spill, rpc::Remote}};
-use rusting_strata::{config::ModelConfig, gguf::Gguf, hf, ops, ops::{Sampler, ThinkBoundary, dry_breakers, seed}, quant::GgmlType, serve, tokenizer::Tokenizer};
+use rusting_strata::{config::ModelConfig, gguf::{Gguf, PleRows}, hf, ops, ops::{Sampler, ThinkBoundary, dry_breakers, seed}, quant::GgmlType, serve, tokenizer::Tokenizer};
 use rusting_strata::chat::{Hold, Jinja, Msg, Template, Think};
 use rusting_strata::jinja::JinjaTemplate;
 use rusting_strata::slot_archive::{self, Archive, ArchiveConfig, ArchiveEntry, ChannelSegmentSink, Lease};
@@ -91,7 +92,7 @@ struct Engine {
     /// Use the two-pass CPU expert path for decode and prefill.
     #[arg(long)]
     no_fused: bool,
-    /// GPU context length (KV cache size) in tokens. Kaze-T1, Inkling 2, Hy4, GLM, DeepSeek and Gemma 4: the prompt plus reply
+    /// GPU context length (KV cache size) in tokens. Spark V1, Inkling 2, Hy4, GLM, DeepSeek and Gemma 4: the prompt plus reply
     /// limit, the model's trained context when not given (their caches grow with the text).
     #[arg(long, default_value_t = 4096)]
     ctx: usize,
@@ -233,6 +234,14 @@ struct Engine {
     /// a table from `--ple`, one missing shard of a split model (the one that held the old table) is skipped.
     #[arg(long)]
     ple: Option<PathBuf>,
+    /// Where the rows of the n-gram table (Qwen4's last shard, Qwen3.8 Flash-Next's `--ple`) are read from. `ram`: the
+    /// table is read into the page cache in the background at load (when the model and the table fit in RAM with 4 GB
+    /// to spare) and rows come from there. `disk`: every row is read from the drive with O_DIRECT, so the table takes no
+    /// RAM and leaves it to other programs, for slower decoding (Linux only, elsewhere rows go through the page cache).
+    /// `auto`: the page cache keeps what fits (O_DIRECT on ZFS when the model does not fit in RAM). Without the flag
+    /// `STRATA_DIRECT_ROWS` and `STRATA_PRELOAD_PLE` decide.
+    #[arg(long, value_name = "auto|ram|disk", value_parser = ["auto", "ram", "disk"])]
+    ple_rows: Option<String>,
     /// Host RAM left free for the OS, in MB. The cap is `total RAM - margin` and bounds memory the process owns
     /// (baked tensors, LoRA factors, `--cache-ram`); the mmapped model is evictable page cache and is not counted.
     #[arg(long, default_value_t = 512)]
@@ -448,6 +457,9 @@ struct CalibSetup {
     /// The GGUF with the n-gram table, or the shard that is in another folder, as `--ple` of the other commands.
     #[arg(long)]
     ple: Option<PathBuf>,
+    /// Where the n-gram table's rows are read from, as `--ple-rows` of the other commands.
+    #[arg(long, value_name = "auto|ram|disk", value_parser = ["auto", "ram", "disk"])]
+    ple_rows: Option<String>,
     /// CPU threads for expert work, as `--threads` of the other commands.
     #[arg(long)]
     threads: Option<usize>,
@@ -485,6 +497,7 @@ impl CalibSetup {
         val("--k", self.k.clone());
         val("--v", self.v.clone());
         val("--kv-host", self.kv_host.clone());
+        val("--ple-rows", self.ple_rows.clone());
         val("--threads", self.threads.map(|n| n.to_string()));
         val("--cache-ram", self.cache_ram.map(|n| n.to_string()));
         val("--ram-margin", self.ram_margin.map(|n| n.to_string()));
@@ -617,19 +630,19 @@ struct Hosting {
 
 enum TextModel<'a> {
     Standard(Model<'a>),
-    KazeT(&'a Gguf),
+    Spark(&'a Gguf),
 }
 
 impl TextModel<'_> {
     fn vocab(&self) -> usize {
-        match self { Self::Standard(m) => m.cfg.n_vocab, Self::KazeT(_) => kazet::VOCAB }
+        match self { Self::Standard(m) => m.cfg.n_vocab, Self::Spark(_) => spark::VOCAB }
     }
 }
 
 /// `Own`: a model outside the main engine (`config::OWN_ARCHS`). Its chat answers a request whole, so the token
 /// methods below do not apply to it.
 enum Runner<'a> {
-    KazeT(Box<kazet::KazeT<'a>>),
+    Spark(Box<spark::Spark<'a>>),
     Cpu(&'a Model<'a>, State), Gpu(Box<GpuModel<'a>>), Slot(Client), Own(serve::Own<'a>),
     /// Test-only runner that returns logits forcing a fixed token sequence, so `decode` can be exercised on the CPU
     /// without a model or a GPU. The logit of the scripted token is far above the rest, so even with penalties every
@@ -650,7 +663,7 @@ fn forced_logits(tokens: &[u32], want: u32) -> Vec<f32> {
 impl Runner<'_> {
     fn step(&mut self, t: u32) -> anyhow::Result<Vec<f32>> {
         match self {
-            Runner::KazeT(m) => m.prefill(&[t]),
+            Runner::Spark(m) => m.prefill(&[t]),
             Runner::Cpu(m, st) => Ok(m.step(st, t)),
             Runner::Gpu(g) => g.step(t),
             Runner::Slot(c) => Ok(c.step(t, true)?.1),
@@ -668,7 +681,7 @@ impl Runner<'_> {
     /// Feed a prompt; returns the logits after its last token.
     fn prefill(&mut self, ts: &[u32]) -> anyhow::Result<Vec<f32>> {
         match self {
-            Runner::KazeT(m) => m.prefill_with(ts, term::prefilled),
+            Runner::Spark(m) => m.prefill_with(ts, term::prefilled),
             Runner::Cpu(m, st) => Ok(m.prefill(st, ts, &mut term::prefilled)),
             Runner::Gpu(g) => g.prefill(ts),
             Runner::Slot(_) | Runner::Own(_) => anyhow::bail!("prefill on a slot or a model outside the main engine"),
@@ -693,7 +706,7 @@ impl Runner<'_> {
         live.prefill_total(ids.len().saturating_sub(keep));
         live.prefill_cached(keep);
         let (logits, reused) = match self {
-            Runner::KazeT(m) => {
+            Runner::Spark(m) => {
                 let reused = m.reuse_prefix(&ids);
                 term::reused(reused);
                 (m.prefill_with(&ids[reused..], term::prefilled)?, reused)
@@ -712,7 +725,7 @@ impl Runner<'_> {
     fn chat_image(&mut self, p: &vision::Prompt, embs: &[Vec<Vec<f32>>], hashes: &[u64], sys: usize, keep: usize, live: &mut term::Live) -> anyhow::Result<(Vec<f32>, usize)> {
         live.prefill_total(p.ids.len());
         let (logits, reused) = match self {
-            Runner::KazeT(_) => anyhow::bail!("Kaze-T1 is text only"),
+            Runner::Spark(_) => anyhow::bail!("Spark V1 is text only"),
             Runner::Cpu(m, st) => { *st = State::new(&m.cfg); Ok((vision::feed_prompt(m, st, p, embs)?, 0)) }
             Runner::Gpu(g) => g.prefill_image_cached_with(p, embs, hashes, sys, keep, &mut |_| Ok(())),
             Runner::Slot(c) => c.chat_image(p, embs, hashes, sys, keep),
@@ -741,7 +754,7 @@ impl Runner<'_> {
     /// Forget the sequence so far.
     fn reset(&mut self) -> anyhow::Result<()> {
         match self {
-            Runner::KazeT(m) => { m.reset(); Ok(()) }
+            Runner::Spark(m) => { m.reset(); Ok(()) }
             Runner::Cpu(m, st) => { *st = State::new(&m.cfg); Ok(()) }
             Runner::Gpu(g) => g.reset(),
             Runner::Slot(_) | Runner::Own(_) => Ok(()),
@@ -765,7 +778,7 @@ impl Runner<'_> {
     /// Backend name of the first part (`"cpu"` on the CPU, `"slot"` for a serve slot).
     fn backend_name(&self) -> &'static str {
         match self {
-            Runner::Cpu(..) | Runner::KazeT(_) => "cpu",
+            Runner::Cpu(..) | Runner::Spark(_) => "cpu",
             Runner::Gpu(g) => g.parts().next().map_or("cpu", |p| p.gpu.name()),
             Runner::Slot(_) => "slot",
             Runner::Own(_) => "own",
@@ -909,13 +922,13 @@ impl Engine {
         let g = Gguf::open_with_moe_options(path, rusting_strata::gguf::MoeOptions {
             arena: self.arena, pin: self.pin, prefill_cpu: self.prefill_cpu,
             cpu_frac: self.cpu_frac, host_share: self.host_share, no_fused: self.no_fused,
-            defer_preload,
+            defer_preload, ple_rows: self.ple_rows(),
         })?;
-        if kazet::is(&g) {
-            self.ctx = rusting_strata::ctx_limit(kazet::WINDOW);
+        if spark::is(&g) {
+            self.ctx = rusting_strata::ctx_limit(spark::WINDOW);
             anyhow::ensure!(self.rpc.is_empty() && self.aux_model_path().is_none() && self.lora.is_empty()
-                && self.mtp.unwrap_or(0) == 0, "Kaze-T1 does not support RPC, speculative decoding or LoRA");
-            if self.gpu { say!("Kaze-T1 runs on CPU"); self.gpu = false; }
+                && self.mtp.unwrap_or(0) == 0, "Spark V1 does not support RPC, speculative decoding or LoRA");
+            if self.gpu { say!("Spark V1 runs on CPU"); self.gpu = false; }
             return Ok(g);
         }
         if !self.rpc.is_empty() && g.get("general.architecture").ok().and_then(|v| v.as_str()).is_some_and(|a| rusting_strata::config::OWN_ARCHS.contains(&a)) {
@@ -1084,7 +1097,7 @@ impl Engine {
     /// Fills settings not given on the command line from the model's calibration file, else built-in defaults.
     fn ram_cap(&self) -> Option<u64> { memory::ram_cap((self.ram_margin as u64) << 20, (self.max_ram as u64) << 20) }
     /// A copy with the load options of an `/api/load` body applied (`ctx`, `kv`, `cache_ram`, `vram_margin`, `mtp`,
-    /// `chunk`); a field that is absent or null keeps its value. `vram_margin` takes a number of MB for every device,
+    /// `chunk`, `ple_rows`); a field that is absent or null keeps its value. `vram_margin` takes a number of MB for every device,
     /// as before, or the flag's per-device string (`512,256`, `0:512,1:256`).
     fn with(&self, v: &serde_json::Value) -> anyhow::Result<Engine> {
         let num = |k: &str, lo: u64, hi: u64| -> anyhow::Result<Option<usize>> {
@@ -1131,6 +1144,12 @@ impl Engine {
         } else if !v["status_graph"].is_null() {
             // Accept the old key in API load bodies for existing clients.
             e.graph = v["status_graph"].as_bool().context("status_graph must be true or false")?;
+        }
+        if !v["ple_rows"].is_null() {
+            // As `--ple-rows`; "" is the server's own, which `serve` puts back for it.
+            let r = v["ple_rows"].as_str().filter(|r| ["", "auto", "ram", "disk"].contains(r))
+                .context("ple_rows must be auto, ram, disk or \"\" (the server's own)")?;
+            e.ple_rows = (!r.is_empty()).then(|| r.to_string());
         }
         Ok(e)
     }
@@ -1462,6 +1481,9 @@ impl Engine {
         }
     }
     fn mtp(&self) -> usize { self.mtp.unwrap_or(0) }
+    fn ple_rows(&self) -> Option<PleRows> {
+        self.ple_rows.as_deref().map(|r| match r { "ram" => PleRows::Ram, "disk" => PleRows::Disk, _ => PleRows::Auto })
+    }
     fn aux_model_path(&self) -> Option<&Path> { self.draft_model.as_deref().or(self.mtp_model.as_deref()) }
 
     fn calib_aux(&self) -> Option<(&'static str, PathBuf)> {
@@ -1476,6 +1498,7 @@ impl Engine {
             v: self.v.clone(),
             kv_host: self.kv_host.clone(),
             ple: None, // `serve` sets `STRATA_PLE` before calibrating; `CalibSetup::args` does not emit `--ple`
+            ple_rows: self.ple_rows.clone(),
             threads: self.threads,
             cache_ram: (self.cache_ram != 4096).then_some(self.cache_ram),
             ram_margin: (self.ram_margin != 512).then_some(self.ram_margin),
@@ -2170,11 +2193,11 @@ fn calibration_fits(v: &serde_json::Value, gpu: &str) -> bool {
 /// caller skips names that are already present.
 /// OpenAI stream deltas for tool calls (issue 122): a call not sent yet goes out with its id and name, then the part
 /// of its arguments past what `sent` holds. Arguments that do not start with what was sent add nothing.
-fn call_deltas(calls: &[(String, String)], sent: &mut Vec<String>, i: impl std::fmt::Display) -> Vec<serde_json::Value> {
+fn call_deltas(calls: &[(String, String)], sent: &mut Vec<String>) -> Vec<serde_json::Value> {
     let mut v = Vec::new();
     for (k, (f, a)) in calls.iter().enumerate() {
         if k == sent.len() {
-            v.push(json!({"index": k, "id": format!("call_{i}_{k}"), "type": "function", "function": {"name": f, "arguments": ""}}));
+            v.push(json!({"index": k, "id": serve::call_id(), "type": "function", "function": {"name": f, "arguments": ""}}));
             sent.push(String::new());
         }
         if a.len() > sent[k].len() && a.starts_with(sent[k].as_str()) {
@@ -2201,11 +2224,11 @@ fn tool_outcome(text: &str, tpl: &Template, tools: &[rusting_strata::chat::Json]
 
 /// OpenAI assistant message for recognized tool calls (issue 42), used by the non-stream response writer. Pure so
 /// the response-mapping tests can assert the exact payload without a server or GPU. Stream deltas come from
-/// `call_deltas`, the same helper the SSE path uses.
-fn openai_calls((content, calls): &(String, Vec<(String, String)>), i: impl std::fmt::Display,
-                think_open: bool) -> serde_json::Value {
-    let c: Vec<_> = calls.iter().enumerate().map(|(k, (f, a))| {
-        json!({"id": format!("call_{i}_{k}"), "type": "function", "function": {"name": f, "arguments": a}})
+/// `call_deltas`, the same helper the SSE path uses. Call ids come from `serve::call_id()`, unique across requests
+/// and server restarts.
+fn openai_calls((content, calls): &(String, Vec<(String, String)>), think_open: bool) -> serde_json::Value {
+    let c: Vec<_> = calls.iter().map(|(f, a)| {
+        json!({"id": serve::call_id(), "type": "function", "function": {"name": f, "arguments": a}})
     }).collect();
     // The text before the calls opens with reasoning when the prompt ended in an open think block.
     let (r, a) = split_think(think_open, content);
@@ -2220,11 +2243,13 @@ mod call_id_tests {
 
     #[test]
     fn streamed_call_delta_ids_survive_history_sent_back_after_a_tool_call() {
-        // The server emits call_{request}_{index} on the first delta of each streamed call.
+        // The server emits a unique call id on the first delta of each streamed call.
         let mut sent = vec![];
-        let deltas = call_deltas(&[("calc".into(), r#"{"x":1}"#.into()), ("noop".into(), "{}".into())], &mut sent, 7);
+        let deltas = call_deltas(&[("calc".into(), r#"{"x":1}"#.into()), ("noop".into(), "{}".into())], &mut sent);
         let ids: Vec<_> = deltas.iter().filter_map(|d| d["id"].as_str().map(str::to_owned)).collect();
-        assert_eq!(ids, ["call_7_0", "call_7_1"]);
+        assert_eq!(ids.len(), 2);
+        assert_ne!(ids[0], ids[1]);
+        assert!(ids.iter().all(|id| id.starts_with("call_")));
         for (k, want) in [r#"{"x":1}"#, "{}"].into_iter().enumerate() {
             let joined: String = deltas.iter()
                 .filter(|d| d["index"].as_u64() == Some(k as u64))
@@ -2245,10 +2270,10 @@ mod call_id_tests {
         let req = serve::chat_request(body.to_string().as_bytes()).unwrap();
         let ctx = req.jinja_context(true, true, true).unwrap();
         let out = ctx["messages"].as_array().unwrap();
-        assert_eq!(out[1]["tool_calls"][0]["id"], "call_7_0");
-        assert_eq!(out[1]["tool_calls"][1]["id"], "call_7_1");
-        assert_eq!(out[2]["tool_call_id"], "call_7_0");
-        assert_eq!(out[3]["tool_call_id"], "call_7_1");
+        assert_eq!(out[1]["tool_calls"][0]["id"], ids[0]);
+        assert_eq!(out[1]["tool_calls"][1]["id"], ids[1]);
+        assert_eq!(out[2]["tool_call_id"], ids[0]);
+        assert_eq!(out[3]["tool_call_id"], ids[1]);
     }
 }
 
@@ -2275,10 +2300,11 @@ mod tool_reply_tests {
         assert_eq!(calls.0, "Here you go.");
         assert_eq!(calls.1, vec![("calc".to_string(), r#"{"x": 2}"#.to_string())]);
 
-        let message = openai_calls(&calls, 7, false);
+        let message = openai_calls(&calls, false);
         assert_eq!(message["role"], serde_json::json!("assistant"));
         assert_eq!(message["content"], serde_json::json!("Here you go."));
-        assert_eq!(message["tool_calls"][0]["id"], serde_json::json!("call_7_0"));
+        let id = message["tool_calls"][0]["id"].as_str().expect("call id");
+        assert!(id.starts_with("call_"), "unique call id, got {id:?}");
         assert_eq!(message["tool_calls"][0]["type"], serde_json::json!("function"));
         assert_eq!(message["tool_calls"][0]["function"]["name"], serde_json::json!("calc"));
         assert_eq!(message["tool_calls"][0]["function"]["arguments"], serde_json::json!(r#"{"x": 2}"#));
@@ -2293,8 +2319,9 @@ mod tool_reply_tests {
         let calls = calls.unwrap();
         assert_eq!(calls.1, vec![("calc".to_string(), r#"{"x": 2}"#.to_string())]);
 
-        let message = openai_calls(&calls, 3, false);
-        assert_eq!(message["tool_calls"][0]["id"], serde_json::json!("call_3_0"));
+        let message = openai_calls(&calls, false);
+        let id = message["tool_calls"][0]["id"].as_str().expect("call id");
+        assert!(id.starts_with("call_"), "unique call id, got {id:?}");
         assert_eq!(message["tool_calls"][0]["function"]["name"], serde_json::json!("calc"));
         assert_eq!(message["tool_calls"][0]["function"]["arguments"], serde_json::json!(r#"{"x": 2}"#));
     }
@@ -2308,10 +2335,10 @@ mod tool_reply_tests {
             let (finish, calls) = tool_outcome(text, &tpl, &tools(), true, true);
             assert_eq!(finish, "tool_calls");
             let mut sent = Vec::new();
-            let deltas = call_deltas(&calls.unwrap().1, &mut sent, 5);
+            let deltas = call_deltas(&calls.unwrap().1, &mut sent);
             let first = &deltas[0];
             assert_eq!(first["index"], serde_json::json!(0));
-            assert_eq!(first["id"], serde_json::json!("call_5_0"));
+            assert!(first["id"].as_str().is_some_and(|id| id.starts_with("call_")), "unique call id: {first:?}");
             assert_eq!(first["function"]["name"], serde_json::json!("calc"));
             assert_eq!(first["function"]["arguments"], serde_json::json!(""));
             let joined: String = deltas.iter()
@@ -2321,7 +2348,7 @@ mod tool_reply_tests {
             assert_eq!(serde_json::from_str::<serde_json::Value>(&joined).unwrap(), serde_json::json!({"x": 2}));
             // The handler wraps each delta as {"tool_calls": [delta]} in the SSE chunk.
             let payload = json!({"tool_calls": [first]});
-            assert_eq!(payload["tool_calls"][0]["id"], serde_json::json!("call_5_0"));
+            assert_eq!(payload["tool_calls"][0]["id"], first["id"]);
         }
     }
 
@@ -2361,14 +2388,14 @@ fn chunk_env_updates(n: usize, present: impl Fn(&str) -> bool) -> Vec<(&'static 
 
 impl Engine {
     fn load_text_model<'a>(&self, g: &'a Gguf, aux: Option<&'a Gguf>) -> anyhow::Result<TextModel<'a>> {
-        if kazet::is(g) { return Ok(TextModel::KazeT(g)); }
+        if spark::is(g) { return Ok(TextModel::Spark(g)); }
         self.load_inference_model(g, aux).map(TextModel::Standard)
     }
 
     fn text_runner<'a>(&mut self, model: &'a TextModel<'a>, path: &Path) -> anyhow::Result<Runner<'a>> {
         match model {
             TextModel::Standard(m) => self.runner(m, path),
-            TextModel::KazeT(g) => Ok(Runner::KazeT(Box::new(kazet::KazeT::new(g, self.ctx)?))),
+            TextModel::Spark(g) => Ok(Runner::Spark(Box::new(spark::Spark::new(g, self.ctx)?))),
         }
     }
 
@@ -2602,13 +2629,30 @@ enum Cmd {
         #[arg(long)]
         model: PathBuf,
     },
+    /// Encode text with the model's native GGUF tokenizer and print JSON `{"tokens": [...]}`.
+    Tokenize {
+        #[arg(long)]
+        model: PathBuf,
+        /// Input text ("-" reads stdin).
+        #[arg(long)]
+        input: String,
+        /// Prepend the model's BOS token when the vocabulary requests one (added special tokens such as `<|im_start|>` are always parsed).
+        #[arg(long)]
+        parse_special: bool,
+    },
     /// Teacher-force token ids; print argmax and top-5 logprobs for each continuation position.
     /// Input JSON: {"prompt": [ids], "continuation": [ids]} ("-" reads stdin).
+    /// With --full-logits PATH, writes raw FP32 little-endian logits [n_positions, vocab] row-major
+    /// in continuation position order (0..continuation.len()) and GGUF vocabulary order (0..vocab).
     Score {
         #[arg(long)]
         model: PathBuf,
         #[arg(long)]
         input: String,
+        /// Optional path to write full raw FP32 little-endian logits ([n_positions, vocab], row-major).
+        /// Fails without modifying an existing file.
+        #[arg(long)]
+        full_logits: Option<PathBuf>,
         #[command(flatten)]
         engine: Engine,
     },
@@ -2801,7 +2845,7 @@ enum Cmd {
     Bench {
         #[arg(long)]
         model: PathBuf,
-        /// Prompt lengths in tokens. Defaults to 512,4096 or 32,384 for Kaze-T1.
+        /// Prompt lengths in tokens. Defaults to 512,4096 or 32,384 for Spark V1.
         #[arg(long, value_delimiter = ',', value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..))]
         pp: Vec<usize>,
         #[arg(long, default_value_t = 128)]
@@ -3233,7 +3277,8 @@ fn start() -> anyhow::Result<()> {
         && sm.value_source("ctx") == Some(clap::parser::ValueSource::CommandLine) {
         rusting_strata::CTX.store(n, std::sync::atomic::Ordering::Relaxed);
     }
-    if let Some((_, sm)) = m.subcommand() && sm.value_source("device") == Some(clap::parser::ValueSource::CommandLine) {
+    if let Some((_, sm)) = m.subcommand() && sm.ids().any(|id| id == "device")
+        && sm.value_source("device") == Some(clap::parser::ValueSource::CommandLine) {
         DEVICE_GIVEN.store(true, std::sync::atomic::Ordering::Relaxed);
     }
     // Read by `Gguf::open`, which every command calls before it looks at its engine flags.
@@ -3313,56 +3358,63 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
         }
         Cmd::Info { model } => {
             let g = Gguf::open(&model)?;
-            if kazet::is(&g) {
-                println!("Kaze-T1 {} (CPU)\n{}", g.get("kazet.variant")?.as_str().unwrap_or(""), g.get("kazet.model_json")?.as_str().context("kazet.model_json")?);
+            if spark::is(&g) {
+                println!("Spark V1 {} (CPU)\n{}", g.get("kazet.variant")?.as_str().unwrap_or(""), g.get("kazet.model_json")?.as_str().context("kazet.model_json")?);
             } else if g.get("general.architecture")?.as_str() == Some(rusting_strata::cascade::ARCH) {
                 println!("{:#?}", rusting_strata::cascade::Config::from_gguf(&g)?);
             } else { println!("{:#?}", ModelConfig::from_gguf(&g)?); }
             let mut hist = BTreeMap::<String, usize>::new();
             for t in g.tensors.values() {
-                let name = if kazet::is(&g) && t.ty == 24 { "F8_E4M3FN".into() } else {
+                let name = if spark::is(&g) && t.ty == 24 { "F8_E4M3FN".into() } else {
                     GgmlType::from_u32(t.ty).map(|ty| ty.name().to_string()).unwrap_or(format!("type{}", t.ty))
                 };
                 *hist.entry(name).or_default() += 1;
             }
             for (ty, n) in hist { println!("{n:5} {ty}"); }
         }
-        Cmd::Score { model, input, mut engine } => {
+        Cmd::Tokenize { model, input, parse_special } => {
             let text = if input == "-" {
                 let mut s = String::new();
-                std::io::stdin().read_to_string(&mut s)?;
+                std::io::stdin().read_to_string(&mut s).context("reading stdin for tokenize --input")?;
                 s
             } else {
-                std::fs::read_to_string(&input)?
+                input
             };
-            let v: serde_json::Value = serde_json::from_str(&text)?;
-            let ids = |k: &str| -> anyhow::Result<Vec<u32>> {
-                v[k].as_array().with_context(|| format!("missing {k}"))?
-                    .iter().map(|x| x.as_u64().and_then(|x| u32::try_from(x).ok()).context("bad id")).collect()
-            };
-            let (prompt, cont) = (ids("prompt")?, ids("continuation")?);
-            anyhow::ensure!(!prompt.is_empty() && !cont.is_empty(), "empty prompt or continuation");
+            let g = Gguf::open(&model)?;
+            let tok = Tokenizer::from_gguf(&g)?;
+            let ids = tok.encode_special(&text, parse_special)?;
+            println!("{}", serde_json::json!({"tokens": ids}));
+        }
+        Cmd::Score { model, input, full_logits, mut engine } => {
+            let parsed = score::read_score_input(&input)?;
+            score::ScoreWriter::preflight(full_logits.as_deref())?;
+            let (prompt, cont) = (parsed.prompt, parsed.continuation);
             let g = engine.open_model(&model)?;
-            // Kolibri and Inkling 2 have their own forwards: the continuation goes in a token at a time.
+            // Models with their own forwards take the continuation one token at a time.
             macro_rules! score_tokenwise { ($chat:path, $model:path) => {{
                 use $chat as chat; use $model as Fwd;
                 engine.ds_env()?;
                 engine.own_reserve(&g);
                 chat::gpu_defaults();
                 let mut m = Fwd::new(&g)?;
+                let mut writer = score::ScoreWriter::create(full_logits.as_deref())?;
                 let (mut argmax, mut top5) = (Vec::new(), Vec::new());
                 let mut logits = m.prefill(&prompt);
                 for i in 0..cont.len() {
                     if i > 0 { logits = m.step(cont[i - 1]); }
-                    let lse = logits.iter().fold(f32::NEG_INFINITY, |a, &b| a.max(b));
-                    let lse = lse + logits.iter().map(|x| (x - lse).exp()).sum::<f32>().ln();
-                    argmax.push(ops::argmax(&logits));
-                    top5.push(ops::top_k(&logits, 5).into_iter().map(|j| (j, logits[j] - lse)).collect::<Vec<_>>());
+                    writer.record_position(&logits, &mut argmax, &mut top5)?;
                 }
+                writer.finish()?;
                 println!("{}", serde_json::json!({"argmax": argmax, "top5": top5}));
                 return Ok(());
             }} }
             let arch = g.get("general.architecture").ok().and_then(|v| v.as_str()).unwrap_or("");
+            if arch == rusting_strata::hy4::ARCH {
+                let cfg = rusting_strata::hy4::Hy4Config::from_gguf(&g)?;
+                anyhow::ensure!(prompt.len() + cont.len() - 1 <= cfg.n_ctx, "score input exceeds context");
+                anyhow::ensure!(prompt.iter().chain(&cont).all(|&id| (id as usize) < cfg.n_vocab), "token outside Hy4 vocabulary");
+                score_tokenwise!(rusting_strata::hy4::chat, rusting_strata::hy4::forward::Hy4Model)
+            }
             if arch == rusting_strata::cascade::ARCH {
                 let cfg = rusting_strata::cascade::Config::from_gguf(&g)?;
                 anyhow::ensure!(prompt.len() + cont.len() - 1 <= cfg.n_ctx, "score input exceeds context");
@@ -3380,16 +3432,15 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 anyhow::bail!("token id {t} out of range (vocabulary has {} tokens)", m.vocab());
             }
             let mut r = engine.text_runner(&m, &model)?;
+            let mut writer = score::ScoreWriter::create(full_logits.as_deref())?;
             let feed: Vec<u32> = prompt.iter().chain(&cont[..cont.len() - 1]).copied().collect();
             let (mut argmax, mut top5) = (Vec::new(), Vec::new());
             let mut logits = r.prefill(&prompt)?;
             for i in prompt.len() - 1..feed.len() {
                 if i >= prompt.len() { logits = r.step(feed[i])?; }
-                let lse = logits.iter().fold(f32::NEG_INFINITY, |a, &b| a.max(b));
-                let lse = lse + logits.iter().map(|x| (x - lse).exp()).sum::<f32>().ln();
-                argmax.push(ops::argmax(&logits));
-                top5.push(ops::top_k(&logits, 5).into_iter().map(|j| (j, logits[j] - lse)).collect::<Vec<_>>());
+                writer.record_position(&logits, &mut argmax, &mut top5)?;
             }
+            writer.finish()?;
             r.finish()?;
             println!("{}", serde_json::json!({"argmax": argmax, "top5": top5}));
         }
@@ -3671,7 +3722,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             }
             let g = engine.open_model(&model)?;
             engine.own_warn(&g);
-            let pp = if !pp.is_empty() { pp } else if kazet::is(&g) { vec![32, 384] } else { vec![512, 4096] };
+            let pp = if !pp.is_empty() { pp } else if spark::is(&g) { vec![32, 384] } else { vec![512, 4096] };
             let needed = pp.iter().max().unwrap().checked_add(tg).context("benchmark context overflow")?;
             engine.ctx = engine.ctx.max(needed);
             if let Some(arch) = g.get("general.architecture").ok().and_then(|v| v.as_str()) {
@@ -3735,8 +3786,8 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                     let l = r.prefill(&ids)?;
                     p.push(n as f64 / t.elapsed().as_secs_f64());
                     let t = Instant::now();
-                    let k = if let Runner::KazeT(m) = &mut r {
-                        // On prose Kaze-T1 Chat often emits an end marker immediately.
+                    let k = if let Runner::Spark(m) = &mut r {
+                        // On prose Spark V1 Chat often emits an end marker immediately.
                         // Time exactly tg forward steps, including after a marker.
                         let mut logits = l;
                         for _ in 0..tg { logits = m.prefill(&[ops::argmax(&logits) as u32])?; }
@@ -3843,11 +3894,11 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
         }
         Cmd::Check { model, backend, device } => {
             let g = Gguf::open(&model)?;
-            if kazet::is(&g) {
-                let mut m = kazet::KazeT::new(&g, kazet::WINDOW)?;
+            if spark::is(&g) {
+                let mut m = spark::Spark::new(&g, spark::WINDOW)?;
                 let tok = Tokenizer::from_gguf(&g)?;
                 m.prefill(&tok.encode("Hello")?)?;
-                println!("check: Kaze-T1 CPU ok, {} tensors, tokenizer and forward verified", g.tensors.len());
+                println!("check: Spark V1 CPU ok, {} tensors, tokenizer and forward verified", g.tensors.len());
                 return Ok(());
             }
             if g.get("general.architecture").ok().and_then(|v| v.as_str()) .is_some_and(rusting_strata::inkling2::is_arch) {
@@ -4657,6 +4708,8 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                     prep = engine.with(&o).and_then(|next_e| {
                         engine = next_e;
                         if o["threads"] == 0 { engine.threads = threads0; }
+                        // Its --router section's, else the server's.
+                        if o["ple_rows"] == "" { engine.ple_rows = target.route(&s.routed).map_or(&s.base, |r| &r.engine).ple_rows.clone(); }
                         // The models outside the main engine read their limit here (`ctx_limit`).
                         if !o["ctx"].is_null() { rusting_strata::CTX.store(engine.ctx, Relaxed); }
                         if !o["device"].is_null() {
@@ -6156,7 +6209,7 @@ fn decode(r: &mut Runner, tok: &Tokenizer, mtp: bool, smp: &mut Sampler, mut log
                 ahead = None;
                 match r {
                     Runner::Gpu(g) => { logits = g.force_tokens(&close_ids, &mut row)?; fed.extend_from_slice(&close_ids); }
-                    Runner::KazeT(_) | Runner::Cpu(..) | Runner::Slot(..) | Runner::Own(..) => {
+                    Runner::Spark(_) | Runner::Cpu(..) | Runner::Slot(..) | Runner::Own(..) => {
                         for &ct in &close_ids { logits = r.step(ct)?; }
                     }
                     #[cfg(test)]
@@ -6279,7 +6332,7 @@ fn template(g: &Gguf, e: &Engine) -> anyhow::Result<(Template, Option<Jinja>)> {
     let t = Template::detect(own);
     detail!("chat template: {t:?}");
     let file = e.chat_template.as_ref().or(e.chat_template_file.as_ref());
-    let (name, src) = match (file, e.jinja || kazet::is(g)) {
+    let (name, src) = match (file, e.jinja || spark::is(g)) {
         (Some(f), _) => (f.display().to_string(), std::fs::read_to_string(f).with_context(|| format!("cannot read {}", f.display()))?),
         (None, true) => ("of the model".into(), own.context("the model has no chat template")?.to_string()),
         (None, false) => return Ok((t, None)),
@@ -6394,7 +6447,7 @@ where
 fn effort_levels(arch: &str, tpl: Template, names: Option<&[String]>) -> Vec<String> {
     let lv = |v: &[&str]| v.iter().map(|&s| s.to_string()).collect::<Vec<_>>();
     match arch {
-        kazet::ARCH => lv(&["none"]),
+        spark::ARCH => lv(&["none"]),
         rusting_strata::raon::ARCH => match names {
             Some(n) => { let mut v = lv(&["none"]); for s in n { if !v.contains(s) { v.push(s.clone()); } } v }
             None => lv(&["none", "high"]),
@@ -9828,7 +9881,20 @@ fn serve_model(target: &ModelTarget, mut engine: Engine, s: &Serving, w: &mut Op
         _ => false,
     }, Relaxed);
     if r.expert_bytes_per_token() > 0 {
-        rusting_strata::serve::warm_up(&tok, |ids| if let Err(e) = r.prefill(ids).and_then(|_| r.reset()) { say!("warm-up: {e:#}") })?;
+        // Prefill fills the expert cache; eight decode steps then initialize the decode kernels and GPU state so the
+        // first real reply is not the one paying that one-time cost.
+        rusting_strata::serve::warm_up(&tok, |ids| {
+            let extra = 8usize.min(engine.ctx.saturating_sub(ids.len()));
+            let warm = r.prefill(ids).and_then(|_| {
+                let t = *ids.last().unwrap_or(&0);
+                for _ in 0..extra { r.step(t)?; }
+                r.reset()
+            });
+            if let Err(e) = warm {
+                let _ = r.reset();
+                say!("warm-up: {e:#}");
+            }
+        })?;
     }
     // Start deferred page-cache preload now that GPU upload (and warm-up, unless STRATA_WARMUP=0) finished.
     g.start_deferred_preload();
@@ -10542,7 +10608,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, mut l: Option<&mu
                         Runner::Gpu(g) => g.cvec_info(),
                         Runner::Cpu(m, _) => m.cvec_info(),
                         Runner::Slot(_) | Runner::Own(_) => s.cvec_meta.lock().unwrap().clone(),
-                        Runner::KazeT(_) => None,
+                        Runner::Spark(_) => None,
                         #[cfg(test)]
                         Runner::Scripted { .. } => None,
                     }).map(|mut v| {
@@ -10561,6 +10627,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, mut l: Option<&mu
                 // projector it uses.
                 "mmproj": l.as_ref().and_then(|l| e.aux.get(&l.target.path)?.0.as_ref()).map_or(String::new(), |p| p.display().to_string()),
                 "ple": l.as_ref().and_then(|l| e.aux.get(&l.target.path)?.1.as_ref()).map_or(String::new(), |p| p.display().to_string()),
+                "ple_rows": e.ple_rows.as_deref().unwrap_or(""),
                 "threads": e.threads.unwrap_or(0),
                 "mmproj_used":l.as_ref().and_then(|l| e.mmproj_for(&l.target.path)).map(|p| p.display().to_string()),
                 "cvec": cvec_opt,
@@ -10574,9 +10641,9 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, mut l: Option<&mu
                 Runner::Gpu(g) => g.cvec_info(),
                 Runner::Cpu(m, _) => m.cvec_info(),
                 Runner::Slot(_) | Runner::Own(_) => s.cvec_meta.lock().unwrap().clone(),
-                Runner::KazeT(_) => None,
-                        #[cfg(test)]
-                        Runner::Scripted { .. } => None,
+                Runner::Spark(_) => None,
+                #[cfg(test)]
+                Runner::Scripted { .. } => None,
             })
             .map(|mut v| {
                 v["enabled"] = json!(s.cvec_on.load(Relaxed));
@@ -10592,9 +10659,9 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, mut l: Option<&mu
                 Runner::Gpu(g) => g.cvec_info(),
                 Runner::Cpu(m, _) => m.cvec_info(),
                 Runner::Slot(_) | Runner::Own(_) => s.cvec_meta.lock().unwrap().clone(),
-                Runner::KazeT(_) => None,
-                        #[cfg(test)]
-                        Runner::Scripted { .. } => None,
+                Runner::Spark(_) => None,
+                #[cfg(test)]
+                Runner::Scripted { .. } => None,
             }) else {
                 return send(&mut w, "400 Bad Request", json!({"error": {"message": "no control vector loaded", "type": "invalid_request_error"}}));
             };
@@ -10631,7 +10698,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, mut l: Option<&mu
                     Some(b) => { s.cvec_on.store(b, Relaxed); b }
                     None => !s.cvec_on.fetch_xor(true, std::sync::atomic::Ordering::AcqRel),
                 },
-                Runner::KazeT(_) => return send(&mut w, "400 Bad Request", json!({"error": {"message": "no control vector loaded", "type": "invalid_request_error"}})),
+                Runner::Spark(_) => return send(&mut w, "400 Bad Request", json!({"error": {"message": "no control vector loaded", "type": "invalid_request_error"}})),
                 #[cfg(test)]
                 Runner::Scripted { .. } => return send(&mut w, "400 Bad Request", json!({"error": {"message": "no control vector loaded", "type": "invalid_request_error"}})),
             };
@@ -11157,7 +11224,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, mut l: Option<&mu
                         }
                         if tools && !anth && let Some(at) = call_start(&hold.text)
                             && at <= hold.text.len() - hold.rest().len() {
-                            for d in call_deltas(&tpl.partial_calls(&hold.text[at..], &req.tools), &mut streamed, i) {
+                            for d in call_deltas(&tpl.partial_calls(&hold.text[at..], &req.tools), &mut streamed) {
                                 write!(w, "data: {}\n\n", chunk(json!({"tool_calls": [d]}), None))?;
                                 last_stream_activity = Instant::now();
                             }
@@ -11271,7 +11338,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, mut l: Option<&mu
                 // If no call could be parsed, the held text still belongs in the reply.
                 finish_openai_text(&mut w, &chunk, &mut think, calls.is_none().then(|| hold.rest()))?;
                 if let Some(c) = &calls {
-                    for d in call_deltas(&c.1, &mut streamed, i) {
+                    for d in call_deltas(&c.1, &mut streamed) {
                         write!(w, "data: {}\n\n", chunk(json!({"tool_calls": [d]}), None))?;
                     }
                 }
@@ -11280,7 +11347,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, mut l: Option<&mu
                 last["timings"] = timings;
                 Ok(write!(w, "data: {last}\n\ndata: [DONE]\n\n")?)
             } else {
-                let message = match &calls { Some(c) => openai_calls(c, i, think_open), None => {
+                let message = match &calls { Some(c) => openai_calls(c, think_open), None => {
                     let (r, a) = split_think(think_open, &hold.text);
                     if r.is_empty() { json!({"role": "assistant", "content": a}) } else { json!({"role": "assistant", "content": a, "reasoning_content": r}) }
                 } };
@@ -11900,6 +11967,40 @@ mod flag_tests {
     }
 
     #[test]
+    fn ple_rows_takes_its_three_modes() {
+        use super::PleRows;
+        #[derive(clap::Parser)]
+        struct T { #[command(flatten)] e: super::Engine }
+        assert_eq!(<T as clap::Parser>::parse_from(["t"]).e.ple_rows(), None, "no flag: the environment decides");
+        for (m, rows) in [("auto", PleRows::Auto), ("ram", PleRows::Ram), ("disk", PleRows::Disk)] {
+            assert_eq!(<T as clap::Parser>::try_parse_from(["t", "--ple-rows", m]).unwrap().e.ple_rows(), Some(rows));
+        }
+        assert!(<T as clap::Parser>::try_parse_from(["t", "--ple-rows", "ssd"]).is_err());
+    }
+
+    #[test]
+    fn load_options_set_and_clear_ple_rows() {
+        #[derive(clap::Parser)]
+        struct T { #[command(flatten)] e: super::Engine }
+        let e = <T as clap::Parser>::parse_from(["t", "--ple-rows", "ram"]).e;
+        assert_eq!(e.with(&serde_json::json!({})).unwrap().ple_rows.as_deref(), Some("ram"), "absent keeps the flag's");
+        assert_eq!(e.with(&serde_json::json!({"ple_rows": "disk"})).unwrap().ple_rows.as_deref(), Some("disk"));
+        assert_eq!(e.with(&serde_json::json!({"ple_rows": ""})).unwrap().ple_rows, None, "`serve` puts the server's own back");
+        for bad in [serde_json::json!({"ple_rows": "ssd"}), serde_json::json!({"ple_rows": true})] { assert!(e.with(&bad).is_err(), "{bad}"); }
+    }
+
+    #[test]
+    fn a_router_section_sets_ple_rows_for_its_model_only() {
+        let p = std::env::temp_dir().join(format!("strata-router-ple-rows-{}.toml", std::process::id()));
+        std::fs::write(&p, "ple-rows = \"ram\"\n\n[a]\nmodel = \"a.gguf\"\nple-rows = \"disk\"\n\n[b]\nmodel = \"b.gguf\"\n").unwrap();
+        let args = ["rustingstrata", "serve", "--router", p.to_str().unwrap()].map(std::ffi::OsString::from).to_vec();
+        let e = super::expand_router(args).unwrap().1.unwrap().entries;
+        assert_eq!((e[0].engine.ple_rows.as_deref(), e[1].engine.ple_rows.as_deref()), (Some("disk"), Some("ram")),
+            "a section's own, else the shared one");
+        std::fs::remove_file(&p).ok();
+    }
+
+    #[test]
     fn load_margin_parses_the_flag_forms() {
         let spec = |v: serde_json::Value| super::load_margin(&v, &[0, 1]);
         let strs = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
@@ -12415,13 +12516,13 @@ mod calibrate_cli_tests {
     fn calibrate_takes_the_setup_flags_of_the_runs_and_hands_them_to_bench() {
         let cli = Cli::try_parse_from([
             "rustingstrata", "calibrate", "--model", "m.gguf", "--kv", "turbo4-3", "--k", "q8", "--v", "f16", "--ple", "t.gguf",
-            "--threads", "6", "--cache-ram", "0", "--arena", "--host-share", "4",
+            "--ple-rows", "disk", "--threads", "6", "--cache-ram", "0", "--arena", "--host-share", "4",
         ]).unwrap();
         let Some(Cmd::Calibrate { kv, setup, .. }) = cli.cmd else { panic!("wrong command") };
         assert_eq!(kv, "turbo4-3");
         assert_eq!(setup.ple, Some(PathBuf::from("t.gguf")));
         let args = setup.args();
-        assert_eq!(args, ["--k", "q8", "--v", "f16", "--threads", "6", "--cache-ram", "0", "--host-share", "4", "--arena"]);
+        assert_eq!(args, ["--k", "q8", "--v", "f16", "--ple-rows", "disk", "--threads", "6", "--cache-ram", "0", "--host-share", "4", "--arena"]);
         // `bench` must take every one of them, with the flags calibrate always passes.
         let bench = ["rustingstrata", "bench", "--model", "m.gguf", "--kv", "turbo4-3"].into_iter().chain(args.iter().map(String::as_str));
         assert!(matches!(Cli::try_parse_from(bench).unwrap().cmd, Some(Cmd::Bench { .. })));
@@ -12434,7 +12535,7 @@ mod calibrate_cli_tests {
     fn serve_calibrate_forwards_kv_setup_and_aux_flag() {
         let cli = Cli::try_parse_from([
             "rustingstrata", "serve", "--model", "m.gguf", "--gpu",
-            "--ctx", "32768", "--kv", "turbo4-3", "--k", "q8", "--v", "f16", "--kv-host", "3",
+            "--ctx", "32768", "--kv", "turbo4-3", "--k", "q8", "--v", "f16", "--kv-host", "3", "--ple-rows", "disk",
             "--threads", "6", "--cache-ram", "0", "--ram-margin", "1024", "--max-ram", "8192",
             "--cpu-frac", "0.5", "--host-share", "4", "--arena", "--pin", "--prefill-cpu",
             "--backend", "vulkan", "--device", "1,0", "--split", "30,70", "--vram-margin", "0:512,1:256",
@@ -12450,7 +12551,7 @@ mod calibrate_cli_tests {
         assert_eq!(s.vram_margin, vec!["256", "512"]);
         assert_eq!(s.aux, Some(("--mtp-model", PathBuf::from("head.gguf"))));
         assert_eq!(s.extra, [
-            "--k", "q8", "--v", "f16", "--kv-host", "3", "--threads", "6", "--cache-ram", "0",
+            "--k", "q8", "--v", "f16", "--kv-host", "3", "--ple-rows", "disk", "--threads", "6", "--cache-ram", "0",
             "--ram-margin", "1024", "--max-ram", "8192", "--cpu-frac", "0.5", "--host-share", "4",
             "--arena", "--pin", "--prefill-cpu",
         ]);
@@ -12464,6 +12565,7 @@ mod calibrate_cli_tests {
         assert_eq!(bench.k.as_deref(), Some("q8"));
         assert_eq!(bench.v.as_deref(), Some("f16"));
         assert_eq!(bench.kv_host.as_deref(), Some("3"));
+        assert_eq!(bench.ple_rows.as_deref(), Some("disk"));
         assert_eq!(bench.threads, Some(6));
         assert_eq!(bench.cache_ram, 0);
         assert_eq!(bench.ram_margin, 1024);
@@ -16153,5 +16255,50 @@ mod spill_queue_tests {
         assert!(a.lookup_leased_conv(7, Some("conv"), &t1, t1.len(), fp, 1024).unwrap().is_none());
         assert!(a.lookup_leased_conv(7, Some("conv"), &t2, t2.len(), fp, 1024).unwrap().is_none());
         assert!(a.spill_reservations_len() == 0);
+    }
+}
+
+#[cfg(test)]
+mod tokenize_score_tests {
+    use super::{Cli, Cmd};
+    use clap::Parser;
+    use std::path::PathBuf;
+
+    #[test]
+    fn tokenize_cli_parses_with_and_without_parse_special() {
+        let cli = Cli::try_parse_from(["rs", "tokenize", "--model", "m.gguf", "--input", "hello"]).unwrap();
+        match cli.cmd {
+            Some(Cmd::Tokenize { model, input, parse_special }) => {
+                assert_eq!(model, PathBuf::from("m.gguf"));
+                assert_eq!(input, "hello");
+                assert!(!parse_special);
+            }
+            _ => panic!("expected Tokenize"),
+        }
+        let cli = Cli::try_parse_from(["rs", "tokenize", "--model", "m.gguf", "--input", "-", "--parse-special"]).unwrap();
+        match cli.cmd {
+            Some(Cmd::Tokenize { model, input, parse_special }) => {
+                assert_eq!(model, PathBuf::from("m.gguf"));
+                assert_eq!(input, "-");
+                assert!(parse_special);
+            }
+            _ => panic!("expected Tokenize"),
+        }
+    }
+
+    #[test]
+    fn score_cli_parses_optional_full_logits() {
+        let cli = Cli::try_parse_from(["rs", "score", "--model", "m.gguf", "--input", "in.json"]).unwrap();
+        match cli.cmd {
+            Some(Cmd::Score { full_logits, .. }) => assert!(full_logits.is_none()),
+            _ => panic!("expected Score"),
+        }
+        let cli = Cli::try_parse_from([
+            "rs", "score", "--model", "m.gguf", "--input", "-", "--full-logits", "logits.bin",
+        ]).unwrap();
+        match cli.cmd {
+            Some(Cmd::Score { full_logits, .. }) => assert_eq!(full_logits, Some(PathBuf::from("logits.bin"))),
+            _ => panic!("expected Score"),
+        }
     }
 }
