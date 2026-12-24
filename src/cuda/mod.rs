@@ -18,13 +18,13 @@ mod host_share;
 mod nvrtc;
 mod cublas;
 
-pub(crate) const QTYPES: [GgmlType; 30] = {
+pub(crate) const QTYPES: [GgmlType; 31] = {
     use GgmlType::*;
-    [F32, BF16, F8E4M3, Q8_0, Q2K, Q3K, Q4K, Q5K, Q6K, IQ1S, IQ1M, IQ2XXS, IQ2XS, IQ2S, IQ3XXS, IQ3S, IQ4XS, IQ4NL, Q2_0, TQ1_0, PTQ1_0, TQ2_0, TQ2T, TQK6, TQK7, Q4_1, Q5_1, Q4_0, Q5_0, NVFP4]
+    [F32, BF16, F8E4M3, Q8_0, Q2K, Q3K, Q4K, Q5K, Q6K, IQ1S, IQ1M, IQ2XXS, IQ2XS, IQ2S, IQ3XXS, IQ3S, IQ4XS, IQ4NL, Q2_0, TQ1_0, PTQ1_0, TQ2_0, TQ2T, TQK6, TQK7, Q4_1, Q5_1, Q4_0, Q5_0, NVFP4, MXFP4]
 };
-// Upstream's 100 (incl. qsa_score_s, dflash_capture and ink_attn_128_q5) plus the fork's 3 cuBLASLt dequant helpers in KERNELS.
-pub(crate) const KERNELS: [&str; 103] = [
-    "lora_a", "lora_b", "ds_rope", "rope_freq", "rope_cs", "qsa_pool", "qsa_score", "qsa_score_s", "qsa_select", "rms_norm", "quant_xq", "argmax_part", "argmax_rows", "topk_part", "topk_rows", "l2_norm", "rope_neox", "rms_norm_rope", "add", "swiglu", "swiglu_clamp", "situ", "situ_q", "softcap", "swiglu_q", "ssm_gates", "conv_silu", "deltanet_seq", "norm_gate",
+// Upstream's 101 (incl. qsa_score_s, dflash_capture, hy4_attn and ink_attn_128_q5) plus the fork's 3 cuBLASLt dequant helpers in KERNELS.
+pub(crate) const KERNELS: [&str; 104] = [
+    "lora_a", "lora_b", "ds_rope", "rope_freq", "rope_cs", "qsa_pool", "qsa_score", "qsa_score_s", "qsa_select", "rms_norm", "quant_xq", "argmax_part", "argmax_rows", "topk_part", "topk_rows", "l2_norm", "rope_neox", "rms_norm_rope", "add", "swiglu", "hy4_attn", "swiglu_clamp", "situ", "situ_q", "softcap", "swiglu_q", "ssm_gates", "conv_silu", "deltanet_seq", "norm_gate",
     "hc_mix_q", "hc_write_norm", "kv_store", "kv_store_turbo", "attn_merge", "ha_post", "ha_wait", "router_topk", "moe_combine", "moe_route", "conv_seq", "conv_state",
     "moe_combine_seq", "moe_prefetch", "attn_prefill_64", "attn_prefill_128", "attn_prefill_256", "attn_prefill_gather", "quant_q8", "gemm_splitk_sum", "x_to_f16",
     "cublas_dequant_h_iq4_xs", "cublas_dequant_h_q5_k", "gemm_swiglu_apply",
@@ -2886,6 +2886,10 @@ impl Backend for Gpu {
         launch!(self, "swiglu", Self::grid(n), g, u, n as i32);
         Ok(())
     }
+    fn hy4_attn(&self, qn: u64, q: u64, kv: u64, sink: u64, idx: u64, out: u64, nh: usize, nt: usize) -> anyhow::Result<()> {
+        launch!(self, "hy4_attn", cfg((nh as u32, nt as u32), 256, 0), qn, q, kv, sink, idx, out);
+        Ok(())
+    }
     fn swiglu_clamp(&self, g: u64, u: u64, n: usize, lim: f32) -> anyhow::Result<()> {
         launch!(self, "swiglu_clamp", Self::grid(n), g, u, n as i32, lim);
         Ok(())
@@ -4073,15 +4077,18 @@ mod tests {
     }
 
     /// M1-T5, CPU-only: the loaded name list drops `gemmi_*`/`gemmis_*` only on a device where kernels.cu compiles
-    /// them out. 601 names today (sm_80), 529 on sm_70.
+    /// them out. 620 names today (sm_80), 545 on sm_70.
     #[test]
     fn kernel_names() {
         let extra = usize::from(cfg!(feature = "cvec"));
         let (sm70, sm80) = (super::kernel_names_with(false, false), super::kernel_names_with(true, false));
-        // Upstream's 598/526 (incl. qsa_score_s, dflash_capture, its 3 new ink_attn kernels and ink_attn_128_q5) plus
-        // the fork's 3 cuBLASLt helpers, plus the optional cvec kernel.
-        assert_eq!(sm80.len(), 601 + extra);
-        assert_eq!(sm70.len(), 529 + extra);
+        // Upstream's 616/541 (615/540 before the later hy4_attn kernel added to KERNELS, incl. qsa_score_s,
+        // dflash_capture, its 3 ink_attn kernels, ink_attn_128_q5 and the MXFP4 kernels) plus the fork's 3 cuBLASLt
+        // helpers, plus the optional cvec kernel.
+        assert_eq!(sm80.len(), 619 + extra);
+        assert_eq!(sm70.len(), 544 + extra);
+        assert!(sm70.contains(&"moe_gemv_mxfp4".to_string()));
+        assert!(sm80.contains(&"gemmd_mxfp4".to_string()));
         assert!(sm70.iter().any(|n| n == "ink_attn_128_q5"));
         assert!(sm70.iter().all(|n| !n.starts_with("gemmi") && !n.starts_with("gemmd")),
             "sm_70 must not load the int8 prefill GEMM: {:?}",
@@ -4097,7 +4104,7 @@ mod tests {
     fn kernel_names_tu11x_dp4a() {
         let extra = usize::from(cfg!(feature = "cvec"));
         let tu11x = super::kernel_names_with(false, true);
-        assert_eq!(tu11x.len(), 577 + extra); // upstream 574 (incl. qsa_score_s, dflash_capture + 3 ink_attn + ink_attn_128_q5) + 3 fork cuBLASLt dequant kernels + optional cvec
+        assert_eq!(tu11x.len(), 594 + extra); // upstream 591 (590 before hy4_attn, incl. qsa_score_s, dflash_capture, 3 ink_attn, ink_attn_128_q5 and MXFP4) + 3 fork cuBLASLt dequant kernels + optional cvec
         assert!(tu11x.contains(&"gemmi_q4_k".to_string()));
         assert!(tu11x.contains(&"gemmis_q8_0".to_string()));
         assert!(tu11x.iter().all(|n| !n.starts_with("gemmd")),
