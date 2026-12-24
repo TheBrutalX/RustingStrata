@@ -1,7 +1,8 @@
 //! Kernel tests, run on every backend that opens (`common::backends`).
 mod common;
 use common::{down, up};
-use rusting_strata::backend::{Backend, ATT_GQA_MIN, ATT_SPLITS, BATCHED, GEMM_BM, GpuTensor, SAME_X};
+use rusting_strata::backend::{Backend, Buf, ATT_GQA_MIN, ATT_SPLITS, BATCHED, GEMM_BM, GpuTensor, MOE_GATE_X, SAME_X};
+use rusting_strata::cuda::{Gpu, GroupedProbeScratch};
 use rusting_strata::{gguf::Gguf, quant::GgmlType, rope::RopeParams, weights::{Tensor, Weights}};
 
 fn xs(n: usize) -> Vec<f32> {
@@ -706,6 +707,272 @@ fn cublas_over_cap_falls_back() {
         assert!(nf == 0 && e <= 2e-3, "{name}: over-cap fallback rel err {e}, {nf} nonfinite");
     }
     if seen.is_empty() { eprintln!("SKIP: no eligible CUDA integer quant tensor larger than the 1 MiB cap"); }
+}
+
+/// Routing for the grouped-expert cuBLASLt probe: `chunk` tokens each pick `k` distinct experts among `ne`; a token
+/// picks from `hot` experts with 70% probability when `hot` is `Some`, else uniformly from all. Returns the sorted
+/// slot -> token map (`xrow`) and per-expert row counts.
+fn grouped_probe_route(chunk: usize, k: usize, ne: usize, hot: Option<usize>, seed: u32) -> (Vec<i32>, Vec<usize>) {
+    let mut s = seed | 1;
+    let mut rand = move || { s ^= s << 13; s ^= s >> 17; s ^= s << 5; s };
+    let mut chosen = vec![0usize; chunk * k];
+    let mut counts = vec![0usize; ne];
+    let mut picked = Vec::with_capacity(k);
+    for t in 0..chunk {
+        picked.clear();
+        let hot_token = if hot.is_some() && rand() % 10 < 7 { hot } else { None };
+        while picked.len() < k {
+            let e = match hot_token { Some(h) => rand() as usize % h, None => rand() as usize % ne };
+            if !picked.contains(&e) { picked.push(e); }
+        }
+        for (j, &e) in picked.iter().enumerate() {
+            chosen[t * k + j] = e;
+            counts[e] += 1;
+        }
+    }
+    let mut off = vec![0usize; ne + 1];
+    for e in 0..ne { off[e + 1] = off[e] + counts[e]; }
+    let mut fill = off[..ne].to_vec();
+    let mut xrow = vec![0i32; chunk * k];
+    for (i, &e) in chosen.iter().enumerate() {
+        xrow[fill[e]] = (i / k) as i32;
+        fill[e] += 1;
+    }
+    (xrow, counts)
+}
+
+/// Prefill-style tile list: one `[weight_ptr, m0 | count << 32]` entry per GEMM_BM rows of each active expert, in
+/// expert order. `base` is the tensor's device address and `expert_bytes` is one expert's weight size.
+fn grouped_probe_tiles(base: u64, expert_bytes: usize, counts: &[usize]) -> Vec<u64> {
+    let n: usize = counts.iter().map(|&c| c.div_ceil(GEMM_BM)).sum();
+    let mut tiles = Vec::with_capacity(2 * n);
+    let mut start = 0usize;
+    for (e, &count) in counts.iter().enumerate() {
+        for r in (0..count).step_by(GEMM_BM) {
+            let take = GEMM_BM.min(count - r);
+            tiles.push(base + (e * expert_bytes) as u64);
+            tiles.push((start + r) as u64 | ((take as u64) << 32));
+        }
+        start += count;
+    }
+    tiles
+}
+
+/// Median CUDA-event time in ms of `reps` queued calls, over `rounds` independent event pairs.
+fn grouped_probe_time(gpu: &dyn Backend, rounds: usize, reps: usize, mut f: impl FnMut()) -> f64 {
+    let mut samples = Vec::with_capacity(rounds);
+    for _ in 0..rounds {
+        gpu.sync().unwrap();
+        let mut timer = gpu.device_timer().unwrap().expect("CUDA device timer unavailable");
+        for _ in 0..reps { f(); }
+        timer.stop().unwrap();
+        samples.push(timer.elapsed().unwrap().as_secs_f64() * 1000.0 / reps as f64);
+    }
+    samples.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    samples[samples.len() / 2]
+}
+
+/// Relative L2 error and non-finite count between two equal-length f32 device buffers, copied back in chunks.
+fn grouped_probe_rel_err(gpu: &dyn Backend, a: &Buf, b: &Buf, chunk: usize) -> (f64, usize) {
+    assert_eq!(a.len(), b.len(), "buffers of different sizes");
+    let total = a.len() / 4;
+    let (mut num, mut den, mut nf, mut off) = (0f64, 0f64, 0usize, 0usize);
+    while off < total {
+        let n = chunk.min(total - off);
+        let va = gpu.get::<f32>(a, off, n).unwrap();
+        let vb = gpu.get::<f32>(b, off, n).unwrap();
+        for (&x, &y) in va.iter().zip(&vb) {
+            if !x.is_finite() || !y.is_finite() { nf += 1; }
+            num += f64::from(x - y).powi(2);
+            den += f64::from(y).powi(2);
+        }
+        off += n;
+    }
+    ((num / den.max(1e-30)).sqrt(), nf)
+}
+
+/// GPU probe (ignored): experimental grouped-expert cuBLASLt f16 path vs the fused `gemm_grouped` on the local Qwen4
+/// IQ4_XS expert shapes (layer 0 gate/up 512x2048, down 2048x512, 256 experts), chunk 4096 k=8 with uniform and skewed
+/// routing. Measures fused and cuBLASLt paths per matrix and per layer with CUDA events, checks output parity, and
+/// projects the effect onto the Qwen4 1369.6 ms prefill profile (routed experts 411.3 ms, 30%). Skips cleanly when
+/// `STRATA_MODEL` is missing or has another shape/type, CUDA is unavailable, or cuBLASLt does not load.
+/// `STRATA_MODEL=/mnt/models/nokeepai/Qwen4-35B-A3B-Unbound-GGUF/IQ4_XS/Qwen4-35B-A3B-Unbound-IQ4_XS-00001-of-00002.gguf`
+/// `strata-gpu-lock cargo test --locked --test kernels cublas_grouped_experts_probe -- --ignored --nocapture`
+#[test]
+#[ignore = "GPU: cuBLASLt grouped-expert probe on local Qwen4 IQ4_XS shapes; run manually with STRATA_MODEL"]
+fn cublas_grouped_experts_probe() {
+    let Some(p) = common::model_path() else { return };
+    let g = match Gguf::open_with_moe_options(&p, rusting_strata::gguf::MoeOptions { defer_preload: true, ..Default::default() }) {
+        Ok(g) => g,
+        Err(e) => { eprintln!("SKIP: cannot open {}: {e:#}", p.display()); return; }
+    };
+    const NE: usize = 256;
+    const CHUNK: usize = 4096;
+    const K: usize = 8;
+    const MATS: [(&str, usize, usize); 3] = [("ffn_gate_exps", 512, 2048), ("ffn_up_exps", 512, 2048), ("ffn_down_exps", 2048, 512)];
+    for &(suffix, rows, cols) in &MATS {
+        let name = format!("blk.0.{suffix}.weight");
+        let Some(info) = g.tensors.get(&name) else { eprintln!("SKIP: missing {name} in {}", p.display()); return; };
+        if info.dims != [cols as u64, rows as u64, NE as u64] || GgmlType::from_u32(info.ty).ok() != Some(GgmlType::IQ4XS) {
+            eprintln!("SKIP: {name} is dims {:?} type {}; expected [{cols}, {rows}, {NE}] IQ4_XS", info.dims, info.ty);
+            return;
+        }
+    }
+    let gpu_own = match Gpu::new(0) {
+        Ok(g) => g,
+        Err(e) => { eprintln!("SKIP: cuda: {e:#}"); return; }
+    };
+    if !Gpu::test_cublaslt_present() { eprintln!("SKIP: cuBLASLt library unavailable"); return; }
+    let gpu: &dyn Backend = &gpu_own;
+    let ty = GgmlType::IQ4XS;
+    let scale = |name: &str| -> f32 {
+        name.strip_suffix(".weight")
+            .and_then(|stem| g.tensors.get(&format!("{stem}.scale")))
+            .filter(|st| st.ty == 0 && g.bytes(st).len() == 4)
+            .map(|st| f32::from_le_bytes(g.bytes(st).try_into().unwrap()))
+            .unwrap_or(1.0)
+    };
+    let (gate_name, up_name, down_name) = ("blk.0.ffn_gate_exps.weight", "blk.0.ffn_up_exps.weight", "blk.0.ffn_down_exps.weight");
+    let (gate_scale, up_scale, down_scale) = (scale(gate_name), scale(up_name), scale(down_name));
+    let upload = |name: &str| -> Buf {
+        let data = g.bytes(&g.tensors[name]);
+        let b = gpu.alloc(data.len()).unwrap();
+        gpu.htod(data, &b, 0).unwrap();
+        b
+    };
+    let gate_w = upload(gate_name);
+    let up_w = upload(up_name);
+    let down_w = upload(down_name);
+    let expert_bytes = |rows: usize, cols: usize| ty.row_bytes(cols as u64) * rows;
+    let (gate_eb, up_eb, down_eb) = (expert_bytes(512, 2048), expert_bytes(512, 2048), expert_bytes(2048, 512));
+    let (gate_w_bytes, up_w_bytes, down_w_bytes) = ((gate_w.len() / NE) as f64, (up_w.len() / NE) as f64, (down_w.len() / NE) as f64);
+    eprintln!("cuBLASLt grouped-expert probe: model {} (device {}, fused path {})",
+              p.display(), gpu.device(), if gpu.mmq(ty) { "int8 MMQ" } else { "f16 tensor cores" });
+    const ROUNDS: usize = 5;
+    const REPS: usize = 5;
+    const WARMUP: usize = 3;
+    const PROFILE_TOTAL_MS: f64 = 1369.6;
+    const PROFILE_MOE_MS: f64 = 411.3;
+    for &(label, hot, seed) in &[("uniform", None, 0x251u32), ("skewed-hot16", Some(16usize), 0x252u32)] {
+        let (xrow, counts) = grouped_probe_route(CHUNK, K, NE, hot, seed);
+        let pairs: usize = counts.iter().sum();
+        assert_eq!(pairs, CHUNK * K);
+        let active = counts.iter().filter(|&&c| c > 0).count();
+        let max_count = *counts.iter().max().unwrap();
+        let hidden = up(gpu, &xs(CHUNK * 2048));
+        let xrow_buf = up(gpu, &xrow);
+        let gate_tiles = grouped_probe_tiles(gate_w.addr(), gate_eb, &counts);
+        let up_tiles = grouped_probe_tiles(up_w.addr(), up_eb, &counts);
+        let down_tiles = grouped_probe_tiles(down_w.addr(), down_eb, &counts);
+        let gate_tiles_buf = up(gpu, &gate_tiles);
+        let up_tiles_buf = up(gpu, &up_tiles);
+        let down_tiles_buf = up(gpu, &down_tiles);
+        let ge_f = gpu.zeros::<f32>(pairs * 512).unwrap();
+        let ge_c = gpu.zeros::<f32>(pairs * 512).unwrap();
+        let ye_f = gpu.zeros::<f32>(pairs * 2048).unwrap();
+        let ye_c = gpu.zeros::<f32>(pairs * 2048).unwrap();
+        let mut s_gu = gpu_own.test_grouped_probe_scratch(512, 2048, max_count).unwrap();
+        let mut s_d = gpu_own.test_grouped_probe_scratch(2048, 512, max_count).unwrap();
+        eprintln!("\n[{label}] chunk {CHUNK} k {K}: {pairs} token-expert pairs, {active}/{NE} active experts, max {max_count} rows/expert");
+        let fused_gate = || {
+            gpu.gemm_grouped(ty, 512, 2048, gate_tiles_buf.addr(), &gate_tiles, hidden.addr(), 2048, CHUNK,
+                             xrow_buf.addr(), ge_f.addr(), 512, MOE_GATE_X).unwrap();
+        };
+        let fused_up = || {
+            gpu.gemm_grouped(ty, 512, 2048, up_tiles_buf.addr(), &up_tiles, hidden.addr(), 2048, CHUNK,
+                             xrow_buf.addr(), ge_f.addr(), 512, 1 | SAME_X | MOE_GATE_X).unwrap();
+        };
+        let fused_down = || {
+            gpu.gemm_grouped(ty, 2048, 512, down_tiles_buf.addr(), &down_tiles, ge_f.addr(), 512, pairs, 0,
+                             ye_f.addr(), 2048, 0).unwrap();
+        };
+        let probe = |s: &mut GroupedProbeScratch, rows: usize, cols: usize, tiles: &[u64], x: u64, x_stride: usize,
+                     xrow: u64, y: &Buf, y_stride: usize, act: i32, scale: f32| -> usize {
+            gpu_own.test_cublas_grouped_probe(s, ty, rows, cols, tiles, x, x_stride, xrow, y.addr(), y_stride, act, scale).unwrap()
+        };
+        let tol = if gpu.mmq(ty) { 2e-2 } else { 2e-3 };
+        // Parity: fused vs cuBLASLt on the same inputs, full outputs, rel L2 (f16 accumulation order differs).
+        fused_gate();
+        let calls = probe(&mut s_gu, 512, 2048, &gate_tiles, hidden.addr(), 2048, xrow_buf.addr(), &ge_c, 512, 0, gate_scale);
+        assert_eq!(calls, active, "[{label}] gate active expert groups");
+        let (err, nf) = grouped_probe_rel_err(gpu, &ge_f, &ge_c, 1 << 20);
+        eprintln!("[{label}] parity gate  act 0: rel_l2 {err:.2e}, nonfinite {nf} (tolerance {tol:.0e})");
+        assert!(nf == 0 && err <= f64::from(tol), "[{label}] gate parity: rel_l2 {err}, {nf} nonfinite");
+        gpu.sync().unwrap();
+        gpu.dtod(&ge_f, 0, &ge_c, 0, pairs * 512 * 4).unwrap();
+        gpu.sync().unwrap();
+        fused_up();
+        let calls = probe(&mut s_gu, 512, 2048, &up_tiles, hidden.addr(), 2048, xrow_buf.addr(), &ge_c, 512, 1, up_scale);
+        assert_eq!(calls, active, "[{label}] up active expert groups");
+        let (err, nf) = grouped_probe_rel_err(gpu, &ge_f, &ge_c, 1 << 20);
+        eprintln!("[{label}] parity up    act 1: rel_l2 {err:.2e}, nonfinite {nf} (tolerance {tol:.0e})");
+        assert!(nf == 0 && err <= f64::from(tol), "[{label}] up parity: rel_l2 {err}, {nf} nonfinite");
+        fused_down();
+        let calls = probe(&mut s_d, 2048, 512, &down_tiles, ge_f.addr(), 512, 0, &ye_c, 2048, 0, down_scale);
+        assert_eq!(calls, active, "[{label}] down active expert groups");
+        let (err, nf) = grouped_probe_rel_err(gpu, &ye_f, &ye_c, 1 << 20);
+        eprintln!("[{label}] parity down  act 0: rel_l2 {err:.2e}, nonfinite {nf} (tolerance {tol:.0e})");
+        assert!(nf == 0 && err <= f64::from(tol), "[{label}] down parity: rel_l2 {err}, {nf} nonfinite");
+        // act = 2 shares the same scatter path; check it on down with a non-zero residual.
+        gpu.sync().unwrap();
+        gpu.dtod(&ye_f, 0, &ye_c, 0, pairs * 2048 * 4).unwrap();
+        gpu.sync().unwrap();
+        gpu.gemm_grouped(ty, 2048, 512, down_tiles_buf.addr(), &down_tiles, ge_f.addr(), 512, pairs, 0,
+                         ye_f.addr(), 2048, 2).unwrap();
+        let calls = probe(&mut s_d, 2048, 512, &down_tiles, ge_f.addr(), 512, 0, &ye_c, 2048, 2, down_scale);
+        assert_eq!(calls, active, "[{label}] down act 2 active expert groups");
+        let (err, nf) = grouped_probe_rel_err(gpu, &ye_f, &ye_c, 1 << 20);
+        eprintln!("[{label}] parity down  act 2: rel_l2 {err:.2e}, nonfinite {nf} (tolerance {tol:.0e})");
+        assert!(nf == 0 && err <= f64::from(tol), "[{label}] down act2 parity: rel_l2 {err}, {nf} nonfinite");
+        // Warm both paths, then time per matrix and the full gate+up+down sequence with CUDA events.
+        for _ in 0..WARMUP {
+            fused_gate(); fused_up(); fused_down();
+            probe(&mut s_gu, 512, 2048, &gate_tiles, hidden.addr(), 2048, xrow_buf.addr(), &ge_c, 512, 0, gate_scale);
+            probe(&mut s_gu, 512, 2048, &up_tiles, hidden.addr(), 2048, xrow_buf.addr(), &ge_c, 512, 1, up_scale);
+            probe(&mut s_d, 2048, 512, &down_tiles, ge_c.addr(), 512, 0, &ye_c, 2048, 0, down_scale);
+        }
+        let fused_gate_ms = grouped_probe_time(gpu, ROUNDS, REPS, || fused_gate());
+        let fused_up_ms = grouped_probe_time(gpu, ROUNDS, REPS, || fused_up());
+        let fused_down_ms = grouped_probe_time(gpu, ROUNDS, REPS, || fused_down());
+        let fused_layer_ms = grouped_probe_time(gpu, ROUNDS, REPS, || { fused_gate(); fused_up(); fused_down(); });
+        let cublas_gate_ms = grouped_probe_time(gpu, ROUNDS, REPS, || {
+            probe(&mut s_gu, 512, 2048, &gate_tiles, hidden.addr(), 2048, xrow_buf.addr(), &ge_c, 512, 0, gate_scale);
+        });
+        let cublas_up_ms = grouped_probe_time(gpu, ROUNDS, REPS, || {
+            probe(&mut s_gu, 512, 2048, &up_tiles, hidden.addr(), 2048, xrow_buf.addr(), &ge_c, 512, 1, up_scale);
+        });
+        let cublas_down_ms = grouped_probe_time(gpu, ROUNDS, REPS, || {
+            probe(&mut s_d, 2048, 512, &down_tiles, ge_c.addr(), 512, 0, &ye_c, 2048, 0, down_scale);
+        });
+        let cublas_layer_ms = grouped_probe_time(gpu, ROUNDS, REPS, || {
+            probe(&mut s_gu, 512, 2048, &gate_tiles, hidden.addr(), 2048, xrow_buf.addr(), &ge_c, 512, 0, gate_scale);
+            probe(&mut s_gu, 512, 2048, &up_tiles, hidden.addr(), 2048, xrow_buf.addr(), &ge_c, 512, 1, up_scale);
+            probe(&mut s_d, 2048, 512, &down_tiles, ge_c.addr(), 512, 0, &ye_c, 2048, 0, down_scale);
+        });
+        let sp = |a: f64, b: f64| a / b.max(f64::MIN_POSITIVE);
+        eprintln!("[{label}] {:>22} {:>10} {:>10} {:>9}", "", "fused ms", "cuBLAS ms", "speedup");
+        eprintln!("[{label}] gate 512x2048 act 0  {:10.3} {:10.3} {:8.2}x", fused_gate_ms, cublas_gate_ms, sp(fused_gate_ms, cublas_gate_ms));
+        eprintln!("[{label}] up   512x2048 act 1  {:10.3} {:10.3} {:8.2}x", fused_up_ms, cublas_up_ms, sp(fused_up_ms, cublas_up_ms));
+        eprintln!("[{label}] down 2048x512 act 0  {:10.3} {:10.3} {:8.2}x", fused_down_ms, cublas_down_ms, sp(fused_down_ms, cublas_down_ms));
+        let (fused_sum, cublas_sum) = (fused_gate_ms + fused_up_ms + fused_down_ms, cublas_gate_ms + cublas_up_ms + cublas_down_ms);
+        eprintln!("[{label}] per-layer total (gate+up+down): fused {:.3} ms (sum {:.3}), cuBLASLt {:.3} ms (sum {:.3}), speedup {:.2}x ({})",
+                  fused_layer_ms, fused_sum, cublas_layer_ms, cublas_sum, sp(fused_layer_ms, cublas_layer_ms),
+                  if cublas_layer_ms < fused_layer_ms { "cuBLASLt faster" } else { "fused faster" });
+        eprintln!("[{label}] effective raw weight bandwidth: gate fused {:.0} / cuBLASLt {:.0} GB/s, up {:.0} / {:.0} GB/s, down {:.0} / {:.0} GB/s",
+                  active as f64 * gate_w_bytes / fused_gate_ms / 1e6, active as f64 * gate_w_bytes / cublas_gate_ms / 1e6,
+                  active as f64 * up_w_bytes / fused_up_ms / 1e6, active as f64 * up_w_bytes / cublas_up_ms / 1e6,
+                  active as f64 * down_w_bytes / fused_down_ms / 1e6, active as f64 * down_w_bytes / cublas_down_ms / 1e6);
+        let flops = 2.0 * pairs as f64 * 512.0 * 2048.0;
+        eprintln!("[{label}] effective compute: gate fused {:.1} / cuBLASLt {:.1} TFLOP/s, up {:.1} / {:.1} TFLOP/s, down {:.1} / {:.1} TFLOP/s",
+                  flops / fused_gate_ms / 1e9, flops / cublas_gate_ms / 1e9, flops / fused_up_ms / 1e9, flops / cublas_up_ms / 1e9,
+                  flops / fused_down_ms / 1e9, flops / cublas_down_ms / 1e9);
+        let speedup = sp(fused_layer_ms, cublas_layer_ms);
+        let moe_proj = PROFILE_MOE_MS / speedup;
+        let total_proj = PROFILE_TOTAL_MS - PROFILE_MOE_MS + moe_proj;
+        let delta = total_proj - PROFILE_TOTAL_MS;
+        eprintln!("[{label}] projected Qwen4 prefill (1369.6 ms chunk, routed experts 411.3 ms = 30%): routed experts {:.1} -> {:.1} ms, total {:.1} -> {:.1} ms ({:+.1} ms, {:+.1}%)",
+                  PROFILE_MOE_MS, moe_proj, PROFILE_TOTAL_MS, total_proj, delta, delta / PROFILE_TOTAL_MS * 100.0);
+    }
 }
 
 /// Regression for #34: a `!same` dense GEMM must invalidate all three cached x representations before it returns,

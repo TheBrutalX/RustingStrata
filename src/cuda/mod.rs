@@ -257,6 +257,26 @@ impl CublasPrefill {
     fn new() -> Self { Self { cap: AtomicUsize::new(cublas_scratch_cap()), ..Default::default() } }
 }
 
+/// Scratch of the `#[doc(hidden)]` grouped-expert cuBLASLt probe
+/// (`tests/kernels.rs::cublas_grouped_experts_probe`, issue #251). `test_grouped_probe_scratch` allocates it
+/// through `Backend::alloc` (so the backend's floor/quota checks apply), and the probe reuses it across every
+/// active expert and repeated call. Not used by the engine.
+#[doc(hidden)]
+pub struct GroupedProbeScratch {
+    /// f16 copy of one expert's weight matrix `[rows, cols]`.
+    w: Buf,
+    /// f16 gathered x rows `[max_count, cols]`.
+    x: Buf,
+    /// f32 cuBLASLt result `[max_count, rows]`.
+    c: Buf,
+    /// f16 copy of `c` for `blas_scatter_d` (which consumes f16).
+    c16: Buf,
+    /// cuBLASLt workspace.
+    ws: Buf,
+    /// Persistent heuristic algorithm cache keyed by `[m, n, k, ld_c]`.
+    algos: HashMap<[u64; 4], cublas::Algo>,
+}
+
 const RING: usize = 64 << 20;
 
 /// Smaller copies take the driver's pageable path (staged before the call returns).
@@ -1488,6 +1508,85 @@ impl Gpu {
             _ => launch!(self, &kn, cfg((rows as u32, 1), 256, 0), wd, out, cols as i32, 1.0f32),
         }
         Ok(())
+    }
+
+    /// Test hook for `tests/kernels.rs::cublas_grouped_experts_probe`: whether a cuBLASLt library loads.
+    #[doc(hidden)]
+    pub fn test_cublaslt_present() -> bool { cublas::present() }
+
+    /// Test hook for `tests/kernels.rs::cublas_grouped_experts_probe`: allocate the grouped-probe scratch for one
+    /// expert matrix `rows x cols` and the largest active row count, through the backend allocator.
+    #[doc(hidden)]
+    pub fn test_grouped_probe_scratch(&self, rows: usize, cols: usize, max_count: usize) -> anyhow::Result<GroupedProbeScratch> {
+        anyhow::ensure!(cublas::present(), "cuBLASLt library unavailable");
+        anyhow::ensure!(rows > 0 && cols > 0 && max_count > 0, "grouped probe: empty scratch shape");
+        let w = rows.checked_mul(cols).and_then(|n| n.checked_mul(2)).context("grouped probe: weight scratch overflow")?;
+        let x = max_count.checked_mul(cols).and_then(|n| n.checked_mul(2)).context("grouped probe: x scratch overflow")?;
+        let c = max_count.checked_mul(rows).and_then(|n| n.checked_mul(4)).context("grouped probe: result scratch overflow")?;
+        let c16 = max_count.checked_mul(rows).and_then(|n| n.checked_mul(2)).context("grouped probe: f16 result scratch overflow")?;
+        Ok(GroupedProbeScratch {
+            w: self.alloc(w)?,
+            x: self.alloc(x)?,
+            c: self.alloc(c)?,
+            c16: self.alloc(c16)?,
+            ws: self.alloc(cublas::WORKSPACE_BYTES)?,
+            algos: HashMap::new(),
+        })
+    }
+
+    /// Test hook for `tests/kernels.rs::cublas_grouped_experts_probe`: run one grouped-expert matrix through the
+    /// experimental cuBLASLt path. `tiles_host` is the prefill tile list `[weight_ptr, m0 | count << 32]` in expert
+    /// order; contiguous tiles of one expert are merged into one group. Per active expert: dequantize its weight to
+    /// f16 scratch, gather its x rows to f16 (`x_gather_h`), run `cublas::matmul` (`Y = W^T X`, f16 A/B and f32 C),
+    /// narrow the f32 result to f16 (`x_to_f16`, because `blas_scatter_d` consumes f16) and scatter it into `y` with
+    /// `blas_scatter_d` (act 0/1/2). All launches and the cuBLASLt call stay on the main stream; returns the number of
+    /// active expert groups. Not used by the engine.
+    #[allow(clippy::too_many_arguments)]
+    #[doc(hidden)]
+    pub fn test_cublas_grouped_probe(&self, scratch: &mut GroupedProbeScratch, ty: GgmlType, rows: usize, cols: usize,
+                                     tiles_host: &[u64], x: u64, x_stride: usize, xrow: u64, y: u64, y_stride: usize,
+                                     act: i32, w_scale: f32) -> anyhow::Result<usize> {
+        anyhow::ensure!(tiles_host.len() % 2 == 0, "grouped probe: odd tile list");
+        anyhow::ensure!(rows > 0 && cols > 0 && rows % 4 == 0 && cols % 8 == 0, "grouped probe: unsupported shape {rows}x{cols}");
+        anyhow::ensure!((0..=2).contains(&act), "grouped probe: act {act}");
+        anyhow::ensure!(self.nb.load(Relaxed) == usize::MAX, "grouped probe: must run outside batch/beside");
+        let kn = cublas_dequant_kernel(ty).context("grouped probe: unsupported weight type")?;
+        anyhow::ensure!(scratch.w.len() >= rows * cols * 2, "grouped probe: weight scratch too small");
+        self.ctx.bind_to_thread()?;
+        let stream = self.stream.cu_stream() as *mut std::ffi::c_void;
+        let mut calls = 0usize;
+        let mut i = 0usize;
+        while i * 2 < tiles_host.len() {
+            let w = tiles_host[2 * i];
+            let m0 = tiles_host[2 * i + 1] as u32 as usize;
+            let mut cnt = (tiles_host[2 * i + 1] >> 32) as u32 as usize;
+            i += 1;
+            while i * 2 < tiles_host.len() && tiles_host[2 * i] == w
+                && tiles_host[2 * i + 1] as u32 as usize == m0 + cnt
+            {
+                cnt += (tiles_host[2 * i + 1] >> 32) as u32 as usize;
+                i += 1;
+            }
+            if cnt == 0 { continue; }
+            anyhow::ensure!(m0.checked_add(cnt).is_some(), "grouped probe: row range overflow");
+            anyhow::ensure!(scratch.x.len() >= cnt * cols * 2 && scratch.c.len() >= cnt * rows * 4
+                && scratch.c16.len() >= cnt * rows * 2, "grouped probe: scratch too small for {cnt} rows");
+            match ty {
+                GgmlType::IQ4XS | GgmlType::Q5K => launch!(self, &kn, cfg((rows as u32, 1), 256, 0), w, scratch.w.addr(), cols as i32),
+                _ => launch!(self, &kn, cfg((rows as u32, 1), 256, 0), w, scratch.w.addr(), cols as i32, 1.0f32),
+            }
+            launch!(self, "x_gather_h", Self::grid(cnt * cols), x, x_stride as i32, xrow, m0 as i32, cnt as i32, cols as i32, scratch.x.addr());
+            cublas::matmul(stream, rows, cnt, cols, rows, scratch.w.addr(), scratch.x.addr(),
+                           scratch.c.addr(), scratch.c.addr(), w_scale, 0.0, &mut scratch.algos,
+                           scratch.ws.addr() as *mut std::ffi::c_void, cublas::WORKSPACE_BYTES)
+                .map_err(|e| anyhow::anyhow!("grouped probe: cuBLASLt matmul: {e}"))?;
+            launch!(self, "x_to_f16", Self::grid(cnt * rows / 4), scratch.c.addr(), rows as i32, cnt as i32, rows as i32, scratch.c16.addr());
+            let y_off = (m0 as u64) * (y_stride as u64) * 4;
+            launch!(self, "blas_scatter_d", Self::grid(cnt * rows / 4), scratch.c16.addr(), y + y_off, y_stride as i32,
+                    rows as i32, act, (cnt * rows) as i32);
+            calls += 1;
+        }
+        Ok(calls)
     }
 
     /// Test hooks for `tests/kernels.rs::q8_cache_invalidation_before_cublas_dispatch`: the three cached x keys
