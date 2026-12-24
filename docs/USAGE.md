@@ -499,12 +499,14 @@ naming the flag, regardless of which name was used.
 - `--spec-type` works with `--parallel > 1` (one drafter per slot, verified one slot at a time); `--mtp` also works
   there and combines with the lookup in the hybrid path. Inkling 2 drafts with `--draft-model` (a DSpark file) and
   `--spec-type`, on the GPU only, and ignores `--mtp`/`--mtp-model` with a warning.
-- `STRATA_PREFILL_CUBLAS=1` (CUDA, opt-in) runs the dense prefill GEMM of IQ4_XS/Q5_K weights as a whole-matrix
-  dequantization to f16 followed by a cuBLASLt f16 GEMM, instead of the fused m8n8k4 kernel. On a V100 the measured
-  prompt processing is about 1.6-1.9x faster (27B IQ4_XS: 478 to 764 tok/s at 512 tokens, 424 to 707 at 49k). It is
-  off by default because the accumulation order can change near-tie greedy tokens. `STRATA_PREFILL_CUBLAS_SCRATCH_MB`
-  caps each scratch buffer (default 256 MiB, 0 = no cap); a missing library or an over-cap matrix falls back to the
-  fused kernel. `STRATA_PREFILL_CUBLAS=0` disables it.
+- `STRATA_PREFILL_CUBLAS=1` (CUDA, opt-in) runs the dense prefill GEMM of every CUDA-supported integer quant type
+  (`Q8_0`, `Q4_0`/`Q4_1`/`Q5_0`/`Q5_1`, `Q2_0`, `Q2_K`..`Q6_K`, `IQ1_S`..`IQ4_NL`, `TQ1_0`/`TQ2_0`/`PTQ1_0`, `NVFP4`,
+  `MXFP4`) as a whole-matrix dequantization to f16 followed by a cuBLASLt f16 GEMM, instead of the fused m8n8k4
+  kernel. Float, trellis and non-CUDA types stay on the fused path. On a V100 the measured prompt processing was about
+  1.6-1.9x faster (27B IQ4_XS: 478 to 764 tok/s at 512 tokens, 424 to 707 at 49k; those numbers predate the wider type
+  support). It is off by default because the accumulation order can change near-tie greedy tokens.
+  `STRATA_PREFILL_CUBLAS_SCRATCH_MB` caps each scratch buffer (default 256 MiB, 0 = no cap); a missing library or an
+  over-cap matrix falls back to the fused kernel. `STRATA_PREFILL_CUBLAS=0` disables it.
 - Inkling 2 drafts with `--draft-model` (a DSpark file) and `--spec-type`, on the GPU only. It ignores `--mtp` and
   `--mtp-model` with a warning.
 

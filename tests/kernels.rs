@@ -8,6 +8,9 @@ fn xs(n: usize) -> Vec<f32> {
     (0..n).map(|i| ((i as f32 * 0.7548777).fract() - 0.5) * 2.0).collect()
 }
 
+/// CUDA-supported integer quant types accepted by the cuBLASLt dense prefill path (`ITYPES` in kernels.cu).
+fn cublas_dense_type(ty: GgmlType) -> bool { ty.gpu("cuda") && !ty.float_x() }
+
 /// x as the integer GEMV path sees it: int8 per 32 elements with scale max|x| / 127 (float weight types read x as is).
 fn as_seen(ty: GgmlType, x: &[f32]) -> Vec<f32> {
     if ty.float_x() { return x.to_vec(); }
@@ -511,10 +514,117 @@ fn gemm_matches_reference_for_every_type() {
     }
 }
 
-/// GPU test (ignored by default): the cuBLASLt prefill path dequantizes IQ4_XS/Q5_K to f16 and runs the GEMM through
-/// cuBLASLt. Compare act 0/1/2 (with `SAME_X` reuse), the dequantizer, and the mixed-quant `SAME_X` invalidation
-/// against per-row dot products of the f16-rounded weights and inputs. Run on the Orca model, once with the path on
-/// and once with the fused fallback:
+/// Check one tensor against the cuBLASLt dense prefill reference: `test_dequant_h` emits unscaled f16 before the
+/// tensor `scale` (the GEMM applies it via `w_scale`/alpha, as the fused epilogue does), so the raw f16 is compared
+/// against the unscaled CPU row and against scaled f32 dequant; the GEMM references use the unscaled f16 weights
+/// with the tensor scale applied to the dot product.
+fn cublas_check_tensor(gpu: &dyn Backend, gpu_own: &rusting_strata::cuda::Gpu, name: &str, t: Tensor<'_>,
+                       rows_cap: usize, nd: usize) {
+    fn silu(x: f32) -> f32 { x / (1.0 + (-x).exp()) }
+    // A second x pattern, for the mixed-quant/SAME_X check.
+    fn xs2(n: usize) -> Vec<f32> { (0..n).map(|i| ((i as f32 * 0.6180339887).fract() - 0.5) * 2.0).collect() }
+    let check = |what: &str, got: &[f32], want: &[f32]| {
+        let e = rel_l2(got, want);
+        let nf = got.iter().filter(|v| !v.is_finite()).count();
+        eprintln!("{what}: rel err {e:.2e} (nonfinite {nf})");
+        assert!(nf == 0 && e <= 2e-4, "{what}: rel err {e}, {nf} nonfinite");
+    };
+    let rows = t.rows.min(rows_cap);
+    let bytes = t.row_bytes() * rows;
+    let b = gpu.alloc(bytes).unwrap();
+    gpu.htod(&t.data[..bytes], &b, 0).unwrap();
+    let dt = GpuTensor::new(t.ty, rows, t.cols, b).with_scale(t.scale);
+    let t_raw = Tensor { scale: 1.0, ..t };
+    // Dequantizer alone: `test_dequant_h` emits raw f16 (no tensor scale) against the unscaled CPU row, and scaled
+    // in f32 against the trusted f32 dequantizer (which applies `dt.scale`). No double f16 rounding of the scale.
+    let wb = gpu.zeros::<u16>(rows * t.cols).unwrap();
+    gpu_own.test_dequant_h(t.ty, dt.ptr, rows, t.cols, wb.addr()).unwrap();
+    let wh = down::<u16>(gpu, &wb);
+    let dq = gpu.zeros::<f32>(rows * t.cols).unwrap();
+    gpu.dequant(&dt, rows, dq.addr()).unwrap();
+    let df = down::<f32>(gpu, &dq);
+    let mut wr = vec![0f32; t.cols];
+    let mut dmax = 0f32;
+    for r in 0..rows {
+        t_raw.row(r, &mut wr);
+        for (c, &v) in wr.iter().enumerate() {
+            let got = half::f16::from_bits(wh[r * t.cols + c]).to_f32();
+            dmax = dmax.max((got - f16r(v)).abs());
+        }
+    }
+    // The trusted f32 dequantizer for the same rows: isolates a dequant_h bug from the CPU row reader.
+    let mut gmax = 0f32;
+    let wmax = df.iter().fold(0f32, |m, v| m.max(v.abs()));
+    for (g, f) in wh.iter().zip(&df) {
+        gmax = gmax.max((half::f16::from_bits(*g).to_f32() * t.scale - *f).abs());
+    }
+    eprintln!("{:8} {name}: dequant_h vs cpu max diff {dmax:.3e}, vs gpu f32*scale {gmax:.3e} (scale {wmax:.3e}, tensor scale {:.3e})",
+              t.ty.name(), t.scale);
+    // f16 rounding of the same f32 dequant values; no accumulation, so the only difference can be the rounding.
+    assert!(dmax <= 1e-5, "{} dequant_h ({name}): max diff {dmax}", t.ty.name());
+    assert!(gmax <= 5e-3 * wmax.max(1.0), "{} dequant_h ({name}): gpu f32 diff {gmax}", t.ty.name());
+
+    // The f16-rounded unscaled rows, then the reference dot product for each position scaled by the tensor scale
+    // (the cuBLASLt alpha / fused epilogue), so no scaled weight is f16-rounded a second time.
+    let wr16: Vec<Vec<f32>> = (0..rows).map(|r| { t_raw.row(r, &mut wr); wr.iter().map(|&v| f16r(v)).collect() }).collect();
+    let x = xs(nd * t.cols);
+    let dot = |i: usize, r: usize| -> f32 {
+        let xv = &x[i * t.cols..][..t.cols];
+        let sum: f32 = wr16[r].iter().zip(xv).map(|(a, b)| *a * f16r(*b)).sum();
+        sum * t.scale
+    };
+    let want0: Vec<f32> = (0..nd * rows).map(|k| dot(k / rows, k % rows)).collect();
+    let dx = up(gpu, &x);
+    let mut y = gpu.zeros::<f32>(nd * rows).unwrap();
+    gpu.gemm_dense(&dt, nd, dx.addr(), t.cols, y.addr(), rows, 0).unwrap();
+    check(&format!("{:8} {name} act 0", t.ty.name()), &down::<f32>(gpu, &y), &want0);
+
+    // act = 1 and 2 with SAME_X: x is unchanged, so the f16 copy must be reused and the epilogues must match.
+    let gate: Vec<f32> = (0..nd * rows).map(|i| ((i as f32 * 0.37).sin())).collect();
+    let mut y1 = gpu.zeros::<f32>(nd * rows).unwrap();
+    gpu.put(&gate, &y1, 0).unwrap();
+    gpu.gemm_dense(&dt, nd, dx.addr(), t.cols, y1.addr(), rows, 1 | SAME_X).unwrap();
+    let want1: Vec<f32> = gate.iter().zip(&want0).map(|(g, v)| silu(*g) * *v).collect();
+    check(&format!("{:8} {name} act 1 SAME_X", t.ty.name()), &down::<f32>(gpu, &y1), &want1);
+
+    let resid: Vec<f32> = (0..nd * rows).map(|i| ((i as f32 * 0.11).cos())).collect();
+    let mut y2 = gpu.zeros::<f32>(nd * rows).unwrap();
+    gpu.put(&resid, &y2, 0).unwrap();
+    gpu.gemm_dense(&dt, nd, dx.addr(), t.cols, y2.addr(), rows, 2 | SAME_X).unwrap();
+    let want2: Vec<f32> = resid.iter().zip(&want0).map(|(r, v)| *r + *v).collect();
+    check(&format!("{:8} {name} act 2 SAME_X", t.ty.name()), &down::<f32>(gpu, &y2), &want2);
+
+    // Mixed-quant SAME_X: a cuBLAS consumer primes the f16-x cache with X1; a non-cuBLAS producer (F32) then
+    // reads X2 from the same address with same = false, which must invalidate it; the next cuBLAS-eligible
+    // consumer asks for SAME_X and must use X2, not the stale X1 copy.
+    let x1 = xs(nd * t.cols);
+    let x2 = xs2(nd * t.cols);
+    let xbuf = up(gpu, &x1);
+    let mut yp = gpu.zeros::<f32>(nd * rows).unwrap();
+    gpu.gemm_dense(&dt, nd, xbuf.addr(), t.cols, yp.addr(), rows, 0).unwrap();
+    gpu.put(&x2, &xbuf, 0).unwrap();
+    let frows = rows.min(16);
+    let fdata: Vec<f32> = (0..frows * t.cols).map(|i| ((i as f32 * 0.013).sin()) * 0.1).collect();
+    let fb = up(gpu, &fdata);
+    let df32 = GpuTensor::new(GgmlType::F32, frows, t.cols, fb);
+    let mut yf = gpu.zeros::<f32>(nd * frows).unwrap();
+    gpu.gemm_dense(&df32, nd, xbuf.addr(), t.cols, yf.addr(), frows, 0).unwrap();
+    let mut ymix = gpu.zeros::<f32>(nd * rows).unwrap();
+    gpu.gemm_dense(&dt, nd, xbuf.addr(), t.cols, ymix.addr(), rows, SAME_X).unwrap();
+    let want_mix: Vec<f32> = (0..nd * rows).map(|k| {
+        let (i, r) = (k / rows, k % rows);
+        let xv = &x2[i * t.cols..][..t.cols];
+        let sum: f32 = wr16[r].iter().zip(xv).map(|(a, b)| *a * f16r(*b)).sum();
+        sum * t.scale
+    }).collect();
+    check(&format!("{:8} {name} mixed-quant SAME_X", t.ty.name()), &down::<f32>(gpu, &ymix), &want_mix);
+}
+
+/// GPU test (ignored by default): the cuBLASLt prefill path dequantizes every eligible CUDA integer quant type in the
+/// model to f16 and runs the GEMM through cuBLASLt. Compare act 0/1/2 (with `SAME_X` reuse), the dequantizer, and
+/// the mixed-quant `SAME_X` invalidation against per-row dot products of the f16-rounded weights and inputs, with the
+/// tensor scale applied through the GEMM alpha. Also checks a synthetic scaled NVFP4 tensor. Run on a mixed-quant
+/// model, once with the path on and once with the fused fallback:
 /// `STRATA_MODEL=<orca> STRATA_PREFILL_CUBLAS=1 cargo test --test kernels cublas_prefill -- --ignored --nocapture`
 /// `STRATA_MODEL=<orca> STRATA_PREFILL_CUBLAS=0 cargo test --test kernels cublas_prefill -- --ignored --nocapture`
 #[test]
@@ -532,114 +642,30 @@ fn cublas_prefill_gemm_matches_reference() {
     let mut seen = std::collections::BTreeSet::new();
     // 64 output rows and 96 positions: enough for the cuBLASLt path (>= 64 positions), small enough for a CPU reference.
     let (rows_cap, nd) = (64usize, 96usize);
-    fn silu(x: f32) -> f32 { x / (1.0 + (-x).exp()) }
-    // A second x pattern, for the mixed-quant/SAME_X check.
-    fn xs2(n: usize) -> Vec<f32> { (0..n).map(|i| ((i as f32 * 0.6180339887).fract() - 0.5) * 2.0).collect() }
-    let check = |what: &str, got: &[f32], want: &[f32]| {
-        let e = rel_l2(got, want);
-        let nf = got.iter().filter(|v| !v.is_finite()).count();
-        eprintln!("{what}: rel err {e:.2e} (nonfinite {nf})");
-        assert!(nf == 0 && e <= 2e-4, "{what}: rel err {e}, {nf} nonfinite");
-    };
     for (name, info) in &g.tensors {
         let Ok(ty) = GgmlType::from_u32(info.ty) else { continue };
-        if !matches!(ty, GgmlType::IQ4XS | GgmlType::Q5K) || info.dims.len() != 2 || info.dims[0] % 256 != 0
+        if !cublas_dense_type(ty) || info.dims.len() != 2 || info.dims[0] % 256 != 0
             || !seen.insert(ty.name()) { continue; }
         let t = w.get(name).unwrap();
-        let rows = t.rows.min(rows_cap);
-        let b = gpu.alloc(t.data.len()).unwrap();
-        gpu.htod(t.data, &b, 0).unwrap();
-        let dt = GpuTensor::new(t.ty, rows, t.cols, b);
-        // Dequantizer alone: every f16 value against the CPU row and against the trusted f32 dequantizer.
-        let wb = gpu.zeros::<u16>(rows * t.cols).unwrap();
-        gpu_own.test_dequant_h(t.ty, dt.ptr, rows, t.cols, wb.addr()).unwrap();
-        let wh = down::<u16>(gpu, &wb);
-        let dq = gpu.zeros::<f32>(rows * t.cols).unwrap();
-        gpu.dequant(&dt, rows, dq.addr()).unwrap();
-        let df = down::<f32>(gpu, &dq);
-        let mut wr = vec![0f32; t.cols];
-        let mut dmax = 0f32;
-        for r in 0..rows {
-            t.row(r, &mut wr);
-            for (c, &v) in wr.iter().enumerate() {
-                let got = half::f16::from_bits(wh[r * t.cols + c]).to_f32();
-                dmax = dmax.max((got - f16r(v)).abs());
-            }
-        }
-        // The trusted f32 dequantizer for the same rows: isolates a dequant_h bug from the CPU row reader.
-        let mut gmax = 0f32;
-        let wmax = df.iter().fold(0f32, |m, v| m.max(v.abs()));
-        for (g, f) in wh.iter().zip(&df) {
-            gmax = gmax.max((half::f16::from_bits(*g).to_f32() - *f).abs());
-        }
-        eprintln!("{:8} {name}: dequant_h vs cpu max diff {dmax:.3e}, vs gpu f32 {gmax:.3e} (scale {wmax:.3e})", ty.name());
-        // f16 rounding of the same f32 dequant values; no accumulation, so the only difference can be the rounding.
-        assert!(dmax <= 1e-5, "{} dequant_h ({name}): max diff {dmax}", ty.name());
-        assert!(gmax <= 5e-3 * wmax.max(1.0), "{} dequant_h ({name}): gpu f32 diff {gmax}", ty.name());
-
-        // The f16-rounded rows, then the reference dot product for each position.
-        let wr16: Vec<Vec<f32>> = (0..rows).map(|r| { t.row(r, &mut wr); wr.iter().map(|&v| f16r(v)).collect() }).collect();
-        let x = xs(nd * t.cols);
-        let dot = |i: usize, r: usize| -> f32 {
-            let xv = &x[i * t.cols..][..t.cols];
-            wr16[r].iter().zip(xv).map(|(a, b)| *a * f16r(*b)).sum()
-        };
-        let want0: Vec<f32> = (0..nd * rows).map(|k| dot(k / rows, k % rows)).collect();
-        let dx = up(gpu, &x);
-        let mut y = gpu.zeros::<f32>(nd * rows).unwrap();
-        gpu.gemm_dense(&dt, nd, dx.addr(), t.cols, y.addr(), rows, 0).unwrap();
-        check(&format!("{:8} {name} act 0", ty.name()), &down::<f32>(gpu, &y), &want0);
-
-        // act = 1 and 2 with SAME_X: x is unchanged, so the f16 copy must be reused and the epilogues must match.
-        let gate: Vec<f32> = (0..nd * rows).map(|i| ((i as f32 * 0.37).sin())).collect();
-        let mut y1 = gpu.zeros::<f32>(nd * rows).unwrap();
-        gpu.put(&gate, &y1, 0).unwrap();
-        gpu.gemm_dense(&dt, nd, dx.addr(), t.cols, y1.addr(), rows, 1 | SAME_X).unwrap();
-        let want1: Vec<f32> = gate.iter().zip(&want0).map(|(g, v)| silu(*g) * *v).collect();
-        check(&format!("{:8} {name} act 1 SAME_X", ty.name()), &down::<f32>(gpu, &y1), &want1);
-
-        let resid: Vec<f32> = (0..nd * rows).map(|i| ((i as f32 * 0.11).cos())).collect();
-        let mut y2 = gpu.zeros::<f32>(nd * rows).unwrap();
-        gpu.put(&resid, &y2, 0).unwrap();
-        gpu.gemm_dense(&dt, nd, dx.addr(), t.cols, y2.addr(), rows, 2 | SAME_X).unwrap();
-        let want2: Vec<f32> = resid.iter().zip(&want0).map(|(r, v)| *r + *v).collect();
-        check(&format!("{:8} {name} act 2 SAME_X", ty.name()), &down::<f32>(gpu, &y2), &want2);
-
-        // Mixed-quant SAME_X: a cuBLAS consumer primes the f16-x cache with X1; a non-cuBLAS producer (F32) then
-        // reads X2 from the same address with same = false, which must invalidate it; the next IQ4_XS/Q5_K consumer
-        // asks for SAME_X and must use X2, not the stale X1 copy.
-        let x1 = xs(nd * t.cols);
-        let x2 = xs2(nd * t.cols);
-        let xbuf = up(gpu, &x1);
-        let mut yp = gpu.zeros::<f32>(nd * rows).unwrap();
-        gpu.gemm_dense(&dt, nd, xbuf.addr(), t.cols, yp.addr(), rows, 0).unwrap();
-        gpu.put(&x2, &xbuf, 0).unwrap();
-        let frows = rows.min(16);
-        let fdata: Vec<f32> = (0..frows * t.cols).map(|i| ((i as f32 * 0.013).sin()) * 0.1).collect();
-        let fb = up(gpu, &fdata);
-        let df32 = GpuTensor::new(GgmlType::F32, frows, t.cols, fb);
-        let mut yf = gpu.zeros::<f32>(nd * frows).unwrap();
-        gpu.gemm_dense(&df32, nd, xbuf.addr(), t.cols, yf.addr(), frows, 0).unwrap();
-        let mut ymix = gpu.zeros::<f32>(nd * rows).unwrap();
-        gpu.gemm_dense(&dt, nd, xbuf.addr(), t.cols, ymix.addr(), rows, SAME_X).unwrap();
-        let want_mix: Vec<f32> = (0..nd * rows).map(|k| {
-            let (i, r) = (k / rows, k % rows);
-            let xv = &x2[i * t.cols..][..t.cols];
-            wr16[r].iter().zip(xv).map(|(a, b)| *a * f16r(*b)).sum()
-        }).collect();
-        check(&format!("{:8} {name} mixed-quant SAME_X", ty.name()), &down::<f32>(gpu, &ymix), &want_mix);
+        cublas_check_tensor(gpu, &gpu_own, name, t, rows_cap, nd);
     }
+    // Synthetic scaled NVFP4: a non-unit per-tensor scale (NVFP4 `<stem>.scale` / ModelOpt) must flow through the
+    // cuBLASLt GEMM alpha while `test_dequant_h` stays in unscaled f16 space.
+    let nvdata = random_tensor(GgmlType::NVFP4, rows_cap, 512, 0x249);
+    let nvt = Tensor { ty: GgmlType::NVFP4, rows: rows_cap, cols: 512, data: &nvdata, scale: 0.375 };
+    cublas_check_tensor(gpu, &gpu_own, "synthetic-NVFP4-scaled", nvt, rows_cap, nd);
     let (dispatches, peak) = (gpu_own.test_cublas_dispatches(), gpu_own.test_cublas_peak_bytes());
     eprintln!("cuBLASLt: {dispatches} dispatches, peak requested scratch {peak} bytes");
     if dispatches > 0 { assert!(peak > 0, "a cuBLASLt dispatch recorded no scratch"); }
-    if seen.len() < 2 { eprintln!("SKIP: expected both IQ4_XS and Q5_K in this model, saw {seen:?}"); return; }
+    if seen.len() < 2 { eprintln!("SKIP: expected at least two eligible CUDA integer quant types in this model, saw {seen:?}"); return; }
 }
 
-/// GPU test (ignored): a 1 MiB per-buffer scratch cap forces the fused path for an IQ4_XS/Q5_K weight that the
-/// default cap serves through cuBLASLt; both outputs match. Run alone on Orca:
-/// `STRATA_MODEL=<orca> STRATA_PREFILL_CUBLAS=1 cargo test --test kernels cublas_over_cap_falls_back -- --ignored --nocapture`
+/// GPU test (ignored): a 1 MiB per-buffer scratch cap forces the fused path for an eligible CUDA integer quant weight
+/// that the default cap serves through cuBLASLt; both outputs match. Run alone on a mixed-quant model:
+/// `STRATA_MODEL=<model> STRATA_PREFILL_CUBLAS=1 cargo test --test kernels cublas_over_cap_falls_back -- --ignored --nocapture`
 #[test]
-#[ignore = "GPU: cuBLASLt over-cap fallback; run manually with STRATA_MODEL"]fn cublas_over_cap_falls_back() {
+#[ignore = "GPU: cuBLASLt over-cap fallback; run manually with STRATA_MODEL"]
+fn cublas_over_cap_falls_back() {
     let Some(p) = common::model_path() else { return };
     let gpu_own = match rusting_strata::cuda::Gpu::new(0) {
         Ok(g) => g,
@@ -649,47 +675,48 @@ fn cublas_prefill_gemm_matches_reference() {
     let g = Gguf::open(&p).unwrap();
     let w = Weights::new(&g).unwrap();
     let (rows_cap, nd) = (64usize, 96usize);
-    let mut chosen = None;
+    let mut seen = std::collections::BTreeSet::new();
     for (name, info) in &g.tensors {
         let Ok(ty) = GgmlType::from_u32(info.ty) else { continue };
-        if !matches!(ty, GgmlType::IQ4XS | GgmlType::Q5K) || info.dims.len() != 2 || info.dims[0] % 256 != 0 { continue; }
+        if !cublas_dense_type(ty) || info.dims.len() != 2 || info.dims[0] % 256 != 0 { continue; }
         let t = w.get(name).unwrap();
-        if t.rows >= rows_cap && t.cols * rows_cap * 2 > (1 << 20) { chosen = Some((name.clone(), ty, t)); break; }
+        if t.rows < rows_cap || t.cols * rows_cap * 2 <= (1 << 20) || !seen.insert(ty.name()) { continue; }
+        let rows = t.rows.min(rows_cap);
+        let bytes = t.row_bytes() * rows;
+        let b = gpu.alloc(bytes).unwrap();
+        gpu.htod(&t.data[..bytes], &b, 0).unwrap();
+        let dt = GpuTensor::new(ty, rows, t.cols, b).with_scale(t.scale);
+        let x = xs(nd * t.cols);
+        let dx = up(gpu, &x);
+        let run = |cap: usize| {
+            gpu_own.test_set_cublas_cap(cap);
+            let before = gpu_own.test_cublas_dispatches();
+            let y = gpu.zeros::<f32>(nd * rows).unwrap();
+            gpu.gemm_dense(&dt, nd, dx.addr(), t.cols, y.addr(), rows, 0).unwrap();
+            (gpu_own.test_cublas_dispatches() - before, down::<f32>(gpu, &y))
+        };
+        let (d0, y0) = run(usize::MAX);
+        assert!(d0 > 0, "{name}: the uncapped run did not dispatch to cuBLASLt");
+        assert!(gpu_own.test_cublas_peak_bytes() > 0, "{name}: the uncapped run recorded no scratch");
+        let (d1, y1) = run(1 << 20);
+        assert_eq!(d1, 0, "{name}: the 1 MiB cap still dispatched to cuBLASLt");
+        let e = rel_l2(&y1, &y0);
+        let nf = y1.iter().filter(|v| !v.is_finite()).count();
+        eprintln!("{:8} {name}: over-cap fallback rel err {e:.2e} (nonfinite {nf})", ty.name());
+        assert!(nf == 0 && e <= 2e-3, "{name}: over-cap fallback rel err {e}, {nf} nonfinite");
     }
-    let Some((name, ty, t)) = chosen else {
-        eprintln!("SKIP: no IQ4_XS/Q5_K tensor larger than the 1 MiB cap");
-        return;
-    };
-    let rows = t.rows.min(rows_cap);
-    let b = gpu.alloc(t.data.len()).unwrap();
-    gpu.htod(t.data, &b, 0).unwrap();
-    let dt = GpuTensor::new(ty, rows, t.cols, b);
-    let x = xs(nd * t.cols);
-    let dx = up(gpu, &x);
-    let run = |cap: usize| {
-        gpu_own.test_set_cublas_cap(cap);
-        let before = gpu_own.test_cublas_dispatches();
-        let y = gpu.zeros::<f32>(nd * rows).unwrap();
-        gpu.gemm_dense(&dt, nd, dx.addr(), t.cols, y.addr(), rows, 0).unwrap();
-        (gpu_own.test_cublas_dispatches() - before, down::<f32>(gpu, &y))
-    };
-    let (d0, y0) = run(usize::MAX);
-    assert!(d0 > 0, "{name}: the uncapped run did not dispatch to cuBLASLt");
-    assert!(gpu_own.test_cublas_peak_bytes() > 0, "{name}: the uncapped run recorded no scratch");
-    let (d1, y1) = run(1 << 20);
-    assert_eq!(d1, 0, "{name}: the 1 MiB cap still dispatched to cuBLASLt");
-    let e = rel_l2(&y1, &y0);
-    let nf = y1.iter().filter(|v| !v.is_finite()).count();
-    eprintln!("{:8} {name}: over-cap fallback rel err {e:.2e} (nonfinite {nf})", ty.name());
-    assert!(nf == 0 && e <= 2e-3, "{name}: over-cap fallback rel err {e}, {nf} nonfinite");
+    if seen.is_empty() { eprintln!("SKIP: no eligible CUDA integer quant tensor larger than the 1 MiB cap"); }
 }
 
 /// Regression for #34: a `!same` dense GEMM must invalidate all three cached x representations before it returns,
 /// including the cuBLASLt early return that bypasses the q8 mutex. The q8 key is primed for X1, X2 is written into
-/// the same x buffer, and a `!same` GEMM must leave `q8.1 == None`. `STRATA_PREFILL_CUBLAS=1` must dispatch to
-/// cuBLASLt; `0`/unset must take the fused fallback with zero dispatches. Run on Orca:
-/// `STRATA_MODEL=<orca> STRATA_PREFILL_CUBLAS=1 cargo test --test kernels q8_cache_invalidation -- --ignored --nocapture`
-/// `STRATA_MODEL=<orca> STRATA_PREFILL_CUBLAS=0 cargo test --test kernels q8_cache_invalidation -- --ignored --nocapture`
+/// the same x buffer, and a `!same` cuBLAS GEMM must leave `q8.1 == None` (the fused int8 fallback re-quantizes X2).
+/// `STRATA_PREFILL_CUBLAS=1` must dispatch to cuBLASLt for every eligible CUDA integer quant type; `0`/unset must
+/// take the fused fallback with zero dispatches.
+/// The int8 MMQ producer/consumer uses the `BATCHED` flag to bypass the cuBLASLt gate (all CUDA integer types are
+/// intercepted at nd >= 64 when the flag is on). Run on a mixed-quant model:
+/// `STRATA_MODEL=<model> STRATA_PREFILL_CUBLAS=1 cargo test --test kernels q8_cache_invalidation -- --ignored --nocapture`
+/// `STRATA_MODEL=<model> STRATA_PREFILL_CUBLAS=0 cargo test --test kernels q8_cache_invalidation -- --ignored --nocapture`
 #[test]
 #[ignore = "GPU: q8 activation cache invalidation; run manually with STRATA_MODEL"]
 fn q8_cache_invalidation_before_cublas_dispatch() {
@@ -707,54 +734,40 @@ fn q8_cache_invalidation_before_cublas_dispatch() {
     fn xs2(n: usize) -> Vec<f32> { (0..n).map(|i| ((i as f32 * 0.6180339887).fract() - 0.5) * 2.0).collect() }
     let g = Gguf::open(&p).unwrap();
     let w = Weights::new(&g).unwrap();
-    // Q6_K is never a cuBLASLt type, so a Q6_K `gemm_dense` reaches q8_x even with STRATA_PREFILL_CUBLAS=1. The q8
-    // key is type-agnostic, so priming/consuming on Q6_K with the cuBLAS producer's x buffer and cols exercises the
-    // real production chain: MMQ primes q8 at X1 -> !same cuBLAS clears it -> MMQ SAME_X consumer quantizes X2 afresh.
-    let mmq_name = g.tensors.iter().find(|(_, info)| {
-        matches!(GgmlType::from_u32(info.ty), Ok(GgmlType::Q6K)) && info.dims.len() >= 2 && info.dims[0] % 128 == 0
-    }).map(|(name, _)| name.clone());
     let mut seen = std::collections::BTreeSet::new();
     // Same shape as the cuBLAS reference test: >= CUBLAS_MIN_ROWS (64) positions, small enough for a CPU reference.
     let (rows_cap, nd) = (64usize, 96usize);
     for (name, info) in &g.tensors {
         let Ok(ty) = GgmlType::from_u32(info.ty) else { continue };
-        if !matches!(ty, GgmlType::IQ4XS | GgmlType::Q5K) || info.dims.len() != 2 || info.dims[0] % 256 != 0
+        if !cublas_dense_type(ty) || info.dims.len() != 2 || info.dims[0] % 256 != 0
             || !seen.insert(ty.name()) { continue; }
         let t = w.get(name).unwrap();
         let rows = t.rows.min(rows_cap);
-        let b = gpu.alloc(t.data.len()).unwrap();
-        gpu.htod(t.data, &b, 0).unwrap();
-        let dt = GpuTensor::new(t.ty, rows, t.cols, b);
-        // MMQ-only consumer on the same x buffer and cols: only the first `rows` Q6_K rows are needed.
-        let mmq = mmq_name.as_ref().map(|mn| {
-            let full = w.get(mn.as_str()).unwrap();
-            assert_eq!(full.cols, t.cols, "{mn}: expected {} columns to share the q8 key", t.cols);
-            let short = Tensor { rows, data: &full.data[..full.row_bytes() * rows], ..full };
-            let bm = gpu.alloc(short.data.len()).unwrap();
-            gpu.htod(short.data, &bm, 0).unwrap();
-            (GpuTensor::new(short.ty, rows, short.cols, bm), short)
-        });
+        let bytes = t.row_bytes() * rows;
+        let b = gpu.alloc(bytes).unwrap();
+        gpu.htod(&t.data[..bytes], &b, 0).unwrap();
+        let dt = GpuTensor::new(t.ty, rows, t.cols, b).with_scale(t.scale);
+        let t_raw = Tensor { scale: 1.0, ..t };
         let x1 = xs(nd * t.cols);
         let x2 = xs2(nd * t.cols);
         let xbuf = up(gpu, &x1);
         // X1 and X2 live at the same address, so their cache keys are identical: invalidating the key is the check.
         let primed = [xbuf.addr(), t.cols as u64, nd as u64, t.cols as u64];
-        // int8 MMQ on sm_80+ (mma) or sm_75 (dp4a); both the cuBLAS producer types and Q6_K take it there.
-        let int8 = gpu.int8_gemm(ty) && gpu.int8_gemm(GgmlType::Q6K) && t.cols % 128 == 0;
+        // int8 MMQ on sm_80+ (mma) or sm_75 (dp4a); the BATCHED route runs the real q8_x/MMQ path for every type.
+        let int8 = gpu.int8_gemm(ty) && t.cols % 128 == 0;
         for direction in ["prequant-to-cublas", "mmq-to-cublas"] {
             gpu_own.test_set_q8_key(None);
             // Both directions start from X1: the previous iteration left X2 in the shared buffer.
             gpu.put(&x1, &xbuf, 0).unwrap();
             if int8 {
-                let (dtm, _) = mmq.as_ref().unwrap_or_else(|| panic!("{name}: no Q6_K tensor with {} columns", t.cols));
                 let d0 = gpu_own.test_cublas_dispatches();
                 if direction == "mmq-to-cublas" {
                     let y1 = gpu.zeros::<f32>(nd * rows).unwrap();
-                    gpu.gemm_dense(dtm, nd, xbuf.addr(), t.cols, y1.addr(), rows, SAME_X).unwrap();
-                    eprintln!("{:8} {name} {direction}: primed q8 key with a real SAME_X MMQ GEMM (Q6_K)", ty.name());
+                    gpu.gemm_dense(&dt, nd, xbuf.addr(), t.cols, y1.addr(), rows, SAME_X | BATCHED).unwrap();
+                    eprintln!("{:8} {name} {direction}: primed q8 key with a real SAME_X int8 MMQ GEMM (BATCHED)", ty.name());
                 } else {
-                    gpu.prequant_gemm_x(dtm, nd, xbuf.addr(), t.cols).unwrap();
-                    eprintln!("{:8} {name} {direction}: primed q8 key with prequant_gemm_x (Q6_K)", ty.name());
+                    gpu.prequant_gemm_x(&dt, nd, xbuf.addr(), t.cols).unwrap();
+                    eprintln!("{:8} {name} {direction}: primed q8 key with prequant_gemm_x", ty.name());
                 }
                 let dd = gpu_own.test_cublas_dispatches() - d0;
                 assert_eq!(dd, 0, "{name} {direction}: priming took the cuBLAS gate, q8_x was not reached");
@@ -782,7 +795,10 @@ fn q8_cache_invalidation_before_cublas_dispatch() {
 
             let keys = gpu_own.test_cache_keys();
             eprintln!("{:8} {name} {direction}: xk {:?}, cb.x.1 {:?}, q8.1 {:?}", ty.name(), keys.0, keys.1, keys.2);
-            assert_eq!(keys.2, None, "{name} {direction}: q8.1 still holds the stale X1 key after a !same GEMM (#34)");
+            // A cuBLASLt dispatch must leave q8.1 cleared (the early return misses the q8 mutex); the fused fallback
+            // re-quantizes X2 on the int8 path, which legitimately leaves the same-address key set with fresh data.
+            let want_q8 = if int8 && dispatched == 0 { Some(primed) } else { None };
+            assert_eq!(keys.2, want_q8, "{name} {direction}: q8.1 {keys:?} after a !same GEMM (#34; cuBLASLt must clear it)");
 
             // The producer must compute with X2, both under cuBLASLt (f16 reference) and under the fused fallback
             // (int8 reference when that path is taken, f16 otherwise). This is also the STRATA_PREFILL_CUBLAS=0
@@ -790,14 +806,15 @@ fn q8_cache_invalidation_before_cublas_dispatch() {
             let mut wr = vec![0f32; t.cols];
             let want_y: Vec<f32> = (0..nd * rows).map(|k| {
                 let (i, r) = (k / rows, k % rows);
-                t.row(r, &mut wr);
+                t_raw.row(r, &mut wr);
                 let xr = &x2[i * t.cols..][..t.cols];
-                if int8 && dispatched == 0 {
+                let sum: f32 = if int8 && dispatched == 0 {
                     let seen = as_seen(t.ty, xr);
                     wr.iter().zip(&seen).map(|(a, b)| a * b).sum()
                 } else {
                     wr.iter().map(|a| f16r(*a)).zip(xr.iter().map(|b| f16r(*b))).map(|(a, b)| a * b).sum()
-                }
+                };
+                sum * t.scale
             }).collect();
             let got_y = down::<f32>(gpu, &y);
             let ey = rel_l2(&got_y, &want_y);
@@ -806,32 +823,31 @@ fn q8_cache_invalidation_before_cublas_dispatch() {
             assert!(nfy == 0 && ey <= 2e-4, "{name} {direction}: !same GEMM rel err {ey}, {nfy} nonfinite");
 
             if int8 {
-                // SAME_X MMQ consumer after the transition: Q6_K bypasses the cuBLAS gate, so it must quantize X2
-                // afresh instead of reusing X1's representation. An IQ4_XS/Q5_K consumer here would be served by
-                // cuBLASLt with an f16 x and could not be checked against the int8 reference.
-                let (dtm, tm) = mmq.as_ref().unwrap_or_else(|| panic!("{name}: no Q6_K tensor with {} columns", t.cols));
+                // SAME_X MMQ consumer after the transition: BATCHED bypasses the cuBLASLt gate, so it must quantize
+                // X2 afresh instead of reusing X1's representation.
                 let ym = gpu.zeros::<f32>(nd * rows).unwrap();
                 let d0 = gpu_own.test_cublas_dispatches();
-                gpu.gemm_dense(dtm, nd, xbuf.addr(), t.cols, ym.addr(), rows, SAME_X).unwrap();
+                gpu.gemm_dense(&dt, nd, xbuf.addr(), t.cols, ym.addr(), rows, SAME_X | BATCHED).unwrap();
                 let dd = gpu_own.test_cublas_dispatches() - d0;
                 assert_eq!(dd, 0, "{name} {direction}: SAME_X consumer took the cuBLAS gate, q8_x was not reached");
                 let want: Vec<f32> = (0..nd * rows).map(|k| {
                     let (i, r) = (k / rows, k % rows);
-                    tm.row(r, &mut wr);
-                    let seen = as_seen(GgmlType::Q6K, &x2[i * t.cols..][..t.cols]);
-                    wr.iter().zip(&seen).map(|(a, b)| a * b).sum()
+                    t_raw.row(r, &mut wr);
+                    let seen = as_seen(ty, &x2[i * t.cols..][..t.cols]);
+                    let sum: f32 = wr.iter().zip(&seen).map(|(a, b)| a * b).sum();
+                    sum * t.scale
                 }).collect();
                 let got = down::<f32>(gpu, &ym);
                 let e = rel_l2(&got, &want);
                 let nf = got.iter().filter(|v| !v.is_finite()).count();
-                eprintln!("{:8} {name} {direction}: SAME_X MMQ consumer (Q6_K, cuBLAS dispatch delta {dd}) rel err {e:.2e} (nonfinite {nf})", ty.name());
+                eprintln!("{:8} {name} {direction}: SAME_X MMQ consumer (BATCHED, cuBLAS dispatch delta {dd}) rel err {e:.2e} (nonfinite {nf})", ty.name());
                 assert!(nf == 0 && e <= 1e-4, "{name} {direction}: rel err {e}, {nf} nonfinite");
             } else {
-                eprintln!("SKIP: no int8 MMQ on {} ({name}, {direction}; Q6_K tensor prepared): output parity unavailable; cache-key and dispatch assertions passed", gpu.device());
+                eprintln!("SKIP: no int8 MMQ on {} ({name}, {direction}): output parity unavailable; cache-key and dispatch assertions passed", gpu.device());
             }
         }
     }
-    assert!(seen.len() >= 2, "expected both IQ4_XS and Q5_K in the model, saw {seen:?}");
+    assert!(seen.len() >= 2, "expected at least two eligible CUDA integer types in the model, saw {seen:?}");
 }
 
 /// The small-batch GEMM (a `BATCHED` `gemm_dense` of at most 64 rows of x, the decode of a batch) against per-row dot products of the
