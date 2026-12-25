@@ -22,9 +22,9 @@ pub(crate) const QTYPES: [GgmlType; 31] = {
     use GgmlType::*;
     [F32, BF16, F8E4M3, Q8_0, Q2K, Q3K, Q4K, Q5K, Q6K, IQ1S, IQ1M, IQ2XXS, IQ2XS, IQ2S, IQ3XXS, IQ3S, IQ4XS, IQ4NL, Q2_0, TQ1_0, PTQ1_0, TQ2_0, TQ2T, TQK6, TQK7, Q4_1, Q5_1, Q4_0, Q5_0, NVFP4, MXFP4]
 };
-// Upstream's 101 (incl. qsa_score_s, dflash_capture, hy4_attn and ink_attn_128_q5) plus the fork's 3 cuBLASLt dequant helpers in KERNELS.
-pub(crate) const KERNELS: [&str; 104] = [
-    "lora_a", "lora_b", "ds_rope", "rope_freq", "rope_cs", "qsa_pool", "qsa_score", "qsa_score_s", "qsa_select", "rms_norm", "quant_xq", "argmax_part", "argmax_rows", "topk_part", "topk_rows", "l2_norm", "rope_neox", "rms_norm_rope", "add", "swiglu", "hy4_attn", "swiglu_clamp", "situ", "situ_q", "softcap", "swiglu_q", "ssm_gates", "conv_silu", "deltanet_seq", "norm_gate",
+// Upstream's 101 (incl. qsa_score_s, dflash_capture, hy4_attn and ink_attn_128_q5) plus the fork's 3 cuBLASLt dequant helpers and deltanet_seq_lb2 in KERNELS.
+pub(crate) const KERNELS: [&str; 105] = [
+    "lora_a", "lora_b", "ds_rope", "rope_freq", "rope_cs", "qsa_pool", "qsa_score", "qsa_score_s", "qsa_select", "rms_norm", "quant_xq", "argmax_part", "argmax_rows", "topk_part", "topk_rows", "l2_norm", "rope_neox", "rms_norm_rope", "add", "swiglu", "hy4_attn", "swiglu_clamp", "situ", "situ_q", "softcap", "swiglu_q", "ssm_gates", "conv_silu", "deltanet_seq", "deltanet_seq_lb2", "norm_gate",
     "hc_mix_q", "hc_write_norm", "kv_store", "kv_store_turbo", "attn_merge", "ha_post", "ha_wait", "router_topk", "moe_combine", "moe_route", "conv_seq", "conv_state",
     "moe_combine_seq", "moe_prefetch", "attn_prefill_64", "attn_prefill_128", "attn_prefill_256", "attn_prefill_gather", "quant_q8", "gemm_splitk_sum", "x_to_f16",
     "cublas_dequant_h_iq4_xs", "cublas_dequant_h_q5_k", "gemm_swiglu_apply",
@@ -622,6 +622,30 @@ pub(crate) fn attn_prefill_gather_fits(nh: usize, nkv: usize, hd: usize) -> bool
 /// Whether `attn_prefill_gather` reads a cache of these K/V modes: every stored format (0 to 7). The turbo modes
 /// (4 to 6) hold rotated rows; the kernel rotates Q for the K dot product and inverse-transforms the V output.
 pub(crate) fn attn_prefill_gather_reads_kv(k_mode: u32, v_mode: u32) -> bool { k_mode <= 7 && v_mode <= 7 }
+
+/// Blocks of a `deltanet_seq` launch grid `(nv, ceil(dv / (8 * rows)), z)`, with `rows = 512 / dk` state rows per
+/// warp; `z` is 1 for `deltanet` and `states.len()` for `deltanet_rows`.
+fn deltanet_grid_blocks(nv: usize, dv: usize, dk: usize, z: usize) -> usize {
+    let rows = 512 / dk.max(1);
+    nv.saturating_mul(dv.div_ceil(8 * rows)).saturating_mul(z)
+}
+
+/// Whether `deltanet_seq_lb2` (relaxed `__launch_bounds__(256, 2)`) should run instead of the legacy kernel: only for
+/// a non-empty grid whose total blocks fit two per SM (`blocks <= 2 * sms`). On large-SM cards the whole grid still
+/// fits at two blocks/SM (V100 80 SMs, Qwen4 128 blocks -> true) while ptxas keeps more registers and avoids spills;
+/// small-SM cards keep the legacy 5-blocks/SM cap (28 SMs, 128 blocks -> false). Pure for the CPU test.
+fn deltanet_lb2_selected(blocks: usize, sms: usize) -> bool {
+    blocks > 0 && blocks <= sms.saturating_mul(2)
+}
+
+/// Kernel name and grid for a DeltaNet scan launch. Both `deltanet` and `deltanet_rows` go through this helper so the
+/// `z = states.len()` factor of the rows launch is part of the grid-aware selection.
+fn deltanet_launch_plan(nv: usize, dv: usize, dk: usize, z: usize, sms: usize) -> (&'static str, (u32, u32, u32)) {
+    let rows = 512 / dk.max(1);
+    let grid = (nv as u32, dv.div_ceil(8 * rows) as u32, z as u32);
+    let kernel = if deltanet_lb2_selected(deltanet_grid_blocks(nv, dv, dk, z), sms) { "deltanet_seq_lb2" } else { "deltanet_seq" };
+    (kernel, grid)
+}
 
 /// `STRATA_CUDA_QSA_GATHER`: unset and `0` keep gather disabled, a positive integer is the exact prompt-position
 /// threshold, `auto` opts into the `idx_top_k * factor` formula, and anything invalid fails closed with one diagnostic.
@@ -1508,6 +1532,32 @@ impl Gpu {
             _ => launch!(self, &kn, cfg((rows as u32, 1), 256, 0), wd, out, cols as i32, 1.0f32),
         }
         Ok(())
+    }
+
+    /// One `deltanet` launch with an explicit kernel name, shared by the grid-aware production path and the
+    /// `test_deltanet_kernel` hook.
+    #[allow(clippy::too_many_arguments)]
+    fn deltanet_with_kernel(&self, kernel: &str, y: u64, s: u64, beta: u64, g: u64, dt_bias: u64, a: u64, o: u64,
+                            nk: usize, nv: usize, interleave: bool, dk: usize, dv: usize, scale: f32, t: usize,
+                            ych: usize, snap: u64, nsnap: usize) -> anyhow::Result<()> {
+        let rows = 512 / dk.max(1);  // state rows per warp
+        anyhow::ensure!(matches!(dk, 32 | 64 | 128 | 256) && dv % rows == 0, "deltanet: head dims {dk}/{dv} unsupported");
+        launch!(self, kernel, cfg((nv as u32, dv.div_ceil(8 * rows) as u32), 256, 0),
+            y, s, beta, g, o, nk as i32, nv as i32, interleave as i32, dk as i32, dv as i32, scale, t as i32, ych as i32, snap, nsnap as i32,
+            dt_bias, a, 0u64);
+        Ok(())
+    }
+
+    /// Test hook for `tests/kernels.rs::deltanet_lb2_matches_legacy`: run one `deltanet` launch with the named kernel
+    /// (`deltanet_seq` or `deltanet_seq_lb2`) instead of the grid-aware choice, so both variants run in one process.
+    /// Not used by the engine.
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn test_deltanet_kernel(&self, kernel: &str, y: u64, s: u64, beta: u64, g: u64, dt_bias: u64, a: u64, o: u64,
+                                nk: usize, nv: usize, interleave: bool, dk: usize, dv: usize, scale: f32, t: usize,
+                                ych: usize, snap: u64, nsnap: usize) -> anyhow::Result<()> {
+        anyhow::ensure!(matches!(kernel, "deltanet_seq" | "deltanet_seq_lb2"), "test_deltanet_kernel: unknown kernel {kernel}");
+        self.deltanet_with_kernel(kernel, y, s, beta, g, dt_bias, a, o, nk, nv, interleave, dk, dv, scale, t, ych, snap, nsnap)
     }
 
     /// Test hook for `tests/kernels.rs::cublas_grouped_experts_probe`: whether a cuBLASLt library loads.
@@ -3202,12 +3252,8 @@ impl Backend for Gpu {
     }
 
     fn deltanet(&self, y: u64, s: u64, beta: u64, g: u64, dt_bias: u64, a: u64, o: u64, nk: usize, nv: usize, interleave: bool, dk: usize, dv: usize, scale: f32, t: usize, ych: usize, snap: u64, nsnap: usize) -> anyhow::Result<()> {
-        let rows = 512 / dk.max(1);  // state rows per warp
-        anyhow::ensure!(matches!(dk, 32 | 64 | 128 | 256) && dv % rows == 0, "deltanet: head dims {dk}/{dv} unsupported");
-        launch!(self, "deltanet_seq", cfg((nv as u32, dv.div_ceil(8 * rows) as u32), 256, 0),
-            y, s, beta, g, o, nk as i32, nv as i32, interleave as i32, dk as i32, dv as i32, scale, t as i32, ych as i32, snap, nsnap as i32,
-            dt_bias, a, 0u64);
-        Ok(())
+        let (kernel, _) = deltanet_launch_plan(nv, dv, dk, 1, self.sms);
+        self.deltanet_with_kernel(kernel, y, s, beta, g, dt_bias, a, o, nk, nv, interleave, dk, dv, scale, t, ych, snap, nsnap)
     }
 
     fn conv_silu_rows(&self, qkv: u64, tab: u64, states: &[u64], w: u64, y: u64, ch: usize, kw: usize, eps: f32) -> anyhow::Result<()> {
@@ -3218,8 +3264,9 @@ impl Backend for Gpu {
     fn deltanet_rows(&self, y: u64, tab: u64, states: &[u64], beta: u64, g: u64, o: u64, nk: usize, nv: usize, interleave: bool, dk: usize, dv: usize, scale: f32, ych: usize) -> anyhow::Result<()> {
         let rows = 512 / dk.max(1);
         anyhow::ensure!(matches!(dk, 32 | 64 | 128 | 256) && dv % rows == 0, "deltanet: head dims {dk}/{dv} unsupported");
-        let lc = LaunchConfig { grid_dim: (nv as u32, dv.div_ceil(8 * rows) as u32, states.len() as u32), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
-        launch!(self, "deltanet_seq", lc, y, 0u64, beta, g, o, nk as i32, nv as i32, interleave as i32, dk as i32, dv as i32, scale, 1i32, ych as i32, 0u64, 0i32,
+        let (kernel, grid) = deltanet_launch_plan(nv, dv, dk, states.len(), self.sms);
+        let lc = LaunchConfig { grid_dim: grid, block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+        launch!(self, kernel, lc, y, 0u64, beta, g, o, nk as i32, nv as i32, interleave as i32, dk as i32, dv as i32, scale, 1i32, ych as i32, 0u64, 0i32,
             0u64, 0u64, tab);
         Ok(())
     }
@@ -4245,12 +4292,16 @@ mod tests {
         let (sm70, sm80) = (super::kernel_names_with(false, false), super::kernel_names_with(true, false));
         // Upstream's 616/541 (615/540 before the later hy4_attn kernel added to KERNELS, incl. qsa_score_s,
         // dflash_capture, its 3 ink_attn kernels, ink_attn_128_q5 and the MXFP4 kernels) plus the fork's 3 cuBLASLt
-        // helpers, plus the optional cvec kernel.
-        assert_eq!(sm80.len(), 619 + extra);
-        assert_eq!(sm70.len(), 544 + extra);
+        // helpers and deltanet_seq_lb2, plus the optional cvec kernel.
+        assert_eq!(sm80.len(), 620 + extra);
+        assert_eq!(sm70.len(), 545 + extra);
         assert!(sm70.contains(&"moe_gemv_mxfp4".to_string()));
         assert!(sm80.contains(&"gemmd_mxfp4".to_string()));
         assert!(sm70.iter().any(|n| n == "ink_attn_128_q5"));
+        for n in ["deltanet_seq", "deltanet_seq_lb2"] {
+            assert!(sm70.contains(&n.to_string()), "sm_70 missing {n}");
+            assert!(sm80.contains(&n.to_string()), "sm_80 missing {n}");
+        }
         assert!(sm70.iter().all(|n| !n.starts_with("gemmi") && !n.starts_with("gemmd")),
             "sm_70 must not load the int8 prefill GEMM: {:?}",
             sm70.iter().filter(|n| n.starts_with("gemmi")).collect::<Vec<_>>());
@@ -4265,11 +4316,38 @@ mod tests {
     fn kernel_names_tu11x_dp4a() {
         let extra = usize::from(cfg!(feature = "cvec"));
         let tu11x = super::kernel_names_with(false, true);
-        assert_eq!(tu11x.len(), 594 + extra); // upstream 591 (590 before hy4_attn, incl. qsa_score_s, dflash_capture, 3 ink_attn, ink_attn_128_q5 and MXFP4) + 3 fork cuBLASLt dequant kernels + optional cvec
+        assert_eq!(tu11x.len(), 595 + extra); // upstream 591 (590 before hy4_attn, incl. qsa_score_s, dflash_capture, 3 ink_attn, ink_attn_128_q5 and MXFP4) + 3 fork cuBLASLt dequant kernels + deltanet_seq_lb2 + optional cvec
         assert!(tu11x.contains(&"gemmi_q4_k".to_string()));
         assert!(tu11x.contains(&"gemmis_q8_0".to_string()));
+        for n in ["deltanet_seq", "deltanet_seq_lb2"] {
+            assert!(tu11x.contains(&n.to_string()), "tu11x missing {n}");
+        }
         assert!(tu11x.iter().all(|n| !n.starts_with("gemmd")),
             "TU11x dp4a path must not require sm_80 gemmd_* kernels");
+    }
+
+    /// CPU-only: the grid-aware DeltaNet kernel choice. Qwen4 (dk 128, nv 32, dv 128) launches 32 x 4 = 128 blocks:
+    /// V100 (80 SMs) fits two blocks/SM and picks the relaxed kernel, a 28-SM card does not and keeps legacy. The
+    /// `deltanet_rows` grid.z (`states.len()`) multiplies the block count before the comparison.
+    #[test]
+    fn deltanet_lb2_selection_by_grid() {
+        assert_eq!(super::deltanet_grid_blocks(32, 128, 128, 1), 128);
+        assert_eq!(super::deltanet_launch_plan(32, 128, 128, 1, 80), ("deltanet_seq_lb2", (32, 4, 1)));
+        assert_eq!(super::deltanet_launch_plan(32, 128, 128, 1, 28), ("deltanet_seq", (32, 4, 1)));
+        assert!(super::deltanet_lb2_selected(128, 80));
+        assert!(!super::deltanet_lb2_selected(128, 28));
+        // deltanet_rows: z = states.len() counts toward the grid total.
+        assert_eq!(super::deltanet_grid_blocks(32, 128, 128, 3), 384);
+        assert_eq!(super::deltanet_launch_plan(32, 128, 128, 3, 80), ("deltanet_seq", (32, 4, 3)));
+        assert_eq!(super::deltanet_launch_plan(4, 128, 128, 2, 28), ("deltanet_seq_lb2", (4, 4, 2)));
+        assert_eq!(super::deltanet_launch_plan(4, 128, 128, 4, 28), ("deltanet_seq", (4, 4, 4)));
+        assert_eq!(super::deltanet_grid_blocks(4, 128, 128, 2), 32);
+        assert_eq!(super::deltanet_grid_blocks(4, 128, 128, 4), 64);
+        // Boundary and empty grid: exactly 2*SMs selects lb2, one more keeps legacy, zero blocks keep legacy.
+        assert!(super::deltanet_lb2_selected(160, 80));
+        assert!(!super::deltanet_lb2_selected(161, 80));
+        assert!(!super::deltanet_lb2_selected(0, 80));
+        assert_eq!(super::deltanet_launch_plan(32, 128, 128, 0, 80), ("deltanet_seq", (32, 4, 0)));
     }
 
     /// TurboQuant is modes 4..=6 (`TURBO`), while q5 is mode 7. A raw `>= 4` preprocessor guard also matches q5

@@ -1587,6 +1587,47 @@ fn deltanet_gates_match_ssm_gates() {
     }
 }
 
+/// GPU test (ignored): CUDA `deltanet_seq_lb2` (relaxed `__launch_bounds__(256, 2)`) produces bit-identical output,
+/// final state and snapshots to legacy `deltanet_seq` on the Qwen4 prefill shape (nk 16, nv 32, dk 128, dv 128,
+/// T 4096). Both variants are forced in one process through the test hook, bypassing the grid-aware selection.
+/// `cargo test --locked --test kernels deltanet_lb2_matches_legacy -- --ignored --nocapture`
+#[test]
+#[ignore = "GPU: deltanet_seq vs deltanet_seq_lb2 bit parity on Qwen4 shape"]
+fn deltanet_lb2_matches_legacy() {
+    let gpu_own = match Gpu::new(0) {
+        Ok(g) => g,
+        Err(e) => { eprintln!("SKIP: cuda: {e:#}"); return; }
+    };
+    let gpu: &dyn Backend = &gpu_own;
+    let (nk, nv, dk, dv, t, nsnap) = (16, 32, 128, 128, 4096, 2);
+    let ych = 2 * nk * dk + nv * dv;
+    let y: Vec<f32> = xs(t * ych).iter().map(|v| 0.1 * v).collect();
+    let beta: Vec<f32> = xs(t * nv).iter().map(|v| 0.5 + 0.4 * v).collect();
+    let g: Vec<f32> = xs(t * nv + 1)[1..].iter().map(|v| -0.2 * v.abs()).collect();
+    let s_init: Vec<f32> = xs(nv * dv * dk + 2)[2..].iter().map(|v| 0.1 * v).collect();
+    let (dy, db, dg) = (up(gpu, &y), up(gpu, &beta), up(gpu, &g));
+    let scale = 1.0f32 / (dk as f32).sqrt();
+    let run = |kernel: &str| {
+        let ds = up(gpu, &s_init);
+        let out = gpu.zeros::<f32>(t * nv * dv).unwrap();
+        let snap = gpu.zeros::<f32>(nsnap * nv * dv * dk).unwrap();
+        gpu_own.test_deltanet_kernel(kernel, dy.addr(), ds.addr(), db.addr(), dg.addr(), 0, 0, out.addr(),
+                                     nk, nv, false, dk, dv, scale, t, ych, snap.addr(), nsnap).unwrap();
+        gpu.sync().unwrap();
+        (down::<f32>(gpu, &out), down::<f32>(gpu, &ds), down::<f32>(gpu, &snap))
+    };
+    let (o0, s0, n0) = run("deltanet_seq");
+    let (o1, s1, n1) = run("deltanet_seq_lb2");
+    let diff = |a: &[f32], b: &[f32]| a.iter().zip(b).filter(|(x, y)| x.to_bits() != y.to_bits()).count();
+    let (do_, ds_, dn) = (diff(&o0, &o1), diff(&s0, &s1), diff(&n0, &n1));
+    eprintln!("deltanet lb2 vs legacy (nk {nk} nv {nv} dk {dk} dv {dv} T {t}): out {do_} of {}, state {ds_} of {}, snapshots {dn} of {} bits differ",
+              o0.len(), s0.len(), n0.len());
+    assert!(o0.len() == o1.len() && s0.len() == s1.len() && n0.len() == n1.len(), "variant buffer lengths differ");
+    assert_eq!(do_, 0, "deltanet_seq_lb2 output differs from legacy in {do_} of {} bits", o0.len());
+    assert_eq!(ds_, 0, "deltanet_seq_lb2 final state differs from legacy in {ds_} of {} bits", s0.len());
+    assert_eq!(dn, 0, "deltanet_seq_lb2 snapshots differ from legacy in {dn} of {} bits", n0.len());
+}
+
 /// Chunked causal conv (conv_seq + conv_state) equals T single-token conv_silu steps, also for T < kernel width - 1.
 #[test]
 fn conv_seq_matches_steps() {
