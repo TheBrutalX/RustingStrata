@@ -2023,6 +2023,138 @@ fn serve_parallel3_image_turn_preserves_saved_prefix_under_pressure() {
     if let Err(e) = result { panic!("{e}") }
 }
 
+/// Issue #256 Rule-15 E2E (`--parallel 3 --kv-unified --mtp 1`, real CUDA + Qwen4 + real projector):
+/// one API key and no `conversation_id`; save A's long text prefix → prefill a long image context B on another
+/// slot so B is image-shifted and grown beyond the base share → return to A with an image turn extending A's
+/// exact cache-key prefix and forcing unified growth while B is an idle shifted slot. The fix releases that
+/// non-target shifted slot before planning (parking B's bounded L2 image prefix); a repeated B image turn must
+/// reuse it. Assert successful replies, cached tokens on both reuse turns, the pre-image-shifted-slot release
+/// log, `/health` 200, three slots, and no invalid-slot/OOM/`finish=error` diagnostics.
+#[test]
+fn serve_parallel3_image_admission_releases_non_target_shifted_slot_under_pressure() {
+    let Some(model) = std::env::var_os("STRATA_MODEL").filter(|p| std::path::Path::new(p).exists()) else {
+        eprintln!("SKIP: no STRATA_MODEL"); return
+    };
+    if !std::env::var("STRATA_TEST_BACKENDS").is_ok_and(|v| v.split(',').any(|b| b.trim().eq_ignore_ascii_case("cuda"))) {
+        eprintln!("SKIP: STRATA_TEST_BACKENDS does not select cuda");
+        return
+    }
+    let mmproj = std::env::var_os("STRATA_MMPROJ").map(std::path::PathBuf::from)
+        .or_else(|| rusting_strata::vision::find_sibling(std::path::Path::new(&model)));
+    let Some(mmproj) = mmproj.filter(|p| p.exists()) else {
+        eprintln!("SKIP: no real mmproj next to STRATA_MODEL or in STRATA_MMPROJ"); return
+    };
+    let _gpu = GPU.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = TempDir::new("image-victim-e2e");
+    std::fs::write(dir.path().join("keys.txt"), "acme acme-0123456789abcdef\n").unwrap();
+    let (root, acme) = ("root-0123456789abcdef", "acme-0123456789abcdef");
+    let archive = dir.path().join("archive");
+    let _ = std::fs::remove_dir_all(&archive);
+    std::fs::create_dir_all(&archive).unwrap();
+    let server = TestServer::start("image-victim-e2e", ready_healthy, Duration::from_secs(900), &dir, |addr| {
+        let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_rustingstrata"));
+        cmd.args(["serve", "--model"]).arg(&model)
+            .args(["--gpu", "--backend", "cuda", "--kv", "q4", "--ctx", "8192", "--parallel", "3",
+                   "--kv-unified", "--cache-ram", "1024", "--mtp", "1", "--fixed-experts", "--addr", addr,
+                   "--api-key", root, "--api-keys"]).arg(dir.path().join("keys.txt"))
+            .arg("--mmproj").arg(&mmproj)
+            .arg("--slot-archive-dir").arg(&archive)
+            .args(["--slot-archive-gb", "8", "--slot-archive-min-tokens", "1", "--slot-archive-min-delta", "1"]);
+        cmd
+    });
+    let addr = server.addr();
+    let post = |path: &str, body: &str, key: &str| -> String {
+        let raw = format!("POST {path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {key}\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+        server.request_for(&raw, Duration::from_secs(240))
+    };
+    let json = |r: &str| -> serde_json::Value { serde_json::from_str(r.split_once("\r\n\r\n").map_or("", |x| x.1)).unwrap_or_default() };
+    let get_json = |path: &str| -> serde_json::Value {
+        let r = server.request_for(&format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {root}\r\nConnection: close\r\n\r\n"), Duration::from_secs(30));
+        json(&r)
+    };
+    let cached = |v: &serde_json::Value| v["usage"]["prompt_tokens_details"]["cached_tokens"].as_u64().unwrap_or(0);
+    let prompt_tokens = |v: &serde_json::Value| v["usage"]["prompt_tokens"].as_u64().unwrap_or(0);
+    let reply = |v: &serde_json::Value| -> String {
+        v["choices"][0]["message"]["content"].as_str().unwrap_or_default().trim().to_string()
+    };
+    let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
+    let chat = |body: &serde_json::Value| -> serde_json::Value { json(&post("/v1/chat/completions", &body.to_string(), acme)) };
+    // Qwen4 content lengths (measured with the GGUF tokenizer): A text ~2320 rendered tokens (below the 2730 base
+    // share and its 2457 90% decode threshold, so A's reply does not proactively grow); B image ~3440 rendered
+    // rows (grows its slot from 2730 to 4096, reclaims the spare empty slot, and stays below 90% of 4096); A image
+    // ~3550 rendered rows (grows A's slot from 2730 to 4096 while B occupies 4096, exceeding the 8192 budget by one
+    // row and naming shifted B as the victim unless it is released first).
+    let a_text = format!("Agentic context A: {}. Reply with one short word.",
+        (0..480).map(|i| i.to_string()).collect::<Vec<_>>().join(", "));
+    let b_text = format!("Agentic context B: {}. What is in this image? Reply with one short word.",
+        (0..700).map(|i| i.to_string()).collect::<Vec<_>>().join(", "));
+    let a_image_tail = format!("What is in this image? {} Reply with one short word.",
+        (0..200).map(|i| (5000 + i).to_string()).collect::<Vec<_>>().join(", "));
+    let result = (|| -> Result<(), String> {
+        let first_a = chat(&serde_json::json!({"messages": [{"role": "user", "content": &a_text}],
+            "max_tokens": 4, "temperature": 0, "chat_template_kwargs": {"enable_thinking": false}}));
+        let first_a_reply = reply(&first_a);
+        if first_a_reply.is_empty() { return Err(format!("context A text got no reply: {first_a}")) }
+        let first_b = chat(&serde_json::json!({"messages": [{"role": "user", "content": [
+                {"type": "text", "text": &b_text},
+                {"type": "image_url", "image_url": {"url": format!("data:image/png;base64,{png}")}}]}],
+            "max_tokens": 4, "temperature": 0, "chat_template_kwargs": {"enable_thinking": false}}));
+        let first_b_reply = reply(&first_b);
+        if first_b_reply.is_empty() { return Err(format!("context B image turn got no reply: {first_b}")) }
+        let b_first_prompt = prompt_tokens(&first_b);
+        if b_first_prompt < 3000 { return Err(format!("B image prompt only {b_first_prompt} tokens; fixture too short")) }
+        // Return to A with an image turn extending A's exact text prefix; its image prompt forces unified growth
+        // while B's idle shifted slot is planned as a victim on the base revision.
+        let image_a = chat(&serde_json::json!({"messages": [
+                {"role": "user", "content": &a_text},
+                {"role": "assistant", "content": &first_a_reply},
+                {"role": "user", "content": [
+                    {"type": "text", "text": &a_image_tail},
+                    {"type": "image_url", "image_url": {"url": format!("data:image/png;base64,{png}")}}]}],
+            "max_tokens": 4, "temperature": 0, "chat_template_kwargs": {"enable_thinking": false}}));
+        if reply(&image_a).is_empty() { return Err(format!("A image turn got no reply: {image_a}")) }
+        let cached_a = cached(&image_a);
+        if cached_a < 1000 { return Err(format!("returning A image turn reused only {cached_a} cached tokens: {image_a}")) }
+        // Repeat B's same image turn (history carries the first B image message + reply, then the same image
+        // again): the bounded L2 copy parked when B was released must be reused instead of re-prefilling B.
+        let second_b = chat(&serde_json::json!({"messages": [
+                {"role": "user", "content": [
+                    {"type": "text", "text": &b_text},
+                    {"type": "image_url", "image_url": {"url": format!("data:image/png;base64,{png}")}}]},
+                {"role": "assistant", "content": &first_b_reply},
+                {"role": "user", "content": [
+                    {"type": "text", "text": "What is in this image? Reply with one short word."},
+                    {"type": "image_url", "image_url": {"url": format!("data:image/png;base64,{png}")}}]}],
+            "max_tokens": 4, "temperature": 0, "chat_template_kwargs": {"enable_thinking": false}}));
+        if reply(&second_b).is_empty() { return Err(format!("repeated B image turn got no reply: {second_b}")) }
+        let cached_b = cached(&second_b);
+        if cached_b < b_first_prompt / 2 {
+            return Err(format!("repeated B image turn reused only {cached_b} of a {b_first_prompt}-token prefix: {second_b}"))
+        }
+        let health = server.request_for(&format!("GET /health HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"), Duration::from_secs(30));
+        if !ready_healthy(&health) { return Err(format!("/health after image A/B sequence: {health:?}")) }
+        let slots = get_json("/slots");
+        if slots["n_slots"] != 3 || slots["slots"].as_array().is_some_and(|a| a.len() != 3) {
+            return Err(format!("/slots after image A/B sequence: {slots}"));
+        }
+        let log = std::fs::read_to_string(server.log()).unwrap_or_default();
+        let releases = log.matches("unified KV: released idle image-shifted slot").count();
+        if releases < 2 || !log.contains("before image admission") {
+            return Err(format!("missing pre-image shifted-slot release log (count={releases}): {}", server.stderr()));
+        }
+        for bad in ["invalid until reset", "K/V buffers hold a different row count", "CUDA_ERROR_OUT_OF_MEMORY", "finish=error"] {
+            if log.contains(bad) { return Err(format!("server log contains {bad:?}: {}", server.stderr())); }
+        }
+        let done: Vec<&str> = log.lines().filter(|l| l.contains("done: key=")).collect();
+        eprintln!("E2E image victim A/B/A/B: A_text_prompt={} A_image_cached={} B_first_prompt={} B_repeat_cached={} releases={releases}",
+            prompt_tokens(&first_a), cached_a, b_first_prompt, cached_b);
+        for l in &done { eprintln!("server {l}"); }
+        Ok(())
+    })();
+    server.stop();
+    if let Err(e) = result { panic!("{e}") }
+}
+
 /// Issue #239 Rule 15 E2E (`--parallel 3 --kv-unified --mtp 1`, real CUDA + projector): a repeated image turn
 /// whose prefix is identical must reuse that prefix even after an interleaved text turn restores the MTP draft
 /// head (taking it back from `drafts_off`). The image turn runs with the head aside and parks its saved prefix in
