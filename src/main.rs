@@ -9052,6 +9052,48 @@ impl Sched {
     }
 }
 
+/// Affinity-selected free slot for a scheduled image prompt: the free slot whose saved state the prompt's cache
+/// keys extend the furthest, else the least recently used one.
+fn pick_image_slot(s: &Sched, g: &GpuModel, owner: u64, keys: &[u32], keep: usize, cvec: bool) -> Option<usize> {
+    (0..g.slots()).filter(|&i| !s.held.get(i).copied().unwrap_or(true)).max_by_key(|&i| {
+        let (sv, o) = g.slot_saved(i);
+        let cv_ok = !g.has_cvec() || g.slot_saved_cvec(i) == cvec;
+        (if o == owner && cv_ok && keys[..keep].starts_with(sv) { sv.len() } else { 0 },
+         std::cmp::Reverse(s.freed.get(i).copied().unwrap_or(0)))
+    })
+}
+
+/// Release scheduler-idle image-shifted slots before a unified-KV admission plan. An idle image-shifted slot
+/// cannot be a normal unified-admission victim (shifted state is excluded fail-closed) and its M-RoPE rows are
+/// never reusable for text. Release such idle slots before planning so a returning context whose preserved prefix
+/// is in L2/L3 does not fail the plan with a forbidden shifted victim (issue #234 F5); text admission releases
+/// every idle shifted slot, while image admission leaves its affinity-selected target untouched (`skip`).
+fn release_idle_image_shifted_slots(s: &Sched, g: &mut GpuModel, admitted: &[(usize, Job)], skip: Option<usize>,
+                                    admission: &str) {
+    if !g.kv_unified() { return; }
+    for i in 0..g.slots() {
+        if Some(i) == skip { continue; }
+        if sched_slot_idle(s, admitted, i) && g.slot_rope_offset(i) != 0 {
+            match g.reset_idle_image_slot(i) {
+                Ok(true) => say!("unified KV: released idle image-shifted slot {i} before {admission}"),
+                Ok(false) => {}
+                Err(e) => say!("unified KV: releasing idle image-shifted slot {i}: {e:#}"),
+            }
+        }
+    }
+}
+
+/// Admit a scheduled unified-KV image job on its affinity-selected target slot `sl`: release only other
+/// scheduler-idle image-shifted slots first, leaving `sl` itself untouched, then plan the whole prompt with the
+/// live active set. The caller preserves the image source and parks/applies the accepted plan.
+fn admit_image_request(s: &Sched, g: &mut GpuModel, admitted: &[(usize, Job)], sl: usize, prompt_len: usize)
+    -> anyhow::Result<KvPlan>
+{
+    g.set_active(&s.active());
+    release_idle_image_shifted_slots(s, g, admitted, Some(sl), "image admission");
+    g.kv_admit_request(sl, prompt_len)
+}
+
 /// Route one scheduler whole-prompt admission result for `job`: an accepted plan is returned, or the original
 /// error is sent back through the job's reply channel and the job is rejected. The caller leaves the slot/job state
 /// untouched on rejection. Pure enough to test on the CPU without a model.
@@ -9182,15 +9224,10 @@ impl Serving {
                     let keep = if hashes.len() == p.images.len() { (*keep).min(p.ids.len() - 1) } else { 0 };
                     let keys = p.cache_keys(hashes);
                     let prompt_len = p.ids.len();
-                    let pick = (0..n).filter(|&i| !s.held[i]).max_by_key(|&i| {
-                        let (sv, o) = g.slot_saved(i);
-                        let cv_ok = !g.has_cvec() || g.slot_saved_cvec(i) == cvec;
-                        (if o == *owner && cv_ok && keys[..keep].starts_with(sv) { sv.len() } else { 0 }, std::cmp::Reverse(s.freed[i]))
-                    });
+                    let pick = pick_image_slot(&s, g, *owner, &keys, keep, cvec);
                     if let Some(sl) = pick {
                         let job = s.chats.remove(j).unwrap();
-                        g.set_active(&s.active());
-                        match scheduler_admission_result(&job, g.kv_admit_request(sl, prompt_len)) {
+                        match scheduler_admission_result(&job, admit_image_request(&s, g, &adm, sl, prompt_len)) {
                             Ok(plan) => {
                                 // Capture the image slot's stable saved boundary before the admission plan can
                                 // resize/reclaim it (issue #234). Idempotent with `prefill_image_body`.
@@ -9224,21 +9261,7 @@ impl Serving {
                     // Copy the scalars so the borrow of `s.chats` ends before the admission/archive hooks need `&mut s`.
                     let (owner, keep, conversation) = (*owner, *keep, conversation.clone());
                     let cvec = job_cvec(&s.chats[j]);
-                    // An idle image-shifted slot cannot be a normal unified-admission victim (shifted state is
-                    // excluded fail-closed) and its M-RoPE rows are never reusable for text. Release such idle
-                    // slots before planning this text request so a returning context whose preserved prefix is
-                    // in L2/L3 does not fail the plan with a forbidden shifted victim (issue #234 F5).
-                    if g.kv_unified() {
-                        for i in 0..n {
-                            if sched_slot_idle(&s, &adm, i) && g.slot_rope_offset(i) != 0 {
-                                match g.reset_idle_image_slot(i) {
-                                    Ok(true) => say!("unified KV: released idle image-shifted slot {i} before text admission"),
-                                    Ok(false) => {}
-                                    Err(e) => say!("unified KV: releasing idle image-shifted slot {i}: {e:#}"),
-                                }
-                            }
-                        }
-                    }
+                    release_idle_image_shifted_slots(&s, g, &adm, None, "text admission");
                     // The bounded RAM pool is global, not attached to a slot: score its best exact prefix once for
                     // this request. When it beats the resident states, prefer an empty slot so the parked copy can be
                     // installed without discarding another conversation's state (issue #189).
@@ -14412,6 +14435,154 @@ mod archive_admission_tests {
         let ram = resident_reusable_prefix(0, 0, 12, true);
         assert!(disk_hit_beats_resident(ram, 8, 16));
         assert!(restore_blocked(Some(&[1]), 0, |_| false));
+    }
+
+    /// Issue #256: two same-owner, unscoped contexts A and B under unified KV. A's long text prefix grows its
+    /// slot, then B's long image turn runs shifted and grown on another slot. Returning to A with an image prompt
+    /// that extends A's exact cache-key prefix forces unified growth, so the baseline plan names the idle shifted
+    /// B slot as a victim and `park_and_apply_admission` fails closed (shifted victims are never admissible).
+    /// The scheduler fix releases that non-target idle shifted slot before planning, preserving B's image prefix
+    /// in the bounded L2 pool; A stays the affinity-selected target and is not reset, and repeating B's image turn
+    /// reuses the preserved prefix. Runs the production picker/admission/apply helpers on the CPU test backend.
+    #[test]
+    fn two_context_image_admission_releases_non_target_shifted_victim_aba_under_pressure() {
+        let path = write_tiny_qwen3_gguf("image_victim_aba");
+        let gg = Gguf::open(&path.0).unwrap();
+        let m = Model::load(&gg).unwrap();
+        let (ctx, owner) = (5000usize, 7u64);
+        let mut gm = GpuModel::load_slots_kv(&m, TestBackend::new(), ctx, 4, 0, 3, true).unwrap();
+        assert!(gm.kv_unified());
+        gm.cache_ram = 64 << 20; // room for the bounded L2 copies of A and B
+        gm.owner = owner;
+        gm.conversation = None;
+
+        // A's long unscoped text prefix grows slot 0 above the 1666 base share and reclaims only idle slot 1.
+        let a: Vec<u32> = (0..1800).map(|i| 4 + ((i * 7 + 3) % 12) as u32).collect();
+        let ka = a.len() - 1;
+        gm.use_slot(0);
+        let (_, ra) = gm.prefill_cached(&a, 0, ka).unwrap();
+        assert_eq!(ra, 0);
+        assert_eq!(gm.kv_caps(), &[2048, 1, 1666], "A text prefix must grow slot 0 and reclaim idle slot 1");
+        assert_eq!(gm.slot_saved(0).0, &a[..ka]);
+
+        // B is a long image context on slot 2: grown past the base share, image-shifted, with its image cache-key
+        // prefix saved. The tiny CPU fixture has no MTP head, so the image state is parked headless in L2.
+        let mut b_ids = vec![6u32; 1790];
+        b_ids.extend([1, 2, 3]); // vision_start, image_pad, vision_end
+        let b_p = vision::expand_images(&b_ids, 1, 3, 2, &[(2, 2)]).unwrap();
+        assert!(b_p.ids.len() > 1666 && b_p.ids.len() <= 2048, "B prompt {} rows", b_p.ids.len());
+        let b_embs = vec![vec![vec![0.1f32; 64]; b_p.images[0].n_tokens()]];
+        let b_hashes = [0x256_Bu64];
+        let b_keep = b_p.ids.len() - 1;
+        let b_keys = b_p.cache_keys(&b_hashes);
+        gm.use_slot(2);
+        gm.owner = owner;
+        gm.conversation = None;
+        let (_, rb) = gm.prefill_image_cached_with(&b_p, &b_embs, &b_hashes, 0, b_keep, &mut |_| Ok(()))
+            .unwrap_or_else(|e| panic!("B image context failed: {e:#}"));
+        assert_eq!(rb, 0);
+        assert_ne!(gm.slot_rope_offset(2), 0, "B's image prompt must leave slot 2 shifted");
+        assert!(gm.slot_shifted(2));
+        assert_eq!(gm.kv_caps(), &[2048, 1, 2048], "B must grow slot 2 beyond the base share without touching A");
+        assert_eq!(gm.slot_saved(2).0, &b_keys[..b_keep]);
+
+        // A returns with an image turn extending its exact saved text prefix: the full text prefix plus image and
+        // tail rows, long enough to force slot 0 from 2048 to 3072 (which needs victim slot 2 under the budget).
+        let mut a_img_ids = a.clone();
+        a_img_ids.extend([1, 2, 3]);
+        a_img_ids.extend(vec![5u32; 600]);
+        let a_p = vision::expand_images(&a_img_ids, 1, 3, 2, &[(2, 2)]).unwrap();
+        assert!(a_p.ids.len() > 2048 && a_p.ids.len() <= 3072, "A image prompt {} rows", a_p.ids.len());
+        let a_embs = vec![vec![vec![0.1f32; 64]; a_p.images[0].n_tokens()]];
+        let a_hashes = [0x257_Bu64];
+        let a_keep = a_p.ids.len() - 1;
+        let a_keys = a_p.cache_keys(&a_hashes);
+        let mut sched = Sched {
+            held: vec![false; 3], prefill: vec![false; 3], pinned: vec![false; 3],
+            freed: vec![30, 20, 10], who: vec![owner; 3], conversation: vec![None; 3],
+            variant: vec![None; 3], variant_parked: vec![None; 3],
+            ..Default::default()
+        };
+        assert_eq!(pick_image_slot(&sched, &gm, owner, &a_keys, a_keep, gm.cvec_enabled()), Some(0),
+            "A's slot must remain the affinity-selected target");
+
+        // Baseline: without releasing the non-target shifted slot, the exact plan names B and fails closed.
+        gm.use_slot(0);
+        gm.owner = owner;
+        gm.conversation = None;
+        let baseline = gm.kv_admit_request(0, a_p.ids.len()).unwrap();
+        assert_eq!((baseline.target, baseline.victims.as_slice()), (3072, &[2usize][..]),
+            "baseline plan must grow A to 3072 and name shifted B");
+        let baseline_err = park_and_apply_admission(&mut sched, &mut gm, 0, &baseline, &[])
+            .expect_err("baseline plan must fail closed on the shifted victim");
+        assert!(format!("{baseline_err:#}").contains("not an eligible idle saved slot"), "{baseline_err:#}");
+        assert_eq!(gm.kv_caps(), &[2048, 1, 2048], "a rejected baseline plan must not mutate capacities");
+        assert!(!gm.kv_slot_has_pending_request(0), "a rejected baseline plan must clear its reservation");
+
+        // Production admission helper: releases only other idle shifted slots (B), plans without a victim, then
+        // preserves/applies exactly as the scheduler branch does.
+        let plan = admit_image_request(&sched, &mut gm, &[], 0, a_p.ids.len())
+            .expect("A image admission must plan after releasing the non-target shifted slot");
+        gm.preserve_image_source(0).unwrap();
+        park_and_apply_admission(&mut sched, &mut gm, 0, &plan, &[])
+            .expect("image admission must not fail closed at the shifted-victim check");
+        assert!(plan.victims.is_empty(), "released shifted B must leave no victim: {plan:?}");
+        assert_eq!(gm.kv_caps(), &[3072, 1, 1666],
+            "A target grows to 3072; the released B slot returns to its base share");
+        assert_eq!(gm.slot_tokens(0), &a[..], "the affinity-selected A target must not be reset");
+        assert_eq!(gm.slot_saved(0).0, &a[..ka], "A's saved prefix stays resident after releasing B");
+        assert!(gm.slot_tokens(2).is_empty() && gm.slot_rope_offset(2) == 0,
+            "released B slot must be reset idle and unshifted");
+        let (parked_b, _) = gm.best_parked_prefix(owner, None, &b_keys, b_keep)
+            .expect("B's image prefix must be recoverable from the bounded L2 pool");
+        assert_eq!(parked_b, b_keep);
+        assert!(gm.parked_cache_snapshot().bytes <= gm.cache_ram as u64);
+
+        // A's image turn runs on its untouched target slot and reuses its own prefix.
+        gm.use_slot(0);
+        gm.owner = owner;
+        gm.conversation = None;
+        let (a_logits, a_reused) = gm.prefill_image_cached_with(&a_p, &a_embs, &a_hashes, 0, a_keep, &mut |_| Ok(()))
+            .unwrap_or_else(|e| panic!("A image turn failed: {e:#}"));
+        assert!(a_logits.iter().all(|x| x.is_finite()));
+        assert!(a_reused >= ka, "A image turn must reuse its prefix, got {a_reused}");
+        assert_eq!(gm.slot_tokens(0), &a_p.ids[..]);
+        assert_eq!(gm.slot_saved(0).0, &a_keys[..a_keep]);
+        assert_ne!(gm.slot_rope_offset(0), 0);
+
+        // Repeating B's image turn: the scheduler releases A's idle shifted slot, picks B's slot (LRU tie), and
+        // B's image prefix is restored from L2 instead of re-prefilled.
+        sched.freed = vec![30, 20, 10];
+        let reopened = pick_image_slot(&sched, &gm, owner, &b_keys, b_keep, gm.cvec_enabled());
+        assert_eq!(reopened, Some(2), "B's repeat must select the least recently used free slot");
+        let plan_b = admit_image_request(&sched, &mut gm, &[], 2, b_p.ids.len())
+            .expect("B repeat admission must plan after releasing A's shifted slot");
+        gm.preserve_image_source(2).unwrap();
+        park_and_apply_admission(&mut sched, &mut gm, 2, &plan_b, &[])
+            .expect("B repeat admission must apply");
+        assert!(plan_b.victims.is_empty(), "B repeat must not need a victim: {plan_b:?}");
+        assert_eq!(gm.kv_caps(), &[1666, 1, 2048]);
+        gm.use_slot(2);
+        gm.owner = owner;
+        gm.conversation = None;
+        let (b_logits, b_reused) = gm.prefill_image_cached_with(&b_p, &b_embs, &b_hashes, 0, b_keep, &mut |_| Ok(()))
+            .unwrap_or_else(|e| panic!("B repeated image turn failed: {e:#}"));
+        assert!(b_logits.iter().all(|x| x.is_finite()));
+        assert_eq!(b_reused, b_keep, "repeating B's image turn must reuse its bounded L2 image prefix");
+        assert_eq!(gm.slot_tokens(2), &b_p.ids[..]);
+        assert_eq!(gm.slot_saved(2).0, &b_keys[..b_keep]);
+        assert_ne!(gm.slot_rope_offset(2), 0);
+
+        for s in 0..3 {
+            assert!(gm.kv_slot_capacity_coherent(s), "slot {s} capacity must stay coherent");
+            assert!(!gm.kv_slot_invalid_flag(s), "slot {s} must stay valid");
+            assert!(!gm.kv_slot_has_pending_request(s), "slot {s} must hold no leaked request reservation");
+        }
+        assert!(gm.parked_cache_snapshot().bytes <= gm.cache_ram as u64);
+        if let Some(d) = gm.kv_quota_diagnostics() {
+            assert_eq!(d["reserved_bytes"].as_u64(), Some(0), "leaked quota reservation: {d}");
+            assert_eq!(d["inflight_bytes"].as_u64(), Some(0), "leaked quota transaction: {d}");
+        }
     }
 
     /// Automatic restore into a non-empty unified target with no L2 copy requires and leases the target's exact

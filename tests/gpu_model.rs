@@ -2771,6 +2771,250 @@ fn qwen4_image_turn_preserves_saved_prefix_parity_aba() {
     if !saw_gpu { eprintln!("SKIP: no GPU backend opened"); }
 }
 
+/// Issue #256 GPU parity: Qwen4-35B-A3B with its real projector under three unified-KV slots (loaded without
+/// the MTP head so both text and image prefills use the same main-forward batch path for bit-fair parity; the
+/// MTP-head-aside path is covered by the `--mtp 1` E2E and the adjacent image-preservation parity tests).
+/// One owner (`conversation=None`): A's long text prefix grows slot 0, B's long image context grows slot 2 and
+/// leaves its saved image prefix image-shifted, then A's image turn (extending A's exact cache-key prefix) forces
+/// growth to 3072 while B is idle and shifted. Releasing only non-target idle shifted B before planning preserves
+/// B's image prefix in bounded L2; A's target is untouched, its image turn reuses A's prefix, and repeating B's
+/// image turn restores B's prefix from L2. Restored/reused states, logits and greedy continuations must match
+/// fresh-prefill oracles; capacities are coherent, slots valid, parked bytes bounded, no request remains pending.
+/// Reports B's park/reset and L2 restore latency.
+#[test]
+fn qwen4_image_admission_releases_non_target_shifted_slot_parity_aba() {
+    let _gpu = common::gpu_lock();
+    let Some(p) = common::qwen4_path() else { return };
+    let mm = std::env::var_os("STRATA_QWEN4_MMPROJ").map(std::path::PathBuf::from)
+        .filter(|m| m.exists())
+        .or_else(|| rusting_strata::vision::find_sibling(&p));
+    let Some(mm) = mm else {
+        eprintln!("SKIP: no Qwen4 mmproj next to {} or in STRATA_QWEN4_MMPROJ", p.display());
+        return
+    };
+    let g = Gguf::open(&p).unwrap();
+    let m = Model::load(&g).unwrap();
+    let tok = Tokenizer::from_gguf(&g).unwrap();
+    let a_full = tok.encode(&"The quick brown fox jumps over the lazy dog. ".repeat(600)).unwrap();
+    if a_full.len() < 1794 {
+        eprintln!("SKIP: Qwen4 tokenizer produced {} tokens for A, need 1794", a_full.len());
+        return
+    }
+    // keep=1792 (= 28 * 64) keeps the saved text prefix on a chunk boundary; the image prompt extends only that
+    // saved prefix, so the reused prefill uses the same chunk splits as a fresh image-prompt prefill.
+    let a = a_full[..1793].to_vec();
+    let ka = a.len() - 1;
+    let proj = rusting_strata::vision::VisionProjector::open(&mm).unwrap();
+    let img = image::RgbImage::from_pixel(64, 64, image::Rgb([200, 0, 0]));
+    let pre = proj.preprocess(&img).unwrap();
+    let (nx, ny) = proj.count_tokens(pre.width, pre.height).unwrap();
+    let feats = proj.encode(&pre).unwrap();
+    let (vs, ve, vp) = (
+        tok.token_id("<|vision_start|>").expect("vision_start token"),
+        tok.token_id("<|vision_end|>").expect("vision_end token"),
+        tok.token_id("<|image_pad|>").expect("image_pad token"),
+    );
+    let b_text_full = tok.encode(&"Rivers and mountains shape the weather of a valley. ".repeat(600)).unwrap();
+    if b_text_full.len() < 1780 {
+        eprintln!("SKIP: Qwen4 tokenizer produced only {} tokens for B text, need 1780", b_text_full.len());
+        return
+    }
+    let mut b_base = b_text_full[..1780].to_vec();
+    b_base.extend_from_slice(&[vs, vp, ve]);
+    b_base.extend(tok.encode("\nWhat is the main color of this image? Reply with one word.<|im_end|>\n<|im_start|>assistant\n").unwrap());
+    let b_p = rusting_strata::vision::expand_images(&b_base, vs, ve, vp, &[(nx, ny)]).unwrap();
+    assert!(b_p.ids.len() > 1666 && b_p.ids.len() <= 2048, "B image prompt {} rows", b_p.ids.len());
+    // A's image prompt extends the saved text prefix with a new text tail before the image. The saved prefix is
+    // a multiple of the 64-token prefill chunk, and the post-prefix text slice is longer than the short-prompt
+    // decode fallback, so a reused prefill uses the same chunk splits as a fresh image-prompt prefill.
+    let mut a_base = a[..ka].to_vec();
+    a_base.extend(tok.encode(&"A quiet valley with rivers and mountains. ".repeat(35)).unwrap());
+    a_base.extend_from_slice(&[vs, vp, ve]);
+    let a_p = rusting_strata::vision::expand_images(&a_base, vs, ve, vp, &[(nx, ny)]).unwrap();
+    assert!(a_p.ids.len() > 2048 && a_p.ids.len() <= 3072, "A image prompt {} rows", a_p.ids.len());
+    let a_embs = vec![feats.clone()];
+    let b_embs = vec![feats];
+    let a_hashes = [0xA256_u64];
+    let b_hashes = [0xB256_u64];
+    let (a_keep, b_keep) = (a_p.ids.len() - 1, b_p.ids.len() - 1);
+    let (a_keys, b_keys) = (a_p.cache_keys(&a_hashes), b_p.cache_keys(&b_hashes));
+    let owner = 7u64;
+    let mut saw_gpu = false;
+    for (bk, gpu) in common::backends() {
+        saw_gpu = true;
+        eprintln!("backend {bk}");
+        let mut gm = GpuModel::load_slots_kv(&m, gpu, 5000, 64, 512 << 20, 3, true).unwrap();
+        gm.adapt_every = 0;
+        gm.cache_ram = 256 << 20;
+        gm.owner = owner;
+        gm.conversation = None;
+        assert!(gm.kv_unified());
+
+        // A's long text prefix grows slot 0 to 2048 and reclaims only idle slot 1.
+        gm.use_slot(0);
+        gm.owner = owner;
+        gm.conversation = None;
+        let (_, ra) = gm.prefill_cached(&a, 0, ka).unwrap();
+        assert_eq!(ra, 0);
+        assert_eq!(gm.kv_caps(), &[2048, 1, 1666], "{bk}: A text must grow slot 0 and reclaim slot 1");
+        assert_eq!(gm.slot_saved(0).0, &a[..ka]);
+
+        // B's now-long image context grows slot 2 to 2048 and leaves its saved image state shifted.
+        gm.use_slot(2);
+        gm.owner = owner;
+        gm.conversation = None;
+        let (_, rb) = gm.prefill_image_cached_with(&b_p, &b_embs, &b_hashes, 0, b_keep, &mut |_| Ok(()))
+            .unwrap_or_else(|e| panic!("{bk}: B image prompt failed: {e:#}"));
+        assert_eq!(rb, 0);
+        assert_eq!(gm.kv_caps(), &[2048, 1, 2048], "{bk}: B must grow slot 2 without touching A");
+        assert_ne!(gm.slot_rope_offset(2), 0, "{bk}: B must be image-shifted");
+        assert_eq!(gm.slot_saved(2).0, &b_keys[..b_keep]);
+
+        // A remains the affinity-selected target (its saved text prefix matches A's image cache keys).
+        gm.use_slot(0);
+        gm.owner = owner;
+        gm.conversation = None;
+        assert!(a_keys[..a_keep].starts_with(gm.slot_saved(0).0), "{bk}: A saved prefix must match its image keys");
+        let before_tokens = gm.slot_tokens(0).to_vec();
+        let before_saved = gm.slot_saved(0).0.to_vec();
+
+        // Release the non-target idle shifted B slot before A's image plan: B's image prefix is parked in L2 and
+        // its slot is reset to the base share. Time the park/reset.
+        let t_park = std::time::Instant::now();
+        assert!(gm.reset_idle_image_slot(2).unwrap(), "{bk}: idle shifted B must be released");
+        let park_ms = t_park.elapsed().as_secs_f64() * 1e3;
+        assert_eq!(gm.kv_caps(), &[2048, 1, 1666], "{bk}: released B must return to the base share");
+        assert!(gm.slot_tokens(2).is_empty() && gm.slot_rope_offset(2) == 0);
+
+        // A's image admission plans growth to 3072 with no shifted victim, leaving A's target state untouched.
+        gm.use_slot(0);
+        gm.owner = owner;
+        gm.conversation = None;
+        gm.set_active(&[false, false, false]);
+        let plan = gm.kv_admit_request(0, a_p.ids.len()).unwrap();
+        assert_eq!(plan.target, 3072, "{bk}: A image plan target");
+        assert!(plan.victims.is_empty(), "{bk}: released B must leave no victim in A's plan: {plan:?}");
+        gm.preserve_image_source(0).unwrap();
+        gm.kv_apply_request(0, true).unwrap();
+        assert_eq!(gm.kv_caps(), &[3072, 1, 1666]);
+        assert_eq!(gm.slot_tokens(0), &before_tokens[..], "{bk}: A target must not be reset");
+        assert_eq!(gm.slot_saved(0).0, &before_saved[..], "{bk}: A saved prefix must stay resident");
+        gm.use_slot(0);
+        gm.owner = owner;
+        gm.conversation = None;
+        let (logits_a, reused_a) = gm.prefill_image_cached_with(&a_p, &a_embs, &a_hashes, 0, a_keep, &mut |_| Ok(()))
+            .unwrap_or_else(|e| panic!("{bk}: A image turn failed: {e:#}"));
+        assert!(logits_a.iter().all(|x| x.is_finite()), "{bk}: A image logits must be finite");
+        assert!(reused_a >= ka, "{bk}: A image turn must reuse its prefix, got {reused_a}");
+        assert_ne!(gm.slot_rope_offset(0), 0, "{bk}: A image turn must leave slot 0 shifted");
+        assert_eq!(gm.slot_tokens(0), &a_p.ids[..]);
+        assert_eq!(gm.slot_saved(0).0, &a_keys[..a_keep]);
+        let state_a = (gm.slot_tokens(0).to_vec(), gm.slot_saved(0).0.to_vec(), gm.slot_saved_scope(0).clone());
+        let mut greedy_a = Vec::new();
+        let mut la = logits_a.clone();
+        for _ in 0..4 {
+            let t = ops::argmax(&la) as u32;
+            greedy_a.push(t);
+            la = gm.step(t).unwrap();
+        }
+
+        // Repeating B's image turn: release idle shifted A, admit B on the freed slot, and time the L2 restore
+        // turn (the full repeated image prefill reusing B's parked prefix).
+        assert!(gm.reset_idle_image_slot(0).unwrap(), "{bk}: idle shifted A must be released");
+        assert_eq!(gm.kv_caps(), &[1666, 1, 1666]);
+        gm.use_slot(2);
+        gm.owner = owner;
+        gm.conversation = None;
+        gm.set_active(&[false, false, false]);
+        let plan_b = gm.kv_admit_request(2, b_p.ids.len()).unwrap();
+        assert_eq!(plan_b.target, 2048, "{bk}: B repeat plan target");
+        assert!(plan_b.victims.is_empty(), "{bk}: B repeat must not need a victim: {plan_b:?}");
+        gm.preserve_image_source(2).unwrap();
+        gm.kv_apply_request(2, true).unwrap();
+        assert_eq!(gm.kv_caps(), &[1666, 1, 2048]);
+        gm.use_slot(2);
+        gm.owner = owner;
+        gm.conversation = None;
+        let t_restore = std::time::Instant::now();
+        let (logits_b, reused_b) = gm.prefill_image_cached_with(&b_p, &b_embs, &b_hashes, 0, b_keep, &mut |_| Ok(()))
+            .unwrap_or_else(|e| panic!("{bk}: repeated B image turn failed: {e:#}"));
+        let restore_ms = t_restore.elapsed().as_secs_f64() * 1e3;
+        assert!(logits_b.iter().all(|x| x.is_finite()), "{bk}: repeated B logits must be finite");
+        assert_eq!(reused_b, b_keep, "{bk}: repeated B must reuse its bounded L2 image prefix");
+        assert_ne!(gm.slot_rope_offset(2), 0, "{bk}: repeated B image must be shifted again");
+        assert_eq!(gm.slot_tokens(2), &b_p.ids[..]);
+        assert_eq!(gm.slot_saved(2).0, &b_keys[..b_keep]);
+        let state_b = (gm.slot_tokens(2).to_vec(), gm.slot_saved(2).0.to_vec(), gm.slot_saved_scope(2).clone());
+        let mut greedy_b = Vec::new();
+        let mut lb = logits_b.clone();
+        for _ in 0..4 {
+            let t = ops::argmax(&lb) as u32;
+            greedy_b.push(t);
+            lb = gm.step(t).unwrap();
+        }
+        for s in 0..3 {
+            assert!(gm.kv_slot_capacity_coherent(s), "{bk}: slot {s} incoherent");
+            assert!(!gm.kv_slot_invalid_flag(s), "{bk}: slot {s} invalid");
+            assert!(!gm.kv_slot_has_pending_request(s), "{bk}: slot {s} leaked a pending request");
+        }
+        assert!(gm.parked_cache_snapshot().bytes <= gm.cache_ram as u64, "{bk}: parked bytes exceeded cache_ram");
+        if let Some(d) = gm.kv_quota_diagnostics() {
+            assert_eq!(d["reserved_bytes"].as_u64(), Some(0), "{bk}: leaked quota reservation: {d}");
+            assert_eq!(d["inflight_bytes"].as_u64(), Some(0), "{bk}: leaked quota transaction: {d}");
+        }
+        drop(gm);
+
+        // Fresh-prefill oracle for both image prompts: states, logits, greedy continuations.
+        let gpu2 = common::backend(bk).expect("oracle backend");
+        let mut oracle = GpuModel::load_slots_kv(&m, gpu2, 5000, 64, 512 << 20, 3, true).unwrap();
+        oracle.adapt_every = 0;
+        oracle.cache_ram = 256 << 20;
+        oracle.owner = owner;
+        oracle.conversation = None;
+        oracle.use_slot(0);
+        let (fresh_a, fresh_reused_a) = oracle.prefill_image_cached_with(&a_p, &a_embs, &a_hashes, 0, a_keep, &mut |_| Ok(()))
+            .unwrap_or_else(|e| panic!("{bk}: fresh A oracle failed: {e:#}"));
+        assert_eq!(fresh_reused_a, 0);
+        assert_eq!(oracle.slot_tokens(0), state_a.0, "{bk}: restored A history differs from fresh oracle");
+        assert_eq!(oracle.slot_saved(0).0, state_a.1, "{bk}: restored A saved boundary differs from fresh oracle");
+        assert_eq!(oracle.slot_saved_scope(0), &state_a.2, "{bk}: restored A saved scope differs from fresh oracle");
+        let mut fresh_greedy_a = Vec::new();
+        let mut lfa = fresh_a.clone();
+        for _ in 0..4 {
+            let t = ops::argmax(&lfa) as u32;
+            fresh_greedy_a.push(t);
+            lfa = oracle.step(t).unwrap();
+        }
+        assert_eq!(greedy_a, fresh_greedy_a, "{bk}: restored A greedy continuation differs from fresh oracle");
+        let diff_a = logits_a.iter().zip(&fresh_a).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
+        let range_a = fresh_a.iter().copied().fold(f32::MIN, f32::max) - fresh_a.iter().copied().fold(f32::MAX, f32::min);
+        assert!(diff_a <= 0.05 * range_a, "{bk}: restored A logits differ from fresh by {diff_a} (range {range_a})");
+        oracle.use_slot(0);
+        oracle.reset().unwrap();
+        oracle.owner = owner;
+        oracle.conversation = None;
+        let (fresh_b, fresh_reused_b) = oracle.prefill_image_cached_with(&b_p, &b_embs, &b_hashes, 0, b_keep, &mut |_| Ok(()))
+            .unwrap_or_else(|e| panic!("{bk}: fresh B oracle failed: {e:#}"));
+        assert_eq!(fresh_reused_b, 0);
+        assert_eq!(oracle.slot_tokens(0), state_b.0, "{bk}: restored B history differs from fresh oracle");
+        assert_eq!(oracle.slot_saved(0).0, state_b.1, "{bk}: restored B saved boundary differs from fresh oracle");
+        assert_eq!(oracle.slot_saved_scope(0), &state_b.2, "{bk}: restored B saved scope differs from fresh oracle");
+        let mut fresh_greedy_b = Vec::new();
+        let mut lfb = fresh_b.clone();
+        for _ in 0..4 {
+            let t = ops::argmax(&lfb) as u32;
+            fresh_greedy_b.push(t);
+            lfb = oracle.step(t).unwrap();
+        }
+        assert_eq!(greedy_b, fresh_greedy_b, "{bk}: restored B greedy continuation differs from fresh oracle");
+        let diff_b = logits_b.iter().zip(&fresh_b).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
+        let range_b = fresh_b.iter().copied().fold(f32::MIN, f32::max) - fresh_b.iter().copied().fold(f32::MAX, f32::min);
+        assert!(diff_b <= 0.05 * range_b, "{bk}: restored B logits differ from fresh by {diff_b} (range {range_b})");
+        eprintln!("{bk} image-victim parity: A_reused={reused_a} dA={diff_a}/{range_a} B_reused={reused_b} dB={diff_b}/{range_b} B_park_reset={park_ms:.2}ms B_L2_restore_turn={restore_ms:.2}ms greedyA={greedy_a:?} greedyB={greedy_b:?}");
+    }
+    if !saw_gpu { eprintln!("SKIP: no GPU backend opened"); }
+}
+
 /// Issue #239 GPU parity: Qwen4-35B-A3B with its MTP head and real projector repeats an image prompt after an
 /// interleaved text turn (and the scheduler-style idle release of the shifted image slot). The second image turn
 /// must restore the parked head-aside prefix from the bounded L2 pool (`reused == saved prefix`) and match a fresh
