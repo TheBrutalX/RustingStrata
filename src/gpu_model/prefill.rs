@@ -355,6 +355,24 @@ impl<'g, 'h> PromptYield<'g, 'h> {
         Ok(logits)
     }
 
+    /// Run the cached prompt's `keep` phase, saving a recurrent-only branch checkpoint at each completed chunk
+    /// boundary at least 4096 positions past the previous one (upstream 29d5097c), without copying the growing KV
+    /// cache. Prompt-scoped yields stay at the same chunk boundaries as `prefill`.
+    pub(super) fn prefill_branches(&mut self, g: &mut GpuModel<'g>, tokens: &[u32], all: &[u32], keep: usize)
+        -> anyhow::Result<Vec<f32>> {
+        self.boundary(g)?;
+        let mut last = g.pos;
+        let logits = g.prefill_with(tokens, &mut |s| {
+            if s.pos >= last + 4096 && s.pos < keep {
+                s.save_branch(&all[..s.pos])?;
+                last = s.pos;
+            }
+            self.hook(s)
+        })?;
+        self.after_work();
+        Ok(logits)
+    }
+
     /// Yield before the next image row when a batched forward or 64 single-row forwards ran since the last yield.
     pub(super) fn image_row_yield(&mut self, g: &mut GpuModel<'g>) -> anyhow::Result<()> {
         if self.image_since >= 64 { self.hook(g)?; }
@@ -711,7 +729,7 @@ impl GpuModel<'_> {
         }
         let from = reused.max(sys);
         if keep > from {
-            py.prefill(self, &tokens[from..keep])?;
+            py.prefill_branches(self, &tokens[from..keep], tokens, keep)?;
             self.save_state()?;
             let scope = self.request_scope();
             (self.saved_ids, self.saved_scope) = (tokens[..keep].to_vec(), scope.clone());
@@ -768,12 +786,37 @@ impl GpuModel<'_> {
         // and conversation.
         let best = self.parked.best_prefix(&scope, &tokens[..keep], |p| self.parked_fits(p))
             .filter(|&(n, _)| n > stashed && !(extends && n <= hit));
-        if live > 0 && live >= stashed && best.map_or(true, |(n, _)| n <= live) && (live > hit || !extends) {
+        // Upstream 29d5097c: recurrent-only branch checkpoints saved at keep-phase chunk boundaries. A branch is
+        // usable only while the saved prefix still continues it and its buffers fit this model's current shape.
+        let floor = best.map_or(if extends { hit } else { stashed }, |(n, _)| n);
+        let branch = self.branches.iter().rposition(|b| {
+            b.ids.len() > floor && b.scope == scope
+                && self.saved_scope == scope && self.saved_ids.starts_with(&b.ids)
+                && tokens[..keep].starts_with(&b.ids) && self.branch_fits(b)
+        });
+        let branch_len = branch.map_or(0, |i| self.branches[i].ids.len());
+        if live > 0 && live >= stashed && best.map_or(true, |(n, _)| n <= live) && branch_len <= live
+            && (live > hit || !extends) {
             let reason = self.parked_miss_reason(&scope, tokens, keep);
+            self.branches.retain(|b| b.ids.len() <= live && b.scope == scope);
             self.note_parked_miss(reason);
             return Ok(live);
         }
-        let reused = if let Some((n, handle)) = best {
+        let reused = if let Some(i) = branch {
+            // The outgoing saved state is replaced by the branch's continuation; park it first (as divergence does)
+            // without letting the insertion evict the branch before it is rewound.
+            if self.reply_on_stash() { self.unstash()?; }
+            let old_saved = if hit > 0 { self.snapshot_for_ram()? } else { None };
+            let n = self.rewind_branch(i)?;
+            if let Some(pk) = old_saved {
+                if self.insert_parked(pk) && self.prompt_cache_path.is_some() {
+                    if let Err(e) = self.save_prompt_cache() {
+                        crate::say!("warning: could not save prompt cache: {e:#}");
+                    }
+                }
+            }
+            n
+        } else if let Some((n, handle)) = best {
             let copy = self.parked.get(handle).filter(|p| p.sys).map(|p| p.clone_entry());
             self.parked.touch(handle);
             self.unpark(handle)?;
@@ -804,6 +847,7 @@ impl GpuModel<'_> {
             self.note_parked_miss(reason);
             0
         };
+        self.branches.retain(|b| b.ids.len() <= reused && b.scope == scope);
         self.reply_kept = false;
         // The stash stays valid while its KV entries do: this prompt rewrites them only past `reused`. A parked state
         // brings its own KV, which may have been computed in other chunks.
@@ -6295,6 +6339,61 @@ mod tests {
         assert!(control.allocations_since(allocs_before).is_empty(), "rejected admission must not allocate");
         assert!(gm.kv_request.iter().all(Option::is_none));
         assert_quota_clean(&gm, &control);
+    }
+
+    #[test]
+    fn interrupted_prefill_reuses_completed_checkpoint() {
+        let path = write_tiny_mtp_gguf("interrupted_prefix", 0);
+        let gg = Gguf::open(&path.0).unwrap();
+        let m = Model::load(&gg).unwrap();
+        let mut gm = GpuModel::load(&m, StubBackend::new(), 4200, 512, 0, 0).unwrap();
+        gm.short = 1;
+        gm.cache_ram = 8 << 20;
+        let tokens = vec![1; 4100];
+        let result = gm.prefill_cached_with(&tokens, 0, 4099, &mut |g| {
+            anyhow::ensure!(g.pos < 4096, "interrupt");
+            Ok(())
+        });
+        assert_eq!(result.unwrap_err().to_string(), "interrupt");
+        assert_eq!(gm.prefill_cached(&tokens, 0, 4099).unwrap().1, 4096);
+    }
+
+    #[test]
+    fn live_prefix_survives_diverging_tails() {
+        let path = write_tiny_mtp_gguf("live_prefix", 0);
+        let gg = Gguf::open(&path.0).unwrap();
+        let m = Model::load(&gg).unwrap();
+        let mut gm = GpuModel::load(&m, StubBackend::new(), 64, 4, 0, 0).unwrap();
+        gm.short = 1;
+        gm.cache_ram = 8 << 20;
+        gm.prefill(&[1, 2, 3]).unwrap();
+        gm.save_branch(&[1, 2, 3]).unwrap();
+        for tail in [4, 5, 6] {
+            assert_eq!(gm.prefill_cached(&[1, 2, 3, tail, 7], 0, 4).unwrap().1, 3);
+        }
+        gm.owner += 1;
+        assert_eq!(gm.prefill_cached(&[1, 2, 3, 5, 7], 0, 4).unwrap().1, 0);
+        assert!(gm.branches.is_empty());
+    }
+
+    /// Fork integration: force the recurrent branch path (bypassing live/saved reuse) and verify it restores the
+    /// prefix while parking the replaced saved state.
+    #[test]
+    fn branch_reuse_restores_prefix_and_parks_saved_state() {
+        use crate::gpu_model::Scope;
+        let path = write_tiny_mtp_gguf("branch_path", 0);
+        let gg = Gguf::open(&path.0).unwrap();
+        let m = Model::load(&gg).unwrap();
+        let mut gm = GpuModel::load(&m, StubBackend::new(), 64, 4, 0, 0).unwrap();
+        gm.short = 1;
+        gm.cache_ram = 8 << 20;
+        gm.prefill(&[1, 2, 3]).unwrap();
+        gm.save_branch(&[1, 2, 3]).unwrap();
+        assert_eq!(gm.prefill_cached(&[1, 2, 3, 4, 7], 0, 4).unwrap().1, 3);
+        gm.live_scope = Scope::new(gm.owner.wrapping_add(1), None);
+        assert_eq!(gm.prefill_cached(&[1, 2, 3, 5, 7], 0, 4).unwrap().1, 3);
+        assert_eq!(gm.parked.len(), 1, "the replaced saved prefix is parked");
+        assert!(gm.branches.iter().any(|b| b.ids == [1, 2, 3]));
     }
 
     fn write_tiny_mtp_gguf(tag: &str, hc_n: usize) -> TempFile {
