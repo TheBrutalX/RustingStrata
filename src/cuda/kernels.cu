@@ -5030,7 +5030,7 @@ extern "C" __global__ void dflash2_conv(const float* x, const float* dyn, const 
     out[(size_t)t * H + i] = acc;
 }
 
-// grid = (value heads, dv / (8 * R)), block = 256. Each state row (dk floats, dk in 32/64/128/256) lives in the
+// grid = (value heads, dv / (8 * R), z), block = 256. Each state row (dk floats, dk in 32/64/128/256) lives in the
 // registers of L = dk / 16 lanes, 16 floats each (float4 chunks s, s + L, ...), so a warp holds R = 32 / L rows and
 // row dot products reduce over L lanes. The warp scans the T tokens in order.
 // Token t: y + t * ych = [q | k | v] after conv and l2 norm; beta, g at t * nv; output at o + t * nv * dv.
@@ -5040,6 +5040,9 @@ extern "C" __global__ void dflash2_conv(const float* x, const float* dyn, const 
 // The block's k, q, v, beta and g go through shared memory C tokens at a time, and k and q are read from there in
 // the sums, which keeps the registers low enough (48, was 119) for 5 blocks an SM: on a 28-SM card all 128 blocks of a 32-head layer run at
 // once instead of in 3 waves. The arithmetic per token is unchanged (bit-identical to the register version).
+// Both variants share this body: deltanet_seq keeps the legacy bounds (5 blocks/SM, 4 on sm_75 with 2048 kq floats),
+// while deltanet_seq_lb2 uses relaxed (256, 2) bounds for grid-limited shapes (e.g. Qwen4: 128 blocks on 80 SMs)
+// where the larger register budget avoids local-memory spills; the launcher picks it only when total blocks <= 2 * SMs.
 // ponytail: sequential scan (latency-bound per token); a chunked WY form would use tensor cores for long prompts.
 #if !STRATA_HIP && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
 // Turing (sm_75) allows at most 1024 threads/SM (4x256); (256, 5) exceeds that and lets ptxas emit 80 regs (2 blocks/SM).
@@ -5050,90 +5053,99 @@ extern "C" __global__ void dflash2_conv(const float* x, const float* dyn, const 
 #define DELTANET_LB __launch_bounds__(256, 5)
 #define DELTANET_KQ_FLOATS 4096
 #endif
-extern "C" __global__ void DELTANET_LB deltanet_seq(const float* y, float* S, const float* beta, const float* g, float* o,
-                                        int nk, int nv, int ilv, int dk, int dv, float scale, int T, int ych, float* snap, int nsnap,
-                                        const float* dtb, const float* ga, const u64* tab) {
-    __shared__ __align__(16) float kq[DELTANET_KQ_FLOATS];  // [C][k dk | q dk]
-    __shared__ float vs[512];                 // [C][rows of the block]
-    __shared__ float gb[64];                  // [C] raw g, then [C] raw beta
-    if (tab) {
-        size_t r = blockIdx.z;
-        S = (float*)tab[2 * r + 1]; y += r * ych; beta += r * nv; g += r * nv; o += r * nv * dv;
-    }
-    int L = dk >> 4, R = 32 / L, lane = threadIdx.x & 31, s = lane % L, vh = blockIdx.x, kh = ilv ? vh / (nv / nk) : vh % nk;
-    int jb = blockIdx.y * 8 * R, rb = 8 * R, j0 = jb + (threadIdx.x >> 5) * R, j = j0 + lane / L, h4 = dk >> 2;
-    // C tokens a stage: C (2 dk) <= DELTANET_KQ_FLOATS and C rb <= 512 (rb = 4096 / dk).
-    const int C = min((DELTANET_KQ_FLOATS / 2) / dk, dk / 8);
-    bool act = j0 < dv;  // R divides dv: a warp is all in or all out
-    float r[16];
-    float4* row = (float4*)(S + ((size_t)vh * dv + (act ? j : 0)) * dk);
-#pragma unroll
-    for (int i = 0; i < 4; i++) {
-        float4 v = act ? row[s + L * i] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-        r[4 * i] = v.x; r[4 * i + 1] = v.y; r[4 * i + 2] = v.z; r[4 * i + 3] = v.w;
-    }
-    for (int t0 = 0; t0 < T; t0 += C) {
-        int n = min(C, T - t0);
-        __syncthreads();
-        for (int i = threadIdx.x; i < n * 2 * h4; i += 256) {
-            int tt = i / (2 * h4), c = i % (2 * h4);
-            const float* yt = y + (size_t)(t0 + tt) * ych;
-            ((float4*)kq)[i] = c < h4 ? ((const float4*)(yt + nk * dk + kh * dk))[c] : ((const float4*)(yt + kh * dk))[c - h4];
-        }
-        for (int i = threadIdx.x; i < n * rb; i += 256) {
-            int tt = i / rb, c = i % rb;
-            vs[i] = jb + c < dv ? y[(size_t)(t0 + tt) * ych + 2 * nk * dk + vh * dv + jb + c] : 0.0f;
-        }
-        if (threadIdx.x < n) gb[threadIdx.x] = g[(t0 + threadIdx.x) * nv + vh];
-        else if (threadIdx.x >= 32 && threadIdx.x < 32 + n) gb[threadIdx.x] = beta[(t0 + threadIdx.x - 32) * nv + vh];
-        __syncthreads();
-        if (!act) continue;
-        for (int u = 0; u < n; u++) {
-            int tok = t0 + u;
-            const float4* k4 = (const float4*)(kq + u * 2 * dk) + s;
-            const float4* q4 = k4 + h4;
-            float ng = gb[u], bt = gb[32 + u], vt = vs[u * rb + j - jb], sk = 0.0f, oq = 0.0f;
-            if (dtb) { ng = softplus(ng + dtb[vh]) * ga[vh]; bt = sigmoid(bt); }
-            float decay = expf(ng);
-#pragma unroll
-            for (int i = 0; i < 4; i++) {
-                float4 kv = k4[L * i];
-                r[4 * i] *= decay; sk += r[4 * i] * kv.x;
-                r[4 * i + 1] *= decay; sk += r[4 * i + 1] * kv.y;
-                r[4 * i + 2] *= decay; sk += r[4 * i + 2] * kv.z;
-                r[4 * i + 3] *= decay; sk += r[4 * i + 3] * kv.w;
-            }
-            for (int off = L >> 1; off; off >>= 1) sk += __shfl_xor_sync(0xffffffff, sk, off);
-            float d = bt * (vt - sk);
-            if (o) {
-#pragma unroll
-                for (int i = 0; i < 4; i++) {
-                    float4 kv = k4[L * i], qv = q4[L * i];
-                    r[4 * i] += d * kv.x; oq += r[4 * i] * qv.x;
-                    r[4 * i + 1] += d * kv.y; oq += r[4 * i + 1] * qv.y;
-                    r[4 * i + 2] += d * kv.z; oq += r[4 * i + 2] * qv.z;
-                    r[4 * i + 3] += d * kv.w; oq += r[4 * i + 3] * qv.w;
-                }
-                for (int off = L >> 1; off; off >>= 1) oq += __shfl_xor_sync(0xffffffff, oq, off);
-                if (s == 0) o[(size_t)tok * nv * dv + vh * dv + j] = oq * scale;
-            } else {
-#pragma unroll
-                for (int i = 0; i < 4; i++) {
-                    float4 kv = k4[L * i];
-                    r[4 * i] += d * kv.x; r[4 * i + 1] += d * kv.y; r[4 * i + 2] += d * kv.z; r[4 * i + 3] += d * kv.w;
-                }
-            }
-            if (tok < min(nsnap, T - 1)) {
-                float4* sr = (float4*)(snap + (size_t)tok * nv * dv * dk + ((size_t)vh * dv + j) * dk);
-#pragma unroll
-                for (int i = 0; i < 4; i++) sr[s + L * i] = make_float4(r[4 * i], r[4 * i + 1], r[4 * i + 2], r[4 * i + 3]);
-            }
-        }
-    }
-    if (!act) return;
-#pragma unroll
-    for (int i = 0; i < 4; i++) row[s + L * i] = make_float4(r[4 * i], r[4 * i + 1], r[4 * i + 2], r[4 * i + 3]);
+// Relaxed launch bounds for the whole-grid-fits-two-per-SM case; empty under HIP.
+#if STRATA_HIP
+#define DELTANET_LB2_LB
+#else
+#define DELTANET_LB2_LB __launch_bounds__(256, 2)
+#endif
+#define DELTANET_SEQ(NAME, LB) \
+extern "C" __global__ void LB NAME(const float* y, float* S, const float* beta, const float* g, float* o, \
+                                        int nk, int nv, int ilv, int dk, int dv, float scale, int T, int ych, float* snap, int nsnap, \
+                                        const float* dtb, const float* ga, const u64* tab) { \
+    __shared__ __align__(16) float kq[DELTANET_KQ_FLOATS];  /* [C][k dk | q dk] */ \
+    __shared__ float vs[512];                 /* [C][rows of the block] */ \
+    __shared__ float gb[64];                  /* [C] raw g, then [C] raw beta */ \
+    if (tab) { \
+        size_t r = blockIdx.z; \
+        S = (float*)tab[2 * r + 1]; y += r * ych; beta += r * nv; g += r * nv; o += r * nv * dv; \
+    } \
+    int L = dk >> 4, R = 32 / L, lane = threadIdx.x & 31, s = lane % L, vh = blockIdx.x, kh = ilv ? vh / (nv / nk) : vh % nk; \
+    int jb = blockIdx.y * 8 * R, rb = 8 * R, j0 = jb + (threadIdx.x >> 5) * R, j = j0 + lane / L, h4 = dk >> 2; \
+    /* C tokens a stage: C (2 dk) <= DELTANET_KQ_FLOATS and C rb <= 512 (rb = 4096 / dk). */ \
+    const int C = min((DELTANET_KQ_FLOATS / 2) / dk, dk / 8); \
+    bool act = j0 < dv;  /* R divides dv: a warp is all in or all out */ \
+    float r[16]; \
+    float4* row = (float4*)(S + ((size_t)vh * dv + (act ? j : 0)) * dk); \
+    _Pragma("unroll") \
+    for (int i = 0; i < 4; i++) { \
+        float4 v = act ? row[s + L * i] : make_float4(0.0f, 0.0f, 0.0f, 0.0f); \
+        r[4 * i] = v.x; r[4 * i + 1] = v.y; r[4 * i + 2] = v.z; r[4 * i + 3] = v.w; \
+    } \
+    for (int t0 = 0; t0 < T; t0 += C) { \
+        int n = min(C, T - t0); \
+        __syncthreads(); \
+        for (int i = threadIdx.x; i < n * 2 * h4; i += 256) { \
+            int tt = i / (2 * h4), c = i % (2 * h4); \
+            const float* yt = y + (size_t)(t0 + tt) * ych; \
+            ((float4*)kq)[i] = c < h4 ? ((const float4*)(yt + nk * dk + kh * dk))[c] : ((const float4*)(yt + kh * dk))[c - h4]; \
+        } \
+        for (int i = threadIdx.x; i < n * rb; i += 256) { \
+            int tt = i / rb, c = i % rb; \
+            vs[i] = jb + c < dv ? y[(size_t)(t0 + tt) * ych + 2 * nk * dk + vh * dv + jb + c] : 0.0f; \
+        } \
+        if (threadIdx.x < n) gb[threadIdx.x] = g[(t0 + threadIdx.x) * nv + vh]; \
+        else if (threadIdx.x >= 32 && threadIdx.x < 32 + n) gb[threadIdx.x] = beta[(t0 + threadIdx.x - 32) * nv + vh]; \
+        __syncthreads(); \
+        if (!act) continue; \
+        for (int u = 0; u < n; u++) { \
+            int tok = t0 + u; \
+            const float4* k4 = (const float4*)(kq + u * 2 * dk) + s; \
+            const float4* q4 = k4 + h4; \
+            float ng = gb[u], bt = gb[32 + u], vt = vs[u * rb + j - jb], sk = 0.0f, oq = 0.0f; \
+            if (dtb) { ng = softplus(ng + dtb[vh]) * ga[vh]; bt = sigmoid(bt); } \
+            float decay = expf(ng); \
+            _Pragma("unroll") \
+            for (int i = 0; i < 4; i++) { \
+                float4 kv = k4[L * i]; \
+                r[4 * i] *= decay; sk += r[4 * i] * kv.x; \
+                r[4 * i + 1] *= decay; sk += r[4 * i + 1] * kv.y; \
+                r[4 * i + 2] *= decay; sk += r[4 * i + 2] * kv.z; \
+                r[4 * i + 3] *= decay; sk += r[4 * i + 3] * kv.w; \
+            } \
+            for (int off = L >> 1; off; off >>= 1) sk += __shfl_xor_sync(0xffffffff, sk, off); \
+            float d = bt * (vt - sk); \
+            if (o) { \
+                _Pragma("unroll") \
+                for (int i = 0; i < 4; i++) { \
+                    float4 kv = k4[L * i], qv = q4[L * i]; \
+                    r[4 * i] += d * kv.x; oq += r[4 * i] * qv.x; \
+                    r[4 * i + 1] += d * kv.y; oq += r[4 * i + 1] * qv.y; \
+                    r[4 * i + 2] += d * kv.z; oq += r[4 * i + 2] * qv.z; \
+                    r[4 * i + 3] += d * kv.w; oq += r[4 * i + 3] * qv.w; \
+                } \
+                for (int off = L >> 1; off; off >>= 1) oq += __shfl_xor_sync(0xffffffff, oq, off); \
+                if (s == 0) o[(size_t)tok * nv * dv + vh * dv + j] = oq * scale; \
+            } else { \
+                _Pragma("unroll") \
+                for (int i = 0; i < 4; i++) { \
+                    float4 kv = k4[L * i]; \
+                    r[4 * i] += d * kv.x; r[4 * i + 1] += d * kv.y; r[4 * i + 2] += d * kv.z; r[4 * i + 3] += d * kv.w; \
+                } \
+            } \
+            if (tok < min(nsnap, T - 1)) { \
+                float4* sr = (float4*)(snap + (size_t)tok * nv * dv * dk + ((size_t)vh * dv + j) * dk); \
+                _Pragma("unroll") \
+                for (int i = 0; i < 4; i++) sr[s + L * i] = make_float4(r[4 * i], r[4 * i + 1], r[4 * i + 2], r[4 * i + 3]); \
+            } \
+        } \
+    } \
+    if (!act) return; \
+    _Pragma("unroll") \
+    for (int i = 0; i < 4; i++) row[s + L * i] = make_float4(r[4 * i], r[4 * i + 1], r[4 * i + 2], r[4 * i + 3]); \
 }
+DELTANET_SEQ(deltanet_seq, DELTANET_LB)
+DELTANET_SEQ(deltanet_seq_lb2, DELTANET_LB2_LB)
 
 // grid = heads: out = rmsnorm(o_h) * w * silu(z_h) (sigmoid(z_h) when sig), in place on o. xq not null: also quant_xq's layout of out (heads of
 // a token are contiguous, so its rows are tokens) for the out GEMV.
