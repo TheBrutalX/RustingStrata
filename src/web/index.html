@@ -737,6 +737,7 @@ progress { width: 100%; height: 6px; accent-color: var(--accent); margin-top: 10
       <div><label for="edevice">GPUs (such as 0 or 0,1)</label><input id="edevice" type="text" inputmode="numeric"></div>
       <div><label for="eunload">auto unload, seconds (0: never)</label><input id="eunload" type="number" min="0" step="60"></div>
     </div>
+    <p class="note" id="emtpparallel" role="status" hidden>Multiple parallel slots disable MTP drafts. Set parallel slots to 1 to use MTP.</p>
     <div class="row">
       <div><label for="emmproj">image projector (mmproj): full path, or none</label><input id="emmproj" placeholder="next to the model" autocomplete="off" spellcheck="false"></div>
       <div><label for="eple">n-gram table (PLE): full path</label><input id="eple" placeholder="next to the model" autocomplete="off" spellcheck="false"></div>
@@ -853,6 +854,8 @@ function drop(sel, row = o => esc(o.textContent)) {
   btn.onclick = () => { if (!list.children.length) return; open(list.hidden); if (!list.hidden) (list.querySelector('.on') || list.firstChild).focus(); };
   box.onkeydown = e => {
     if (list.hidden) return;
+    // Let the browser tab from the button, past the whole list in either direction.
+    if (e.key === 'Tab') { open(false); btn.focus(); return; }
     if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); open(false); btn.focus(); }
     const step = e.key === 'ArrowDown' ? 'nextSibling' : e.key === 'ArrowUp' ? 'previousSibling' : '';
     if (step && list.contains(document.activeElement)) { e.preventDefault(); document.activeElement[step]?.focus(); }
@@ -2444,7 +2447,7 @@ const cmd = (name, a = '') => CMDS.find(c => c.name === name).run(a);
 // Your own commands: {name, text} in this browser; `$ARGS` is what follows the name.
 let mine = [];
 try { mine = JSON.parse(store.get('cmds', '[]')); } catch {}
-const expand = (text, a) => text.replaceAll('$ARGS', a);
+const expand = (text, a) => text.replaceAll('$ARGS', () => a);
 const allCmds = (list = mine) => [...CMDS, ...list.map(c => ({ name: c.name, mine: true, args: c.text.includes('$ARGS') ? '<text>' : '', about: c.text.replace(/\s+/g, ' ').slice(0, 90), run: a => send(expand(c.text, a)) }))];
 // What the composer text asks for: {cmd, arg} for a command, {text} to send, {bad} for an unknown name.
 function parse(t, cmds = allCmds()) {
@@ -2569,15 +2572,26 @@ drop($('files'), o => { const f = hfFiles.find(f => f.file === o.value); return 
 const EO = { ectx: 'ctx', emtp: 'mtp', ekv: 'kv', ecache: 'cache_ram', emargin: 'vram_margin', echunk: 'chunk', eparallel: 'parallel', edevice: 'device', eunload: 'auto_unload', ethreads: 'threads', emmproj: 'mmproj', eple: 'ple', eplerows: 'ple_rows' };
 const EO_TEXT = ['ekv', 'emargin', 'edevice', 'emmproj', 'eple', 'eplerows'];
 drop($('ekv')); drop($('eplerows'));
-for (const id in EO) for (const ev of ['input', 'change']) $(id).addEventListener(ev, () => { $(id).dataset.dirty = 1; setv(id, $(id).value); });
+let loadedOpts = {};
+for (const id in EO) for (const ev of ['input', 'change']) $(id).addEventListener(ev, () => {
+  $(id).dataset.dirty = 1; setv(id, $(id).value);
+  if (id === 'eparallel' || id === 'emtp') mtpNote();
+});
 function engineOpts() {
   const o = {};
   for (const id in EO) if ($(id).dataset.dirty && ($(id).value.trim() !== '' || id === 'emmproj' || id === 'eple' || id === 'eplerows'))
     o[EO[id]] = EO_TEXT.includes(id) ? $(id).value.trim().replace(/^"(.*)"$/, '$1') : Number($(id).value);
   return o;
 }
+function mtpNote() {
+  // A blank slot count keeps the server's value, just as it does on load.
+  const { gpu, parallel, mtp } = { ...loadedOpts, ...engineOpts() };
+  const multiple = Number.isInteger(parallel) && parallel > 1 && parallel <= Number($('eparallel').max);
+  $('emtpparallel').hidden = !(gpu && multiple && mtp > 0);
+}
 function showOpts(o) {
   if (!o) return;
+  loadedOpts = o; mtpNote();
   if (o.ctx_train) $('ectx').max = Math.max(o.ctx_train, o.ctx);
   for (const id in EO) if (!$(id).dataset.dirty) setv(id, o[EO[id]] ?? '');
   $('emmproj').placeholder = o.mmproj_used ? 'now ' + o.mmproj_used : 'next to the model';
@@ -2983,6 +2997,7 @@ function selftest() {
         && p('/rv a b').cmd.mine && expand(cs.find(c => c.name === 'rv') && 'Review: $ARGS ($ARGS)', 'x') === 'Review: x (x)'
         && badName('help') !== '' && badName('Bad Name') !== '' && badName('rv') === '';
     }],
+    ['literal command arguments', () => expand('Review: $ARGS', "$$x$$ $& $` $'") === "Review: $$x$$ $& $` $'"],
     ['browser dialogs', () => [prompt, confirm].every(f => /\[native code\]/.test(f))],
     ['request from a summary', () => {
       // q1 a1 q2 a2 [summary keep 2] q3: the summary in the system message, then q2 a2 q3.
@@ -3028,6 +3043,16 @@ function selftest() {
         && !canCompact([...p, { compact: true }, ...p], 2);
     }],
     ['every menu has a name', () => [...document.querySelectorAll('.dropbtn')].every(b => !['', 'null'].includes(b.getAttribute('aria-label')))],
+    ['Tab leaves a menu without changing the choice', () => {
+      const box = el('div'), sel = el('select');
+      sel.append(new Option('one'), new Option('two')); box.append(sel); drop(sel);
+      const btn = box.querySelector('.dropbtn'), list = box.querySelector('.droplist');
+      return [false, true].every(shiftKey => {
+        btn.click();
+        const tab = new KeyboardEvent('keydown', { key: 'Tab', shiftKey, bubbles: true, cancelable: true });
+        return !list.hidden && list.lastChild.dispatchEvent(tab) && list.hidden && btn.getAttribute('aria-expanded') === 'false' && sel.value === 'one';
+      });
+    }],
     ['load options', () => {
       const ids = ['emmproj', 'eple', 'ecache', 'emargin', 'eplerows'], was = ids.map(i => [$(i).value, $(i).dataset.dirty]);
       try {
@@ -3041,6 +3066,26 @@ function selftest() {
         const back = engineOpts().ple_rows === '';   // "server default" is sent, so a page choice can be undone
         return shown && o.mmproj === '/m/mmproj.gguf' && o.ple === '' && !('cache_ram' in o) && o.vram_margin === '0:512,1:256' && o.ple_rows === 'disk' && back;
       } finally { ids.forEach((i, k) => { $(i).value = was[k][0]; if (was[k][1]) $(i).dataset.dirty = was[k][1]; else delete $(i).dataset.dirty; }); }
+    }],
+    ['parallel slots and MTP drafts', () => {
+      const p = $('eparallel'), note = $('emtpparallel'), was = [p.value, p.dataset.dirty, loadedOpts];
+      try {
+        loadedOpts = { gpu: true, parallel: 1, mtp: 2 };
+        for (const value of ['1.5', '256']) {
+          p.value = value; p.dispatchEvent(new Event('input'));
+          if (!note.hidden || engineOpts().parallel !== Number(value)) return false;
+        }
+        p.value = '4'; p.dispatchEvent(new Event('input'));
+        const warned = !note.hidden && engineOpts().parallel === 4 && !('mtp' in engineOpts());
+        loadedOpts.mtp = 0; mtpNote();
+        const off = note.hidden;
+        loadedOpts.mtp = 2; mtpNote();
+        p.value = ''; p.dispatchEvent(new Event('change'));
+        return warned && off && note.hidden && !('parallel' in engineOpts());
+      } finally {
+        p.value = was[0]; if (was[1]) p.dataset.dirty = was[1]; else delete p.dataset.dirty;
+        loadedOpts = was[2]; mtpNote();
+      }
     }],
     ['max tokens cut notice', () => {
       const th = { role: 'assistant', think: 'working...', content: '', finish: 'length', set: { max_tokens: 4096 } };

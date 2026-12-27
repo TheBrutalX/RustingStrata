@@ -57,6 +57,22 @@ fn auto_max_chunk() -> usize {
     std::env::var("STRATA_CHUNK_MAX").ok().and_then(|v| v.parse::<usize>().ok()).filter(|&n| n >= 64).unwrap_or(16384)
 }
 
+/// `--chunk` for NemoChonk's own forward; `None` is no `--chunk`, whatever a calibration file says.
+fn nemo_chunk(c: Option<ChunkArg>) -> rusting_strata::nemochonk::forward::Chunk {
+    use rusting_strata::nemochonk::forward::Chunk;
+    match c {
+        None => Chunk::Unset,
+        Some(ChunkArg::Fixed(n)) => Chunk::Fixed(n),
+        Some(ChunkArg::Dynamic) => Chunk::Dynamic(auto_max_chunk()),
+    }
+}
+
+/// Whether a calibration file's chunk applies to NemoChonk: `--chunk` wins over the file, and in fast mode on Vulkan the
+/// chunk follows the card's room, which a size measured on the default path must not replace.
+fn nemo_takes_calibration(chunk: Option<ChunkArg>, backend: &str, fast: bool) -> bool {
+    chunk.is_none() && !(fast && backend == "vulkan")
+}
+
 #[derive(Args, Clone)]
 struct Engine {
     #[arg(skip)]
@@ -77,6 +93,7 @@ struct Engine {
     #[arg(long)]
     fast_cpu: bool,
     /// Load model weights into anonymous RAM when they fit with 6 GiB to spare. Pin for CUDA transfers when possible.
+    /// NemoChonk on Vulkan: the experts alone, as many as fit, in RAM the GPU copies from directly.
     #[arg(long)]
     arena: bool,
     /// Pin CPU expert workers to physical cores and reserve the first core for the GPU driver thread (Linux).
@@ -289,14 +306,18 @@ struct Engine {
     /// template's default.
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set, num_args = 0..=1, default_missing_value = "true")]
     preserve_thinking: bool,
-    /// Let the model think before answering (chat and `serve`); `--think false` turns it off. A request's `chat_template_kwargs.enable_thinking` overrides it in `serve`.
+    /// Think before answering in chat and serve, and in generate for SparkV1.1.
+    /// Enabled by default. Use --think false to disable.
+    /// A request's chat_template_kwargs.enable_thinking overrides this in serve.
     #[arg(long = "think", default_value_t = true, action = clap::ArgAction::Set, num_args = 0..=1, default_missing_value = "true")]
     think_default: bool,
+    #[arg(skip)]
+    spark_think_prefix: Option<String>,
     /// Render prompts with the model's own `tokenizer.chat_template` (llama.cpp's `--jinja`) instead of the
     /// built-in renderer. Off by default. `serve` also exposes `POST /apply-template`, which always renders the
     /// selected Jinja source (`--chat-template` / `--chat-template-file` when set, else the GGUF template), with or
     /// without this flag. Reply parsing is separate: the parser comes from the GGUF (`Template::detect`), so `<tool_call>`
-    /// XML is only one of several formats and neither this flag nor the file flags selects it.
+    /// XML is only one of several formats and neither this flag nor the file flags selects it. Upstream's `--jinja`.
     #[arg(long)]
     jinja: bool,
     /// A Jinja chat template file to build the prompt with instead of the model's (chat and `serve`), as llama.cpp's
@@ -637,7 +658,7 @@ enum TextModel<'a> {
 
 impl TextModel<'_> {
     fn vocab(&self) -> usize {
-        match self { Self::Standard(m) => m.cfg.n_vocab, Self::Spark(_) => spark::VOCAB }
+        match self { Self::Standard(m) => m.cfg.n_vocab, Self::Spark(g) => spark::vocab(g) }
     }
 }
 
@@ -780,6 +801,7 @@ impl Runner<'_> {
     /// Backend name of the first part (`"cpu"` on the CPU, `"slot"` for a serve slot).
     fn backend_name(&self) -> &'static str {
         match self {
+            Runner::Spark(m) if m.is_cuda() => "cuda",
             Runner::Cpu(..) | Runner::Spark(_) => "cpu",
             Runner::Gpu(g) => g.parts().next().map_or("cpu", |p| p.gpu.name()),
             Runner::Slot(_) => "slot",
@@ -916,21 +938,48 @@ impl Engine {
         Ok((interval, self.pretty, self.graph))
     }
 
+    // Spark's template ignores enable_thinking. Apply the checkpoint's control
+    // text to this turn before rendering, counting tokens or checking the cache.
+    fn prepare_thinking(&self, msgs: &mut [Msg], requested: Option<bool>) -> bool {
+        let think = requested.unwrap_or(self.think_default);
+        if think && let Some(prefix) = &self.spark_think_prefix
+            && let Some(user) = msgs.iter_mut().rev().find(|m| m.role == "user")
+            && !user.content.starts_with(prefix) {
+            user.content.insert_str(0, prefix);
+        }
+        think
+    }
+
     fn open_model(&mut self, path: &Path) -> anyhow::Result<Gguf> {
         self.open_model_with_defer(path, false)
     }
 
+    /// Whether `--arena` moves the experts of the model at `path` from the file to host memory the GPU copies from
+    /// (`nemochonk::forward::expert_homes`): NemoChonk on a card whose backend has such memory.
+    fn arena_moves(&self, path: &Path) -> bool {
+        if !self.arena || std::env::var("STRATA_DS_GPU").as_deref() == Ok("0") || Gguf::arch(path).as_deref() != Some(rusting_strata::nemochonk::ARCH) { return false; }
+        let kind = self.backend.clone().or_else(|| std::env::var("STRATA_DS_BACKEND").ok());
+        self.device.first().and_then(|&d| backend::open(kind.as_deref(), d).ok()).is_some_and(|b| matches!(b.alloc_host_mapped(1 << 20), Ok(Some(_))))
+    }
+
     fn open_model_with_defer(&mut self, path: &Path, defer_preload: bool) -> anyhow::Result<Gguf> {
         let g = Gguf::open_with_moe_options(path, rusting_strata::gguf::MoeOptions {
-            arena: self.arena, pin: self.pin, prefill_cpu: self.prefill_cpu,
+            arena: self.arena, arena_moves: self.arena_moves(path), pin: self.pin, prefill_cpu: self.prefill_cpu,
             cpu_frac: self.cpu_frac, host_share: self.host_share, no_fused: self.no_fused,
             defer_preload, ple_rows: self.ple_rows(),
         })?;
+        self.spark_think_prefix = if spark::arch(&g) == spark::ARCH11 {
+            Some(g.get("spark11.think_prefix")?.as_str().filter(|s| !s.is_empty())
+                .context("invalid spark11.think_prefix")?.to_owned())
+        } else { None };
         if spark::is(&g) {
-            self.ctx = rusting_strata::ctx_limit(spark::WINDOW);
+            self.ctx = rusting_strata::ctx_limit(spark::default_ctx(&g));
             anyhow::ensure!(self.rpc.is_empty() && self.aux_model_path().is_none() && self.lora.is_empty()
                 && self.mtp.unwrap_or(0) == 0, "Spark V1 does not support RPC, speculative decoding or LoRA");
-            if self.gpu { say!("Spark V1 runs on CPU"); self.gpu = false; }
+            if self.gpu && spark::arch(&g) == spark::ARCH { say!("Spark V1 runs on CPU"); self.gpu = false; }
+            if self.gpu {
+                anyhow::ensure!(self.backend.as_deref().is_none_or(|b| b == "cuda") && self.device.len() <= 1, "SparkV1.1 supports a single CUDA device or CPU");
+            }
             return Ok(g);
         }
         if !self.rpc.is_empty() && g.get("general.architecture").ok().and_then(|v| v.as_str()).is_some_and(|a| rusting_strata::config::OWN_ARCHS.contains(&a)) {
@@ -951,6 +1000,8 @@ impl Engine {
             let cal = read_calibration(path, &path_cal, "cuda", false);  // `runner` reads it again and says why it is ignored
             if let Some(n) = self.worker_threads(&cal, true) { global_pool(n); }
         }
+        // `has_avx_vnni` caches the first read, so the calibration choice has to land before model load.
+        self.apply_calibrated_avx_vnni(path);
         Ok(g)
     }
 
@@ -982,6 +1033,28 @@ impl Engine {
     /// The `--vram-margin` value as the engine reads it: the 512 MB default when the flag was not given.
     fn margin_spec(&self) -> Vec<String> {
         if self.margin_given() { self.vram_margin.clone() } else { vec!["512".into()] }
+    }
+
+    /// Applies the calibration file's `avx_vnni` choice before the first kernel dispatch.
+    ///
+    /// A calibration child and an explicit `STRATA_NO_AVXVNNI` keep the environment they were given.
+    fn apply_calibrated_avx_vnni(&self, model: &Path) {
+        if std::env::var_os("STRATA_CALIB_CHILD").is_some() || std::env::var_os("STRATA_NO_AVXVNNI").is_some() {
+            return;
+        }
+        let backend = if self.gpu {
+            self.device.first().and_then(|&d| backend::open(self.backend.as_deref(), d).ok()).map(|b| b.name().to_string())
+        } else {
+            None
+        };
+        let backend = backend.as_deref().unwrap_or("cuda");
+        let path = calibration_path(model, backend, &self.device);
+        let v = read_calibration(model, &path, backend, false);
+        if v.is_null() { return; }
+        if let Some(gpu) = self.device.first().and_then(|&d| backend::open(self.backend.as_deref(), d).ok()).map(|b| b.device().to_string()) {
+            if !calibration_fits(&v, &gpu) { return; }
+        }
+        apply_calibrated_avx_vnni(&v);
     }
 
     /// Update the vision encoder's GPU target and VRAM margin (the first `--device` and its margin, or 0 when
@@ -1044,24 +1117,32 @@ impl Engine {
     /// The VRAM a model's own forward needs beyond its weight budget and `--vram-margin`: the K/V cache, the state and
     /// the prompt scratch, which are allocated after the budget fills. `deepseek::mat::reserve_for` turns `--ctx` and
     /// the prefill chunk into a size; 0 for the architectures without a measurement. Only when `--vram-margin` was
-    /// given: without it the budget is the fraction's, as before the floor. Called where the architecture is known,
-    /// before its forward opens the GPUs.
+    /// given: without it the budget is the fraction's, as before the floor, but for NemoChonk's prompt path on Vulkan,
+    /// whose chunk scratch grows with `--chunk` past what the fraction leaves free. Called where the architecture is
+    /// known, before its forward opens the GPUs; so it also hands NemoChonk its `--chunk`.
     fn own_reserve(&self, g: &Gguf) {
         let Some(arch) = g.get("general.architecture").ok().and_then(|v| v.as_str()) else { return };
         if !rusting_strata::config::OWN_ARCHS.contains(&arch) { return; }
-        if !self.margin_given() {
-            // Inkling 2 and GigaChat 4 always sized their pool and budget with the 512 MB default; the others had none.
-            if rusting_strata::inkling2::is_arch(arch) || arch == rusting_strata::gigachat4::ARCH {
-                if let Ok(mb) = vram_margins(&self.margin_spec(), &self.device) { rusting_strata::deepseek::mat::dev_set_margin_mb(&mb); }
-            }
-            return;
-        }
         // What the engines read: `--ctx` through `crate::ctx_limit`, else the trained context (Hy4 and Raon default to
         // 32768 when the file does not say).
         let trained = g.meta.get(&format!("{arch}.context_length")).and_then(|v| v.as_u64()).map(|v| v as usize)
             .unwrap_or(if arch == rusting_strata::hy4::ARCH || arch == rusting_strata::raon::ARCH { 32768 } else { self.ctx });
         let ctx = rusting_strata::ctx_limit(trained);
+        // NemoChonk's rows on the card grow with the tokens a session holds, not with the trained context (1M tokens,
+        // 15 GB of reserve): `--ctx` when given, else at most 65536 tokens.
+        let ctx_vk = if rusting_strata::CTX.load(std::sync::atomic::Ordering::Relaxed) == 0 { ctx.min(1 << 16) } else { ctx };
+        if arch == rusting_strata::nemochonk::ARCH { rusting_strata::nemochonk::forward::set_chunk(nemo_chunk(self.chunk)); }
+        let reserve_vk = rusting_strata::deepseek::mat::reserve_vulkan_for(arch, ctx_vk, g.moe.arena);
+        if !self.margin_given() {
+            // Inkling 2 and GigaChat 4 always sized their pool and budget with the 512 MB default; the others had none.
+            if rusting_strata::inkling2::is_arch(arch) || arch == rusting_strata::gigachat4::ARCH {
+                if let Ok(mb) = vram_margins(&self.margin_spec(), &self.device) { rusting_strata::deepseek::mat::dev_set_margin_mb(&mb); }
+            }
+            rusting_strata::deepseek::mat::dev_set_reserve_vulkan(reserve_vk);
+            return;
+        }
         rusting_strata::deepseek::mat::dev_set_reserve(rusting_strata::deepseek::mat::reserve_for(arch, ctx, own_chunk(arch)));
+        rusting_strata::deepseek::mat::dev_set_reserve_vulkan(reserve_vk);
     }
 
     /// Models on their own code path never call `Engine::runner`, the only place that reads a calibration file.
@@ -1088,7 +1169,8 @@ impl Engine {
         // GLM reads its own variable, Gemma 4 its own, the others read STRATA_DS_CHUNK. Explicit values win.
         if let Some(n) = v["chunk"].as_u64() {
             let mut saved = CALIB_ENV.lock().unwrap_or_else(|e| e.into_inner());
-            for (k, value) in chunk_env_updates(n as usize, |k| std::env::var_os(k).is_some()) {
+            let nemo = nemo_takes_calibration(self.chunk, b.name(), rusting_strata::nemochonk::forward::fast());
+            for (k, value) in chunk_env_updates(n as usize, |k| std::env::var_os(k).is_some() || k == "STRATA_NEMO_CHUNK" && !nemo) {
                 saved.push((k, std::env::var_os(k)));
                 unsafe { std::env::set_var(k, value); }
             }
@@ -1203,6 +1285,7 @@ impl Engine {
             let device = if devices.is_empty() { String::new() } else { format!(" --device {devices}") };
             say!("note: using defaults. In the same shell as serve (same PATH and STRATA_NVRTC), run `rustingstrata calibrate --model \"{}\" --backend {}{device}`", model.display(), b[0].name());
         }
+        apply_calibrated_avx_vnni(&v);
         let get = |k: &str| v[k].as_u64().map(|x| x as usize);
         if let Some(dp) = &self.draft_model {
             anyhow::ensure!(dp.exists(), "draft model path does not exist: {}", dp.display());
@@ -1261,6 +1344,11 @@ impl Engine {
             e.ctx, kv, setting_source("chunk", !auto_chunk || auto_given, get("chunk").is_some()), setting_source("mtp", mtp_given, mtp_cal),
             setting_source("short", short_given, get("short").is_some()),
             threads.map_or("all".into(), |n| n.to_string()), setting_source("threads", threads_given, get("threads").is_some()), e.cache_ram);
+            if rusting_strata::cpu_moe::avx_vnni_supported() {
+                let vnni_on = std::env::var("STRATA_NO_AVXVNNI").as_deref() != Ok("1");
+                let src = if get("avx_vnni").is_some() { "calibration" } else if !vnni_on { "flag" } else { "default" };
+                say!("avx-vnni {} ({src})", if vnni_on { "on" } else { "off" });
+            }
         };
         if !fast_cpu && let Some(n) = threads { global_pool(n); }
         let aux_heads = m.cfg.n_nextn.max(usize::from(m.cfg.dflash.is_some() || m.draft_model.is_some()));
@@ -1387,7 +1475,7 @@ impl Engine {
             say!("control vector: {} ({})", host.summary, if host.default_on { "on" } else { "off" });
             g.set_cvec(host)?;
         }
-        settings(self, self.chunk(), mtp);
+        settings(self, g.pf_chunk(), mtp);
         g.short = short;
         g.cache_ram = self.cache_ram << 20;
         if let Some(p) = &self.prompt_cache {
@@ -2389,6 +2477,38 @@ mod tool_reply_tests {
     }
 }
 
+
+/// Turns a calibration `avx_vnni` value into the process override the kernels read.
+///
+/// `0` forces the stock AVX2 path. `1` leaves the runtime default (VNNI on when the CPU has it).
+/// A missing key leaves the environment unchanged. `STRATA_CALIB_CHILD` and an already-set
+/// `STRATA_NO_AVXVNNI` win, so a measurement sample and a user override are not rewritten.
+fn apply_calibrated_avx_vnni(v: &serde_json::Value) {
+    if std::env::var_os("STRATA_CALIB_CHILD").is_some() || std::env::var_os("STRATA_NO_AVXVNNI").is_some() {
+        return;
+    }
+    if v["avx_vnni"].as_u64() == Some(0) {
+        // SAFETY: called during model open, before worker threads read the kernels' OnceLock.
+        unsafe { std::env::set_var("STRATA_NO_AVXVNNI", "1"); }
+    }
+}
+
+/// Writes `avx_vnni` when this run measured it, and drops a stale value when it did not.
+fn set_calibrated_avx_vnni(v: &mut serde_json::Value, knobs: &Knobs) {
+    match knobs.i("avx_vnni") {
+        Some(n) => v["avx_vnni"] = json!(n),
+        None => { if let Some(o) = v.as_object_mut() { o.remove("avx_vnni"); } }
+    }
+}
+
+/// Picks AVX-VNNI unless the stock AVX2 path beats it by [`calibrate::MIN_GAIN`].
+///
+/// The default without a calibration file is VNNI on, so AVX2 has to clear the same 2 % bar as a
+/// thread-count change. A missing or non-positive score keeps the default.
+fn pick_avx_vnni(vnni: f64, avx2: f64) -> usize {
+    if vnni > 0.0 && avx2 > vnni * calibrate::MIN_GAIN { 0 } else { 1 }
+}
+
 fn chunk_env_updates(n: usize, present: impl Fn(&str) -> bool) -> Vec<(&'static str, String)> {
     if !(1..=(1 << 20)).contains(&n) { return vec![]; }
     ["STRATA_DS_CHUNK", "STRATA_GLM_CHUNK", "STRATA_G4_CHUNK", "STRATA_NEMO_CHUNK"].into_iter()
@@ -2406,7 +2526,9 @@ impl Engine {
     fn text_runner<'a>(&mut self, model: &'a TextModel<'a>, path: &Path) -> anyhow::Result<Runner<'a>> {
         match model {
             TextModel::Standard(m) => self.runner(m, path),
-            TextModel::Spark(g) => Ok(Runner::Spark(Box::new(spark::Spark::new(g, self.ctx)?))),
+            TextModel::Spark(g) => Ok(Runner::Spark(Box::new(if self.gpu {
+                spark::Spark::new_cuda(g, self.ctx, self.device.first().copied().unwrap_or(0))?
+            } else { spark::Spark::new(g, self.ctx)? }))),
         }
     }
 
@@ -3370,7 +3492,8 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
         Cmd::Info { model } => {
             let g = Gguf::open(&model)?;
             if spark::is(&g) {
-                println!("Spark V1 {} (CPU)\n{}", g.get("kazet.variant")?.as_str().unwrap_or(""), g.get("kazet.model_json")?.as_str().context("kazet.model_json")?);
+                let ns = spark::arch(&g);
+                println!("Spark {ns} {}\n{}", g.get(&format!("{ns}.variant"))?.as_str().unwrap_or(""), g.get(&format!("{ns}.model_json"))?.as_str().context("Spark model_json")?);
             } else if g.get("general.architecture")?.as_str() == Some(rusting_strata::cascade::ARCH) {
                 println!("{:#?}", rusting_strata::cascade::Config::from_gguf(&g)?);
             } else { println!("{:#?}", ModelConfig::from_gguf(&g)?); }
@@ -3410,9 +3533,9 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 let mut m = Fwd::new(&g)?;
                 let mut writer = score::ScoreWriter::create(full_logits.as_deref())?;
                 let (mut argmax, mut top5) = (Vec::new(), Vec::new());
-                let mut logits = m.prefill(&prompt);
+                let mut logits = m.prefill(&prompt).ran()?;
                 for i in 0..cont.len() {
-                    if i > 0 { logits = m.step(cont[i - 1]); }
+                    if i > 0 { logits = m.step(cont[i - 1]).ran()?; }
                     writer.record_position(&logits, &mut argmax, &mut top5)?;
                 }
                 writer.finish()?;
@@ -3576,6 +3699,16 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 std::io::stdin().read_to_string(&mut s)?;
                 s
             } else { prompt };
+            let prompt = if let Some(prefix) = &engine.spark_think_prefix && engine.think_default {
+                if let Some((before, user)) = prompt.rsplit_once("<|user|>") {
+                    format!("{before}<|user|>{prefix}{}", user.trim_start_matches(prefix.as_str()))
+                } else {
+                    let (tpl, jinja) = template(&g, &engine)?;
+                    let mut msgs = [Msg::new("user", &prompt)];
+                    engine.prepare_thinking(&mut msgs, None);
+                    tpl.prompt(jinja.as_ref(), &msgs, &[], true, engine.preserve_thinking, true)?
+                }
+            } else { prompt };
             let vision_prompt = if image.is_empty() && video.is_none() {
                 None
             } else {
@@ -3697,7 +3830,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 let mut logits = match (&mut ink, &mut muse, &mut nemo, &mut cascade, &mut r) {
                     (Some(im), ..) => { im.reset(); im.prefill(&c[..=first]) }
                     (_, Some(mu), ..) => { mu.reset(); mu.prefill(&c[..=first]) }
-                    (_, _, Some(nm), ..) => { nm.reset(); nm.prefill(&c[..=first]) }
+                    (_, _, Some(nm), ..) => { nm.reset(); nm.prefill(&c[..=first])? }
                     (_, _, _, Some(cm), _) => { cm.reset(); cm.prefill(&c[..=first]) }
                     (.., Some(run)) => { run.reset()?; run.prefill(&c[..=first])? }
                     _ => unreachable!(),
@@ -3707,7 +3840,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                         logits = match (&mut ink, &mut muse, &mut nemo, &mut cascade, &mut r) {
                             (Some(im), ..) => im.step(c[i]),
                             (_, Some(mu), ..) => mu.step(c[i]),
-                            (_, _, Some(nm), ..) => nm.step(c[i]),
+                            (_, _, Some(nm), ..) => nm.step(c[i])?,
                             (_, _, _, Some(cm), _) => cm.step(c[i]),
                             (.., Some(run)) => run.step(c[i])?,
                             _ => unreachable!(),
@@ -3906,10 +4039,13 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
         Cmd::Check { model, backend, device } => {
             let g = Gguf::open(&model)?;
             if spark::is(&g) {
-                let mut m = spark::Spark::new(&g, spark::WINDOW)?;
+                let cuda = backend.as_deref() == Some("cuda") && spark::arch(&g) == spark::ARCH11;
+                let mut m = if cuda {
+                    spark::Spark::new_cuda(&g, spark::default_ctx(&g), device)?
+                } else { spark::Spark::new(&g, spark::default_ctx(&g))? };
                 let tok = Tokenizer::from_gguf(&g)?;
                 m.prefill(&tok.encode("Hello")?)?;
-                println!("check: Spark V1 CPU ok, {} tensors, tokenizer and forward verified", g.tensors.len());
+                println!("check: {} {} ok, {} tensors, tokenizer and forward verified", spark::arch(&g), if cuda { "CUDA" } else { "CPU" }, g.tensors.len());
                 return Ok(());
             }
             if g.get("general.architecture").ok().and_then(|v| v.as_str()) .is_some_and(rusting_strata::inkling2::is_arch) {
@@ -4016,12 +4152,12 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
         }
         Cmd::Chat { model, system, n, image, video, mut engine } => {
             let _ = effective_kv(&engine.kv, engine.k.as_deref(), engine.v.as_deref())?;
-            let think = engine.think_default;
             let (interval, pretty, graph) = engine.status_options()?;
             term::live(false, interval, pretty, graph);
             engine.own_calib(&model);
             engine.ds_env()?;
             let g = engine.open_model(&model)?;
+            let think = engine.think_default;
             engine.take_sampling(&g);
             engine.own_reserve(&g);
             engine.own_warn(&g);
@@ -4166,6 +4302,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 if line.trim().is_empty() { continue; }
                 let text = if video_pending { video_pending = false; format!("<video>{}", line.trim_end()) } else { line.trim_end().to_string() };
                 msgs.push(Msg::new("user", &text));
+                engine.prepare_thinking(&mut msgs, None);
                 // Keep room for a reply: drop the oldest user/assistant pairs (never the system message) while the
                 // prompt would leave less than `n` (at most a quarter of --ctx) free. ponytail: text tokens only, an
                 // image prompt can still run into "context full".
@@ -4615,7 +4752,9 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                                 }
                             }
                             if let Some(id) = r.path.split('?').next().unwrap_or_default().strip_prefix("/v1/models/") {
-                                return match data.into_iter().find(|m| m["id"] == id) {
+                                let model = percent_encoding::percent_decode_str(id).decode_utf8().ok()
+                                    .and_then(|id| data.into_iter().find(|m| m["id"] == id.as_ref()));
+                                return match model {
                                     Some(model) => reply(model, "200 OK"),
                                     None => reply(json!({"error":{"type":"model_not_found","message":"unknown model"}}), "404 Not Found"),
                                 };
@@ -4874,16 +5013,16 @@ fn write_bench_json(path: Option<PathBuf>, meta: &BenchMeta, results: &[BenchRes
     Ok(())
 }
 
-fn decode_greedy_big(m: &mut dyn FnMut(u32) -> Vec<f32>, logits: Vec<f32>, eos: &[u32], tg: usize) -> usize {
+fn decode_greedy_big(m: &mut dyn FnMut(u32) -> anyhow::Result<Vec<f32>>, logits: Vec<f32>, eos: &[u32], tg: usize) -> anyhow::Result<usize> {
     let mut logits = logits;
     let mut n = 0;
     for i in 0..tg {
         let next = ops::argmax(&logits) as u32;
         if eos.contains(&next) { break; }
         n += 1;
-        if i + 1 < tg { logits = m(next); }
+        if i + 1 < tg { logits = m(next)?; }
     }
-    n
+    Ok(n)
 }
 
 /// `strata bench` for DeepSeek-V4.1 (token-at-a-time reference forward, GPU matvecs when enabled).
@@ -4906,7 +5045,7 @@ fn bench_deepseek(g: &Gguf, model: &Path, pp: &[usize], tg: usize, reps: usize, 
             let logits = m.prefill(&ids);
             p.push(n as f64 / t.elapsed().as_secs_f64());
             let t = Instant::now();
-            let k = decode_greedy_big(&mut |t| m.step(t), logits, &eos, tg);
+            let k = decode_greedy_big(&mut |t| Ok(m.step(t)), logits, &eos, tg)?;
             d.push(k as f64 / t.elapsed().as_secs_f64());
         }
         let (prefill, decode_stat) = (Stat::of(&p), Stat::of(&d));
@@ -4930,11 +5069,17 @@ fn bench_deepseek(g: &Gguf, model: &Path, pp: &[usize], tg: usize, reps: usize, 
     write_bench_json(json_out, &meta, &results, expert.as_ref())
 }
 
+/// What a forward outside the main engine returned: most cannot fail, NemoChonk's can run out of room on the card.
+trait Ran { type T; fn ran(self) -> anyhow::Result<Self::T>; }
+impl Ran for Vec<f32> { type T = Self; fn ran(self) -> anyhow::Result<Self> { Ok(self) } }
+impl Ran for usize { type T = Self; fn ran(self) -> anyhow::Result<Self> { Ok(self) } }
+impl<T> Ran for anyhow::Result<T> { type T = T; fn ran(self) -> Self { self } }
+
 /// `strata bench` for a token-by-token forward (GPU matvecs when enabled); `$decode` runs the greedy tokens and
 /// returns their count (`step` after step by default).
 macro_rules! bench_tokenwise {
     ($name:ident, $model:ty) => {
-        bench_tokenwise!($name, $model, |m: &mut $model, logits: Vec<f32>, eos: &[u32], tg: usize| decode_greedy_big(&mut |t| m.step(t), logits, eos, tg), 0);
+        bench_tokenwise!($name, $model, |m: &mut $model, logits: Vec<f32>, eos: &[u32], tg: usize| decode_greedy_big(&mut |t| m.step(t).ran(), logits, eos, tg), 0);
     };
     ($name:ident, $model:ty, $decode:expr, $mtp:expr) => {
 fn $name(g: &Gguf, model: &Path, pp: &[usize], tg: usize, reps: usize, json_out: Option<PathBuf>, engine: &mut Engine) -> anyhow::Result<()> {
@@ -4945,17 +5090,17 @@ fn $name(g: &Gguf, model: &Path, pp: &[usize], tg: usize, reps: usize, json_out:
     let mut results = Vec::with_capacity(pp.len());
     // One untimed prefill first, as llama-bench does: the first run reads the experts off disk (page cache cold),
     // which is load time, not prefill speed.
-    if let Some(&n) = pp.first() { m.reset(); m.prefill(&prose(&tok, n)?); }
+    if let Some(&n) = pp.first() { m.reset(); m.prefill(&prose(&tok, n)?).ran()?; }
     for &n in pp {
         let ids = prose(&tok, n)?;
         let (mut p, mut d) = (Vec::new(), Vec::new());
         for _ in 0..reps {
             m.reset();
             let t = Instant::now();
-            let logits = m.prefill(&ids);
+            let logits = m.prefill(&ids).ran()?;
             p.push(n as f64 / t.elapsed().as_secs_f64());
             let t = Instant::now();
-            let k = ($decode)(&mut m, logits, &eos, tg);
+            let k = ($decode)(&mut m, logits, &eos, tg).ran()?;
             d.push(k as f64 / t.elapsed().as_secs_f64());
         }
         let (prefill, decode_stat) = (Stat::of(&p), Stat::of(&d));
@@ -5014,7 +5159,7 @@ fn bench_gemma4(g: &Gguf, model: &Path, pp: &[usize], tg: usize, reps: usize, js
             let logits = m.prefill(&ids);
             p.push(n as f64 / t.elapsed().as_secs_f64());
             let t = Instant::now();
-            let k = decode_greedy_big(&mut |t| m.step(t), logits, &eos, tg);
+            let k = decode_greedy_big(&mut |t| Ok(m.step(t)), logits, &eos, tg)?;
             d.push(k as f64 / t.elapsed().as_secs_f64());
         }
         let (prefill, decode_stat) = (Stat::of(&p), Stat::of(&d));
@@ -5141,7 +5286,7 @@ fn bench_glm(g: &Gguf, model: &Path, pp: &[usize], tg: usize, reps: usize, json_
             let logits = m.prefill(&ids);
             p.push(n as f64 / t.elapsed().as_secs_f64());
             let t = Instant::now();
-            let k = decode_greedy_big(&mut |t| m.step(t), logits, &eos, tg);
+            let k = decode_greedy_big(&mut |t| Ok(m.step(t)), logits, &eos, tg)?;
             d.push(k as f64 / t.elapsed().as_secs_f64());
         }
         let (prefill, decode_stat) = (Stat::of(&p), Stat::of(&d));
@@ -5374,6 +5519,11 @@ fn bench_sample(s: &CalibSettings, knobs: &Knobs, task: &str, pps: &[usize]) -> 
         c.env("STRATA_GLM_CHUNK", chunk.to_string());
         c.env("STRATA_G4_CHUNK", chunk.to_string());
         c.env("STRATA_NEMO_CHUNK", chunk.to_string());
+        match knobs.i("avx_vnni") {
+            Some(0) => { c.env("STRATA_NO_AVXVNNI", "1"); }
+            Some(_) => { c.env_remove("STRATA_NO_AVXVNNI"); }
+            None => {}
+        }
         c
     };
     let run = |reps, seq| -> anyhow::Result<CappedOutput> {
@@ -5657,6 +5807,45 @@ where F: FnMut(&Knobs, &[Workload]) -> anyhow::Result<Vec<Measurement>> {
     Ok(picked)
 }
 
+/// After the search, measure AVX-VNNI on and off with the winner's other knobs held.
+///
+/// Skipped when the CPU cannot run the kernels, or when the user already set `STRATA_NO_AVXVNNI`.
+/// Returns `Some(1)` for VNNI and `Some(0)` for AVX2. `None` means the pass did not run.
+fn avx_vnni_pass<F>(winner: &Knobs, workloads: &[Workload], baseline: &[Measurement], measure: &mut F) -> anyhow::Result<Option<usize>>
+where F: FnMut(&Knobs, &[Workload]) -> anyhow::Result<Vec<Measurement>> {
+    if !rusting_strata::cpu_moe::avx_vnni_supported() {
+        say!("avx_vnni: CPU has no AVX-VNNI K-quant path, skipping");
+        return Ok(None);
+    }
+    if std::env::var_os("STRATA_NO_AVXVNNI").is_some() {
+        say!("avx_vnni: STRATA_NO_AVXVNNI is set, leaving the override in place");
+        return Ok(None);
+    }
+    let fallback = baseline.iter().find(|m| m.valid()).cloned().unwrap_or(Measurement { prefill_tok_s: 1.0, decode_tok_s: 1.0, ..Default::default() });
+    let mut bases = baseline.to_vec();
+    while bases.len() < workloads.len() { bases.push(fallback.clone()); }
+    say!("avx_vnni: measuring on, off with the winner's chunk, mtp, short and threads");
+    let mut scores = [0.0; 2];
+    for on in [1usize, 0] {
+        let mut k = winner.clone();
+        k.set("avx_vnni", on as f64);
+        let ms = match measure(&k, workloads) {
+            Ok(ms) if ms.iter().any(|m| m.valid()) => ms,
+            Err(e) if serve::gpu_dead(&e) => return Err(e),
+            _ => { say!("avx_vnni {on}: no valid measurement"); continue }
+        };
+        let score = calibrate::aggregate_score(&ms, &bases, &Objective::balanced());
+        say!("avx_vnni {on}: score {score:.3}");
+        scores[on] = score;
+    }
+    let picked = pick_avx_vnni(scores[1], scores[0]);
+    match picked {
+        1 => say!("avx_vnni: keeping VNNI (AVX2 did not beat it by {:.0}%)", (calibrate::MIN_GAIN - 1.0) * 100.0),
+        _ => say!("avx_vnni: AVX2 beats VNNI by more than {:.0}%, writing 0", (calibrate::MIN_GAIN - 1.0) * 100.0),
+    }
+    Ok(Some(picked))
+}
+
 /// The search space. Context and KV format are deliberately absent: they are memory choices the user makes, not
 /// speed knobs to be silently changed by a calibration. An own-arch model only has its chunk (read from the
 /// environment at prefill time); main-engine models also have MTP drafts and the short-prompt threshold.
@@ -5784,7 +5973,7 @@ fn write_knobless_calibration(s: &CalibSettings, baseline: &[Measurement], workl
         "decode_tok_s": round1(first.decode_tok_s),
     });
     v["workloads"] = serde_json::to_value(workloads)?;
-    if let Some(o) = v.as_object_mut() { for k in ["chunk", "mtp", "short", "threads", "best", "search"] { o.remove(k); } }
+    if let Some(o) = v.as_object_mut() { for k in ["chunk", "mtp", "short", "threads", "avx_vnni", "best", "search"] { o.remove(k); } }
     std::fs::write(&path, serde_json::to_string_pretty(&v)?)?;
     Ok(path)
 }
@@ -5803,6 +5992,7 @@ fn write_calibration(s: &CalibSettings, result: &calibrate::SearchResult, worklo
     v["mtp"] = json!(best.knobs.i("mtp").unwrap_or(0));
     v["short"] = json!(best.knobs.i("short").unwrap_or(32));
     set_calibrated_threads(&mut v, &best.knobs);  // read back by `serve`/`bench` as the default for --threads
+    set_calibrated_avx_vnni(&mut v, &best.knobs);
     v["ctx"] = json!(s.ctx); // the context the measurement ran at; never a recommendation to apply later
     v["gpu"] = json!(gpu);
     if s.device.len() > 1 { v["devices"] = json!(s.device); }  // `gpu` names the first one only (#209)
@@ -5885,6 +6075,9 @@ fn calibrate_v2(s: &CalibSettings) -> anyhow::Result<()> {
     if s.device.len() > 1 { say!("  devices {}", s.device.iter().map(|d| d.to_string()).collect::<Vec<_>>().join(",")); }
     for w in &workloads { say!("  {}", w.label()); }
     say!("knobs: {}", space.iter().map(|k| format!("{}=[{}]", k.name, k.values.iter().map(|v| format!("{v:.0}")).collect::<Vec<_>>().join(","))).collect::<Vec<_>>().join("  "));
+    if rusting_strata::cpu_moe::avx_vnni_supported() && std::env::var_os("STRATA_NO_AVXVNNI").is_none() {
+        say!("avx_vnni=[0,1] after the search (0=AVX2, 1=VNNI); not part of the joint knob search");
+    }
     if let Some((_, notes)) = chunk_candidates(&arch, s) { for n in notes { say!("  {n}"); } }
     say!("baseline (current defaults): {}", baseline_knobs(&space, &arch).label());
     if s.dry_run { say!("dry run: no measurements taken"); return Ok(()); }
@@ -5942,6 +6135,9 @@ fn calibrate_v2(s: &CalibSettings) -> anyhow::Result<()> {
     if !rusting_strata::config::OWN_ARCHS.contains(&arch.as_str()) {
         if let Some(t) = thread_pass(&s.threads_values, &result.best.knobs, &workloads, &result.baseline, &mut measure)? {
             result.best.knobs.set("threads", t as f64);
+        }
+        if let Some(on) = avx_vnni_pass(&result.best.knobs, &workloads, &result.baseline, &mut measure)? {
+            result.best.knobs.set("avx_vnni", on as f64);
         }
     }
     let path = write_calibration(s, &result, &workloads, &arch, &backend_name, &gpu)?;
@@ -6480,7 +6676,7 @@ where
 fn effort_levels(arch: &str, tpl: Template, names: Option<&[String]>) -> Vec<String> {
     let lv = |v: &[&str]| v.iter().map(|&s| s.to_string()).collect::<Vec<_>>();
     match arch {
-        spark::ARCH => lv(&["none"]),
+        spark::ARCH | spark::ARCH11 => lv(&["none"]),
         rusting_strata::raon::ARCH => match names {
             Some(n) => { let mut v = lv(&["none"]); for s in n { if !v.contains(s) { v.push(s.clone()); } } v }
             None => lv(&["none", "high"]),
@@ -9972,7 +10168,7 @@ fn serve_model(target: &ModelTarget, mut engine: Engine, s: &Serving, w: &mut Op
         (st.backend, st.device, st.ctx, st.slots) = match &r {
             Runner::Gpu(g) => (g.gpu.name().into(), g.parts().map(|p| p.gpu.device()).collect::<Vec<_>>().join(" + "), engine.ctx, g.slots()),
             Runner::Own(_) => { let d = rusting_strata::deepseek::mat::dev_stats(); (d.as_ref().map_or("cpu", |d| d.0).into(), d.map(|d| d.1).unwrap_or_default(), rusting_strata::ctx_limit(st.ctx_train.unwrap_or(0) as usize), 1) }
-            _ => ("cpu".into(), String::new(), engine.ctx, 1),
+            _ => (r.backend_name().into(), String::new(), engine.ctx, 1),
         };
         st.own = matches!(r, Runner::Own(_));
         gpu_stats(&r, &mut st);
@@ -10970,7 +11166,8 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, mut l: Option<&mu
                 }
                 let (tpl, think) = l.tpl.with_effort(req.reasoning_effort.as_deref(), req.think);
                 let preserve = req.preserve_thinking.unwrap_or(e.preserve_thinking);
-                let (prompt, _, _, _) = render_chat(tpl, l.jinja, l.jinja_template.as_deref(), &req, think.unwrap_or(e.think_default), preserve)?;
+                let think = e.prepare_thinking(&mut req.messages, think);
+                let (prompt, _, _, _) = render_chat(tpl, l.jinja, l.jinja_template.as_deref(), &req, think, preserve)?;
                 let images: Vec<String> = req.messages.iter().flat_map(|m| m.images.iter().cloned()).collect();
                 Ok(if images.is_empty() { l.tok.encode(&prompt)?.len() } else {
                     let mmproj = e.mmproj_for(&l.target.path);
@@ -11073,7 +11270,8 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, mut l: Option<&mu
                     }
                     Err(err) => {
                         say!("request: {err:#}");
-                        send(&mut w, "400 Bad Request", json!({"error": {"message": format!("{err:#}"), "type": "invalid_request_error"}}))
+                        let b = serve::error_reply(&w, head_sent || req.head_out.get(), &err);
+                        Ok(w.write_all(b.as_bytes())?)
                     }
                 };
             }
@@ -11083,7 +11281,8 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, mut l: Option<&mu
             // The prompt, its system/tools block and the history prefix. `render_chat` uses upstream's
             // `prompt_open` (the whole Jinja chat cut at the last message) and the fork's prefix derivation,
             // so both `--chat-template` and `--chat-template-file` reuse cached rows.
-            let think = req.think.unwrap_or(e.think_default);
+            // An assistant message at the end is continued, not answered: the prompt stops inside it.
+            let think = e.prepare_thinking(&mut req.messages, req.think);
             // The canonical Qwen4 variant line this request renders with (no tag for other templates); carried to
             // the parallel scheduler so a same-scope effort switch can retain the outgoing variant's saved prefix.
             let effort_tag = tpl.effort_tag(think);
@@ -12906,6 +13105,52 @@ mod calibrate_cli_tests {
     }
 
     #[test]
+    fn avx_vnni_is_kept_unless_avx2_beats_it_by_min_gain() {
+        assert_eq!(pick_avx_vnni(1.00, 1.00), 1);
+        assert_eq!(pick_avx_vnni(1.00, 1.01), 1, "inside the noise");
+        assert_eq!(pick_avx_vnni(1.03, 1.00), 1);
+        assert_eq!(pick_avx_vnni(1.00, 1.0201), 0);
+        assert_eq!(pick_avx_vnni(0.0, 1.0), 1, "a missing VNNI score keeps the default");
+    }
+
+    #[test]
+    fn a_calibration_file_keeps_avx_vnni_only_when_this_run_searched_it() {
+        let mut v = json!({"chunk": 2048, "avx_vnni": 0});
+        let mut k = Knobs::default();
+        set_calibrated_avx_vnni(&mut v, &k);
+        assert!(v.get("avx_vnni").is_none(), "an earlier run's avx_vnni must not survive a run that did not search it");
+        k.set("avx_vnni", 1.0);
+        set_calibrated_avx_vnni(&mut v, &k);
+        assert_eq!(v["avx_vnni"], 1);
+    }
+
+    #[test]
+    fn avx_vnni_is_not_a_knob_of_the_joint_search() {
+        let s = CalibSettings::new(PathBuf::from("m.gguf"));
+        let space = build_space("qwen35moe", &s, true);
+        assert!(!space.iter().any(|k| k.name == "avx_vnni"));
+        assert_eq!(baseline_knobs(&space, "qwen35moe").i("avx_vnni"), None);
+    }
+
+    #[test]
+    fn the_avx_vnni_pass_holds_the_winners_knobs_and_measures_on_then_off() {
+        if !rusting_strata::cpu_moe::avx_vnni_supported() { return; }
+        let mut winner = Knobs::default();
+        for (k, v) in [("chunk", 2048.0), ("mtp", 0.0), ("short", 32.0), ("threads", 8.0)] { winner.set(k, v); }
+        let wl = vec![Workload::new(128, 16, "prose")];
+        let base = vec![Measurement { prefill_tok_s: 100.0, decode_tok_s: 20.0, ..Default::default() }];
+        let seen = std::cell::RefCell::new(Vec::new());
+        let mut measure = |k: &Knobs, w: &[Workload]| {
+            seen.borrow_mut().push((k.i("avx_vnni"), k.i("chunk"), k.i("threads")));
+            let d = if k.i("avx_vnni") == Some(0) { 24.0 } else { 20.0 };
+            Ok(vec![Measurement { prefill_tok_s: 100.0, decode_tok_s: d, ..Default::default() }; w.len()])
+        };
+        assert_eq!(avx_vnni_pass(&winner, &wl, &base, &mut measure).unwrap(), Some(0));
+        assert_eq!(seen.borrow().iter().map(|s| s.0).collect::<Vec<_>>(), [Some(1), Some(0)]);
+        assert!(seen.borrow().iter().all(|s| (s.1, s.2) == (Some(2048), Some(8))));
+    }
+
+    #[test]
     fn knob_space_is_only_chunk_mtp_and_short() {
         let s = CalibSettings::new(PathBuf::from("m.gguf"));
         let main = build_space("qwen35moe", &s, true);
@@ -12991,6 +13236,33 @@ mod calibrate_cli_tests {
         let s = CalibSettings::new(PathBuf::from("m.gguf"));
         let space = build_space("inkling2_loop", &s, false);
         assert!(space[0].values.iter().all(|&c| c <= 256.0), "{:?}", space[0].values);
+    }
+
+    #[test]
+    fn nemochonk_takes_the_chunk_option_of_every_command() {
+        use rusting_strata::nemochonk::forward::Chunk;
+        for cmd in [&["generate", "--prompt", "x"][..], &["serve"], &["bench"], &["score", "--input", "x"], &["chat"], &["perplexity", "--file", "x"]] {
+            let chunk = |flags: &[&str]| {
+                let argv = ["rustingstrata"].iter().chain(cmd).chain(&["--model", "m.gguf"]).chain(flags);
+                let engine = match Cli::try_parse_from(argv).unwrap().cmd {
+                    Some(Cmd::Generate { engine, .. } | Cmd::Serve { engine, .. } | Cmd::Bench { engine, .. } | Cmd::Score { engine, .. }
+                        | Cmd::Chat { engine, .. } | Cmd::Perplexity { engine, .. }) => engine,
+                    _ => panic!("wrong command"),
+                };
+                nemo_chunk(engine.chunk)
+            };
+            assert_eq!(chunk(&[]), Chunk::Unset, "{cmd:?}");
+            assert_eq!(chunk(&["--chunk", "2048"]), Chunk::Fixed(2048), "{cmd:?}");
+            assert_eq!(chunk(&["--chunk", "dynamic"]), Chunk::Dynamic(auto_max_chunk()), "{cmd:?}");
+        }
+    }
+
+    #[test]
+    fn a_calibrated_chunk_does_not_replace_nemochonks_option_or_fast_mode() {
+        for (chunk, backend, fast, takes) in [(None, "vulkan", false, true), (None, "cuda", true, true), (None, "hip", true, true),
+            (None, "vulkan", true, false), (Some(ChunkArg::Fixed(2048)), "vulkan", false, false), (Some(ChunkArg::Dynamic), "cuda", false, false)] {
+            assert_eq!(nemo_takes_calibration(chunk, backend, fast), takes, "{chunk:?} {backend} fast {fast}");
+        }
     }
 
     /// The prefill chunk each own forward really uses without a calibration file, and its own variable when one is

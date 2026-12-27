@@ -375,6 +375,17 @@ mod tests {
             worst_v100.1, worst_v100.0);
     }
 
+    /// NemoChonk's prompt kernels fit Vulkan's guaranteed 32 KB with the model's shapes: the indexer's scores on
+    /// cooperative matrices, attention of 16 heads of 256 over one f16 K/V head, and the
+    /// plain causal attention of a chunk within the top-k.
+    #[test]
+    fn nemochonk_prompt_kernels_fit_32kb() {
+        assert!(shared_bytes("idx_scores_cm", &[0, 1], 0).unwrap() <= 32768);
+        assert_eq!(shared_bytes("attn_sel_wide", &[0, 2, 8], 0).unwrap(), 32768);
+        assert_eq!(shared_bytes("attn_sel_wide", &[0, 4, 8], 0).unwrap(), 32768);
+        assert!(shared_bytes("nemo_attn_chunk", &[], 0).unwrap() <= 32768);
+    }
+
     /// PR 120: without TurboQuant the prompt attention fits NVIDIA's 48 KB for every other KV type.
     #[test]
     fn attn_prefill_non_turbo_fits_48kb() {
@@ -388,6 +399,19 @@ mod tests {
         for g in [1u32, 2, 4, 8, 12, 16] {
             let bytes = shared_bytes("attn_prefill_gather", &[0, g], 0).unwrap();
             assert!(bytes <= 49152, "attn_prefill_gather with G {g} needs {bytes} bytes (> 49152)");
+        }
+    }
+
+    /// The int8-dot tile kernel declares the union of the family's LDS -- sk8 (the q8/q2/q5 dot words; q4's 1024
+    /// packed words fit its first half), sc8, sm8 (q2's mins) and the f16 V tile -- 26.6 KB at every K mode,
+    /// under the 32 KB tiled-attention class the dp_tile gate selects on.
+    #[test]
+    fn attn_prefill_tile_dot_fits_32kb() {
+        for k in [1u32, 2, 3, 7] {
+            for v in [0u32, 1, 2, 3, 7, 4, 5, 6] {
+                let bytes = shared_bytes_split("attn_prefill_tile_dot", &[], k, v).unwrap();
+                assert!(bytes <= 32768, "attn_prefill_tile_dot with kv_k={k} kv_v={v} needs {bytes} bytes (> 32768)");
+            }
         }
     }
 }

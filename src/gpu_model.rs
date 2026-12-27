@@ -1503,8 +1503,52 @@ pub const SNAP_STRIDE: usize = 4;
 #[derive(Clone, Copy)]
 struct PfAuto { min: usize, max: usize }
 
+/// The thread registering the expert pages after load: told to stop and joined on drop, so it never registers into
+/// a backend that is gone.
+struct ExpertRegistration {
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl ExpertRegistration {
+    /// The registration on `thread`. One that could not be started (a limit on threads) costs only its speed: nothing is
+    /// registered, and the copies go on through the ring.
+    fn started(stop: std::sync::Arc<std::sync::atomic::AtomicBool>, thread: std::io::Result<std::thread::JoinHandle<()>>) -> Option<Self> {
+        match thread {
+            Ok(t) => Some(ExpertRegistration { stop, thread: Some(t) }),
+            Err(e) => { crate::say!("warning: expert pages: not registered, the thread for it did not start ({e}); staging copies go through the ring"); None }
+        }
+    }
+}
+
+impl Drop for ExpertRegistration {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        if let Some(t) = self.thread.take() { let _ = t.join(); }
+    }
+}
+
+/// Register each layer's expert tensors (`pin_host`) until one is refused or `stop` is set, then say how much.
+fn register_expert_pages<'d>(pages: impl Iterator<Item = (usize, &'d [u8])>, pin: &dyn Fn(&[u8]) -> anyhow::Result<bool>,
+                             stop: &std::sync::atomic::AtomicBool, how: &str) {
+    let t0 = std::time::Instant::now();
+    let mut bytes = 0usize;
+    for (il, data) in pages {
+        if stop.load(std::sync::atomic::Ordering::Relaxed) { break; }
+        match pin(data) {
+            Ok(true) => bytes += data.len(),
+            Ok(false) => break,
+            Err(e) => { crate::say!("warning: registering the expert pages failed at layer {il} ({e:#}); the rest stage through the ring"); break; }
+        }
+    }
+    if bytes > 0 { crate::say!("expert pages: registered {} MB with the device in {:.1} s{how} (staging copies DMA from them)", bytes >> 20, t0.elapsed().as_secs_f64()); }
+}
+
 pub struct GpuModel<'a> {
     m: &'a Model<'a>,
+    /// The expert pages' registration after load (`pin_host_bg`), held for its drop: declared before `gpu`, so it
+    /// stops first.
+    _expert_reg: Option<ExpertRegistration>,
     /// `STRATA_KV_HOST` prefill: VRAM copies of one host layer's K and V cache (see `load_part`).
     kv_stage: Option<(Buf, Buf)>,
     pub gpu: Box<dyn Backend>,
@@ -2286,17 +2330,16 @@ impl<'a> GpuModel<'a> {
         let up = |name: &str| -> anyhow::Result<GpuTensor> { arena.upload(&*gpu, &m.w.get(name)?) };
         let auto_min = auto.map_or(0, |(min, _)| min);
         let auto = auto.filter(|&(min, _)| chunk >= min && chunk > 0);
-        let auto_given = auto.is_some();
-        let arena_ok = auto.is_some() && Self::arena_possible(m, ns);
-        let auto = auto.filter(|_| arena_ok);
-        let chunk = match (auto_given, arena_ok) {
-            (true, false) => {
+        let blocked = auto.and_then(|_| Self::fixed_chunk_reason(m, ns));
+        let auto = auto.filter(|_| blocked.is_none());
+        let chunk = match blocked {
+            Some(reason) => {
                 let chunk = chunk.max(4096.min(ctx));
-                crate::say!("--chunk dynamic: no arena for this model, so the chunk stays {chunk}");
+                crate::say!("--chunk dynamic: {reason} prevents sharing GPU memory with the expert pool, using a fixed chunk of {chunk}");
                 chunk
             }
-            (false, false) if auto_min > chunk => {
-                crate::say!("--chunk dynamic: the chunk {chunk} is below the dynamic minimum {auto_min}, so this load has no arena");
+            None if auto_min > chunk => {
+                crate::say!("--chunk dynamic: the chunk {chunk} is below the dynamic minimum {auto_min}, so this load uses a fixed chunk");
                 chunk
             }
             _ => chunk,
@@ -3053,25 +3096,43 @@ impl<'a> GpuModel<'a> {
         // Not when the model exceeds RAM: `weights::cold` drops each staged run's pages there, under the device.
         // A backend whose registration copies the pages (`pin_cold_only`: CUDA on cards without read-only
         // registration) takes only the layers with experts outside the slots, the only ones that ever stage.
-        if let Some(cache) = cache.as_ref().filter(|_| {
-            crate::weights::mlock_experts_on()
-                && crate::weights::fits_ram()
-                && !(gpu.host_share() && !m.w.g.anon_spans().is_empty())
-        }) {
-            let t0 = std::time::Instant::now();
-            let mut bytes = 0usize;
+        let mut expert_reg = None;
+        let asked = cache.is_some() && crate::weights::mlock_experts_on();
+        let skip = if !asked { "" } else if !crate::weights::fits_ram() { "the model does not fit in RAM" }
+            else if gpu.host_share() && !m.w.g.anon_spans().is_empty() { "the experts are in the pinned arena" } else { "" };
+        if !skip.is_empty() { crate::say!("expert pages: not registered with the device ({skip}); staging copies go through the ring"); }
+        if let Some(cache) = cache.as_ref().filter(|_| asked && skip.is_empty()) {
             let cold = |il: usize| cache.layer(il).is_some() && !(0..c.n_expert).all(|e| cache.resident(il, e));
-            'pin: for il in range.clone().filter(|&il| c.is_moe_layer(il) && (!gpu.pin_cold_only() || cold(il))) {
-                for name in crate::expert_cache::MATS {
-                    let Ok(w) = m.w.layer(il, name) else { continue };
-                    match gpu.pin_host(w.data) {
-                        Ok(true) => bytes += w.data.len(),
-                        Ok(false) => break 'pin,
-                        Err(e) => { crate::say!("warning: registering the expert pages failed at layer {il} ({e:#}); the rest stage through the ring"); break 'pin; }
+            let pages: Vec<(usize, &[u8])> = range.clone().filter(|&il| c.is_moe_layer(il) && (!gpu.pin_cold_only() || cold(il)))
+                .flat_map(|il| crate::expert_cache::MATS.iter().filter_map(move |name| m.w.layer(il, name).ok().map(|w| (il, w.data))))
+                .collect();
+            match std::env::var("STRATA_REGISTER_EXPERTS").ok().as_deref() {
+                Some("0") => crate::say!("expert pages: not registered (STRATA_REGISTER_EXPERTS=0); staging copies go through the ring"),
+                _ if pages.is_empty() => {}
+                v => match gpu.pin_host_bg().filter(|_| v != Some("load")) {
+                    Some(pin) => {
+                        let mb = pages.iter().map(|p| p.1.len()).sum::<usize>() >> 20;
+                        crate::say!("expert pages: registering {mb} MB with the device in the background; staging copies go through the ring until then (STRATA_REGISTER_EXPERTS=load: at load)");
+                        // The thread holds the model's mapping (`Gguf::mapping`), so the pages stay mapped for as long
+                        // as it reads them, even if the model and this part are dropped or forgotten meanwhile.
+                        // `ExpertRegistration` stops and joins it before the backend goes.
+                        let mapping = m.w.g.mapping();
+                        let pages: Vec<(usize, usize, usize)> = pages.iter().map(|&(il, d)| (il, d.as_ptr() as usize, d.len())).collect();
+                        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                        let halt = stop.clone();
+                        let thread = std::thread::Builder::new().name("strata-register".into()).spawn(move || {
+                            let _mapping = mapping;
+                            crate::weights::unpin_this_thread();
+                            // SAFETY: each range lies in the model's mapped shards, which `_mapping` keeps mapped
+                            // until this closure returns.
+                            let pages = pages.iter().map(|&(il, p, n)| (il, unsafe { std::slice::from_raw_parts(p as *const u8, n) }));
+                            register_expert_pages(pages, &*pin, &halt, " in the background");
+                        });
+                        expert_reg = ExpertRegistration::started(stop, thread);
                     }
-                }
+                    None => register_expert_pages(pages.into_iter(), &|d| gpu.pin_host(d), &std::sync::atomic::AtomicBool::new(false), ""),
+                },
             }
-            if bytes > 0 { crate::say!("expert pages: registered {} MB with the device in {:.1} s (staging copies DMA from them)", bytes >> 20, t0.elapsed().as_secs_f64()); }
         }
         let moe_layers: Vec<usize> = range.clone().filter(|&il| c.is_moe_layer(il)).collect();
         let hc_cnt = if c.hc_n > 0 { Some(gpu.zeros::<u32>(HC_CNT)?) } else { None };
@@ -3137,7 +3198,7 @@ impl<'a> GpuModel<'a> {
         let pf_auto = pf.is_some().then_some(PfAuto { min: pf_min, max: pf_max }).filter(|_| auto.is_some() && pf_arena.is_some());
         let _ = &mut ext_draft;
         crate::weights::trim_working_set();
-        let model = GpuModel { m, gpu, layers, output_norm, output_hc, output, ple_ring, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, x, worker, logits, amax, ids, slots, step_buf, ple_step, rope_buf, rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, snap_start: 0, snap_nt: 0, saved, saved_pos: 0, saved_ids: vec![], saved_head: false, history: vec![], reply_base: vec![], reply_mark: 0, reply_kept: false, sys: None, parked: ParkedPool::default(), branches: vec![], spill_sink: None, image_preservations: Vec::new(), pending_spills: Default::default(), deferred_spills: Vec::new(), owner: 0, conversation: None, saved_owner: 0, sys_owner: 0, live_scope: Scope::default(), saved_scope: Scope::default(), sys_scope: Scope::default(), #[cfg(feature = "cvec")] slot_cvec: false, #[cfg(feature = "cvec")] cvec: None, cache_ram: 0, cache, adapt_every, adapt_swaps, keep_decode_set, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, dense_pf, host_exp, hc_defer: Default::default(), hc_pend: Default::default(), hc_cnt, cpu_time: Duration::ZERO, handoff_route_scratch: Default::default(), handoff_cpu_y: Default::default(), resumed: Default::default(), lora_applied: Default::default(), lora_down, lora_tmp, lora_host, lora_host_deltas: lora_host || std::env::var_os("STRATA_LORA_HOST").is_some(), drafts: (0, 0), split_time: Default::default(), k, nsnap, short: 32, pf, pf_auto, pf_arena, prompt_cache_path: None, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), drafts_off: None, mhc_ones, graph_tag: 0, ngram: None, ngrams: (0..ns).map(|_| None).collect(), ngram_cur: 0, first: range.start, next: None, rpc: Vec::new(), vram_margin, kv_per_row, kv_quota_owned,
+        let model = GpuModel { m, _expert_reg: expert_reg, gpu, layers, output_norm, output_hc, output, ple_ring, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, x, worker, logits, amax, ids, slots, step_buf, ple_step, rope_buf, rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, snap_start: 0, snap_nt: 0, saved, saved_pos: 0, saved_ids: vec![], saved_head: false, history: vec![], reply_base: vec![], reply_mark: 0, reply_kept: false, sys: None, parked: ParkedPool::default(), branches: vec![], spill_sink: None, image_preservations: Vec::new(), pending_spills: Default::default(), deferred_spills: Vec::new(), owner: 0, conversation: None, saved_owner: 0, sys_owner: 0, live_scope: Scope::default(), saved_scope: Scope::default(), sys_scope: Scope::default(), #[cfg(feature = "cvec")] slot_cvec: false, #[cfg(feature = "cvec")] cvec: None, cache_ram: 0, cache, adapt_every, adapt_swaps, keep_decode_set, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, dense_pf, host_exp, hc_defer: Default::default(), hc_pend: Default::default(), hc_cnt, cpu_time: Duration::ZERO, handoff_route_scratch: Default::default(), handoff_cpu_y: Default::default(), resumed: Default::default(), lora_applied: Default::default(), lora_down, lora_tmp, lora_host, lora_host_deltas: lora_host || std::env::var_os("STRATA_LORA_HOST").is_some(), drafts: (0, 0), split_time: Default::default(), k, nsnap, short: 32, pf, pf_auto, pf_arena, prompt_cache_path: None, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), drafts_off: None, mhc_ones, graph_tag: 0, ngram: None, ngrams: (0..ns).map(|_| None).collect(), ngram_cur: 0, first: range.start, next: None, rpc: Vec::new(), vram_margin, kv_per_row, kv_quota_owned,
                       cur: 0, seqs, kv_cap: if grow { vec![kv0; ns] } else { vec![] },
                       kv_invalid: if grow { vec![false; ns] } else { vec![] }, kv_recovering: false,
                       #[cfg(test)]
@@ -5471,10 +5532,16 @@ impl<'a> GpuModel<'a> {
     /// mapped experts and the growing KV cache keep a fixed chunk instead, and only those loads run at a chunk other
     /// than the resting one.
     pub fn arena_possible(m: &Model, ns: usize) -> bool {
-        let c = &m.cfg;
-        c.is_moe() && c.mhc_streams == 0 && Self::dynamic_arena_slots_ok(ns) && m.loras.is_empty()
-            && !crate::expert_cache::map_wanted(m)
-            && !std::env::var_os("STRATA_KV_GROW_MOE").is_some_and(|v| v != "0")
+        Self::fixed_chunk_reason(m, ns).is_none()
+    }
+
+    fn fixed_chunk_reason(m: &Model, ns: usize) -> Option<&'static str> {
+        if !m.cfg.is_moe() { return Some("a dense model"); }
+        if m.cfg.mhc_streams != 0 { return Some("a multi-stream model"); }
+        if !Self::dynamic_arena_slots_ok(ns) { return Some("--parallel above 1"); }
+        if !m.loras.is_empty() { return Some("an active LoRA"); }
+        if crate::expert_cache::map_wanted(m) { return Some("mapped experts"); }
+        std::env::var_os("STRATA_KV_GROW_MOE").is_some_and(|v| v != "0").then_some("a growing KV cache")
     }
 
     fn pf_set(&mut self, chunk: usize) -> anyhow::Result<bool> {
@@ -5652,20 +5719,27 @@ impl<'a> GpuModel<'a> {
         self.gpu.sync_freed()?;
         let free = self.gpu.mem_info()?.0;
         let need_total = need.saturating_add(protected);
-        if free >= need_total { return f(); }
         let prev_budget = cache.slot_bytes_total();
+        crate::detail!("vision VRAM before encode (bytes): need {need}, free {free}, expert pool {prev_budget}, margin {}", self.vram_margin);
+        if free >= need_total { return f(); }
         let want = (prev_budget + free).saturating_sub(need_total);
-        if !cache.resize(self.m, &*self.gpu, want)? { return f(); }
+        if !cache.resize(self.m, &*self.gpu, want)? {
+            crate::detail!("vision expert pool unchanged (bytes): target {want}, actual {}", cache.slot_bytes_total());
+            return f();
+        }
+        crate::detail!("vision expert pool after shrink (bytes): target {want}, actual {}", cache.slot_bytes_total());
         let ready = self.gpu.graph_clear().and_then(|_| self.gpu.sync_freed());
         after_cache_shrink(ready, f, || {
             let cur_budget = cache.slot_bytes_total();
             self.gpu.sync_freed()?;
-            let target = (cur_budget + self.gpu.mem_info()?.0)
+            let free = self.gpu.mem_info()?.0;
+            let target = (cur_budget + free)
                 .saturating_sub(self.vram_margin.saturating_add(protected))
                 .min(prev_budget);
             let resized = match cache.resize(self.m, &*self.gpu, target) {
                 Ok(changed) => changed,
                 Err(e) => {
+                    crate::detail!("vision expert pool restore failed at {target} bytes: {e:#}");
                     // Target growth failed (e.g. VRAM taken elsewhere); recover the smaller valid pool size
                     // (or 1-slot floor) so the cache is never left with empty pools.
                     cache.resize(self.m, &*self.gpu, cur_budget)
@@ -5674,6 +5748,7 @@ impl<'a> GpuModel<'a> {
                     true
                 }
             };
+            crate::detail!("vision expert pool restore (bytes): free before {free}, target {target}, actual {}", cache.slot_bytes_total());
             if resized {
                 self.gpu.graph_clear()?;
                 self.gpu.sync_freed()?;
@@ -9145,7 +9220,7 @@ impl<'a> GpuModel<'a> {
                     };
                     let out_gemm = vg && (nh * hd) % 64 == 0;
                     let host = sel == 0 && sink_addr == 0 && win == 0 && il < c.n_layer && crate::host_attn::on_host(il)
-                        && g.attn_host(p("q"), kc[self.cur].addr(), vc[self.cur].addr(), if c.q_gate { p("qg") } else { 0 }, p("att"), step, nh, nkv, hd, 1.0 / (hd as f32).sqrt(), nt)?;
+                        && g.attn_host(p("q"), &kc[self.cur], &vc[self.cur], if c.q_gate { p("qg") } else { 0 }, p("att"), step, nh, nkv, hd, 1.0 / (hd as f32).sqrt(), nt)?;
                     let aq = if host { 0 } else { g.attn_decode_q(p("q"), kc[self.cur].addr(), vc[self.cur].addr(), if c.q_gate { p("qg") } else { 0 }, p("att"), p("attp"), step, nh, nkv, hd,
                                              1.0 / (hd as f32).sqrt(), gq, nt, if out_gemm || dense.is_some() { 0 } else { p("attq") }, sel, sst, sink_addr, win)? };
                     if out_gemm {
@@ -9574,6 +9649,26 @@ mod tests {
     use crate::gguf::Gguf;
     use crate::model::Model;
     use crate::quant::GgmlType;
+
+    /// A registration thread that the system refuses (on Linux here for its stack) leaves none behind and no error; one that starts is
+    /// told to stop and joined on drop.
+    #[test]
+    fn a_registration_thread_that_does_not_start_is_no_error() {
+        use std::sync::{Arc, atomic::{AtomicBool, Ordering::Relaxed}};
+        // Elsewhere such a stack may end the process instead.
+        #[cfg(target_os = "linux")]
+        {
+            let refused = std::thread::Builder::new().stack_size(1 << 60).spawn(|| ());
+            assert!(refused.is_err());
+            assert!(super::ExpertRegistration::started(Arc::new(AtomicBool::new(false)), refused).is_none());
+        }
+        assert!(super::ExpertRegistration::started(Arc::new(AtomicBool::new(false)), Err(std::io::ErrorKind::OutOfMemory.into())).is_none());
+        let (stop, ended) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+        let (halt, end) = (stop.clone(), ended.clone());
+        let thread = std::thread::Builder::new().spawn(move || { while !halt.load(Relaxed) { std::thread::yield_now(); } end.store(true, Relaxed); });
+        drop(super::ExpertRegistration::started(stop, thread).expect("started"));
+        assert!(ended.load(Relaxed));
+    }
 
     /// PLE tiled in slices (`STRATA_PLE_TILE`) gives the bits of the untiled block on the same input, and the conv
     /// ring state carries across the slice boundary.

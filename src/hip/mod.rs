@@ -1322,10 +1322,10 @@ impl Gpu {
         Ok(())
     }
 
-    fn pin_range(&self, data: &[u8], read_only: bool) -> anyhow::Result<bool> {
+    fn pin_range(&self, addr: usize, len: usize, read_only: bool) -> anyhow::Result<bool> {
         self.use_dev();
         const PAGE: usize = 4096;
-        let (a, b) = (data.as_ptr() as usize, data.as_ptr() as usize + data.len());
+        let (a, b) = (addr, addr + len);
         let held = self.pinned.read().unwrap().iter().find(|&&(s, e, _, _)| s <= a && b <= e).map(|&(_, _, _, ro)| ro);
         if let Some(ro) = held { return Ok(!ro || read_only); }
         let (pa, pb) = (a & !(PAGE - 1), b.div_ceil(PAGE) * PAGE);
@@ -1454,14 +1454,14 @@ impl Backend for Gpu {
 
     fn htod_side(&self, src: &[u8], dst: &Buf, off: usize) -> anyhow::Result<()> { self.htod_on(self.side, src, dst, off) }
 
-    /// `hipHostRegister` of the pages under `data`, read-only when the runtime takes that flag (the model file is
+    /// `hipHostRegister` of the pages under the range, read-only when the runtime takes that flag (the model file is
     /// mapped read-only).
-    fn pin_host(&self, data: &[u8]) -> anyhow::Result<bool> { self.pin_range(data, true) }
-    fn pin_host_rw(&self, data: &[u8]) -> anyhow::Result<bool> { self.pin_range(data, false) }
-    /// Release the registration that holds `data` (the one `pin_host` answered `Ok(true)` from, which may be a
-    /// larger range the caller then keeps nothing of). A registration that only partly covers `data` is left alone.
-    fn unpin_host(&self, data: &[u8]) {
-        let (a, b) = (data.as_ptr() as usize, data.as_ptr() as usize + data.len());
+    unsafe fn pin_host_at(&self, addr: usize, len: usize) -> anyhow::Result<bool> { self.pin_range(addr, len, true) }
+    fn pin_host_rw(&self, data: &[u8]) -> anyhow::Result<bool> { self.pin_range(data.as_ptr() as usize, data.len(), false) }
+    /// Release the registration that holds the range (the one `pin_host` answered `Ok(true)` from, which may be a
+    /// larger range the caller then keeps nothing of). A registration that only partly covers it is left alone.
+    fn unpin_host_at(&self, addr: usize, len: usize) {
+        let (a, b) = (addr, addr + len);
         self.pinned.write().unwrap().retain(|&(s, e, _, _)| {
             if s <= a && b <= e { unsafe { (self.hip.host_unregister)(s as *mut c_void) }; return false; }
             true
@@ -1934,6 +1934,23 @@ impl Backend for Gpu {
 
     fn swiglu(&self, g: u64, u: u64, n: usize) -> anyhow::Result<()> {
         launch!(self, "swiglu", Self::grid(n), g, u, n as i32);
+        Ok(())
+    }
+
+    fn gather_mul(&self, w: u64, ids: u64, table: u64, k: usize) -> anyhow::Result<()> {
+        launch!(self, "gather_mul", Self::grid(k), w, ids, table, k as i32);
+        Ok(())
+    }
+    fn wsum(&self, y: u64, ye: u64, w: u64, k: usize, n: usize) -> anyhow::Result<()> {
+        launch!(self, "wsum", Self::grid(n), y, ye, w, k as i32, n as i32);
+        Ok(())
+    }
+    fn add_scale(&self, x: u64, y: u64, n: usize, s: f32) -> anyhow::Result<()> {
+        launch!(self, "add_scale", Self::grid(n), x, y, n as i32, s);
+        Ok(())
+    }
+    fn geglu(&self, g: u64, gs: usize, u: u64, us: usize, n: usize, rows: usize) -> anyhow::Result<()> {
+        launch!(self, "geglu", cfg((n.div_ceil(256) as u32, rows as u32), 256, 0), g, u, gs as i32, us as i32, n as i32, rows as i32);
         Ok(())
     }
 

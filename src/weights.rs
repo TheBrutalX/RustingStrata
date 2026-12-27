@@ -471,8 +471,20 @@ impl<'a> Weights<'a> {
     }
 }
 
+/// Host memory a GPU driver mapped (`Backend::alloc_host_mapped`): (address, bytes).
+static DRIVER_MEMORY: std::sync::RwLock<Vec<(usize, usize)>> = std::sync::RwLock::new(Vec::new());
+
+/// Weights live in driver memory at `p` (`len` 0: no longer). `cold` and the other page advice leave it alone: it has
+/// no file behind it to read dropped pages from.
+pub fn driver_memory(p: usize, len: usize) {
+    let mut m = DRIVER_MEMORY.write().unwrap();
+    m.retain(|r| r.0 != p);
+    if len > 0 { m.push((p, len)); }
+}
+
 #[cfg(target_os = "linux")]
 fn madvise(p: usize, n: usize, advice: i32) {
+    if DRIVER_MEMORY.read().unwrap().iter().any(|&(a, len)| p < a + len && a < p + n) { return; }
     unsafe extern "C" { fn madvise(addr: *mut std::ffi::c_void, len: usize, advice: i32) -> i32; }
     unsafe { madvise(p as *mut _, n, advice) };
 }
@@ -940,6 +952,13 @@ fn restore_preload_affinity(mask: Option<[u64; 16]>) {
         unsafe { sched_setaffinity(0, std::mem::size_of_val(&set), set.as_ptr()); }
     }
 }
+
+/// Widen the calling thread back to the mask the process started with: a thread spawned after `--pin` would
+/// otherwise share the main thread's core (the expert pages' background registration).
+#[cfg(target_os = "linux")]
+pub(crate) fn unpin_this_thread() { restore_preload_affinity(initial_preload_affinity().0) }
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn unpin_this_thread() {}
 
 #[cfg(target_os = "linux")]
 pub fn spawn_file_preload(path: std::path::PathBuf, len: usize, permit: Option<PreloadPermit>) -> Option<PreloadHandle> {

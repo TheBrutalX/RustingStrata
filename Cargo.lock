@@ -907,7 +907,7 @@ dependencies = [
 
 [[package]]
 name = "rusting_strata"
-version = "1.8.9"
+version = "1.9.0"
 dependencies = [
  "anyhow",
  "ash",
@@ -923,6 +923,7 @@ dependencies = [
  "memmap2",
  "minijinja",
  "minijinja-contrib",
+ "percent-encoding",
  "rayon",
  "serde",
  "serde_json",

@@ -33,6 +33,7 @@ pub struct Buf {
 
 impl Buf {
     pub fn new(addr: u64, len: usize, owner: impl Any + Send + Sync) -> Buf { Buf { addr, len, _owner: std::sync::Arc::new(owner) } }
+    pub(crate) fn owner<T: Any>(&self) -> Option<&T> { self._owner.downcast_ref() }
     pub fn addr(&self) -> u64 { self.addr }
     pub fn len(&self) -> usize { self.len }
 }
@@ -51,6 +52,8 @@ impl GpuTensor {
     /// `rows` x `cols` of `ty` stored in `buf` from its start.
     pub fn new(ty: GgmlType, rows: usize, cols: usize, buf: Buf) -> GpuTensor { GpuTensor { ty, rows, cols, ptr: buf.addr, scale: 1.0, _buf: buf } }
     pub fn with_scale(mut self, scale: f32) -> GpuTensor { self.scale = scale; self }
+    /// The buffer that holds the tensor.
+    pub fn buf(&self) -> &Buf { &self._buf }
     pub fn bytes(&self) -> usize { self.ty.row_bytes(self.cols as u64) * self.rows }
 }
 
@@ -199,6 +202,8 @@ pub trait DeviceTimer {
     fn elapsed(&self) -> anyhow::Result<std::time::Duration>;
 }
 
+/// Bytes copied on a second queue beside the kernels (Vulkan's transfer queue inside `beside`), for `STRATA_DS_PROF`.
+pub static SIDE_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static MARGIN_FLOOR: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
 /// Whether `--vram-margin` is a floor for every allocation (the default), or only the margin the expert slots leave,
@@ -461,6 +466,32 @@ impl HostSignal {
 
 pub type SignalWaiter = std::sync::Arc<dyn Fn(HostSignal) -> anyhow::Result<()> + Send + Sync>;
 
+/// How long to wait for the kernel driver to count freed VRAM as free (amdgpu took 40 to 46 ms after the free on an
+/// RX 9070 XT). Memory asked for before that can land in system memory without an error.
+pub const FREE_SETTLE: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// An address range with memory bound under it from its start, in portions (`Backend::portions`).
+/// An address past `bound` has no memory. The range and its memory go when the last clone drops.
+pub trait Portions: Send + Sync {
+    fn addr(&self) -> u64;
+    fn len(&self) -> usize;
+    /// The bytes of a portion (`bind_while`) and the step `bind_to` rounds its end up to; the last one is as long as the
+    /// rest of the range.
+    fn portion(&self) -> usize;
+    /// The bytes from the range's start that have memory.
+    fn bound(&self) -> usize;
+    /// Bind the next portions until the range is full or `room`, asked with the bytes of each before it is taken, says
+    /// no: the driver takes a portion the card has no room for all the same and keeps it in system memory.
+    fn bind_while(&self, room: &mut dyn FnMut(usize) -> bool) -> anyhow::Result<()>;
+    /// Bind all that is missing before `end` as one piece, whatever its size, `end` rounded up to a whole portion
+    /// (Basalt's `ElasticArray::ensure`). The caller has counted the room.
+    fn bind_to(&self, end: usize) -> anyhow::Result<()>;
+    /// Take the memory of every piece that starts at `keep` bytes or behind away and give it back to the driver, after
+    /// the queued work, and wait until the card counts it as free (at most `FREE_SETTLE`). On an error `bound` says
+    /// what is left.
+    fn unbind_from(&self, keep: usize) -> anyhow::Result<()>;
+}
+
 pub trait Backend: Send {
     /// "cuda", "vulkan" or "hip".
     fn name(&self) -> &'static str;
@@ -502,6 +533,13 @@ pub trait Backend: Send {
     fn kv_plan_clear(&self, slot: usize) {
         if let Some(q) = self.kv_quota() { q.clear_plan_claim(slot); }
     }
+    /// The step in which memory is best bound under an address range (`portions`), as the driver recommends it; 0 where
+    /// there are none.
+    fn bind_granule(&self) -> usize { 0 }
+    /// An address range of `bytes` whose memory comes and goes in portions of `portion` bytes, none bound yet: device
+    /// memory, or with `host` memory of the host that the device reads and writes; None where
+    /// the device or its driver has no such memory.
+    fn portions(&self, _bytes: usize, _portion: usize, _host: bool) -> anyhow::Result<Option<std::sync::Arc<dyn Portions>>> { Ok(None) }
     /// Keep `bytes` of this device's VRAM free (`--vram-margin`): an `alloc` of 1 MiB or more that would leave less
     /// fails as out of memory, so the caller's fallback runs instead of the desktop losing its framebuffer. 0, the
     /// default, sets no floor. Backends that do not check it ignore it.
@@ -513,9 +551,13 @@ pub trait Backend: Send {
     /// the memory need not be coherent with the CPU. HIP allocates it non-coherent here, which is measurably cheaper
     /// to read from the GPU; the default is `alloc_host`.
     fn alloc_host_gpu_reads(&self, bytes: usize) -> anyhow::Result<Buf> { self.alloc_host(bytes) }
+    /// `bytes` of host RAM, with its host address, that the host reads at full speed and that a `htod` copies from in
+    /// place, without the staging buffer: a home for experts outside VRAM (`--arena`). Not zeroed. Its bytes must not
+    /// change while a copy from it may be queued. Ok(None): the backend has no such memory (the default) or no room.
+    fn alloc_host_mapped(&self, _bytes: usize) -> anyhow::Result<Option<(Buf, *mut u8)>> { Ok(None) }
     /// Decode attention of `nt` tokens over a host-RAM cache (`alloc_host`) computed on the CPU, written to `out`
     /// with the output gate `qg` applied. Ok(false): not supported here, use `attn_decode_q`.
-    fn attn_host(&self, _q: u64, _kc: u64, _vc: u64, _qg: u64, _out: u64, _step: u64, _nh: usize, _nkv: usize, _hd: usize, _scale: f32, _nt: usize) -> anyhow::Result<bool> { Ok(false) }
+    fn attn_host(&self, _q: u64, _kc: &Buf, _vc: &Buf, _qg: u64, _out: u64, _step: u64, _nh: usize, _nkv: usize, _hd: usize, _scale: f32, _nt: usize) -> anyhow::Result<bool> { Ok(false) }
     fn htod(&self, src: &[u8], dst: &Buf, off: usize) -> anyhow::Result<()>;
     fn dtoh(&self, src: &Buf, off: usize, dst: &mut [u8]) -> anyhow::Result<()>;
     /// Queue the read of `dst` instead of waiting for it, on the queue `beside` uses when there is one: the caller
@@ -539,6 +581,13 @@ pub trait Backend: Send {
     /// credit the target's old buffers and reclaimed victims (freed before the trim) in the unified-KV headroom
     /// precheck; the opaque aggregate pool bytes are never credited. Default false keeps the precheck fail-closed.
     fn growth_can_trim(&self) -> bool { false }
+    /// This process's device memory in use, as the driver counts it; None when unknown.
+    fn mem_used(&self) -> Option<usize> { None }
+    /// Device-local bytes the driver's budget still counts as used although they were freed recently and the device
+    /// has been synchronised since.
+    fn freed_recent(&self) -> usize { 0 }
+    /// Free device memory as the kernel driver counts it now, memory freed a moment ago still in use; None when unknown.
+    fn free_now(&self) -> Option<usize> { None }
     /// Wait for all queued device work.
     fn sync(&self) -> anyhow::Result<()>;
     /// `sync`, and the memory of dropped buffers is free for other programs after it.
@@ -556,16 +605,39 @@ pub trait Backend: Send {
     fn htod_side(&self, src: &[u8], dst: &Buf, off: usize) -> anyhow::Result<()> { self.htod(src, dst, off) }
     /// Page-lock `data` (host memory that outlives this backend, such as the mapped model file), so `htod` from it
     /// is a DMA without a copy through a staging buffer. False when the backend does not do that.
-    fn pin_host(&self, _data: &[u8]) -> anyhow::Result<bool> { Ok(false) }
-    /// The same for pages the host writes into too (a prefill buffer evicted to RAM). False unless the backend can
+    fn pin_host(&self, data: &[u8]) -> anyhow::Result<bool> {
+        // SAFETY: the range is the borrowed slice.
+        unsafe { self.pin_host_at(data.as_ptr() as usize, data.len()) }
+    }
+    /// `pin_host` for the `len` bytes at host address `addr`, for a range rounded out to whole pages: its edges can lie
+    /// outside the tensors it covers, so no slice may be made of it.
+    ///
+    /// # Safety
+    /// Every page the range touches is mapped, and stays mapped until `unpin_host_at` or the end of this backend. The
+    /// backend may replace the whole pages inside the range by private copies of the same bytes (CUDA), so those must
+    /// belong to a mapping that nothing writes to.
+    unsafe fn pin_host_at(&self, _addr: usize, _len: usize) -> anyhow::Result<bool> { Ok(false) }
+    /// The same as `pin_host` for pages the host writes into too (a prefill buffer evicted to RAM). False unless the backend can
     /// register those for writes: `pin_host` may have registered them read-only, and a copy into them would fail.
     fn pin_host_rw(&self, _data: &[u8]) -> anyhow::Result<bool> { Ok(false) }
     /// Release what `pin_host` registered over `data`, so the pages are evictable again. Backends that register
     /// nothing need nothing; a partial overlap with a registration fails silently.
-    fn unpin_host(&self, _data: &[u8]) {}
+    fn unpin_host(&self, data: &[u8]) { self.unpin_host_at(data.as_ptr() as usize, data.len()) }
+    /// `unpin_host` for the `len` bytes at host address `addr`. Only looks the range up among the registered ones.
+    fn unpin_host_at(&self, _addr: usize, _len: usize) {}
     /// Whether `pin_host` should be given only the experts that can stage (layers with experts outside the slots):
     /// true where registering may copy the pages into RAM (CUDA's fallback for a read-only mapping).
     fn pin_cold_only(&self) -> bool { false }
+    /// `pin_host` for a thread of its own, so the load does not wait for the expert pages' registration
+    /// (`STRATA_MLOCK_EXPERTS`): a `htod` from pages registered meanwhile goes through the staging buffer until then.
+    /// None where the backend registers on the loading thread only.
+    fn pin_host_bg(&self) -> Option<Box<dyn Fn(&[u8]) -> anyhow::Result<bool> + Send>> { None }
+    /// Copies (host bytes in `alloc_host_mapped` memory, device address) queued as `htod_side` queues one, in as few
+    /// commands as they take: the experts a prompt stages for a layer. Their bytes must not change until the copies ran.
+    fn htod_side_many(&self, copies: &[(&[u8], u64)]) -> anyhow::Result<()> {
+        for &(s, d) in copies { self.htod_side(s, &Buf::new(d, s.len(), ()), 0)?; }
+        Ok(())
+    }
     fn side_mark(&self) -> anyhow::Result<usize> { Ok(0) }
     fn main_waits(&self, _side_mark: usize) -> anyhow::Result<()> { Ok(()) }
     fn main_mark(&self) -> anyhow::Result<usize> { Ok(0) }
@@ -833,6 +905,15 @@ pub trait Backend: Send {
     fn add(&self, x: u64, y: u64, n: usize) -> anyhow::Result<()>;
     /// g = silu(g) * u.
     fn swiglu(&self, g: u64, u: u64, n: usize) -> anyhow::Result<()>;
+    /// w[j] *= table[ids[j]] for j < k (Gemma 4: the per-expert down scale folded into the routing weights).
+    fn gather_mul(&self, _w: u64, _ids: u64, _table: u64, _k: usize) -> anyhow::Result<()> { anyhow::bail!("{}: gather_mul not implemented", self.name()) }
+    /// y[i] = sum over j < k of w[j] * ye[j * n + i], for i < n (overwrites y).
+    fn wsum(&self, _y: u64, _ye: u64, _w: u64, _k: usize, _n: usize) -> anyhow::Result<()> { anyhow::bail!("{}: wsum not implemented", self.name()) }
+    /// x[i] = (x[i] + y[i]) * s for i < n.
+    fn add_scale(&self, _x: u64, _y: u64, _n: usize, _s: f32) -> anyhow::Result<()> { anyhow::bail!("{}: add_scale not implemented", self.name()) }
+    /// For `rows` rows of `n`: g[r * gs + i] = gelu_tanh(g[r * gs + i]) * u[r * us + i] (Gemma 4's gated FFN; a fused
+    /// gate/up row of 2n floats is `g` = y, `u` = y + n, both strides 2n).
+    fn geglu(&self, _g: u64, _gs: usize, _u: u64, _us: usize, _n: usize, _rows: usize) -> anyhow::Result<()> { anyhow::bail!("{}: geglu not implemented", self.name()) }
     /// g = silu(min(g, lim)) * clamp(u, -lim, lim).
     /// NemoChonk recurrent layer, one token, after the conv: `mixed` (q, then r updates of k, then r of v), the raw
     /// `al` (h), `be` (r * h) and `gt` (h * dv) projections; updates the state `s` (h * dv rows of dk) and writes the
@@ -858,11 +939,23 @@ pub trait Backend: Send {
                      _h: usize, _dk: usize, _dv: usize, _r: usize, _nt: usize, _ch: usize, _scale: f32, _eps: f32, _dmin: Option<f32>) -> anyhow::Result<()> {
         anyhow::bail!("{}: nemo_gdp_scan not implemented", self.name())
     }
+    /// `nemo_gdp_scan` with each token's decay, betas and inner products of the keys and the query computed ahead of the
+    /// serial steps, into `rec` [nt][h][16] (scratch). Rounds differently from `nemo_gdp_scan`.
+    #[allow(clippy::too_many_arguments)]
+    fn nemo_gdp_ring(&self, _mixed: u64, _al: u64, _be: u64, _gt: u64, _dtb: u64, _a: u64, _norm: u64, _s: u64, _o: u64, _rec: u64,
+                     _h: usize, _dk: usize, _dv: usize, _r: usize, _nt: usize, _ch: usize, _scale: f32, _eps: f32, _dmin: Option<f32>) -> anyhow::Result<()> {
+        anyhow::bail!("{}: nemo_gdp_ring not implemented", self.name())
+    }
     /// NemoChonk block input of one token: `o = rms_norm(w[0] x[0] + w[1] x[1] + w[2] x[2]) * norm` over the three streams `x`
     /// (`n` floats each).
     fn nemo_read(&self, _x: u64, _w: u64, _norm: u64, _o: u64, _n: usize, _eps: f32) -> anyhow::Result<()> { anyhow::bail!("{}: nemo_read not implemented", self.name()) }
     /// NemoChonk block output of one token: the three streams `x` become `mix x + wr u` (`mix` 3x3 row-major).
     fn nemo_write(&self, _x: u64, _mix: u64, _wr: u64, _u: u64, _n: usize) -> anyhow::Result<()> { anyhow::bail!("{}: nemo_write not implemented", self.name()) }
+    /// `nemo_read` on `rows` tokens: token r reads the streams at `x + r * 3n` and writes `o + r * n`.
+    #[allow(clippy::too_many_arguments)]
+    fn nemo_read_rows(&self, _x: u64, _w: u64, _norm: u64, _o: u64, _n: usize, _eps: f32, _rows: usize) -> anyhow::Result<()> { anyhow::bail!("{}: nemo_read_rows not implemented", self.name()) }
+    /// `nemo_write` on `rows` tokens: token r updates the streams at `x + r * 3n` from `u + r * n`.
+    fn nemo_write_rows(&self, _x: u64, _mix: u64, _wr: u64, _u: u64, _n: usize, _rows: usize) -> anyhow::Result<()> { anyhow::bail!("{}: nemo_write_rows not implemented", self.name()) }
     /// NemoChonk attention layer, one token: row `pos` of the K, V (f16-rounded) and indexer-key (layer-normed with `nw`, `nb`) caches.
     #[allow(clippy::too_many_arguments)]
     fn nemo_kv(&self, _k: u64, _v: u64, _ik: u64, _nw: u64, _nb: u64, _kc: u64, _vc: u64, _ic: u64, _pos: usize, _hd: usize, _id: usize, _eps: f32) -> anyhow::Result<()> {
@@ -879,6 +972,15 @@ pub trait Backend: Send {
     #[allow(clippy::too_many_arguments)]
     fn nemo_attend(&self, _q: u64, _k: u64, _v: u64, _ids: u64, _out: u64, _p0: usize, _nt: usize, _nh: usize, _scale: f32) -> anyhow::Result<()> {
         anyhow::bail!("{}: Nano sparse attention unavailable", self.name())
+    }
+    /// NemoChonk attention layer, `nt` tokens of a prompt chunk: token t's K and V rows (`hd` floats at `k`, `v` + t hd)
+    /// into the f16 caches `kc`, `vc` (row t, as `nemo_kv` rounds them) and its indexer key (`id` floats, layer-normed
+    /// with `nw`, `nb`) into the f32 cache `ic`; with `hk` nonzero the same rounded values as f32 to `hk`, `hv`, `hi`
+    /// as well. The `ih` indexer weights a token at `wi` go to `wo` times `ws`.
+    #[allow(clippy::too_many_arguments)]
+    fn nemo_kv_rows(&self, _k: u64, _v: u64, _ik: u64, _nw: u64, _nb: u64, _kc: u64, _vc: u64, _ic: u64, _wi: u64, _wo: u64, _hk: [u64; 3],
+                    _nt: usize, _hd: usize, _id: usize, _ih: usize, _eps: f32, _ws: f32) -> anyhow::Result<()> {
+        anyhow::bail!("{}: nemo_kv_rows not implemented", self.name())
     }
     /// NemoChonk attention, one token: `nh` query heads over one K/V head, softmax over the first `n` (<= 2048) cached keys.
     #[allow(clippy::too_many_arguments)]
@@ -906,6 +1008,26 @@ pub trait Backend: Send {
         anyhow::bail!("Hy4 attention unavailable")
     }
     fn swiglu_clamp(&self, _g: u64, _u: u64, _n: usize, _lim: f32) -> anyhow::Result<()> { anyhow::bail!("{}: swiglu_clamp not implemented", self.name()) }
+    /// Whether `quant_f8` and `moe_f8` run (E4M3 x E5M2 cooperative matrices).
+    fn moe_f8_ok(&self) -> bool { false }
+    /// `n` rows of `cols` floats (or halves, `f16`) to E4M3 rows (row r at q + qs r bytes): output row r from input row
+    /// idx[r] (idx 0: r) at x + xs idx[r] values, scaled by a power of two that brings its largest |value| into
+    /// [128, 256); s[r] gets the factor that undoes it. What the rounding left, rounded to E4M3 too, goes `cols`
+    /// bytes further on in the row (qs at least 2 cols). `cols` and `xs` multiples of 4.
+    #[allow(clippy::too_many_arguments)]
+    fn quant_f8(&self, _x: u64, _xs: usize, _f16: bool, _idx: u64, _cols: usize, _n: usize, _q: u64, _qs: usize, _s: u64) -> anyhow::Result<()> {
+        anyhow::bail!("{}: quant_f8 not implemented", self.name())
+    }
+    /// The routed experts' GEMM on 8-bit float cooperative matrices over a tile list as `gemm`'s (tiles of up to 128
+    /// rows, or 256 with `big`): MXFP4 weights (`rows` x
+    /// `cols`, cols a multiple of 64) times `quant_f8` rows (x, `xs` bytes apart, scales s; tile row r reads row
+    /// xrow[first + r], or first + r for xrow 0; both parts of the rows multiplied in) into rows of y (`ys`
+    /// values apart, rows and ys multiples of 8): floats, or with `lim` Some the squared ReLU of `relu_sqr` applied and
+    /// stored as halves.
+    #[allow(clippy::too_many_arguments)]
+    fn moe_f8(&self, _tiles: u64, _n_tiles: usize, _big: bool, _rows: usize, _cols: usize, _x: u64, _xs: usize, _s: u64, _xrow: u64, _y: u64, _ys: usize, _lim: Option<f32>) -> anyhow::Result<()> {
+        anyhow::bail!("{}: moe_f8 not implemented", self.name())
+    }
     /// DeepSeek-V4.1 query (or de-roped output) rows for `mla_attn`: x rows (hd, `xs` apart) times `scale` into y rows
     /// (`ow` wide, `ys` apart), the last `n_rot` dims rotated in adjacent pairs by `cs` (cos, sin a pair; `inverse`
     /// de-ropes); dims hd..ow are zero but `sink + row % nh`, which is 1 (`sink` 0: none).
@@ -1030,7 +1152,9 @@ pub trait Backend: Send {
     /// if non-null) to `wts`, and optional `gu_sc[id]` (or `1.0`) to `gsc_out`.
     /// Attention of `nt` queries, each over its own key list: row t of `idx` (`ns` u32 positions, the first `cnt[t]`
     /// valid) names the rows of the f16 caches `kc`/`vc` (`[(pos * nkv + g) * hd]`) that query t attends. `q` and
-    /// `out` are f32 `[t][head][hd]`. Kolibri's sparse layers.
+    /// `out` are f32 `[t][head][hd]`. Kolibri's sparse layers and NemoChonk's attention. Every query needs at least
+    /// one key (each sees its own position): with `cnt[t]` 0 its output is undefined (Vulkan's one-K/V-head kernel
+    /// writes 0, the general one divides by a zero sum).
     fn attn_sel(&self, _q: u64, _kc: u64, _vc: u64, _idx: u64, _cnt: u64, _out: u64, _nt: usize, _nh: usize, _nkv: usize, _hd: usize, _ns: usize, _scale: f32) -> anyhow::Result<()> { anyhow::bail!("{}: attention over key lists not implemented", self.name()) }
     /// Lightning-indexer scores: out[t][j] = sum over heads h of max(q[t][h] . k[j], 0) * w[t][h]; q f32
     /// [nt][nh][hd], w f32 [nt][nh], k f32 [nk][hd]. The queries are the last nt of the nk positions; only the scores

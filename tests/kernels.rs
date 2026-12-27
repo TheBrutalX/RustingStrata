@@ -1,5 +1,7 @@
 //! Kernel tests, run on every backend that opens (`common::backends`).
 mod common;
+#[path = "common/llama_attn.rs"]
+mod reference;
 use common::{down, up};
 use rusting_strata::backend::{Backend, Buf, ATT_GQA_MIN, ATT_SPLITS, BATCHED, GEMM_BM, GpuTensor, MOE_GATE_X, SAME_X};
 use rusting_strata::cuda::{Gpu, GroupedProbeScratch};
@@ -1793,6 +1795,46 @@ fn elementwise_ops_match_cpu() {
         let got = down::<f32>(gpu, &dg);
         assert!(rel_l2(&got, &want) < 1e-6);
         report("swiglu", &got, &want);
+        // geglu: 3 rows of n = 300 with row strides 2n (a fused gate/up row) and a separate up buffer
+        {
+            let (n, rows) = (300usize, 3usize);
+            let y: Vec<f32> = xs(rows * 2 * n).iter().map(|v| v * 6.0).collect();
+            let dy = up(gpu, &y);
+            gpu.geglu(dy.addr(), 2 * n, dy.addr() + 4 * n as u64, 2 * n, n, rows).unwrap();
+            let got = down::<f32>(gpu, &dy);
+            let gelu = |x: f32| 0.5 * x * (1.0 + (0.797_884_6 * x * (1.0 + 0.044715 * x * x)).tanh());
+            let mut want = y.clone();
+            for r in 0..rows { for i in 0..n { want[r * 2 * n + i] = gelu(y[r * 2 * n + i]) * y[r * 2 * n + n + i]; } }
+            assert!(rel_l2(&got, &want) < 1e-5, "geglu {bk}: {}", rel_l2(&got, &want));
+            report("geglu", &got, &want);
+        }
+        // gather_mul, wsum, add_scale
+        {
+            // k past one 32-lane group: a prefill chunk scales t * k weights at once.
+            let (k, n) = (100usize, 300usize);
+            let ids: Vec<i32> = (0..k as i32).map(|j| (j * 7 + j / 5) % 128).collect();
+            let table: Vec<f32> = xs(128).iter().map(|v| v + 1.5).collect();
+            let w: Vec<f32> = xs(k).iter().map(|v| v.abs() + 0.1).collect();
+            let (di, dt, dw) = (up(gpu, &ids), up(gpu, &table), up(gpu, &w));
+            gpu.gather_mul(dw.addr(), di.addr(), dt.addr(), k).unwrap();
+            let got = down::<f32>(gpu, &dw);
+            let want: Vec<f32> = (0..k).map(|j| w[j] * table[ids[j] as usize]).collect();
+            assert!(rel_l2(&got, &want) < 1e-6, "gather_mul {bk}");
+            let ye: Vec<f32> = xs(k * n);
+            let (dye, dy) = (up(gpu, &ye), up(gpu, &vec![0f32; n]));
+            gpu.wsum(dy.addr(), dye.addr(), dw.addr(), k, n).unwrap();
+            let got = down::<f32>(gpu, &dy);
+            let wm: Vec<f32> = (0..k).map(|j| w[j] * table[ids[j] as usize]).collect();
+            let want: Vec<f32> = (0..n).map(|i| (0..k).map(|j| wm[j] * ye[j * n + i]).sum()).collect();
+            assert!(rel_l2(&got, &want) < 1e-5, "wsum {bk}: {}", rel_l2(&got, &want));
+            let (x, y) = (xs(n), xs(n + 3)[3..].to_vec());
+            let dx = up(gpu, &x);
+            let dy2 = up(gpu, &y);
+            gpu.add_scale(dx.addr(), dy2.addr(), n, 0.37).unwrap();
+            let got = down::<f32>(gpu, &dx);
+            let want: Vec<f32> = x.iter().zip(&y).map(|(a, b)| (a + b) * 0.37).collect();
+            assert!(rel_l2(&got, &want) < 1e-6, "add_scale {bk}");
+        }
         // situ: 3 rows of 2 * 200 floats, the gates of each row replaced; a zero linear beta leaves the up as it is.
         // Row scales: none (1), or one per row.
         for (lb, sc) in [(25.0f32, None), (0.0, None), (25.0, Some([0.5f32, 2.0, 1.5]))] {
@@ -2518,6 +2560,47 @@ fn random_tensor(ty: GgmlType, rows: usize, cols: usize, seed: u32) -> Vec<u8> {
     data
 }
 
+/// A dense prompt GEMM of a BF16 or MXFP8 matrix over at least 256 positions (on Vulkan with cooperative matrices
+/// `gemm_h`, tiles of 256 positions x 128 rows) gives the same bits as the same positions in calls of at most 128
+/// (gemm_f and gemm_fs): partial tiles of positions and rows, 255 to 257 positions, K steps of 64 that are not a
+/// multiple of 128, strides past the row, MXFP8 blocks at every offset in a word with E8M0 scale 0, E4M3 -0 and the
+/// NaN codes; NemoChonk's ssm_alpha, ssm_beta and ffn_latent_up shapes; shapes gemm_h leaves to gemm_f.
+#[test]
+fn prompt_gemm_large_tiles_match_short_calls_bit_for_bit() {
+    // (type, rows, cols, positions, x stride pad, y stride pad)
+    let cases = [
+        (GgmlType::BF16, 136, 320, 255, 0, 0), (GgmlType::BF16, 136, 320, 256, 0, 0), (GgmlType::BF16, 136, 320, 257, 4, 4),
+        (GgmlType::BF16, 136, 320, 513, 0, 0), (GgmlType::MXFP8, 136, 384, 256, 0, 0), (GgmlType::MXFP8, 136, 384, 300, 4, 4),
+        (GgmlType::MXFP8, 72, 3072, 300, 0, 0), (GgmlType::BF16, 24, 3072, 300, 0, 0), (GgmlType::BF16, 3072, 768, 520, 0, 0),
+        (GgmlType::BF16, 132, 320, 300, 0, 0), (GgmlType::MXFP8, 136, 320, 300, 0, 0),
+    ];
+    for (bk, gpu) in common::backends() {
+        if bk != "vulkan" { continue; }
+        let gpu = &*gpu;
+        for (i, &(ty, rows, cols, m, xp, yp)) in cases.iter().enumerate() {
+            let mut data = random_tensor(ty, rows, cols, 7 + i as u32);
+            if ty == GgmlType::MXFP8 {
+                for (j, b) in data.iter_mut().enumerate() {
+                    match (j / 33 % 7, j % 33) { (3, 0) => *b = 0, (_, 5) => *b = 0x7F, (_, 9) => *b = 0xFF, (_, 13) => *b = 0x80, _ => {} }
+                }
+            }
+            let t = Tensor { ty, cols, rows, data: &data, scale: 0.5 };
+            let (xs_, ys) = (cols + xp, rows + yp);
+            let w = gpu.upload(&t).unwrap();
+            let x = up(gpu, &xs(m * xs_));
+            let (y, yr) = (gpu.zeros::<f32>(m * ys).unwrap(), gpu.zeros::<f32>(m * ys).unwrap());
+            gpu.gemm_dense(&w, m, x.addr(), xs_, y.addr(), ys, 0).unwrap();
+            for c in (0..m).step_by(128) {
+                gpu.gemm_dense(&w, 128.min(m - c), x.addr() + (4 * c * xs_) as u64, xs_, yr.addr() + (4 * c * ys) as u64, ys, 0).unwrap();
+            }
+            let (got, want) = (down::<f32>(gpu, &y), down::<f32>(gpu, &yr));
+            let bad: Vec<usize> = (0..got.len()).filter(|&k| got[k].to_bits() != want[k].to_bits()).collect();
+            assert!(bad.is_empty(), "{bk} {} {rows} x {cols}, {m} positions: {} of {} outputs differ, first at {} ({} vs {})",
+                ty.name(), bad.len(), got.len(), bad[0], got[bad[0]], want[bad[0]]);
+        }
+    }
+}
+
 /// `random_tensor` gives every type a finite reference: no GPU needed, so the generator is checked on its own.
 #[test]
 fn random_tensor_scales_are_finite() {
@@ -2738,6 +2821,158 @@ fn q6k_repack_is_bit_identical() {
     }
     unsafe { match old { Some(v) => std::env::set_var("STRATA_Q6K_REPACK", v), None => std::env::remove_var("STRATA_Q6K_REPACK") } }
     if !ran { eprintln!("SKIP: no HIP backend with the int8 GEMM"); }
+}
+
+/// The GEMM on the weight types and shapes a Gemma 4-style MoE file actually uses (read from the file: Q4_K fused
+/// gate_up, Q5_1 / Q8_0 down, Q8_0 dense attention and FFN), through both the dense path (`gemm_dense`, a single
+/// matrix) and the tile-list path the MoE prefill runs (`gemm_grouped` -> `gemm`/`gemmis_*` with 32- and 128-row
+/// tiles), with activation rows that carry a few large-magnitude columns as Gemma's hidden state does (scaled to
+/// ~100) and row counts spanning the 32/128 tile boundaries. The CPU reference is the math the backend's launcher
+/// picks for that type and shape (int8-seen activations when `int8_gemm` and cols % 128 == 0, else f16-rounded
+/// operands). Per type, path, tile size and backend the relative error prints; each int8 result also prints the
+/// per-backend cosine against the other backend's int8 result, so a kernel defect shows up as a difference between
+/// backends even where both are far from f32.
+#[test]
+fn int8_gemm_model_types_and_tile_lists_match_reference() {
+    let p = match std::env::var("STRATA_MODEL") {
+        Ok(s) => std::path::PathBuf::from(s),
+        Err(_) => match common::model_path() { Some(p) => p, None => return },
+    };
+    if !p.exists() { eprintln!("SKIP: model file missing"); return; }
+    let g = Gguf::open(&p).unwrap();
+    // Weight types and shapes the Gemma 4 file holds: 2-D dense matrices with 128-aligned columns, plus the 3-D
+    // expert tensors (fused gate_up and down), read from the file rather than hard-coded.
+    let mut types: Vec<(GgmlType, usize, usize, usize)> = Vec::new();  // (ty, cols, rows, n_expert)
+    for (name, info) in &g.tensors {
+        let Ok(ty) = GgmlType::from_u32(info.ty) else { continue };
+        if info.dims.len() == 2 && !name.contains("token_embd") && info.dims[0] as usize <= 8192
+            && !types.iter().any(|t| t.0 == ty && t.2 == info.dims[1] as usize && t.1 == info.dims[0] as usize) {
+            types.push((ty, info.dims[0] as usize, info.dims[1] as usize, 0));
+        }
+    }
+    for suffix in ["ffn_gate_up_exps.weight", "ffn_down_exps.weight"] {
+        if let Some((_, info)) = g.tensors.iter().find(|(n, _)| n.ends_with(suffix)) {
+            if let Ok(ty) = GgmlType::from_u32(info.ty) {
+                let (cols, out_rows, ne) = (info.dims[0] as usize, info.dims[1] as usize, info.dims.get(2).copied().unwrap_or(1) as usize);
+                types.push((ty, cols, out_rows, ne));
+            }
+        }
+    }
+    types.sort_by_key(|t| (t.0.name(), t.1, t.2, t.3));
+    types.dedup();
+    eprintln!("model types (ty, cols, rows, n_expert): {:?}", types.iter().map(|t| format!("{} {}/{} x{}", t.0.name(), t.1, t.2, t.3)).collect::<Vec<_>>());
+
+    // Gemma-like activation rows: a few columns at large magnitude (the outlier channels), the rest unit-ish.
+    let xs_gemma = |n: usize, cols: usize| -> Vec<f32> {
+        let base = xs(cols);
+        let mut out = Vec::with_capacity(n * cols);
+        for t in 0..n {
+            for c in 0..cols {
+                let big = if c % 613 == 0 || c % 997 == 0 { 40.0 + 30.0 * ((t * 7 + c) % 11) as f32 } else { 1.0 };
+                out.push(base[c] * big * (if t == 0 { 1.0 } else { 0.6 + 0.05 * t as f32 }));
+            }
+        }
+        out
+    };
+    // Per-backend int8 outputs, keyed by (ty, cols, path, tile, m), to compare kernels across backends.
+    let mut cross: std::collections::HashMap<(String, usize, &'static str, usize, usize, usize), (String, Vec<f32>)> = std::collections::HashMap::new();
+    let mut failures: Vec<String> = Vec::new();
+    for (bk, gpu) in common::backends_except(&[]) {
+        let gpu = &*gpu;
+        for &(ty, cols, rows, ne) in &types {
+            // The backend's own path for this type and shape (gemm_raw / gemm_dense gate int8 on cols % 128).
+            let int8 = gpu.int8_gemm(ty) && cols % 128 == 0;
+            let _ = ne;
+            let rows_t = if rows <= 4096 { rows } else { 256 };
+            let data = random_tensor(ty, rows_t, cols, cols as u32 + ty as u32 + 17);
+            let t = Tensor { ty, cols, rows: rows_t, data: &data, scale: 1.0 };
+            let mut wf = vec![0f32; rows_t * cols];
+            for (r, out) in wf.chunks_exact_mut(cols).enumerate() { t.row(r, out); }
+            let mut worst_e = 0f32;
+            let mut worst_where = String::new();
+            let b = gpu.alloc(t.data.len()).unwrap();
+            gpu.htod(t.data, &b, 0).unwrap();
+            let dt = GpuTensor::new(t.ty, t.rows, t.cols, b);
+            for &m in &[1usize, 7, 33, 64, 130, 257] {
+                let xm = xs_gemma(m, cols);
+                // Reference activations as the chosen path sees them: int8 per 32 for int8, f16 otherwise.
+                let xref: Vec<f32> = if int8 { as_seen(ty, &xm) } else {
+                    xm.iter().map(|&v| if bk == "vulkan" { f16tz(v) } else { f16r(v) }).collect()
+                };
+                let wref: Vec<f32> = if int8 { wf.clone() } else {
+                    wf.iter().map(|&v| if bk == "vulkan" { f16tz(v) } else { f16r(v) }).collect()
+                };
+                let mut want = vec![0f32; m * rows_t];
+                for (i, xv) in xref.chunks(cols).enumerate() {
+                    for r in 0..rows_t {
+                        let wr = &wref[r * cols..(r + 1) * cols];
+                        want[i * rows_t + r] = wr.iter().zip(xv).map(|(a, b)| a * b).sum();
+                    }
+                }
+                // Dense path.
+                {
+                    let dxm = up(gpu, &xm);
+                    let dym = gpu.zeros::<f32>(m * rows_t).unwrap();
+                    gpu.gemm_dense(&dt, m, dxm.addr(), cols, dym.addr(), rows_t, 0).unwrap();
+                    let got = down::<f32>(gpu, &dym);
+                    let e = rel_l2(&got, &want);
+                    eprintln!("{bk:8} {:6} cols {cols:5} rows {rows_t:5} n {m:3} {} dense      : rel {e:.2e}",
+                              ty.name(), if int8 { "int8" } else { "f16 " });
+                    if e > worst_e { worst_e = e; worst_where = format!("dense n {m}"); }
+                    if int8 {
+                        let key = (ty.name().to_string(), cols, "dense", 0, m, rows_t);
+                        match cross.entry(key) {
+                            std::collections::hash_map::Entry::Vacant(v) => { v.insert((bk.to_string(), got)); }
+                            std::collections::hash_map::Entry::Occupied(o) => {
+                                let (bk0, g0) = o.get();
+                                let cos = g0.iter().zip(&got).map(|(a, b)| a * b).sum::<f32>() / (g0.iter().map(|a| a * a).sum::<f32>().sqrt() * got.iter().map(|b| b * b).sum::<f32>().sqrt()).max(1e-30);
+                                let diff = rel_l2(&got, g0);
+                                eprintln!("{bk:8} vs {bk0:8} {:6} cols {cols:5} n {m:3} dense      : cross rel {diff:.2e} cos {cos:.7}",
+                                          ty.name());
+                            }
+                        }
+                    }
+                }
+                // Tile-list path, for tile widths 32 (the MoE prefill's small tiles) and 128 (full tiles), with xrow
+                // selecting positions as the prefill's expert staging does.
+                for &tile_rows in &[32usize, 128usize] {
+                    let mut tiles: Vec<u64> = Vec::new();
+                    for m0 in (0..m).step_by(tile_rows) {
+                        let cnt = tile_rows.min(m - m0);
+                        tiles.extend([dt.ptr, m0 as u64 | (cnt as u64) << 32]);
+                    }
+                    let xrow: Vec<i32> = (0..m as i32).collect();
+                    let dtl = up(gpu, &tiles);
+                    let dx = up(gpu, &xm);
+                    let dr = up(gpu, &xrow);
+                    let dy = gpu.zeros::<f32>(m * rows_t).unwrap();
+                    gpu.gemm_grouped(ty, rows_t, cols, dtl.addr(), &tiles, dx.addr(), cols, m, dr.addr(), dy.addr(), rows_t, 0).unwrap();
+                    let got = down::<f32>(gpu, &dy);
+                    let e = rel_l2(&got, &want);
+                    eprintln!("{bk:8} {:6} cols {cols:5} rows {rows_t:5} n {m:3} {} tiles {tile_rows:3}: rel {e:.2e}",
+                              ty.name(), if int8 { "int8" } else { "f16 " });
+                    if e > worst_e { worst_e = e; worst_where = format!("tiles {tile_rows} n {m}"); }
+                    if int8 {
+                        let path = if tile_rows == 32 { "tiles32" } else { "tiles128" };
+                        let key = (ty.name().to_string(), cols, path, tile_rows, m, rows_t);
+                        match cross.entry(key) {
+                            std::collections::hash_map::Entry::Vacant(v) => { v.insert((bk.to_string(), got)); }
+                            std::collections::hash_map::Entry::Occupied(o) => {
+                                let (bk0, g0) = o.get();
+                                let cos = g0.iter().zip(&got).map(|(a, b)| a * b).sum::<f32>() / (g0.iter().map(|a| a * a).sum::<f32>().sqrt() * got.iter().map(|b| b * b).sum::<f32>().sqrt()).max(1e-30);
+                                let diff = rel_l2(&got, g0);
+                                eprintln!("{bk:8} vs {bk0:8} {:6} cols {cols:5} n {m:3} {path:8}  : cross rel {diff:.2e} cos {cos:.7}",
+                                          ty.name());
+                            }
+                        }
+                    }
+                }
+            }
+            let tol = if int8 { 2e-3 } else { 2e-2 };
+            if worst_e > tol { failures.push(format!("{bk} {} cols {cols} rows {rows_t}: rel {worst_e:.3e} at {worst_where} (tol {tol})", ty.name())); }
+        }
+    }
+    assert!(failures.is_empty(), "GEMM rel err over tolerance: {failures:#?}");
 }
 
 /// Per-type Vulkan pass/fail matrix over all `GgmlType` variants: dequant, GEMV/GEMV-N/GEMV-Q, MoE GEMV, dense
@@ -3314,6 +3549,75 @@ fn qsa_chunk_kernels_match_per_row_kernels() {
     }
 }
 
+/// `idx_scores_cm` (Vulkan with f16 cooperative matrices, a prefill chunk's sparse-attention scores). QSA's against
+/// `qsa_score` (8 rows a call; rounding both inputs to f16 moves a score of these by about 3e-4): rows below and past `top` blocks, a partial last block, more than one dispatch of 64
+/// rows. NemoChonk's against f64 sums: keys on the f16 grid, queries from 1e-6 to 3e5 (past f16's range), weights of both
+/// signs; the error is relative to the magnitude of the products. No score past a row's last visible key is written.
+#[test]
+fn idx_scores_cm_match_f32() {
+    let Ok(vk) = common::vk_new() else { return eprintln!("SKIP: no Vulkan device") };
+    let g: &dyn Backend = &vk;
+    let mut seed = 77u64;
+    let mut rand = |n: usize, scale: f32| -> Vec<f32> { (0..n).map(|_| {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        ((seed >> 33) as f32 / (1u64 << 31) as f32 - 0.5) * 2.0 * scale }).collect() };
+    let unwritten = |x: f32| x.to_bits() == f32::NAN.to_bits();
+
+    let (nbs, top) = (12000usize, 512usize);
+    let sst = 1 + 4 * top + 4;
+    let pool = up(g, &rand(nbs * 128, 1.7));
+    for (rows, p0) in [(20usize, 4 * top - 8), (64, 4 * nbs - 66), (70, 3 * nbs + 5)] {
+        let (q, step) = (up(g, &rand(rows * 512, 1.7)), up(g, &[p0 as i32 - 3, 0]));
+        let (cm, f32s, sel) = (up(g, &vec![f32::NAN; rows * nbs]), up(g, &vec![f32::NAN; rows * nbs]), g.zeros::<i32>(rows * sst).unwrap());
+        if !vk.idx_scores_cm(q.addr(), None, pool.addr(), cm.addr(), step.addr(), 3, rows, nbs, top).unwrap() {
+            return eprintln!("SKIP: the device has no f16 cooperative matrices");
+        }
+        for r in (0..rows).step_by(8) {
+            g.qsa_select(q.addr() + (4 * 512 * r) as u64, pool.addr(), f32s.addr() + (4 * nbs * r) as u64, sel.addr(), 0, step.addr(),
+                3 + r, 8.min(rows - r), nbs, top, sst, 0, 0, false).unwrap();
+        }
+        let (a, b) = (down::<f32>(g, &cm), down::<f32>(g, &f32s));
+        let (mut worst, mut n) = (0f32, 0usize);
+        for (i, (x, y)) in a.iter().zip(&b).enumerate() {
+            assert_eq!(unwritten(*x), unwritten(*y), "{rows} rows from {p0}: row {} block {}: {x} against {y}", i / nbs, i % nbs);
+            if !unwritten(*y) { worst = worst.max((x - y).abs() / y.abs().max(1.0)); n += 1; }
+        }
+        eprintln!("QSA, {rows} rows from {p0}: {n} scores, largest error {worst:.1e}");
+        assert!(n > 0 && worst < 5e-3, "{rows} rows from {p0}: error {worst}");
+    }
+
+    let (nk, nt, scale) = (3001usize, 70usize, 0.25f32);
+    let k: Vec<f32> = rand(nk * 128, 1.0).iter().map(|&x| half::f16::from_f32(x).to_f32()).collect();
+    let kb = up(g, &k);
+    for size in [1e-6f32, 1.0, 300.0, 3e5] {
+        let q = rand(nt * 512, size);
+        let w: Vec<f32> = rand(nt * 4, 0.1).iter().enumerate().map(|(i, x)| (1.0 + x) * [1.0, -1.0][i % 2]).collect();
+        let (qb, wb, out) = (up(g, &q), up(g, &w), up(g, &vec![0u32; nt * nk]));
+        assert!(vk.idx_scores_cm(qb.addr(), Some((wb.addr(), scale)), kb.addr(), out.addr(), 0, nk - nt, nt, nk, 0).unwrap());
+        let got = down::<u32>(g, &out);
+        let mut worst = 0f64;
+        for t in 0..nt {
+            for j in 0..nk {
+                let v = got[t * nk + j];
+                // Key 0 is a NaN's: no score has it.
+                if j > nk - nt + t { assert_eq!(v, 0, "row {t}: key {j} was written"); continue; }
+                let (mut sum, mut mag) = (0f64, 0f64);
+                for h in 0..4 {
+                    let (d, m) = q[(t * 4 + h) * 128..][..128].iter().zip(&k[j * 128..][..128])
+                        .map(|(a, b)| *a as f64 * *b as f64).fold((0f64, 0f64), |(s, m), x| (s + x, m + x.abs()));
+                    let wh = w[t * 4 + h] as f64 * scale as f64;
+                    sum += d.max(0.0) * wh;
+                    mag += m * wh.abs();
+                }
+                let s = f32::from_bits(if v >> 31 != 0 { v ^ 0x80000000 } else { !v });
+                worst = worst.max((s as f64 - sum).abs() / mag);
+            }
+        }
+        eprintln!("NemoChonk, queries of {size:e}: largest error {worst:.1e} of the products");
+        assert!(worst < 1e-6, "queries of {size:e}: error {worst:e}");
+    }
+}
+
 /// A deep decode or verify step may select with the backend's multi-block kernels (`par`, HIP's `qsa_sel_*`): the cell
 /// lists must be the one-block `qsa_select`'s, cell for cell. Random scores at two depths, 1 and 3 rows, a depth that
 /// is not a multiple of the slice size; scores tied in groups; a threshold of exactly 0, with its ties in every slice;
@@ -3418,7 +3722,7 @@ fn attn_prefill_sink_and_window_match_cpu() {
         g.kv_store(up(g, &kf).addr(), up(g, &vf).addr(), dk.addr(), dv.addr(), nkv * hd, pos0 + t, store_step.addr(), hd).unwrap();
         let step = up(g, &[pos0 as i32]);
         let (dq, dsink) = (up(g, &q), up(g, &sink));
-        let out = g.zeros::<f32>(t * nh * hd).unwrap();
+        let out = gpu.zeros::<f32>(t * nh * hd).unwrap();
         g.attn_prefill_m(dq.addr(), dk.addr(), dv.addr(), 0, out.addr(), step.addr(), t, nh, nkv, hd,
                          1.0 / (hd as f32).sqrt(), 0, 0, dsink.addr(), win).unwrap();
         let k16: Vec<f32> = kf.iter().map(|&v| f16r(v)).collect();
@@ -4443,6 +4747,218 @@ fn cvec_apply_matches_cpu_reference() {
                         assert!(max_diff < 1e-5, "{bk} n={n} hc={hc} {mode:?} row {t} (on): max diff {max_diff}");
                     }
                 }
+            }
+        }
+    }
+}
+
+/// Gemma 4's attention shapes against a CPU reference: hd 256 sliding-window prefill (nh 16, nkv 8, window 1024,
+/// 256-row chunk over a 1024-position context, the same window and chunk the resident prefill runs) and hd 512 decode
+/// (nh 16, nkv 2, 32 rows in one batched decode call, the full-attention layers' prefill shape) with large-magnitude
+/// queries as Gemma's hidden state has. Both WMMA (HIP) and cooperative-matrix/f16 (Vulkan) paths are compared with
+/// the CPU softmax over the f16-rounded cache, and printed per backend.
+#[test]
+fn gemma_attention_shapes_match_cpu() {
+    for (bk, gpu_box) in common::backends() {
+        let gpu: &dyn Backend = &*gpu_box;
+        eprintln!("backend {bk}");
+        // hd 256 sliding-window prefill: positions 768..1024, chunk 256, window 1024 sees all of them.
+        for &(pos0, t, nh, nkv, hd, win) in &[(768usize, 256usize, 16usize, 8usize, 256usize, 1024usize),
+                                             (1200usize, 32usize, 16usize, 8usize, 256usize, 1024usize),
+                                             (0usize, 32usize, 16usize, 2usize, 512usize, 0usize),
+                                             (960usize, 64usize, 16usize, 2usize, 512usize, 0usize),
+                                             (2060usize, 32usize, 16usize, 2usize, 512usize, 0usize),
+                                             (2060usize, 8usize, 16usize, 2usize, 512usize, 0usize)] {
+            let n = (pos0 + t) * nkv * hd;
+            // Gemma-like: a few channels large in K and V as well as Q.
+            let kbase = xs(n + 3);
+            let vbase = xs(n + 7);
+            let qbase = xs(t * nh * hd + 5);
+            let kf: Vec<f32> = (0..n).map(|i| { let c = i % hd; let s = if c % 97 == 0 { 12.0 } else { 0.25 }; kbase[i] * s }).collect();
+            let vf: Vec<f32> = (0..n).map(|i| { let c = i % hd; let s = if c % 71 == 0 { 8.0 } else { 0.2 }; vbase[i] * s }).collect();
+            let q: Vec<f32> = (0..t * nh * hd).map(|i| { let c = i % hd; let s = if c % 53 == 0 { 10.0 } else { 0.3 }; qbase[i] * s }).collect();
+            let (dk, dv) = (gpu.zeros::<u16>(gpu.kv_words(n, hd)).unwrap(), gpu.zeros::<u16>(gpu.kv_words_v(n, hd)).unwrap());
+            let store_step = up(gpu, &[0i32]);
+            gpu.kv_store(up(gpu, &kf).addr(), up(gpu, &vf).addr(), dk.addr(), dv.addr(), nkv * hd, pos0 + t, store_step.addr(), hd).unwrap();
+            let step = up(gpu, &[pos0 as i32]);
+            let dq = up(gpu, &q);
+            let scale = 1.0 / (hd as f32).sqrt();
+            // CPU reference over the f16-rounded cache.
+            let k16: Vec<f32> = if gpu.kv_words(n, hd) == n { kf.iter().map(|&v| f16r(v)).collect() } else { kf.clone() };
+            let v16: Vec<f32> = if gpu.kv_words_v(n, hd) == n { vf.iter().map(|&v| f16r(v)).collect() } else { vf.clone() };
+            let want: Vec<f32> = (0..t * nh).flat_map(|r| {
+                let (i, h) = (r / nh, r % nh);
+                let g = h / (nh / nkv);
+                let last = pos0 + i;
+                let first = if win > 0 { (last + 1).saturating_sub(win) } else { 0 };
+                let s: Vec<f32> = (first..=last).map(|p| (0..hd).map(|d| q[r * hd + d] * k16[(p * nkv + g) * hd + d]).sum::<f32>() * scale).collect();
+                let mx = s.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+                let e: Vec<f32> = s.iter().map(|v| (v - mx).exp()).collect();
+                let l: f32 = e.iter().sum();
+                (0..hd).map(|d| {
+                    let acc: f32 = (first..=last).enumerate().map(|(j, p)| e[j] * v16[(p * nkv + g) * hd + d]).sum();
+                    acc / l
+                }).collect::<Vec<f32>>()
+            }).collect();
+            // Prefill path for hd 256 (window), decode-shaped per-row call for hd 512 (Gemma's full layers do that).
+            let out = gpu.zeros::<f32>(t * nh * hd).unwrap();
+            if hd <= 256 {
+                gpu.attn_prefill_m(dq.addr(), dk.addr(), dv.addr(), 0, out.addr(), step.addr(), t, nh, nkv, hd, scale, 0, 0, 0, win).unwrap();
+            } else {
+                let nt_batch = t.min(32);
+                let part = gpu.zeros::<f32>(nt_batch * ATT_SPLITS * nh * (hd + 2)).unwrap();
+                for b0 in (0..t).step_by(nt_batch) {
+                    let nb = (t - b0).min(nt_batch);
+                    let steps: Vec<i32> = (0..nb).flat_map(|i| [(pos0 + b0 + i) as i32, 0]).collect();
+                    let dsteps = up(gpu, &steps);
+                    gpu.attn_decode_gq(dq.addr() + (4 * b0 * nh * hd) as u64, dk.addr(), dv.addr(), 0,
+                                       out.addr() + (4 * b0 * nh * hd) as u64, part.addr(), dsteps.addr(),
+                                       nh, nkv, hd, scale, ATT_GQA_MIN, nb, 0, 0).unwrap();
+                }
+            }
+            let got = down::<f32>(gpu, &out);
+            let e = rel_l2(&got, &want);
+            // Per-token error too, so a single bad row/tile shows.
+            let row_e: Vec<f32> = (0..t).map(|i| {
+                let a = &got[i * nh * hd..(i + 1) * nh * hd];
+                let b = &want[i * nh * hd..(i + 1) * nh * hd];
+                rel_l2(a, b)
+            }).collect();
+            let worst = row_e.iter().cloned().fold(0f32, f32::max);
+            let worst_at = row_e.iter().enumerate().max_by(|a, b| a.1.partial_cmp(b.1).unwrap()).map(|x| x.0).unwrap_or(0);
+            eprintln!("{bk:8} attn pos {pos0} t {t:3} nh {nh} nkv {nkv} hd {hd} win {win}: rel {e:.2e} worst row {worst:.2e} @{worst_at}");
+            assert!(e <= 1e-2, "{bk} attention pos {pos0} t {t} nh {nh} nkv {nkv} hd {hd} win {win}: rel {e}");
+        }
+    }
+}
+
+/// A sliding-window prefill may start its K/V pointers at `k_lo = (p0 + 1) - win` and pass the relative step
+/// `p0 - k_lo`; the window mask then runs in cache-row coordinates and the skipped rows can never win. Compare the
+/// shifted call and a compacted ring buffer against the full-cache absolute call and the CPU reference on one
+/// Gemma-like shape at chunk starts before the window, after it, at a non-multiple of the key tile, and over two
+/// key tiles.
+#[test]
+fn gemma_swa_prefill_shifted_matches_full_cache() {
+    for (bk, gpu_box) in common::backends() {
+        let gpu: &dyn Backend = &*gpu_box;
+        eprintln!("backend {bk}");
+        let (nh, nkv, hd, win) = (16usize, 8usize, 256usize, 1024usize);
+        let scale = 1.0 / (hd as f32).sqrt();
+        for &(p0, t) in &[(768usize, 96usize), (1200usize, 256usize), (2000usize, 64usize), (2300usize, 128usize)] {
+            let nk = p0 + t;
+            let kb = xs(nk * nkv * hd + 3);
+            let vb = xs(nk * nkv * hd + 7);
+            let kf: Vec<f32> = (0..nk * nkv * hd).map(|i| { let c = i % hd; kb[i] * if c % 97 == 0 { 12.0 } else { 0.25 } }).collect();
+            let vf: Vec<f32> = (0..nk * nkv * hd).map(|i| { let c = i % hd; vb[i] * if c % 71 == 0 { 8.0 } else { 0.2 } }).collect();
+            let qb = xs(t * nh * hd + 5);
+            let q: Vec<f32> = (0..t * nh * hd).map(|i| { let c = i % hd; qb[i] * if c % 53 == 0 { 10.0 } else { 0.3 } }).collect();
+            let (dk, dv) = (gpu.zeros::<u16>(gpu.kv_words(nk * nkv * hd, hd)).unwrap(), gpu.zeros::<u16>(gpu.kv_words_v(nk * nkv * hd, hd)).unwrap());
+            let store_step = up(gpu, &[0i32]);
+            gpu.kv_store(up(gpu, &kf).addr(), up(gpu, &vf).addr(), dk.addr(), dv.addr(), nkv * hd, nk, store_step.addr(), hd).unwrap();
+            let dq = up(gpu, &q);
+            let out_full = gpu.zeros::<f32>(t * nh * hd).unwrap();
+            let out_shift = gpu.zeros::<f32>(t * nh * hd).unwrap();
+            gpu.attn_prefill_m(dq.addr(), dk.addr(), dv.addr(), 0, out_full.addr(), up(gpu, &[p0 as i32]).addr(), t, nh, nkv, hd, scale, 0, 0, 0, win).unwrap();
+            let k_lo = (p0 + 1).saturating_sub(win);
+            let krow = gpu.kv_words(nkv * hd, hd) * 2;
+            let vrow = gpu.kv_words_v(nkv * hd, hd) * 2;
+            gpu.attn_prefill_m(dq.addr(), dk.addr() + (k_lo * krow) as u64, dv.addr() + (k_lo * vrow) as u64, 0,
+                               out_shift.addr(), up(gpu, &[(p0 - k_lo) as i32]).addr(), t, nh, nkv, hd, scale, 0, 0, 0, win).unwrap();
+            let (full, shift) = (down::<f32>(gpu, &out_full), down::<f32>(gpu, &out_shift));
+            // Cache-row attention: a buffer that keeps only rows from `k_lo` on, with the relative step.
+            let rows_kept = (p0 + t) - k_lo;
+            let (rkc, rvc) = (gpu.zeros::<u16>(gpu.kv_words(rows_kept * nkv * hd, hd)).unwrap(), gpu.zeros::<u16>(gpu.kv_words_v(rows_kept * nkv * hd, hd)).unwrap());
+            gpu.kv_store(up(gpu, &kf[k_lo * nkv * hd..]).addr(), up(gpu, &vf[k_lo * nkv * hd..]).addr(), rkc.addr(), rvc.addr(), nkv * hd, rows_kept, store_step.addr(), hd).unwrap();
+            let out_rel = gpu.zeros::<f32>(t * nh * hd).unwrap();
+            let rel_step = up(gpu, &[(p0 - k_lo) as i32]);
+            gpu.attn_prefill_m(dq.addr(), rkc.addr(), rvc.addr(), 0, out_rel.addr(), rel_step.addr(), t, nh, nkv, hd, scale, 0, 0, 0, win).unwrap();
+            let rel = down::<f32>(gpu, &out_rel);
+            let e_rel = rel_l2(&rel, &full);
+            eprintln!("{bk:8} ring-buffer SWA p0 {p0} t {t}: vs full rel {e_rel:.2e}");
+            assert!(e_rel <= 1e-4, "{bk} ring-buffer SWA p0 {p0} t {t}: vs full rel {e_rel}");
+            let e_shift = rel_l2(&shift, &full);
+            // CPU reference over the last `win` absolute positions of each query.
+            let k16: Vec<f32> = if gpu.kv_words(nk * nkv * hd, hd) == nk * nkv * hd { kf.iter().map(|&v| f16r(v)).collect() } else { kf.clone() };
+            let v16: Vec<f32> = if gpu.kv_words_v(nk * nkv * hd, hd) == nk * nkv * hd { vf.iter().map(|&v| f16r(v)).collect() } else { vf.clone() };
+            let want: Vec<f32> = (0..t * nh).flat_map(|r| {
+                let (i, h) = (r / nh, r % nh);
+                let g = h / (nh / nkv);
+                let last = p0 + i;
+                let first = (last + 1).saturating_sub(win);
+                let s: Vec<f32> = (first..=last).map(|p| (0..hd).map(|d| q[r * hd + d] * k16[(p * nkv + g) * hd + d]).sum::<f32>() * scale).collect();
+                let mx = s.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+                let e: Vec<f32> = s.iter().map(|v| (v - mx).exp()).collect();
+                let l: f32 = e.iter().sum();
+                (0..hd).map(|d| {
+                    let acc: f32 = (first..=last).enumerate().map(|(j, p)| e[j] * v16[(p * nkv + g) * hd + d]).sum();
+                    acc / l
+                }).collect::<Vec<f32>>()
+            }).collect();
+            let e_cpu = rel_l2(&shift, &want);
+            eprintln!("{bk:8} shifted SWA p0 {p0} t {t} k_lo {k_lo}: vs full rel {e_shift:.2e}, vs cpu rel {e_cpu:.2e}");
+            assert!(e_shift <= 1e-4, "{bk} shifted SWA p0 {p0} t {t}: vs full rel {e_shift}");
+            assert!(e_cpu <= 1e-2, "{bk} shifted SWA p0 {p0} t {t}: vs cpu rel {e_cpu}");
+        }
+    }
+}
+
+/// A compacted sliding-window decode: the cache keeps only rows from `drop` on at row 0.., and attention gets the
+/// relative step `pos - drop` with the window. The output must match the full cache with the absolute step and the
+/// CPU window softmax, on both decode kernel entry points (`gq_min` 0 and `ATT_GQA_MIN`).
+#[test]
+fn gemma_swa_decode_compact_matches_full_cache() {
+    for (bk, gpu_box) in common::backends() {
+        let gpu: &dyn Backend = &*gpu_box;
+        eprintln!("backend {bk}");
+        let (nh, nkv, hd, win) = (16usize, 8usize, 256usize, 1024usize);
+        let scale = 1.0 / (hd as f32).sqrt();
+        for &(pos, drop) in &[(1200usize, 128usize), (2300usize, 1152usize)] {
+            let nk = pos + 1;
+            let kb = xs(nk * nkv * hd + 3);
+            let vb = xs(nk * nkv * hd + 7);
+            let kf: Vec<f32> = (0..nk * nkv * hd).map(|i| { let c = i % hd; kb[i] * if c % 97 == 0 { 12.0 } else { 0.25 } }).collect();
+            let vf: Vec<f32> = (0..nk * nkv * hd).map(|i| { let c = i % hd; vb[i] * if c % 71 == 0 { 8.0 } else { 0.2 } }).collect();
+            let qb = xs(nh * hd + 5);
+            let q: Vec<f32> = (0..nh * hd).map(|i| { let c = i % hd; qb[i] * if c % 53 == 0 { 10.0 } else { 0.3 } }).collect();
+            let dq = up(gpu, &q);
+            let part = gpu.zeros::<f32>(nh * ATT_SPLITS * (hd + 2)).unwrap();
+            let k16: Vec<f32> = if gpu.kv_words(nk * nkv * hd, hd) == nk * nkv * hd { kf.iter().map(|&v| f16r(v)).collect() } else { kf.clone() };
+            let v16: Vec<f32> = if gpu.kv_words_v(nk * nkv * hd, hd) == nk * nkv * hd { vf.iter().map(|&v| f16r(v)).collect() } else { vf.clone() };
+            let first = (pos + 1).saturating_sub(win);
+            let want: Vec<f32> = if rusting_strata::cuda::llama_numerics() {
+                // Decode rounds the query and partial sums to f16 in this mode.
+                let window = |x: &[f32]| x[first * nkv * hd..].iter().map(|&v| half::f16::from_f32(v).to_bits()).collect::<Vec<_>>();
+                reference::llama_attn(&q, &window(&kf), &window(&vf), None, nk - first, nh, nkv, hd, scale)
+            } else {
+                (0..nh).flat_map(|h| {
+                    let g = h / (nh / nkv);
+                    let s: Vec<f32> = (first..=pos).map(|p| (0..hd).map(|d| q[h * hd + d] * k16[(p * nkv + g) * hd + d]).sum::<f32>() * scale).collect();
+                    let mx = s.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+                    let e: Vec<f32> = s.iter().map(|v| (v - mx).exp()).collect();
+                    let l: f32 = e.iter().sum();
+                    (0..hd).map(|d| (first..=pos).enumerate().map(|(j, p)| e[j] * v16[(p * nkv + g) * hd + d]).sum::<f32>() / l).collect::<Vec<f32>>()
+                }).collect()
+            };
+            // Full cache, absolute step.
+            let (dk, dv) = (gpu.zeros::<u16>(gpu.kv_words(nk * nkv * hd, hd)).unwrap(), gpu.zeros::<u16>(gpu.kv_words_v(nk * nkv * hd, hd)).unwrap());
+            let store_step = up(gpu, &[0i32]);
+            gpu.kv_store(up(gpu, &kf).addr(), up(gpu, &vf).addr(), dk.addr(), dv.addr(), nkv * hd, nk, store_step.addr(), hd).unwrap();
+            // Compacted cache: rows drop ..= pos stored at row 0 ..
+            let rows = nk - drop;
+            let (ckc, cvc) = (gpu.zeros::<u16>(gpu.kv_words(rows * nkv * hd, hd)).unwrap(), gpu.zeros::<u16>(gpu.kv_words_v(rows * nkv * hd, hd)).unwrap());
+            gpu.kv_store(up(gpu, &kf[drop * nkv * hd..]).addr(), up(gpu, &vf[drop * nkv * hd..]).addr(), ckc.addr(), cvc.addr(), nkv * hd, rows, store_step.addr(), hd).unwrap();
+            for gq_min in [0i32, ATT_GQA_MIN] {
+                let full_step = up(gpu, &[pos as i32]);
+                let comp_step = up(gpu, &[(pos - drop) as i32]);
+                let (out_full, out_comp) = (gpu.zeros::<f32>(nh * hd).unwrap(), gpu.zeros::<f32>(nh * hd).unwrap());
+                gpu.attn_decode_gq(dq.addr(), dk.addr(), dv.addr(), 0, out_full.addr(), part.addr(), full_step.addr(), nh, nkv, hd, scale, gq_min, 1, 0, win).unwrap();
+                gpu.attn_decode_gq(dq.addr(), ckc.addr(), cvc.addr(), 0, out_comp.addr(), part.addr(), comp_step.addr(), nh, nkv, hd, scale, gq_min, 1, 0, win).unwrap();
+                let (full, comp) = (down::<f32>(gpu, &out_full), down::<f32>(gpu, &out_comp));
+                let (e_full, e_comp, e_diff) = (rel_l2(&full, &want), rel_l2(&comp, &want), rel_l2(&comp, &full));
+                eprintln!("{bk:8} compact decode pos {pos} drop {drop} gq_min {gq_min}: vs cpu {e_comp:.2e}, vs full {e_diff:.2e} (full vs cpu {e_full:.2e})");
+                assert!(e_full <= 1e-5, "{bk} full cache decode pos {pos} gq_min {gq_min}: vs cpu rel {e_full}");
+                assert!(e_comp <= 1e-5, "{bk} compact decode pos {pos} drop {drop} gq_min {gq_min}: vs cpu rel {e_comp}");
+                assert!(e_diff <= 1e-5, "{bk} compact decode pos {pos} drop {drop} gq_min {gq_min}: vs full rel {e_diff}");
             }
         }
     }
