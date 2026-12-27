@@ -1,6 +1,6 @@
 [package]
 name = "rusting_strata"
-version = "1.8.9"
+version = "1.9.0"
 edition = "2024"
 # `if let` match guards are stable from 1.95.
 rust-version = "1.95"
@@ -39,6 +39,7 @@ cudarc = { version = "0.19", default-features = false, features = ["std", "drive
 libloading = "0.9"
 ash = "0.38"
 ureq = { version = "3", default-features = false, features = ["rustls"] }
+percent-encoding = "2"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "tiff"] }
 base64 = "0.22"
 # Union of the fork's `serde`/`json` context bridge and upstream's Jinja engine features. Default features stay on

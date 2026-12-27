@@ -14,6 +14,7 @@ Which GGUF files RustingStrata runs, with which command, and what is limited per
 | [MiniCPM5-15B-A2.5B](#minicpm5-15b-a25b) | `minicpm5_moe` | CUDA with `--gpu`, CPU without it | sampling | text; `--mtp 0` |
 | SenseNova-Loop | `sensenova_loop` | same | sampling | |
 | <a name="recursive-flint"></a>Recursive Flint | `flint` | same | sampling | |
+| [SparkV1.1 50M Chat](#sparkv11-50m-chat) | `spark11` | CPU, CUDA | sampling | Chat, text only |
 | [SparkV1-10M-A7M](#sparkv1-10m-a7m) | `kazet` | CPU only | sampling | Chat, text only |
 | [Gemma 4](#gemma-4-26b-a4b-ud-q4_k_xl-17-gb) | `gemma4` | opens the GPU itself | greedy only | attention runs on the CPU |
 | [DeepSeek-V4.1-Flash](#deepseek-v41-flash-iq2_xxs-249-gb) | `deepseek41` | CUDA, Vulkan | greedy only | pass the first shard |
@@ -67,7 +68,7 @@ except for blocks with the two smallest scales (E8M0 exponent 0 or 1, values bel
 f32 subnormal, and a device that flushes subnormals, as RADV does, gives 0 there. HIP keeps those subnormals
 (`mxfp4_scale_exponents_match_cpu` checks the available GPU backends).
 
-The Gyro files of agentionai load too. Their names say TQ1_0 and TQ2_0, but the experts are stored in the trellis
+The Qwen Gyro files from agentionai load too. Their names say TQ1_0 and TQ2_0, but the experts are stored in the trellis
 types.
 
 - `Gyro-S-TQ1_0` (TQK6, TQK7) is tested on CPU, CUDA and Vulkan. `Qwen3.8-Flash-Next-Gyro-S-TQ1_0` is a 58 GB file.
@@ -113,6 +114,33 @@ tokens through `serve` (2 rounds), only 37 to 50% of the staged bytes came from 
 163 to 320 tok/s to 106 to 237 (8 GB) and 108 to 270 (4 GB); decode was unchanged. The tier takes its RAM from the
 page cache of a model that already does not fit, so the misses are read from disk more often.
 
+## SparkV1.1 50M Chat
+
+Use any of the four [SparkV1.1 Chat GGUFs](https://huggingface.co/rusting-studio/SparkV1.1-50M) from Hugging Face. F32, F8, Q6_K and Q4_K each include the tokenizer, chat template and n-gram tables.
+
+```bash
+M=SparkV1.1-50M-chat-F32.gguf
+rustingstrata check --model "$M" --backend cuda
+rustingstrata chat --model "$M" --gpu --temp 0
+rustingstrata serve --model "$M" --gpu --addr 127.0.0.1:8080
+rustingstrata bench --model "$M" --gpu --pp 32,1023,1025,2048,4096,8192 --tg 32
+```
+
+Omit `--gpu` for CPU inference. On a single CUDA device, Spark batches up to 512 prompt tokens and keeps the transformer weights and caches in FP32 on the GPU. Smaller files save disk space. Both paths look up n-gram rows on the CPU as needed.
+
+The default context is 2,048 tokens including the reply. The local attention window covers 1,024 tokens and the global attention layers see the whole prefix. Use `--ctx` for up to 32,768 tokens. Recall beyond the training length of 2,048 is experimental.
+
+SparkV1.1 requests worked answers by default in `chat`, `generate` and `serve`. Use `--think false` to disable the automatic `/think ` prefix. The server accepts `chat_template_kwargs.enable_thinking` to override the default per request.
+
+```bash
+rustingstrata chat --model "$M" --gpu --think false
+rustingstrata generate --model "$M" --gpu --temp 0 --prompt "What is 2 + 2?"
+```
+
+To compare with RustingLLM's Dialog27 runtime, set `STRATA_SPARK11_DIR` to the folder containing the four GGUFs and run
+`cargo test --release --lib spark::tests::dialog27_reference -- --ignored`. For CUDA parity run
+`cargo test --release --test spark -- --ignored`.
+
 ## SparkV1-10M-A7M
 
 Use the [Spark V1 Chat GGUF](https://huggingface.co/rusting-studio/SparkV1-10M-A7M) for interactive chat and the server. It includes the tokenizer, template and n-gram memory.
@@ -127,12 +155,12 @@ rustingstrata bench --model "$M" --pp 32,384 --tg 128
 
 With F32 and greedy decoding, asking `Tell me something cool` gives `The Pacific is the largest ocean on Earth.`
 Other quantizations can give different replies. The CPU forward expands the transformer weights to F32 once
-and reads only the needed rows of the memory tables from the GGUF. Passing `--gpu` still runs Spark on the CPU.
+and reads only the needed rows of the memory tables from the GGUF. Passing `--gpu` still runs the 10M model on the CPU.
 
 The default context is 512 tokens including the reply. Explicit `--ctx` values can reach the checkpoint limit, up to 32,768 tokens. Recall at long lengths is experimental. The benchmark counts all requested decode steps even across end markers.
 
 To check all four Chat files against native reference results, set `STRATA_SPARK_DIR` to their folder and run
-`cargo test --release --lib spark:: -- --include-ignored`.
+`cargo test --release --lib spark::tests::chat_reference -- --ignored`.
 
 ## MiniCPM5-15B-A2.5B
 
@@ -354,6 +382,72 @@ Speed on the reference machine (RTX 3060 12 GB), a 595-token prompt and 64 reply
 109-114 tok/s, decode 34 ms/token (29 tok/s). llama.cpp was not run here. A user report has it well ahead on an RTX
 4070 SUPER.
 
+### Run the whole model on the card (experimental)
+
+By default Gemma 4 computes the norms, rope, attention, router and KV cache on the host and sends the matrix
+products to the card one call at a time. `STRATA_G4_RESIDENT=1` runs the token on the card instead: a chain of
+backend operations with one readback of the logits, for the decode and for the prompt. The 26B file does not fit in
+16 GB, so the routed experts live in the slot pool Qwen uses (`expert_cache`): as many as fit beside the other
+weights sit in VRAM and the card computes those. An expert that misses is computed by the CPU worker (the same worker
+loop Qwen uses) from the mapped file while the card runs the resident ones, and the layer adds its answer. The pool
+adapts to the routing during a run and writes its routing profile at exit, which the next start loads.
+
+```bash
+STRATA_G4_RESIDENT=1 rustingstrata chat --model <file>.gguf --vram-margin 512 --ctx 8192
+```
+
+- `--ctx` sizes the KV cache of the full-attention layers, allocated whole in f16. The sliding-window layers keep
+  only a ring of `window + chunk + 128` rows (rounded to 128, never more than `--ctx`): before a forward would pass
+  that many positions from the oldest retained one, the rows still inside the window are moved down by a multiple
+  of 128 and the older prefix is dropped, so their cache stays a few hundred MB at any context. Without `--ctx` it
+  reserves 4096 positions, not the trained context. A prompt plus reply longer than that stops the run with an
+  error.
+- `--vram-margin` is honoured; the default here is 3072 MB. The prefill scratch and the KV cache are allocated first
+  and the slots take what is left above the margin, so a larger `STRATA_G4_CHUNK` or `--ctx` leaves fewer slots.
+- The prompt goes through the card in chunks of `STRATA_G4_CHUNK` tokens (default 256). `STRATA_G4_CHUNK=1` keeps it
+  on the one-token path and allocates no prefill scratch.
+- Rejected at load: the E models (per-layer embeddings, shared KV layers) and a `rope_freqs` tensor that is not 1
+  for the first pairs and huge afterwards. Only device 0 is used. `--pin` is not applied to the Gemma worker.
+- With a control vector loaded the switch is ignored and the model runs as it does without it; a line in the log says so.
+- Backends: Vulkan and HIP were run on an RX 9070 XT. The new CUDA kernels compile with NVRTC 12.9 for sm_70, sm_75
+  and sm_80 (`cargo test --lib cuda::tests::nvrtc`) and were never run on an NVIDIA card. `serve` was not tried.
+
+Measured on an RX 9070 XT (16 GB) with `--vram-margin 512` and the UD-Q4_K_M file, on Vulkan and HIP:
+
+| | Resident | Before |
+|---|---|---|
+| Decode, 128 tokens | 11.4-11.7 ms/token | 32.6 ms (HIP), 37.6 ms (Vulkan), at margin 3072 |
+| Prefill, 2388 tokens | 1572-1578 tok/s (HIP), 1737-1740 tok/s (Vulkan) | 104-107 tok/s one token at a time, 110-140 tok/s host chunks |
+| Expert picks served from VRAM | 99.5-99.8% | |
+
+Two runs per backend on the final code.
+
+The GPU paths follow the CPU forward closely at short contexts: 2-3% relative L2 per layer on the hidden state,
+from activation quantization. After a 2388-token prompt the logits drift on every backend. Over 48 steps against the
+CPU forward the mean relative L2 of the logits was 0.225 on HIP, 0.191 on Vulkan and 0.208 on HIP with WMMA off, and
+the top token agreed on 90%, 94% and 96% of the steps. One position's logits can differ by 0.06-0.34 relative L2
+depending on rounding.
+
+The sliding-window layers read only the keys inside the window of a chunk's first query, starting at a multiple of
+128 rows so the attention kernel's tiles and sums stay as they were, and keep a bounded ring (above). Compared with
+the build before this change (Vulkan, UD-Q4_K_M, `--vram-margin 3072`, `--ctx 16384`, two runs each):
+
+| | Before | After |
+|---|---|---|
+| Prefill 8192 tokens, `STRATA_G4_LAYERS=6` (all experts resident) | 8080-8100 tok/s | 8850-8860 tok/s |
+| Prefill 2048 tokens, `STRATA_G4_LAYERS=6` | 10230-10250 tok/s | 10250-10300 tok/s |
+| Expert slots, full model | 1431 | 2257 |
+| Prefill 2048 / 8192 tokens, full model | 526-528 / 546-548 tok/s | 931-953 / 977-983 tok/s |
+| Decode, full model | 58-61 tok/s | 73-79 tok/s |
+
+With all experts resident the logits of the new build, with and without the ring (`STRATA_G4_SWA_FULL=1`), equal
+the old build's bit for bit over a 4136-token prompt (the ring shifts several times) and 8 decoded tokens. The full-model
+rows differ mostly because the freed KV memory (about 1.4 GB at `--ctx` 8192, 3 GB at 16384) holds more experts.
+
+`STRATA_G4_LAYERS=N` runs only the first N layers, on the resident and the host path, to test on a card that cannot
+hold the model; the output is then not the model's. `STRATA_G4_DUMP` and `STRATA_G4_LOGITS_DUMP` write intermediate
+values for comparison with the host forward.
+
 ## Kolibri 1.1 (Q4_K_M, 43.4 GB)
 
 The file is [Aleph-Alpha/Kolibri-1.1-GGUF](https://huggingface.co/Aleph-Alpha/Kolibri-1.1-GGUF).
@@ -419,6 +513,9 @@ continuations.
 
 ## NemoChonk Nano 95B-A7B (IQ2_M 35 GB, Q4_K_M 59 GB, MXFP4 60 GB)
 
+NemoChonk Gyro files such as Gyro-M-Fast need an input rotation that this forward does not implement.
+Both `check` and model loading reject files with `prism.hadamard.version`. Use a non-Gyro GGUF.
+
 A Mistral hybrid model: recurrent layers and attention layers over three residual streams, a latent MoE with 512
 experts. The loader follows llama.cpp PR 35028. The model's own precision is MXFP4: the file llama.cpp's converter
 makes from Mistral's weights (MXFP4 experts, the rest BF16, with the MTP block, which is not run) runs on Vulkan, HIP
@@ -463,8 +560,11 @@ It also enables grouped GPU experts for prompt chunks. GPU rounding can change t
 The default keeps the original routing and activation behavior and skips unsupported GPU work.
 CUDA attention stays on the host by default.
 
-Set `STRATA_NEMO_FAST=1` to try the faster paths on CUDA or Vulkan. Both favor prompt experts used
-more than four times when filling the GPU cache. During decode, resident experts use grouped
+Set `STRATA_NEMO_FAST=1` to try the faster paths on CUDA or Vulkan. On Vulkan a prompt then runs on the card from
+end to end, see [below](#vulkan-fast-mode-prompts). Both favor prompt experts used
+more than four times when filling the GPU cache. A prompt chunk's experts run in one call instead of
+192 MB groups: the ones not in VRAM stream through three 64 MB slots, with the
+same results. During decode, resident experts use grouped
 matrix-vector products when their addresses fit the kernel. CUDA also enables expert fusion and
 keeps the recurrent state on the GPU when its weights fit. `STRATA_NEMO_NOGDP=1` keeps that state on
 the CPU. These changes can alter token choices. Leave fast mode unset for baseline comparisons.
@@ -475,7 +575,9 @@ with earlier positions winning ties. Each attention layer keeps a GPU copy of it
 indexer rows. Decode uploads only new rows until the buffer grows. The host still holds the full cache.
 The GPU path handles Nano's 16 attention heads of width 256 and four index heads of width 128,
 up to 32,768 keys, 1,024 queries per chunk and 16,777,216 query-key pairs per chunk. Larger shapes
-or insufficient device memory use CPU attention. Set `STRATA_NEMO_NOGPUATT=1` to disable this path.
+or insufficient device memory use CPU attention. On Vulkan these limits apply only
+outside the [prompt path on the card](#vulkan-fast-mode-prompts), and chunks of 16 queries or more are scored on
+cooperative matrices. Set `STRATA_NEMO_NOGPUATT=1` to disable this path.
 
 ```bash
 STRATA_NEMO_FAST=1 rustingstrata bench --backend cuda --model "$MODEL" --ctx 9216 --pp 256,2048,4096,8192 --tg 65 --reps 2 --threads 6
@@ -491,6 +593,11 @@ STRATA_NEMO_FAST=1 rustingstrata bench --backend vulkan --model "$MODEL" --ctx 9
   expert go in one round trip. The routed experts run in groups, the ones not in VRAM streamed up; the staged ones
   that get at most `STRATA_NEMO_CPUMIN` tokens in the chunk run on the CPU instead, at the same time, so their
   weights do not cross PCIe.
+- `--arena` on a discrete card moves the routed experts at load into host memory the GPU copies from directly, layer by
+  layer while 6 GB of RAM stay free and the driver has room. The MXFP4 file needs 48 GB for it, and all of them fit with
+  64 GB of RAM. Only the experts take RAM, the rest of the file stays mapped. Experts without room are read from the mapped file as without the flag.
+  The output does not change without fast mode. On RADV the GTT size is a limit too, half of the RAM by default
+  (`ttm.pages_limit`).
 - A decode token keeps the three streams, the recurrent state and the K/V on the GPU, so a mixer layer costs no
   round trip. Each MoE layer reads its router and block input back once, the experts in VRAM run as one grouped call,
   and the others on the CPU at the same time. This path holds for contexts up to 2048 tokens (the indexer's `top_k`);
@@ -498,10 +605,37 @@ STRATA_NEMO_FAST=1 rustingstrata bench --backend vulkan --model "$MODEL" --ctx 9
 - The expert cache follows the text: the most used expert that missed takes the slots of a less used one, at most one
   a layer a token. With a 14 GB budget a decode token had 57% of its experts in VRAM, against 24% without it.
 
+#### Vulkan fast mode prompts
+
+With `STRATA_NEMO_FAST=1` on Vulkan, prompt chunks keep their streams, activations and expert choice on the card.
+Much of this path follows [Basalt](https://github.com/jesdga95/basalt)'s for the same model.
+
+- The router reads the streams before a layer's mixer, so it runs first and the host prepares the expert call meanwhile.
+- Past 2,048 keys the indexer, the key choice and the attention run on the card over K/V rows kept there (f16, and f32
+  indexer rows, whatever `--kv` says): 12 KB a token of context. Decode tokens use the same rows.
+- Those rows grow in place as the context does. When the card is full, the least used experts leave the cache for them.
+  When that is not enough, the request ends with an error that names the context the card has room for.
+- MXFP4 experts run on 8-bit float cooperative matrices where the driver has them (RDNA4 on RADV), else on int8 ones.
+- With `--arena` and every expert in that host memory, a prompt borrows the expert cache: each layer keeps its most
+  recently used experts, and the others are copied in two layers ahead. When decode resumes, the cache takes its slots
+  back. `RADV_EXPERIMENTAL=transfer_queue` lets those copies run beside the compute. This needs a driver with sparse
+  buffers; without them, or without `--arena`, experts stream through the three slots.
+- `serve` keeps up to 8 checkpoints of a conversation in RAM (about 32 MB each), so a follow-up request reads only what is
+  new, also when the client leaves the thinking out of the history.
+- A prompt is read in chunks of 8192 tokens. Where the card has no room for one, the chunk is halved for that prompt,
+  down to 1024. `--chunk N` fixes the size: if it does not fit, the layers run one by one through host memory, with a
+  warning. On CUDA stay at 1024 or less: above it sparse attention runs on the CPU. With `--chunk dynamic` each prompt takes the largest size that fits, from 16384 tokens
+  (`STRATA_CHUNK_MAX`) down by halves. This is meant for `--arena`, where the prompt borrows the room from the expert cache.
+- 1.25 GiB, 272 KiB a chunk token and 13 KiB a token of `--ctx` (65,536 without one) stay free of weights: about
+  4.2 GiB at the defaults, 1.1 GiB less with `--chunk 4096`. With `--arena`, `dynamic` counts 1024 tokens here and a
+  larger fixed chunk 8192.
+
+The results round differently from the default path's and can flip near ties.
+
 | Variable | Default | Effect |
 |---|---|---|
 | `STRATA_DS_GPU_EXPERTS` | unset (a share of the free VRAM) | VRAM budget in GB for the weights and the expert cache |
-| `STRATA_NEMO_CHUNK` | `1024` | Prompt chunk in tokens |
+| `STRATA_NEMO_CHUNK` | unset | Prompt chunk in tokens, before `--chunk`. Without either: `1024`, in fast mode on Vulkan as described above |
 | `STRATA_NEMO_FAST` | unset | `1` enables the experimental Nano GPU paths described above |
 | `STRATA_NEMO_CUDA_MOE` | unset | `1` enables CUDA expert fusion and grouped expert GEMMs for Nano |
 | `STRATA_NEMO_GPU_MOE_MIN` | `48` | Minimum chunk size for grouped GPU experts on Vulkan or with CUDA fusion enabled |
@@ -771,11 +905,15 @@ prompt of several hundred tokens, on CPU, CUDA and Vulkan. Speed is in [BENCHMAR
 | Name | What it does |
 |---|---|
 | `STRATA_NEMO_NOFP8` | `1` keeps NemoChonk Nano's FP8-grid BF16 matrices as BF16 (no MXFP8 repack at load) |
-| `STRATA_NEMO_CHUNK` | Prompt chunk in tokens for NemoChonk Nano, default 1024 |
+| `STRATA_NEMO_CHUNK` | Prompt chunk in tokens for NemoChonk Nano; goes before `--chunk` |
 | `STRATA_DS_CHUNK` | Prompt chunk in tokens: default 1024 for Hy4-flash, Kolibri 1.1 and GigaChat 4, 512 for DeepSeek. Inkling 2: 2048 on one card, 512 on several |
 | `STRATA_GLM_CHUNK` | Prompt chunk for GLM, default 512 |
-| `STRATA_G4_CHUNK` | Prompt chunk for Gemma 4, default 256. 1 is token by token |
+| `STRATA_G4_CHUNK` | Prompt chunk for Gemma 4, default 256. 1 is token by token. With `STRATA_G4_RESIDENT=1` it also sizes the prefill scratch on the card |
 | `STRATA_G4_PROF` | `1` prints the prefill and decode times of Gemma 4 |
+| `STRATA_G4_RESIDENT` | `1` runs Gemma 4 prefill and decode on the card with an expert pool ([details](#run-the-whole-model-on-the-card-experimental)) |
+| `STRATA_G4_LAYERS` | Gemma 4 runs only the first N layers, on the host and the resident path. For tests on a card that cannot hold the model |
+| `STRATA_G4_DUMP` | Directory: Gemma 4 appends the per-layer hidden states (`attn_out`, `ffn_mlp`, `ffn_moe`, `l_out`, ...) there as raw f32. The host path then takes the prompt one token at a time; the resident path keeps its chunks, writes a row per token, and syncs after each point. `STRATA_G4_CHUNK=1` gives the one-token path |
+| `STRATA_G4_LOGITS_DUMP` | File: Gemma 4 appends every logit row it returns as raw f32 |
 | `STRATA_DS_PROF` | `1` prints prefill timings |
 | `STRATA_DS_CPU_SHARE` | Share of the missed experts that the CPU takes. 0 sends every expert to the GPU |
 | `STRATA_FIXED_EXPERTS` | Same as `--fixed-experts` |

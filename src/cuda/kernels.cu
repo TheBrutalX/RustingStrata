@@ -3649,6 +3649,28 @@ extern "C" __global__ void swiglu(float* g, const float* u, int n) {
     if (i < n) g[i] = silu(g[i]) * u[i];
 }
 
+extern "C" __global__ void gather_mul(float* w, const int* ids, const float* table, int k) {
+    int j = blockIdx.x * blockDim.x + threadIdx.x;
+    if (j < k) w[j] *= table[ids[j]];
+}
+extern "C" __global__ void wsum(float* y, const float* ye, const float* w, int k, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) { float a = 0.0f; for (int j = 0; j < k; j++) a += w[j] * ye[(size_t)j * n + i]; y[i] = a; }
+}
+extern "C" __global__ void add_scale(float* x, const float* y, int n, float s) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) x[i] = (x[i] + y[i]) * s;
+}
+
+// Row r of n: g[r * gs + i] = gelu_tanh(g[r * gs + i]) * u[r * us + i] (Gemma 4).
+extern "C" __global__ void geglu(float* g, const float* u, int gs, int us, int n, int rows) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x, r = blockIdx.y;
+    if (i < n && r < rows) {
+        float x = g[(size_t)r * gs + i];
+        g[(size_t)r * gs + i] = 0.5f * x * (1.0f + tanhf(0.7978845608028654f * x * (1.0f + 0.044715f * x * x))) * u[(size_t)r * us + i];
+    }
+}
+
 // g = silu(min(g, lim)) * clamp(u, -lim, lim) (ggml swiglu with limit).
 extern "C" __global__ void swiglu_clamp(float* g, const float* u, int n, float lim) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -9188,7 +9210,7 @@ __device__ void attn_prefill_llama(const float* q, const u16* kc, const u16* vc,
                 for (int r = 0; r < R; r++) acc[qi][r] *= sm_cs[qi];
             }
             for (int j = 0; j < nmax; j++) {  // per query still key by key; each V value serves every query
-                float e[Q];
+                __align__(16) float e[Q];  // written four values at a time through float4 below
 #pragma unroll
                 for (int c = 0; c < Q / 4; c++) *(float4*)(e + 4 * c) = *(const float4*)(ex + j * Q + 4 * c);
 #pragma unroll

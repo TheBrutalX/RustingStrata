@@ -437,7 +437,7 @@ impl<'a> DsModel<'a> {
             }
         }
         let cfg = &self.cfg;
-        let fast = optimize && host::enabled("STRATA_DS_PREFILL_HOST");
+        let fast = optimize && reuse_buffers(std::env::var("STRATA_DS_PREFILL_HOST").ok().as_deref(), self.prefill_chain_enabled && nt <= 512);
         let l = &self.layers[il];
         let nr = l.rope.n_dims;
         let cs = if fast { host::coefficients(&l.rope, p0, nt) } else { vec![] };
@@ -731,7 +731,8 @@ impl<'a> DsModel<'a> {
         let l = &self.layers[il];
         let (ne, n, lim, lim_sh) = (cfg.n_expert, cfg.n_embd, cfg.clamp_exp[il], cfg.clamp_shexp[il]);
         let xs: Vec<&[f32]> = curs.iter().map(|c| c.as_slice()).collect();
-        let sels: Vec<Vec<(usize, f32)>> = logits.chunks_exact(ne).zip(tokens).map(|(lg, &t)| route(lg, self.router_bias(il, t), cfg.n_used, cfg.weights_norm, cfg.weights_scale)).collect();
+        let biases: Vec<&[f32]> = tokens.iter().map(|&t| self.router_bias(il, t)).collect();
+        let sels = route_rows(logits, ne, &biases, |lg, bias| route(lg, bias, cfg.n_used, cfg.weights_norm, cfg.weights_scale));
         let mut by_e: std::collections::BTreeMap<usize, Vec<(usize, usize)>> = Default::default();
         for (t, sel) in sels.iter().enumerate() {
             for (k, &(e, _)) in sel.iter().enumerate() { by_e.entry(e).or_default().push((t, k)); }
@@ -1021,8 +1022,48 @@ fn rows(ms: &[Mat], xs: &[&[f32]]) -> Vec<Vec<f32>> {
 /// A (clamped) SwiGLU FFN on each row of `x`: [token][down rows].
 fn swiglu_rows(gate: &Mat, up: &Mat, down: &Mat, x: &[&[f32]], lim: f32) -> Vec<f32> {
     let (gy, uy) = (matvec_rows(gate, x), matvec_rows(up, x));
-    let a: Vec<f32> = gy.iter().zip(&uy).map(|(g, u)| act(*g, *u, lim)).collect();
-    matvec_rows(down, &a.chunks_exact(gate.rows).collect::<Vec<_>>())
+    matvec_rows(down, &activate(gy, &uy, gate.rows, lim).chunks_exact(gate.rows).collect::<Vec<_>>())
+}
+
+/// `act` on each element, a token's row of `rows` at a time over the cores. A few rows, as an expert run on its own often has,
+/// are done before the other cores wake up.
+fn activate(mut gate: Vec<f32>, up: &[f32], rows: usize, lim: f32) -> Vec<f32> {
+    use rayon::prelude::*;
+    let row = |(g, u): (&mut [f32], &[f32])| for (g, u) in g.iter_mut().zip(u) { *g = act(*g, *u, lim); };
+    if gate.len() < 1 << 14 { row((&mut gate, up)); } else { gate.par_chunks_mut(rows).zip(up.par_chunks(rows)).for_each(row); }
+    gate
+}
+
+/// The experts of each token of a prompt chunk, in token order: `one` on the token's `ne` logits and its bias. The tokens
+/// don't depend on each other, so they run over the cores.
+fn route_rows(logits: &[f32], ne: usize, biases: &[&[f32]], one: impl Fn(&[f32], &[f32]) -> Vec<(usize, f32)> + Sync) -> Vec<Vec<(usize, f32)>> {
+    use rayon::prelude::*;
+    logits.par_chunks_exact(ne).zip(biases).map(|(lg, bias)| one(lg, bias)).collect()
+}
+
+/// A prompt chunk's routing and a feed-forward's activation over the cores give the bits and the order of one thread: ties, large
+/// and tiny logits, signed zeros and infinities included, with and without a clamp.
+#[test]
+fn routing_and_activation_over_the_cores_are_those_of_one_thread() {
+    let mut seed = 5u32;
+    let mut rnd = |scale: f32| { seed = seed.wrapping_mul(1664525).wrapping_add(1013904223); ((seed >> 8) as f32 / (1u32 << 24) as f32 - 0.5) * scale };
+    for (n, ne) in [(1, 8), (2, 64), (511, 256), (512, 384)] {
+        let mut logits: Vec<f32> = (0..n * ne).map(|_| rnd(60.0)).collect();
+        for (i, v) in logits.iter_mut().enumerate() { match i % 97 { 0 => *v = 1.5, 1 => *v = -0.0, 2 => *v = 0.0, 3 => *v = 20.0, 4 => *v = -200.0, _ => () } }
+        let bias: Vec<Vec<f32>> = (0..3).map(|b| (0..ne).map(|i| if i % 5 == 0 { 0.0 } else { rnd(b as f32) }).collect()).collect();
+        let (of, one) = (|t: usize| &bias[t % 3][..], |lg: &[f32], b: &[f32]| route(lg, b, 6, true, 1.5));
+        let bits = |v: &[Vec<(usize, f32)>]| v.iter().map(|s| s.iter().map(|&(e, w)| (e, w.to_bits())).collect()).collect::<Vec<Vec<_>>>();
+        let serial: Vec<_> = logits.chunks_exact(ne).enumerate().map(|(t, lg)| one(lg, of(t))).collect();
+        assert_eq!(bits(&route_rows(&logits, ne, &(0..n).map(of).collect::<Vec<_>>(), one)), bits(&serial), "{n} tokens, {ne} experts");
+    }
+    for (n, rows) in [(1, 7), (3, 64), (16, 1024), (511, 33), (512, 1024)] {
+        let mut v = |scale| (0..n * rows).map(|i| match i % 89 { 0 => -0.0, 1 => f32::INFINITY, 2 => -90.0, 3 => 1e-30, _ => rnd(scale) }).collect::<Vec<f32>>();
+        let (g, u) = (v(30.0), v(8.0));
+        for lim in [0.0, 10.0] {
+            let serial: Vec<u32> = g.iter().zip(&u).map(|(g, u)| act(*g, *u, lim).to_bits()).collect();
+            assert_eq!(activate(g.clone(), &u, rows, lim).iter().map(|v| v.to_bits()).collect::<Vec<_>>(), serial, "{n} tokens, width {rows}, clamp {lim}");
+        }
+    }
 }
 
 
@@ -1031,6 +1072,18 @@ fn prof(i: usize, t: std::time::Instant) { PROF[i].fetch_add(t.elapsed().as_micr
 
 /// STRATA_DS_PROF timers (us): route, experts, attention, VRAM hits x1000, shared expert, hyper-connections, Engram, head.
 static PROF: [std::sync::atomic::AtomicU64; 8] = [const { std::sync::atomic::AtomicU64::new(0) }; 8];
+
+/// Whether a multi-token chunk's attention reuses pinned host buffers (`host_prefill`), by `STRATA_DS_PREFILL_HOST`. Unset it goes
+/// with the prefill chain for chunks of up to 512 tokens (`short`): the chain takes full ones only, and a prompt's last tokens and
+/// the short turns of a chat would otherwise take the slowest path. Larger chunks would pin much more memory.
+fn reuse_buffers(set: Option<&str>, short: bool) -> bool { set.map_or(short, |v| v == "1") }
+
+#[test]
+fn the_chain_brings_the_reused_buffers_unless_told_otherwise() {
+    for (set, short, want) in [(None, false, false), (None, true, true), (Some("0"), true, false), (Some("1"), false, true), (Some(""), true, false)] {
+        assert_eq!(reuse_buffers(set, short), want, "{set:?}, short chunk with the chain {short}");
+    }
+}
 
 #[test]
 fn engram_stops_at_unmapped_tokens_and_pads_short_history() {
