@@ -104,7 +104,7 @@ name holds the backend that opened and the device order (`-vulkan`, `-dev0-1`).
 | `arch` | Architecture of the model. |
 | `chunk`, `mtp`, `short`, `threads`, `avx_vnni` | The values later runs read (`threads` only when the thread pass found a gain; `avx_vnni` only when the VNNI pass ran). A DeepSeek file has none. |
 | `ctx` | Context of the measurement. Later runs do not apply it. |
-| `gpu`, `bytes` | GPU and model file size of the measurement. |
+| `gpu`, `bytes` | First GPU name and model file size. Multi-GPU files also record `devices` and `gpus` in order. |
 | `aux` | Draft file of the measurement. |
 | `measured` | `prefill_tok_s` and `decode_tok_s` of the winner. |
 | `best` | The winner's `chunk`, `mtp` and `short`, and `threads` / `avx_vnni` when those passes ran. |
@@ -118,6 +118,7 @@ The file has no `kv`, `threads` or `split` key.
 
 - Run calibrate again after you change the GPU, the driver, the quant, the KV format or the draft file.
 - A file measured on another GPU, or on a same-name model file of another size, is ignored with a warning.
+- After a GPU disappears or changes order, rerun calibration. Older multi-GPU files with only the first GPU name are ignored. Two cards with identical names cannot be distinguished by name.
 - A flag wins over the file: `--chunk`, `--mtp`, `--short`, `--threads`. `STRATA_NO_AVXVNNI` wins over `avx_vnni`.
 - To go back to the defaults, delete the file.
 
@@ -131,4 +132,31 @@ wins over the file.
 | `STRATA_G4_CHUNK` | Gemma 4 |
 | `STRATA_GLM_CHUNK` | GLM |
 | `STRATA_DS_CHUNK` | Hy4, Kolibri, Inkling 2 |
-| `STRATA_NEMO_CHUNK` | NemoChonk Nano (not in its fast mode on Vulkan, where the chunk follows the free VRAM) |
+| `STRATA_NEMO_CHUNK` | NemoChonk Nano (not in its fast mode on Vulkan or HIP, where the chunk follows the free VRAM) |
+
+## Comparing two cards for long prompts and long replies
+
+Use separate reports for both workloads. The second calibration replaces the active settings for this model
+and device order. The margins below are examples in MiB for GPU 0 and GPU 1 respectively.
+
+```bash
+rustingstrata calibrate --model model.gguf --device 0,1 --vram-margin 768,512 --ctx 16384 --kv q8 --pp 512,2048,4096,8192 --tg 32 --out ./long-prompts
+rustingstrata calibrate --model model.gguf --device 0,1 --vram-margin 768,512 --ctx 16384 --kv q8 --pp 512 --tg 512 --out ./long-replies
+```
+
+Use `bench` to compare explicit splits. For example, repeat this command with `--split 80,20`.
+Keep the model, prompt file, thread count, chunk size and draft settings the same in both runs.
+
+```bash
+rustingstrata bench --model model.gguf --gpu --device 0,1 --split 75,25 --vram-margin 768,512 --ctx 16384 --kv q8 --chunk 1792 --mtp 0 --threads 4 --fixed-experts --prompt-file prompt.txt --pp 512,2048,4096,8192 --tg 128 --reps 3
+```
+
+Record each card's free memory before load, margin, weights and state, prefill buffer, expert count and
+pool size separately. Compare prompt and generation rates separately and check output agreement on the same
+requests. For QSA, include lengths below and above the gather threshold when context permits.
+
+For a Qwen PLE tiling comparison, keep the split fixed and set `STRATA_EXPERT_MB` to the same conservative
+integer in both runs. This is a pool budget **per card**, with the same value applied to each. Choose a value
+that fits the tighter card with tiling off and on. Use a fixed chunk, keep `--fixed-experts` and the explicit
+margins, and vary only `STRATA_PLE_TILE`. Verify the loaded counts on both cards and check for retries or
+cache resizing. If either pool shrinks, lower the budget and repeat both runs. Dynamic chunks size their own pools.
