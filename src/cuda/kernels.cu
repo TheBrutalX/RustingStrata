@@ -9957,27 +9957,18 @@ __device__ int block_scan(int v, int* tot) {
     return x - v + (w ? ws[w - 1] : 0);
 }
 
-// grid = rows, block = 1024: the top `top` blocks of row r by score (ties to the lower block), in block order.
-// mw = 0: sel row r (sst ints) = [cell count, cells...] with the 4 cells of each block, then the tail, or count -1
-// for a dense row. mw > 0: bit b of mask row r (mw words) set for each selected block and the tail block (all bits
-// for a dense row); the caller's causal check hides the cells past the row's position.
-// win > 0 (a sliding K/V window): only the complete blocks inside the row's last `win` positions compete, from block
-// lo on; a row with at most `top` of them is dense, and the attention's own `win` bounds it.
-extern "C" __global__ void __launch_bounds__(1024) qsa_select(const float* score, int* sel, unsigned* mask, const int* step,
-                                                              int r0, int nbs, int top, int sst, int mw, int win) {
-    int r = blockIdx.x, pos = step[0] + r0 + r, nb = (pos + 1) / 4, tid = threadIdx.x;
-    int lo = win > 0 && pos + 1 > win ? (pos + 1 - win + 3) / 4 : 0;
-    const unsigned* u = (const unsigned*)score + (size_t)r * nbs;  // scores are >= +0: their bits order as the values
-    sel += (size_t)r * sst; mask += (size_t)r * mw;
+// Exact per-row QSA selection (qsa_select's algorithm), shared by qsa_select and qsa_select_topk's dense, wide and
+// fallback rows so they stay bit for bit the legacy kernel's. `hist` is 256 ints of shared scratch, `sthr`/`skk` shared
+// scalars; `u` is the row's scores.
+__device__ __forceinline__ void qsa_select_exact(const unsigned* u, int* sel, unsigned* mask, int pos, int nb, int lo,
+                                                 int top, int mw, int* hist, unsigned* sthr, int* skk) {
+    int tid = threadIdx.x;
     if (nb - lo <= top) {
         if (mw) for (int i = tid; i < mw; i += blockDim.x) mask[i] = ~0u;
         else if (tid == 0) sel[0] = -1;
         return;
     }
     // Radix select, 8 bits a pass from the top: thr = the top-th largest bits, kk = how many equal to thr to take.
-    __shared__ int hist[256];
-    __shared__ unsigned sthr;
-    __shared__ int skk;
     unsigned thr = 0, hi = 0;
     int kk = top;
     for (int sh = 24; sh >= 0; sh -= 8) {
@@ -9988,10 +9979,10 @@ extern "C" __global__ void __launch_bounds__(1024) qsa_select(const float* score
         if (tid == 0) {
             int bin = 255;
             for (; bin > 0 && kk > hist[bin]; bin--) kk -= hist[bin];
-            sthr = thr | (unsigned)bin << sh; skk = kk;
+            *sthr = thr | (unsigned)bin << sh; *skk = kk;
         }
         __syncthreads();
-        thr = sthr; kk = skk; hi |= 255u << sh;
+        thr = *sthr; kk = *skk; hi |= 255u << sh;
         __syncthreads();
     }
     if (mw) {
@@ -10017,6 +10008,200 @@ extern "C" __global__ void __launch_bounds__(1024) qsa_select(const float* score
         for (int p = 4 * nb + tid; p <= pos; p += blockDim.x) sel[1 + 4 * top + p - 4 * nb] = p;
         if (tid == 0) sel[0] = 4 * top + pos + 1 - 4 * nb;
     }
+}
+
+// grid = rows, block = 1024: the top `top` blocks of row r by score (ties to the lower block), in block order.
+// mw = 0: sel row r (sst ints) = [cell count, cells...] with the 4 cells of each block, then the tail, or count -1
+// for a dense row. mw > 0: bit b of mask row r (mw words) set for each selected block and the tail block (all bits
+// for a dense row); the caller's causal check hides the cells past the row's position.
+// win > 0 (a sliding K/V window): only the complete blocks inside the row's last `win` positions compete, from block
+// lo on; a row with at most `top` of them is dense, and the attention's own `win` bounds it.
+extern "C" __global__ void __launch_bounds__(1024) qsa_select(const float* score, int* sel, unsigned* mask, const int* step,
+                                                              int r0, int nbs, int top, int sst, int mw, int win) {
+    int r = blockIdx.x, pos = step[0] + r0 + r, nb = (pos + 1) / 4;
+    int lo = win > 0 && pos + 1 > win ? (pos + 1 - win + 3) / 4 : 0;
+    const unsigned* u = (const unsigned*)score + (size_t)r * nbs;  // scores are >= +0: their bits order as the values
+    sel += (size_t)r * sst; mask += (size_t)r * mw;
+    __shared__ int hist[256];
+    __shared__ unsigned sthr;
+    __shared__ int skk;
+    qsa_select_exact(u, sel, mask, pos, nb, lo, top, mw, hist, &sthr, &skk);
+}
+
+// Sampled-floor single-read QSA prefill selection: same launch shape and output contract as qsa_select. Sample 1/16 of
+// the competing blocks to pick a floor L0, make one pass over the row keeping blocks with key >= L0 as (key, block)
+// candidates, resolve the top-th key over that list, build G (> thr) / E (== thr) bitmaps, then emit in ascending
+// block order (ties to the lower block). Dense, wide (> QSA_TOPK_MAX_WORDS bitmap words) and unlucky/overflow rows call
+// qsa_select_exact, so they are the legacy kernel's rows bit for bit.
+// shortcut: fast path needs <= 2400 bitmap words (~307k-token rows); wider rows use the exact row path, upgrade by
+// passing active row width from prefill or shared-mem opt-in.
+constexpr int QSA_TOPK_MAX_WORDS = 2400;
+constexpr int QSA_TOPK_DYN_BYTES = 2 * QSA_TOPK_MAX_WORDS * 4;
+constexpr int QSA_TOPK_CAND = 3072;
+constexpr int QSA_TOPK_AREA = 6144;
+constexpr int QSA_TOPK_MAX_TOP = 1024;
+struct QsaTopkSmem {
+    int area[QSA_TOPK_AREA];
+    int h2[4 * 256];  // 4 x 256 histogram copies for the 8-bit radix passes
+    unsigned thr;
+    int kk;
+    int nc;
+};
+// qsa_select_exact reuses `area` as its 256-bin histogram and the shared thr/kk scalars; block_scan adds its own
+// 32-int workspace. Stay inside the 48 KiB default (no shared-memory opt-in).
+static_assert(sizeof(QsaTopkSmem) + 128 + QSA_TOPK_DYN_BYTES <= 48 * 1024, "qsa_select_topk shared memory exceeds 48 KiB");
+
+// 8-bit radix select over `n` keys at `keys[i * stride]` (raw unsigned score bits): returns the k-th largest key and
+// leaves in `*skk` how many keys equal to it to take. Four shared histogram copies, folded by the first 256 threads.
+__device__ __forceinline__ unsigned qsa_topk_radix(const int* keys, int n, int stride, int k, int* h2, unsigned* sthr, int* skk) {
+    int tid = threadIdx.x;
+    unsigned thr = 0, hi = 0;
+    int kk = k;
+    for (int sh = 24; sh >= 0; sh -= 8) {
+        for (int i = tid; i < 4 * 256; i += blockDim.x) h2[i] = 0;
+        __syncthreads();
+        int* hc = h2 + (tid & 3) * 256;
+        for (int i = tid; i < n; i += blockDim.x) {
+            unsigned key = (unsigned)keys[i * stride];
+            if ((key & hi) == thr) atomicAdd(&hc[(key >> sh) & 255], 1);
+        }
+        __syncthreads();
+        if (tid < 256) h2[tid] = h2[tid] + h2[256 + tid] + h2[512 + tid] + h2[768 + tid];
+        __syncthreads();
+        if (tid == 0) {
+            int bin = 255;
+            for (; bin > 0 && kk > h2[bin]; bin--) kk -= h2[bin];
+            *sthr = thr | (unsigned)bin << sh; *skk = kk;
+        }
+        __syncthreads();
+        thr = *sthr; kk = *skk; hi |= 255u << sh;
+        __syncthreads();
+    }
+    return thr;
+}
+
+extern "C" __global__ void __launch_bounds__(1024) qsa_select_topk(const float* score, int* sel, unsigned* mask, const int* step,
+                                                                   int r0, int nbs, int top, int sst, int mw, int win) {
+    int r = blockIdx.x, pos = step[0] + r0 + r, nb = (pos + 1) / 4, tid = threadIdx.x;
+    int lo = win > 0 && pos + 1 > win ? (pos + 1 - win + 3) / 4 : 0;
+    const unsigned* u = (const unsigned*)score + (size_t)r * nbs;
+    sel += (size_t)r * sst; mask += (size_t)r * mw;
+    __shared__ QsaTopkSmem sm;
+    extern __shared__ unsigned bm[];
+    int nw = (nb + 31) >> 5;
+    if (nb - lo <= top || nw > QSA_TOPK_MAX_WORDS) {
+        qsa_select_exact(u, sel, mask, pos, nb, lo, top, mw, sm.area, &sm.thr, &sm.kk);
+        return;
+    }
+    int n = nb - lo;
+    int full = n >> 8, tail = min(n & 255, 16), ns = full * 16 + tail;
+    int rank = (3 * top + 15) / 16;
+    if (rank < 1) rank = 1;
+    for (int s = tid; s < ns; s += blockDim.x) {
+        int idx = s < full * 16 ? lo + (s >> 4) * 256 + (s & 15) : lo + full * 256 + (s - full * 16);
+        sm.area[s] = (int)u[idx];
+    }
+    __syncthreads();
+    unsigned L0 = 0;
+    if (ns <= QSA_TOPK_AREA && ns >= rank) L0 = qsa_topk_radix(sm.area, ns, 1, rank, sm.h2, &sm.thr, &sm.kk);
+    __syncthreads();
+    if (tid == 0) sm.nc = 0;
+    __syncthreads();
+    int lane = tid & 31;
+    for (int base = lo; base < nb; base += blockDim.x) {
+        int i = base + tid;
+        unsigned key = 0;
+        bool keep = false;
+        if (i < nb) { key = u[i]; keep = key >= L0; }
+        unsigned m = __ballot_sync(0xffffffff, keep);
+        int wcnt = __popc(m), wbase = 0;
+        if (lane == 0 && wcnt) wbase = atomicAdd(&sm.nc, wcnt);
+        wbase = __shfl_sync(0xffffffff, wbase, 0);
+        if (keep) {
+            int slot = wbase + __popc(m & ((1u << lane) - 1u));
+            if (slot < QSA_TOPK_CAND) { sm.area[2 * slot] = (int)key; sm.area[2 * slot + 1] = i; }
+        }
+    }
+    __syncthreads();
+    int nc = sm.nc;
+    if (nc < top || nc > QSA_TOPK_CAND) {
+        qsa_select_exact(u, sel, mask, pos, nb, lo, top, mw, sm.area, &sm.thr, &sm.kk);
+        return;
+    }
+    unsigned thr = qsa_topk_radix(sm.area, nc, 2, top, sm.h2, &sm.thr, &sm.kk);
+    int eq_budget = sm.kk;
+    unsigned* G = bm;
+    unsigned* E = bm + QSA_TOPK_MAX_WORDS;
+    for (int i = tid; i < nw; i += blockDim.x) { G[i] = 0; E[i] = 0; }
+    __syncthreads();
+    for (int c = tid; c < nc; c += blockDim.x) {
+        unsigned key = (unsigned)sm.area[2 * c];
+        int blk = sm.area[2 * c + 1];
+        if (key > thr) atomicOr(&G[blk >> 5], 1u << (blk & 31));
+        else if (key == thr) atomicOr(&E[blk >> 5], 1u << (blk & 31));
+    }
+    __syncthreads();
+    if (mw) {
+        int cs = (mw + blockDim.x - 1) / blockDim.x, w0 = tid * cs, w1 = min(mw, w0 + cs);
+        int my_e = 0;
+        for (int w = w0; w < w1; w++) if (w < nw) my_e += __popc(E[w]);
+        int tot;
+        int e_off = block_scan(my_e, &tot);
+        int rem = eq_budget - e_off, tail_w = nb >> 5;
+        unsigned tail_bit = 1u << (nb & 31);
+        for (int w = w0; w < w1; w++) {
+            unsigned e = w < nw ? E[w] : 0u, g = w < nw ? G[w] : 0u;
+            int ec = __popc(e);
+            unsigned take = 0;
+            if (rem > 0) {
+                int need = min(rem, ec);
+                unsigned x = e;
+                for (int j = 0; j < need; j++) { unsigned lsb = x & (~x + 1u); take |= lsb; x ^= lsb; }
+            }
+            rem -= ec;
+            unsigned out = g | take;
+            if (w == tail_w) out |= tail_bit;
+            mask[w] = out;
+        }
+        return;
+    }
+    int cs = (nw + blockDim.x - 1) / blockDim.x, w0 = tid * cs, w1 = min(nw, w0 + cs);
+    int my_e = 0;
+    for (int w = w0; w < w1; w++) my_e += __popc(E[w]);
+    int tot_e;
+    int e_off = block_scan(my_e, &tot_e);
+    int rem = eq_budget - e_off, my_sel = 0;
+    for (int w = w0; w < w1; w++) {
+        unsigned e = E[w], g = G[w];
+        int ec = __popc(e), take_n = rem > 0 ? min(rem, ec) : 0;
+        my_sel += __popc(g) + take_n;
+        rem -= ec;
+    }
+    int tot_sel;
+    int sel_off = block_scan(my_sel, &tot_sel);
+    rem = eq_budget - e_off;
+    int rankv = sel_off;
+    for (int w = w0; w < w1; w++) {
+        unsigned e = E[w], g = G[w];
+        int ec = __popc(e);
+        unsigned take = 0;
+        if (rem > 0) {
+            int need = min(rem, ec);
+            unsigned x = e;
+            for (int j = 0; j < need; j++) { unsigned lsb = x & (~x + 1u); take |= lsb; x ^= lsb; }
+        }
+        rem -= ec;
+        unsigned selected = g | take;
+        while (selected) {
+            unsigned bit = selected & (~selected + 1u);
+            int b = 31 - __clz(bit);
+            selected ^= bit;
+            int blk = (w << 5) + b, o = rankv++;
+            for (int m = 0; m < 4; m++) sel[1 + 4 * o + m] = 4 * blk + m;
+        }
+    }
+    for (int p = 4 * nb + tid; p <= pos; p += blockDim.x) sel[1 + 4 * top + p - 4 * nb] = p;
+    if (tid == 0) sel[0] = 4 * top + pos + 1 - 4 * nb;
 }
 
 #if STRATA_HIP

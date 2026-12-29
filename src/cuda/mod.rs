@@ -23,9 +23,9 @@ pub(crate) const QTYPES: [GgmlType; 31] = {
     [F32, BF16, F8E4M3, Q8_0, Q2K, Q3K, Q4K, Q5K, Q6K, IQ1S, IQ1M, IQ2XXS, IQ2XS, IQ2S, IQ3XXS, IQ3S, IQ4XS, IQ4NL, Q2_0, TQ1_0, PTQ1_0, TQ2_0, TQ2T, TQK6, TQK7, Q4_1, Q5_1, Q4_0, Q5_0, NVFP4, MXFP4]
 };
 // Upstream's kernels (incl. qsa_score_s, dflash_capture, hy4_attn, ink_attn_128_q5, geglu, gather_mul, wsum, add_scale)
-// plus the fork's 3 cuBLASLt dequant helpers and deltanet_seq_lb2 in KERNELS.
-pub(crate) const KERNELS: [&str; 109] = [
-    "lora_a", "lora_b", "ds_rope", "rope_freq", "rope_cs", "qsa_pool", "qsa_score", "qsa_score_s", "qsa_select", "rms_norm", "quant_xq", "argmax_part", "argmax_rows", "topk_part", "topk_rows", "l2_norm", "rope_neox", "rms_norm_rope", "add", "swiglu", "geglu", "gather_mul", "wsum", "add_scale", "hy4_attn", "swiglu_clamp", "situ", "situ_q", "softcap", "swiglu_q", "ssm_gates", "conv_silu", "deltanet_seq", "deltanet_seq_lb2", "norm_gate",
+// plus the fork's 3 cuBLASLt dequant helpers, deltanet_seq_lb2 and qsa_select_topk in KERNELS.
+pub(crate) const KERNELS: [&str; 110] = [
+    "lora_a", "lora_b", "ds_rope", "rope_freq", "rope_cs", "qsa_pool", "qsa_score", "qsa_score_s", "qsa_select", "qsa_select_topk", "rms_norm", "quant_xq", "argmax_part", "argmax_rows", "topk_part", "topk_rows", "l2_norm", "rope_neox", "rms_norm_rope", "add", "swiglu", "geglu", "gather_mul", "wsum", "add_scale", "hy4_attn", "swiglu_clamp", "situ", "situ_q", "softcap", "swiglu_q", "ssm_gates", "conv_silu", "deltanet_seq", "deltanet_seq_lb2", "norm_gate",
     "hc_mix_q", "hc_write_norm", "kv_store", "kv_store_turbo", "attn_merge", "ha_post", "ha_wait", "router_topk", "moe_combine", "moe_route", "conv_seq", "conv_state",
     "moe_combine_seq", "moe_prefetch", "attn_prefill_64", "attn_prefill_128", "attn_prefill_256", "attn_prefill_gather", "quant_q8", "gemm_splitk_sum", "x_to_f16",
     "cublas_dequant_h_iq4_xs", "cublas_dequant_h_q5_k", "gemm_swiglu_apply",
@@ -1045,6 +1045,35 @@ static QSA_SCORE_ROWS: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| 
 /// and print how many scores differ in any bit (expected 0) and how many rows pick a different top-k block set.
 static QSA_SCORE_CHECK: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var("STRATA_QSA_SCORE_CHECK").is_ok_and(|v| v == "1"));
 static SYNC_EACH: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("STRATA_CUDA_SYNC").is_some());
+
+/// Sampled-floor `qsa_select_topk` fast path (see kernels.cu): active-row bitmap words, dynamic shared-memory bytes
+/// (two 4-byte bitmaps), candidate list capacity, sample/candidate area ints, and the largest supported `top`.
+// shortcut: fast path needs <= 2400 bitmap words (~307k-token rows); wider rows use the exact row path, upgrade by
+// passing active row width from prefill or shared-mem opt-in.
+pub(crate) const QSA_TOPK_MAX_WORDS: usize = 2400;
+pub(crate) const QSA_TOPK_DYN_BYTES: usize = 2 * QSA_TOPK_MAX_WORDS * 4;
+pub(crate) const QSA_TOPK_CAND: usize = 3072;
+pub(crate) const QSA_TOPK_AREA: usize = 6144;
+pub(crate) const QSA_TOPK_MAX_TOP: usize = 1024;
+/// Static shared-memory budget of the kernel's struct (area + 4 histogram copies + scalars) plus block_scan's
+/// workspace and alignment slack; `qsa_select_topk` adds `QSA_TOPK_DYN_BYTES` on top and stays under the 48 KiB
+/// default (no shared-memory opt-in).
+pub(crate) const QSA_TOPK_STATIC_BUDGET: usize = QSA_TOPK_AREA * 4 + 4 * 256 * 4 + 128 + 64;
+const _: () = assert!(2 * QSA_TOPK_CAND <= QSA_TOPK_AREA);
+const _: () = assert!(2 * QSA_TOPK_MAX_WORDS * 4 + QSA_TOPK_STATIC_BUDGET <= 48 * 1024);
+
+/// Whether `Gpu::qsa_select` launches the sampled-floor `qsa_select_topk` kernel for a batch: prefill rows only
+/// (`rows >= 16`, same threshold as `qsa_score_s`), supported `top`/`nbs`, and not the `STRATA_QSA_TOPK=old`
+/// diagnostic override. Decode/verify/small rows and unsupported widths keep the legacy `qsa_select` launch.
+pub(crate) fn qsa_topk_dispatch(rows: usize, top: usize, nbs: usize, old: bool) -> bool {
+    !old && rows >= 16 && top > 0 && top <= QSA_TOPK_MAX_TOP && nbs > 0
+}
+
+/// `STRATA_QSA_TOPK=old`: prefill QSA selection keeps the legacy `qsa_select` kernel instead of `qsa_select_topk`
+/// (same-binary A/B and parity tests; both must give the same bits). Read per call like `STRATA_QSA_TILE_SKIP`.
+fn qsa_topk_old() -> bool {
+    std::env::var("STRATA_QSA_TOPK").is_ok_and(|v| v == "old")
+}
 
 /// `attn_host`: tokens and floats a token (nh * (hd + 2)) its mapped staging holds; queries, partials and positions,
 /// shared by all layers (the stream runs them in turn), never freed since captured graphs keep their addresses.
@@ -3461,7 +3490,11 @@ impl Backend for Gpu {
         // Decode and verify steps (a few rows) keep qsa_score; both kernels give the same bits.
         self.qsa_score_launch(!*QSA_SCORE_OLD && rows >= 16, q, pool, score, step, r0, rows, nbs, top)?;
         if prof { self.wait()?; crate::gpu_model::pf_prof::add_score(t0.elapsed().as_secs_f64()); }
-        launch!(self, "qsa_select", cfg((rows as u32, 1), 1024, 0), score, sel, mask, step, r0 as i32, nbs as i32, top as i32, sst as i32, mw as i32, win as i32);
+        if qsa_topk_dispatch(rows, top, nbs, qsa_topk_old()) {
+            launch!(self, "qsa_select_topk", cfg((rows as u32, 1), 1024, QSA_TOPK_DYN_BYTES as u32), score, sel, mask, step, r0 as i32, nbs as i32, top as i32, sst as i32, mw as i32, win as i32);
+        } else {
+            launch!(self, "qsa_select", cfg((rows as u32, 1), 1024, 0), score, sel, mask, step, r0 as i32, nbs as i32, top as i32, sst as i32, mw as i32, win as i32);
+        }
         Ok(())
     }
 
@@ -4348,19 +4381,19 @@ mod tests {
     }
 
     /// M1-T5, CPU-only: the loaded name list drops `gemmi_*`/`gemmis_*` only on a device where kernels.cu compiles
-    /// them out. 620 names today (sm_80), 545 on sm_70.
+    /// them out. 625 names today (sm_80), 550 on sm_70.
     #[test]
     fn kernel_names() {
         let extra = usize::from(cfg!(feature = "cvec"));
         let (sm70, sm80) = (super::kernel_names_with(false, false), super::kernel_names_with(true, false));
-        // Upstream's 624/549 (incl. the later ops) plus the fork's 3 cuBLASLt helpers and deltanet_seq_lb2,
-        // plus the optional cvec kernel.
-        assert_eq!(sm80.len(), 624 + extra);
-        assert_eq!(sm70.len(), 549 + extra);
+        // Upstream's 624/549 (incl. the later ops) plus the fork's 3 cuBLASLt helpers, deltanet_seq_lb2 and
+        // qsa_select_topk, plus the optional cvec kernel.
+        assert_eq!(sm80.len(), 625 + extra);
+        assert_eq!(sm70.len(), 550 + extra);
         assert!(sm70.contains(&"moe_gemv_mxfp4".to_string()));
         assert!(sm80.contains(&"gemmd_mxfp4".to_string()));
         assert!(sm70.iter().any(|n| n == "ink_attn_128_q5"));
-        for n in ["deltanet_seq", "deltanet_seq_lb2"] {
+        for n in ["deltanet_seq", "deltanet_seq_lb2", "qsa_select_topk"] {
             assert!(sm70.contains(&n.to_string()), "sm_70 missing {n}");
             assert!(sm80.contains(&n.to_string()), "sm_80 missing {n}");
         }
@@ -4378,14 +4411,46 @@ mod tests {
     fn kernel_names_tu11x_dp4a() {
         let extra = usize::from(cfg!(feature = "cvec"));
         let tu11x = super::kernel_names_with(false, true);
-        assert_eq!(tu11x.len(), 599 + extra); // upstream 595 + 3 fork cuBLASLt dequant kernels + deltanet_seq_lb2 + optional cvec
+        assert_eq!(tu11x.len(), 600 + extra); // upstream 595 + 3 fork cuBLASLt dequant kernels + deltanet_seq_lb2 + qsa_select_topk + optional cvec
         assert!(tu11x.contains(&"gemmi_q4_k".to_string()));
         assert!(tu11x.contains(&"gemmis_q8_0".to_string()));
-        for n in ["deltanet_seq", "deltanet_seq_lb2"] {
+        for n in ["deltanet_seq", "deltanet_seq_lb2", "qsa_select_topk"] {
             assert!(tu11x.contains(&n.to_string()), "tu11x missing {n}");
         }
         assert!(tu11x.iter().all(|n| !n.starts_with("gemmd")),
             "TU11x dp4a path must not require sm_80 gemmd_* kernels");
+    }
+
+    /// CPU-only: sampled-floor `qsa_select_topk` dispatch eligibility and its shared-memory/width budget. Prefill
+    /// batches (`rows >= 16`) use the new kernel for supported `top`/`nbs`; decode/verify/small rows, unsupported
+    /// `top`, `nbs = 0` and `STRATA_QSA_TOPK=old` keep the legacy `qsa_select`. The fast path's two bitmaps fit the
+    /// 48 KiB default up to `nb = 76800` (2400 words); `76801` takes the exact row fallback inside the kernel.
+    #[test]
+    fn qsa_topk_dispatch_and_shared_memory_budget() {
+        for &rows in &[1usize, 3, 15] {
+            assert!(!super::qsa_topk_dispatch(rows, 512, 4096, false), "rows {rows} must keep qsa_select");
+        }
+        for &rows in &[16usize, 64] {
+            assert!(super::qsa_topk_dispatch(rows, 512, 4096, false), "rows {rows} must use qsa_select_topk");
+        }
+        assert!(!super::qsa_topk_dispatch(64, 0, 4096, false), "top 0");
+        assert!(!super::qsa_topk_dispatch(64, super::QSA_TOPK_MAX_TOP + 1, 4096, false), "top > max");
+        assert!(super::qsa_topk_dispatch(64, super::QSA_TOPK_MAX_TOP, 4096, false), "top == max");
+        assert!(!super::qsa_topk_dispatch(64, 512, 0, false), "nbs 0");
+        assert!(!super::qsa_topk_dispatch(64, 512, 4096, true), "STRATA_QSA_TOPK=old");
+
+        assert_eq!(super::QSA_TOPK_MAX_WORDS, 2400);
+        assert_eq!(super::QSA_TOPK_DYN_BYTES, 19200);
+        assert_eq!(super::QSA_TOPK_CAND, 3072);
+        assert_eq!(super::QSA_TOPK_AREA, 6144);
+        assert_eq!(super::QSA_TOPK_MAX_TOP, 1024);
+        assert!(2 * super::QSA_TOPK_MAX_WORDS * 4 + super::QSA_TOPK_STATIC_BUDGET <= 48 * 1024);
+        assert_eq!(super::QSA_TOPK_MAX_WORDS, 76800 / 32);
+        let words = |nb: usize| nb.div_ceil(32);
+        assert_eq!(words(76800), super::QSA_TOPK_MAX_WORDS);
+        assert_eq!(words(76801), super::QSA_TOPK_MAX_WORDS + 1);
+        assert!(words(76800) <= super::QSA_TOPK_MAX_WORDS);
+        assert!(words(76801) > super::QSA_TOPK_MAX_WORDS);
     }
 
     /// CPU-only: the grid-aware DeltaNet kernel choice. Qwen4 (dk 128, nv 32, dv 128) launches 32 x 4 = 128 blocks:
