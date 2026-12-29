@@ -5354,6 +5354,26 @@ extern "C" __global__ void conv_seq(const float* qkv, const float* state, const 
     y[i] = silu(acc);
 }
 
+// Fused prefill form of conv_seq then l2_norm of the first `per` 128-channel groups: grid = (T, ch / 128),
+// block = 128 (ch % 128 == 0). Each block computes one 128-channel group of one token; the first `per` groups
+// (q and k heads) use l2_norm's block_sum order. Same arithmetic as conv_seq + l2_norm (bit-identical).
+extern "C" __global__ void conv_seq_l2(const float* qkv, const float* state, const float* w, float* y, int ch, int kw, int per, float eps) {
+    int t = blockIdx.x, c = blockIdx.y * 128 + threadIdx.x;
+    float acc = 0.0f;
+    for (int k = 0; k < kw; k++) {
+        int s = t - (kw - 1) + k;  // input index; < 0 reads state slot kw - 1 + s
+        acc += (s < 0 ? state[(kw - 1 + s) * ch + c] : qkv[(size_t)s * ch + c]) * w[c * kw + k];
+    }
+    float v = silu(acc);
+    if ((int)blockIdx.y < per) {
+        float s = 0.0f;
+        s += v * v;
+        float sc = 1.0f / fmaxf(sqrtf(block_sum(s)), eps);
+        v *= sc;
+    }
+    y[(size_t)t * ch + c] = v;
+}
+
 // After conv_seq: state = last kw-1 inputs. One thread per channel, ascending slots read only higher ones.
 // Also writes the state after each of the first min(nsnap, T - 1) tokens to snap (one state each), for rollback.
 extern "C" __global__ void conv_state(const float* qkv, float* state, int ch, int kw, int T, float* snap, int nsnap) {
@@ -5503,6 +5523,85 @@ extern "C" __global__ void LB NAME(const float* y, float* S, const float* beta, 
 }
 DELTANET_SEQ(deltanet_seq, DELTANET_LB)
 DELTANET_SEQ(deltanet_seq_lb2, DELTANET_LB2_LB)
+
+// Prefill-specialized DeltaNet scan (issue #274): single-sequence prefill with dk = dv = 128, nv = 2 nk, gates
+// already applied (dt_bias = 0), no snapshots, o != 0 and no rows table. Same arithmetic per token as
+// deltanet_seq_lb2 (bit-identical): decay = expf(g) is computed once per staged token in the staging threads,
+// L = 8/R = 4/C = 16 are compile-time, the xor reductions are unrolled and k stays in registers for the update.
+#if STRATA_HIP
+#define DELTANET_PF_LB
+#else
+#define DELTANET_PF_LB __launch_bounds__(256, 2)
+#endif
+extern "C" __global__ void DELTANET_PF_LB deltanet_seq_lb2_pf(const float* y, float* S, const float* beta, const float* g, float* o,
+                                        int nk, int nv, int ilv, int dk, int dv, float scale, int T, int ych, float* snap, int nsnap,
+                                        const float* dtb, const float* ga, const u64* tab) {
+    (void)dk; (void)dv; (void)snap; (void)nsnap; (void)dtb; (void)ga; (void)tab;
+    __shared__ __align__(16) float kq[4096];  /* [16][k 128 | q 128] */
+    __shared__ float vs[512];                 /* [16][32 rows of the block] */
+    __shared__ float gb[64];                  /* [16] decay, then [16] beta */
+    const int lane = threadIdx.x & 31, s = lane & 7, vh = blockIdx.x, kh = ilv ? vh / (nv / nk) : vh % nk;
+    const int jb = blockIdx.y * 32, j0 = jb + (threadIdx.x >> 5) * 4, j = j0 + (lane >> 3);
+    bool act = j0 < 128;
+    float r[16];
+    float4* row = (float4*)(S + ((size_t)vh * 128 + (act ? j : 0)) * 128);
+    _Pragma("unroll")
+    for (int i = 0; i < 4; i++) {
+        float4 v = act ? row[s + 8 * i] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        r[4 * i] = v.x; r[4 * i + 1] = v.y; r[4 * i + 2] = v.z; r[4 * i + 3] = v.w;
+    }
+    for (int t0 = 0; t0 < T; t0 += 16) {
+        int n = min(16, T - t0);
+        __syncthreads();
+        for (int i = threadIdx.x; i < n * 64; i += 256) {
+            int tt = i >> 6, c = i & 63;
+            const float* yt = y + (size_t)(t0 + tt) * ych;
+            ((float4*)kq)[i] = c < 32 ? ((const float4*)(yt + nk * 128 + kh * 128))[c] : ((const float4*)(yt + kh * 128))[c - 32];
+        }
+        for (int i = threadIdx.x; i < n * 32; i += 256) {
+            int tt = i >> 5, c = i & 31;
+            vs[i] = jb + c < 128 ? y[(size_t)(t0 + tt) * ych + 2 * nk * 128 + vh * 128 + jb + c] : 0.0f;
+        }
+        if (threadIdx.x < n) gb[threadIdx.x] = expf(g[(t0 + threadIdx.x) * nv + vh]);
+        else if (threadIdx.x >= 32 && threadIdx.x < 32 + n) gb[threadIdx.x] = beta[(t0 + threadIdx.x - 32) * nv + vh];
+        __syncthreads();
+        if (!act) continue;
+        for (int u = 0; u < n; u++) {
+            int tok = t0 + u;
+            const float4* k4 = (const float4*)(kq + u * 256) + s;
+            const float4* q4 = k4 + 32;
+            float decay = gb[u], bt = gb[32 + u], vt = vs[u * 32 + j - jb], sk = 0.0f, oq = 0.0f;
+            float4 kv[4];
+            _Pragma("unroll")
+            for (int i = 0; i < 4; i++) {
+                kv[i] = k4[8 * i];
+                r[4 * i] *= decay; sk += r[4 * i] * kv[i].x;
+                r[4 * i + 1] *= decay; sk += r[4 * i + 1] * kv[i].y;
+                r[4 * i + 2] *= decay; sk += r[4 * i + 2] * kv[i].z;
+                r[4 * i + 3] *= decay; sk += r[4 * i + 3] * kv[i].w;
+            }
+            sk += __shfl_xor_sync(0xffffffff, sk, 4);
+            sk += __shfl_xor_sync(0xffffffff, sk, 2);
+            sk += __shfl_xor_sync(0xffffffff, sk, 1);
+            float d = bt * (vt - sk);
+            _Pragma("unroll")
+            for (int i = 0; i < 4; i++) {
+                float4 qv = q4[8 * i];
+                r[4 * i] += d * kv[i].x; oq += r[4 * i] * qv.x;
+                r[4 * i + 1] += d * kv[i].y; oq += r[4 * i + 1] * qv.y;
+                r[4 * i + 2] += d * kv[i].z; oq += r[4 * i + 2] * qv.z;
+                r[4 * i + 3] += d * kv[i].w; oq += r[4 * i + 3] * qv.w;
+            }
+            oq += __shfl_xor_sync(0xffffffff, oq, 4);
+            oq += __shfl_xor_sync(0xffffffff, oq, 2);
+            oq += __shfl_xor_sync(0xffffffff, oq, 1);
+            if (s == 0) o[(size_t)tok * nv * 128 + vh * 128 + j] = oq * scale;
+        }
+    }
+    if (!act) return;
+    _Pragma("unroll")
+    for (int i = 0; i < 4; i++) row[s + 8 * i] = make_float4(r[4 * i], r[4 * i + 1], r[4 * i + 2], r[4 * i + 3]);
+}
 
 // grid = heads: out = rmsnorm(o_h) * w * silu(z_h) (sigmoid(z_h) when sig), in place on o. xq not null: also quant_xq's layout of out (heads of
 // a token are contiguous, so its rows are tokens) for the out GEMV.

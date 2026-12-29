@@ -2138,6 +2138,157 @@ fn deltanet_lb2_matches_legacy() {
     assert_eq!(dn, 0, "deltanet_seq_lb2 snapshots differ from legacy in {dn} of {} bits", n0.len());
 }
 
+/// GPU test (ignored): issue #274 prefill-specialized scan `deltanet_seq_lb2_pf` is bit-identical to
+/// `deltanet_seq_lb2` and `deltanet_seq` on the Qwen4 prefill shape (nk 16, nv 32, dk 128, dv 128, T 4096) and small
+/// shapes (T 37, T 1), for both interleave values, with dt_bias = 0, a = 0, snap = 0, nsnap = 0, o != 0. Also checks
+/// that the public grid-aware `deltanet` dispatches PF for those prefill calls, and times legacy/lb2/PF at T 4096.
+/// `STRATA_TEST_BACKENDS=cuda cargo test --locked --test kernels deltanet_prefill_parity_and_bench -- --ignored --nocapture`
+#[test]
+#[ignore = "GPU: deltanet_seq_lb2_pf bit parity and standalone benchmark on Qwen4 shape"]
+fn deltanet_prefill_parity_and_bench() {
+    let gpu_own = match Gpu::new(0) {
+        Ok(g) => g,
+        Err(e) => { eprintln!("SKIP: cuda: {e:#}"); return; }
+    };
+    let gpu: &dyn Backend = &gpu_own;
+    let diff = |a: &[f32], b: &[f32]| a.iter().zip(b).filter(|(x, y)| x.to_bits() != y.to_bits()).count();
+    for &(nk, nv, dk, dv, t) in &[(16usize, 32usize, 128usize, 128usize, 4096usize), (2, 4, 128, 128, 37), (2, 4, 128, 128, 1)] {
+        let ych = 2 * nk * dk + nv * dv;
+        let y: Vec<f32> = xs(t * ych).iter().map(|v| 0.1 * v).collect();
+        let beta: Vec<f32> = xs(t * nv).iter().map(|v| 0.5 + 0.4 * v).collect();
+        let g: Vec<f32> = xs(t * nv + 1)[1..].iter().map(|v| -0.2 * v.abs()).collect();
+        let s_init: Vec<f32> = xs(nv * dv * dk + 2)[2..].iter().map(|v| 0.1 * v).collect();
+        let (dy, db, dg) = (up(gpu, &y), up(gpu, &beta), up(gpu, &g));
+        let scale = 1.0f32 / (dk as f32).sqrt();
+        for ilv in [false, true] {
+            let run = |kernel: &str| {
+                let ds = up(gpu, &s_init);
+                let out = gpu.zeros::<f32>(t * nv * dv).unwrap();
+                gpu_own.test_deltanet_kernel(kernel, dy.addr(), ds.addr(), db.addr(), dg.addr(), 0, 0, out.addr(),
+                                             nk, nv, ilv, dk, dv, scale, t, ych, 0, 0).unwrap();
+                gpu.sync().unwrap();
+                (down::<f32>(gpu, &out), down::<f32>(gpu, &ds))
+            };
+            let (o0, s0) = run("deltanet_seq");
+            let (o1, s1) = run("deltanet_seq_lb2");
+            let (o2, s2) = run("deltanet_seq_lb2_pf");
+            let (d0o, d0s) = (diff(&o0, &o2), diff(&s0, &s2));
+            let (d1o, d1s) = (diff(&o1, &o2), diff(&s1, &s2));
+            eprintln!("deltanet PF parity nk {nk} nv {nv} dk {dk} dv {dv} T {t} ilv {ilv}: PF vs legacy out {d0o}/{} state {d0s}/{}; PF vs lb2 out {d1o}/{} state {d1s}/{} bits differ",
+                      o0.len(), s0.len(), o1.len(), s1.len());
+            assert_eq!((d0o, d0s, d1o, d1s), (0, 0, 0, 0), "deltanet_seq_lb2_pf differs (nk {nk} nv {nv} T {t} ilv {ilv})");
+        }
+        // Public dispatch on the single-sequence prefill call: dtb=0, snap=0, o!=0, dk=dv=128, nv=2nk.
+        let ds = up(gpu, &s_init);
+        let out = gpu.zeros::<f32>(t * nv * dv).unwrap();
+        gpu.deltanet(dy.addr(), ds.addr(), db.addr(), dg.addr(), 0, 0, out.addr(), nk, nv, false, dk, dv, scale, t, ych, 0, 0).unwrap();
+        gpu.sync().unwrap();
+        let (o, s) = (down::<f32>(gpu, &out), down::<f32>(gpu, &ds));
+        let ds2 = up(gpu, &s_init);
+        let out2 = gpu.zeros::<f32>(t * nv * dv).unwrap();
+        gpu_own.test_deltanet_kernel("deltanet_seq_lb2_pf", dy.addr(), ds2.addr(), db.addr(), dg.addr(), 0, 0, out2.addr(),
+                                     nk, nv, false, dk, dv, scale, t, ych, 0, 0).unwrap();
+        gpu.sync().unwrap();
+        let (o2, s2) = (down::<f32>(gpu, &out2), down::<f32>(gpu, &ds2));
+        assert_eq!(diff(&o, &o2), 0, "public deltanet did not dispatch PF (nk {nk} nv {nv} T {t})");
+        assert_eq!(diff(&s, &s2), 0, "public deltanet did not dispatch PF state (nk {nk} nv {nv} T {t})");
+    }
+    // Standalone timing: Qwen4 shape T = 4096, 50 calls per measurement.
+    let (nk, nv, dk, dv, t) = (16usize, 32usize, 128usize, 128usize, 4096usize);
+    let ych = 2 * nk * dk + nv * dv;
+    let y: Vec<f32> = xs(t * ych).iter().map(|v| 0.1 * v).collect();
+    let beta: Vec<f32> = xs(t * nv).iter().map(|v| 0.5 + 0.4 * v).collect();
+    let g: Vec<f32> = xs(t * nv + 1)[1..].iter().map(|v| -0.2 * v.abs()).collect();
+    let s_init: Vec<f32> = xs(nv * dv * dk + 2)[2..].iter().map(|v| 0.1 * v).collect();
+    let (dy, db, dg) = (up(gpu, &y), up(gpu, &beta), up(gpu, &g));
+    let scale = 1.0f32 / (dk as f32).sqrt();
+    let mut times = vec![];
+    for kernel in ["deltanet_seq", "deltanet_seq_lb2", "deltanet_seq_lb2_pf"] {
+        let ds = up(gpu, &s_init);
+        let out = gpu.zeros::<f32>(t * nv * dv).unwrap();
+        let run = || gpu_own.test_deltanet_kernel(kernel, dy.addr(), ds.addr(), db.addr(), dg.addr(), 0, 0, out.addr(),
+                                                 nk, nv, false, dk, dv, scale, t, ych, 0, 0).unwrap();
+        for _ in 0..3 { run(); }
+        gpu.sync().unwrap();
+        let ms = grouped_probe_time(gpu, 5, 50, || run());
+        eprintln!("deltanet bench {kernel}: {ms:.3} ms/layer (Qwen4 T {t}, 50 calls; 30 layers = {:.1} ms/chunk)", ms * 30.0);
+        times.push((kernel, ms));
+    }
+    let (lb2, pf) = (times[1].1, times[2].1);
+    eprintln!("deltanet prefill scan speedup lb2/PF = {:.3}x, legacy/PF = {:.3}x", lb2 / pf, times[0].1 / pf);
+}
+
+/// GPU test (ignored): issue #274 fused `conv_seq_l2` is bit-identical to `conv_seq` + `l2_norm` on the Qwen4
+/// DeltaNet prefill shape (ch 8192, kw 4, dk 128, 2 nk 32, nv 32) and small chunks (T 2 < kw, T 37), and fallback
+/// shapes keep the separate kernels. Also times both at T 4096, 50 calls.
+/// `STRATA_TEST_BACKENDS=cuda cargo test --locked --test kernels conv_seq_l2_parity_and_bench -- --ignored --nocapture`
+#[test]
+#[ignore = "GPU: conv_seq_l2 bit parity and standalone benchmark on Qwen4 shape"]
+fn conv_seq_l2_parity_and_bench() {
+    let gpu_own = match Gpu::new(0) {
+        Ok(g) => g,
+        Err(e) => { eprintln!("SKIP: cuda: {e:#}"); return; }
+    };
+    let gpu: &dyn Backend = &gpu_own;
+    let diff = |a: &[f32], b: &[f32]| a.iter().zip(b).filter(|(x, y)| x.to_bits() != y.to_bits()).count();
+    let (ch, kw, n, per, nv) = (8192usize, 4usize, 128usize, 32usize, 32usize);
+    let eps = 1e-6f32;
+    for t in [2usize, 37, 4096] {
+        let x = xs(t * ch);
+        let st0 = xs((kw - 1) * ch + 5)[5..].to_vec();
+        let w = xs(ch * kw + 3)[3..].to_vec();
+        let (dx, dw) = (up(gpu, &x), up(gpu, &w));
+        let (s_ref, y_ref) = (up(gpu, &st0), gpu.zeros::<f32>(t * ch).unwrap());
+        gpu.conv_seq(dx.addr(), s_ref.addr(), dw.addr(), y_ref.addr(), ch, kw, t, 0, 0).unwrap();
+        gpu.l2_norm(y_ref.addr(), n, per, ch, t * per, eps).unwrap();
+        let (s_f, y_f) = (up(gpu, &st0), gpu.zeros::<f32>(t * ch).unwrap());
+        gpu.conv_seq_l2(dx.addr(), s_f.addr(), dw.addr(), y_f.addr(), ch, kw, t, n, per, nv, eps).unwrap();
+        gpu.sync().unwrap();
+        let (yr, yf) = (down::<f32>(gpu, &y_ref), down::<f32>(gpu, &y_f));
+        let (sr, sf) = (down::<f32>(gpu, &s_ref), down::<f32>(gpu, &s_f));
+        let (dyb, dsb) = (diff(&yr, &yf), diff(&sr, &sf));
+        eprintln!("conv_seq_l2 parity T {t} ch {ch} kw {kw}: y {dyb}/{} state {dsb}/{} bits differ", yr.len(), sr.len());
+        assert_eq!((dyb, dsb), (0, 0), "conv_seq_l2 differs at T {t}");
+    }
+    for &(t, kw2, ch2, per2, nv2) in &[(1usize, 4usize, 8192usize, 32usize, 32usize), (5, 3, 8192, 32, 32), (7, 4, 424, 2, 1)] {
+        let x = xs(t * ch2);
+        let st0 = xs((kw2 - 1) * ch2 + 1)[1..].to_vec();
+        let w = xs(ch2 * kw2 + 2)[2..].to_vec();
+        let (dx, dw) = (up(gpu, &x), up(gpu, &w));
+        let (s_ref, y_ref) = (up(gpu, &st0), gpu.zeros::<f32>(t * ch2).unwrap());
+        gpu.conv_seq(dx.addr(), s_ref.addr(), dw.addr(), y_ref.addr(), ch2, kw2, t, 0, 0).unwrap();
+        gpu.l2_norm(y_ref.addr(), n, per2, ch2, t * per2, eps).unwrap();
+        let (s_f, y_f) = (up(gpu, &st0), gpu.zeros::<f32>(t * ch2).unwrap());
+        gpu.conv_seq_l2(dx.addr(), s_f.addr(), dw.addr(), y_f.addr(), ch2, kw2, t, n, per2, nv2, eps).unwrap();
+        gpu.sync().unwrap();
+        assert_eq!(diff(&down::<f32>(gpu, &y_ref), &down::<f32>(gpu, &y_f)), 0, "fallback y T {t} kw {kw2} ch {ch2}");
+        assert_eq!(diff(&down::<f32>(gpu, &s_ref), &down::<f32>(gpu, &s_f)), 0, "fallback state T {t} kw {kw2} ch {ch2}");
+    }
+    // Timing: Qwen4 shape T = 4096, 50 calls.
+    let t = 4096usize;
+    let x = xs(t * ch);
+    let st0 = xs((kw - 1) * ch + 5)[5..].to_vec();
+    let w = xs(ch * kw + 3)[3..].to_vec();
+    let (dx, dw) = (up(gpu, &x), up(gpu, &w));
+    let ds_ref = up(gpu, &st0);
+    let y_ref = gpu.zeros::<f32>(t * ch).unwrap();
+    let ref_run = || {
+        gpu.conv_seq(dx.addr(), ds_ref.addr(), dw.addr(), y_ref.addr(), ch, kw, t, 0, 0).unwrap();
+        gpu.l2_norm(y_ref.addr(), n, per, ch, t * per, eps).unwrap();
+    };
+    let ds_f = up(gpu, &st0);
+    let y_f = gpu.zeros::<f32>(t * ch).unwrap();
+    let fused_run = || {
+        gpu.conv_seq_l2(dx.addr(), ds_f.addr(), dw.addr(), y_f.addr(), ch, kw, t, n, per, nv, eps).unwrap();
+    };
+    for _ in 0..3 { ref_run(); fused_run(); }
+    gpu.sync().unwrap();
+    let ms_ref = grouped_probe_time(gpu, 5, 50, ref_run);
+    let ms_f = grouped_probe_time(gpu, 5, 50, fused_run);
+    eprintln!("conv_seq_l2 bench Qwen4 T {t}: conv_seq+l2_norm {ms_ref:.3} ms/layer, fused {ms_f:.3} ms/layer, speedup {:.3}x; 30 layers {:.1} -> {:.1} ms/chunk",
+              ms_ref / ms_f, ms_ref * 30.0, ms_f * 30.0);
+}
+
 /// Chunked causal conv (conv_seq + conv_state) equals T single-token conv_silu steps, also for T < kernel width - 1.
 #[test]
 fn conv_seq_matches_steps() {
