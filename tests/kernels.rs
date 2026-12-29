@@ -1598,6 +1598,187 @@ fn deltanet_gates_match_ssm_gates() {
     }
 }
 
+/// Pure-f32 host reference of the chunked-WY Gated DeltaNet (CK = 16) from issue #264. This is the chunked algorithm
+/// itself (not a wrapper around the sequential loop): Gram KK/QK, decayed lower-triangular L, forward substitution for
+/// (I + L)^-1 diag(beta), K S / Q S, residual, Delta, output and state update, with zero padding for a partial chunk.
+/// Layouts match the device path: y token-major [q | k | v]; beta/g [T][nv] already gated; state [nv][dv][dk].
+#[allow(clippy::too_many_arguments)]
+fn deltanet_wy_cpu(y: &[f32], beta: &[f32], g: &[f32], s0: &[f32], nk: usize, nv: usize, interleave: bool,
+                   dk: usize, dv: usize, scale: f32, t: usize, ych: usize) -> (Vec<f32>, Vec<f32>) {
+    const CK: usize = 16;
+    let mut s = s0.to_vec();
+    let mut o = vec![0.0f32; t * nv * dv];
+    for t0 in (0..t).step_by(CK) {
+        let n = (t - t0).min(CK);
+        for vh in 0..nv {
+            let kh = if interleave { vh / (nv / nk) } else { vh % nk };
+            let mut q = vec![0.0f32; CK * dk];
+            let mut k = vec![0.0f32; CK * dk];
+            let mut v = vec![0.0f32; CK * dv];
+            let mut b = [0.0f32; CK];
+            let mut gg = [0.0f32; CK];
+            for r in 0..n {
+                let yt = &y[(t0 + r) * ych..];
+                q[r * dk..(r + 1) * dk].copy_from_slice(&yt[kh * dk..(kh + 1) * dk]);
+                k[r * dk..(r + 1) * dk].copy_from_slice(&yt[nk * dk + kh * dk..nk * dk + (kh + 1) * dk]);
+                v[r * dv..(r + 1) * dv].copy_from_slice(&yt[2 * nk * dk + vh * dv..2 * nk * dk + (vh + 1) * dv]);
+                b[r] = beta[(t0 + r) * nv + vh];
+                gg[r] = g[(t0 + r) * nv + vh];
+            }
+            let mut gsum = [0.0f32; CK];
+            let mut acc = 0.0f32;
+            for r in 0..CK { acc += gg[r]; gsum[r] = acc; }
+            let last = gsum[CK - 1];
+            let mut prefix = [0.0f32; CK];
+            let mut suffix = [0.0f32; CK];
+            for r in 0..CK {
+                prefix[r] = gsum[r].exp();
+                suffix[r] = (last - gsum[r]).exp();
+            }
+            let decay = last.exp();
+            let mut kk = [[0.0f32; CK]; CK];
+            let mut qk = [[0.0f32; CK]; CK];
+            for r in 0..CK {
+                for c in 0..=r {
+                    let mut sk = 0.0f32;
+                    let mut sq = 0.0f32;
+                    for i in 0..dk {
+                        sk += k[r * dk + i] * k[c * dk + i];
+                        sq += q[r * dk + i] * k[c * dk + i];
+                    }
+                    kk[r][c] = sk;
+                    qk[r][c] = sq;
+                }
+            }
+            let mut lower = [[0.0f32; CK]; CK];
+            let mut mqk = [[0.0f32; CK]; CK];
+            for r in 0..CK {
+                for c in 0..=r {
+                    let d = (gsum[r] - gsum[c]).exp();
+                    if r > c { lower[r][c] = b[r] * d * kk[r][c]; }
+                    mqk[r][c] = d * qk[r][c];
+                }
+            }
+            let mut inv = [[0.0f32; CK]; CK];
+            for c in 0..CK {
+                for r in 0..CK {
+                    let mut val = if r == c { 1.0f32 } else { 0.0f32 };
+                    for j in 0..r { val -= lower[r][j] * inv[j][c]; }
+                    inv[r][c] = val;
+                }
+            }
+            let mut solve = [[0.0f32; CK]; CK];
+            for r in 0..CK {
+                for c in 0..CK { solve[r][c] = inv[r][c] * b[c]; }
+            }
+            let mut pred = vec![0.0f32; CK * dv];
+            let mut hist = vec![0.0f32; CK * dv];
+            for r in 0..CK {
+                for j in 0..dv {
+                    let mut p = 0.0f32;
+                    let mut h = 0.0f32;
+                    for i in 0..dk {
+                        let sv = s[(vh * dv + j) * dk + i];
+                        p += k[r * dk + i] * sv;
+                        h += q[r * dk + i] * sv;
+                    }
+                    pred[r * dv + j] = p;
+                    hist[r * dv + j] = h;
+                }
+            }
+            let mut rres = vec![0.0f32; CK * dv];
+            for r in 0..CK {
+                for j in 0..dv { rres[r * dv + j] = v[r * dv + j] - prefix[r] * pred[r * dv + j]; }
+            }
+            let mut delta = vec![0.0f32; CK * dv];
+            for r in 0..CK {
+                for j in 0..dv {
+                    let mut d = 0.0f32;
+                    for c in 0..CK { d += solve[r][c] * rres[c * dv + j]; }
+                    delta[r * dv + j] = d;
+                }
+            }
+            for r in 0..n {
+                for j in 0..dv {
+                    let mut m = 0.0f32;
+                    for c in 0..CK { m += mqk[r][c] * delta[c * dv + j]; }
+                    o[(t0 + r) * nv * dv + vh * dv + j] = scale * (prefix[r] * hist[r * dv + j] + m);
+                }
+            }
+            for j in 0..dv {
+                for i in 0..dk {
+                    let mut u = 0.0f32;
+                    for r in 0..CK { u += (suffix[r] * delta[r * dv + j]) * k[r * dk + i]; }
+                    let idx = (vh * dv + j) * dk + i;
+                    s[idx] = decay * s[idx] + u;
+                }
+            }
+        }
+    }
+    (o, s)
+}
+
+/// Sequential CPU recurrence (the formula in `deltanet_chunk_matches_steps`), used as the reference for the host WY
+/// implementation.
+#[allow(clippy::too_many_arguments)]
+fn deltanet_seq_cpu(y: &[f32], beta: &[f32], g: &[f32], s0: &[f32], nk: usize, nv: usize, interleave: bool,
+                    dk: usize, dv: usize, scale: f32, t: usize, ych: usize) -> (Vec<f32>, Vec<f32>) {
+    let mut s = s0.to_vec();
+    let mut o = vec![0.0f32; t * nv * dv];
+    for tok in 0..t {
+        let yt = &y[tok * ych..];
+        for vh in 0..nv {
+            let kh = if interleave { vh / (nv / nk) } else { vh % nk };
+            let q = &yt[kh * dk..kh * dk + dk];
+            let k = &yt[nk * dk + kh * dk..nk * dk + kh * dk + dk];
+            let decay = g[tok * nv + vh].exp();
+            let b = beta[tok * nv + vh];
+            for j in 0..dv {
+                let row = &mut s[(vh * dv + j) * dk..(vh * dv + j + 1) * dk];
+                for x in row.iter_mut() { *x *= decay; }
+                let sk: f32 = row.iter().zip(k).map(|(a, b)| a * b).sum();
+                let d = b * (yt[2 * nk * dk + vh * dv + j] - sk);
+                for (x, kk) in row.iter_mut().zip(k) { *x += d * kk; }
+                let oq: f32 = row.iter().zip(q).map(|(a, b)| a * b).sum();
+                o[tok * nv * dv + vh * dv + j] = scale * oq;
+            }
+        }
+    }
+    (o, s)
+}
+
+/// CPU-only: the pure-f32 chunked-WY host reference matches the sequential CPU recurrence on small shapes, both
+/// interleave mappings, T = 15/16/17/37/64 (partial chunks), with a nonzero initial state; also checks exact partial
+/// chunk padding (the T=17 prefix output equals T=16 bit for bit).
+#[test]
+fn deltanet_wy_reference_matches_sequential_cpu() {
+    let (nk, nv, dk, dv) = (2, 4, 128, 128);
+    let ych = 2 * nk * dk + nv * dv;
+    for ilv in [false, true] {
+        for t in [15, 16, 17, 37, 64] {
+            let y: Vec<f32> = xs(t * ych).iter().map(|v| 0.1 * v).collect();
+            let beta: Vec<f32> = xs(t * nv).iter().map(|v| 0.5 + 0.4 * v).collect();
+            let g: Vec<f32> = xs(t * nv + 1)[1..].iter().map(|v| -0.2 * v.abs()).collect();
+            let s0: Vec<f32> = xs(nv * dv * dk + 2)[2..].iter().map(|v| 0.1 * v).collect();
+            let (o_wy, s_wy) = deltanet_wy_cpu(&y, &beta, &g, &s0, nk, nv, ilv, dk, dv, 0.5, t, ych);
+            let (o_seq, s_seq) = deltanet_seq_cpu(&y, &beta, &g, &s0, nk, nv, ilv, dk, dv, 0.5, t, ych);
+            let (eo, es) = (rel_l2(&o_wy, &o_seq), rel_l2(&s_wy, &s_seq));
+            eprintln!("deltanet wy cpu ilv {ilv} T {t}: out {eo:.2e}, state {es:.2e}");
+            assert!(eo <= 1e-5 && es <= 1e-5, "ilv {ilv} T {t}: out {eo}, state {es}");
+            assert!(o_wy.iter().all(|v| v.is_finite()) && s_wy.iter().all(|v| v.is_finite()), "ilv {ilv} T {t}: non-finite");
+        }
+    }
+    // Partial last chunk: T=17 must not change the first 16 tokens' outputs of the T=16 prefix.
+    let t17 = 17;
+    let y: Vec<f32> = xs(t17 * ych).iter().map(|v| 0.1 * v).collect();
+    let beta: Vec<f32> = xs(t17 * nv).iter().map(|v| 0.5 + 0.4 * v).collect();
+    let g: Vec<f32> = xs(t17 * nv + 1)[1..].iter().map(|v| -0.2 * v.abs()).collect();
+    let s0: Vec<f32> = xs(nv * dv * dk + 2)[2..].iter().map(|v| 0.1 * v).collect();
+    let (o17, _) = deltanet_wy_cpu(&y, &beta, &g, &s0, nk, nv, false, dk, dv, 0.5, t17, ych);
+    let (o16, _) = deltanet_wy_cpu(&y[..16 * ych], &beta[..16 * nv], &g[..16 * nv], &s0, nk, nv, false, dk, dv, 0.5, 16, ych);
+    assert_eq!(o17[..16 * nv * dv], o16[..], "T=17 prefix output differs from T=16 (partial-chunk padding)");
+}
+
 /// GPU test (ignored): CUDA `deltanet_seq_lb2` (relaxed `__launch_bounds__(256, 2)`) produces bit-identical output,
 /// final state and snapshots to legacy `deltanet_seq` on the Qwen4 prefill shape (nk 16, nv 32, dk 128, dv 128,
 /// T 4096). Both variants are forced in one process through the test hook, bypassing the grid-aware selection.
@@ -1637,6 +1818,255 @@ fn deltanet_lb2_matches_legacy() {
     assert_eq!(do_, 0, "deltanet_seq_lb2 output differs from legacy in {do_} of {} bits", o0.len());
     assert_eq!(ds_, 0, "deltanet_seq_lb2 final state differs from legacy in {ds_} of {} bits", s0.len());
     assert_eq!(dn, 0, "deltanet_seq_lb2 snapshots differ from legacy in {dn} of {} bits", n0.len());
+}
+
+/// GPU test (ignored): chunked-WY DeltaNet matches the legacy `deltanet_seq_lb2` scan on the Qwen4 prefill shape
+/// (nk 16, nv 32, dk = dv = 128, T 4096) and the small shape (nk 2, nv 4, T 37), both interleave mappings, nonzero
+/// initial state. Prints rel_l2, max abs difference and bit-difference counts; HMMA tolerance 2e-3, forced f32
+/// fallback tolerance 1e-5.
+/// `cargo test --locked --test kernels deltanet_wy_matches_legacy -- --ignored --nocapture`
+#[test]
+#[ignore = "GPU: chunked-WY DeltaNet parity vs legacy scan"]
+fn deltanet_wy_matches_legacy() {
+    let gpu_own = match Gpu::new(0) {
+        Ok(g) => g,
+        Err(e) => { eprintln!("SKIP: cuda: {e:#}"); return; }
+    };
+    let gpu: &dyn Backend = &gpu_own;
+    for &(nk, nv, dk, dv, t) in &[(16usize, 32usize, 128usize, 128usize, 4096usize), (2, 4, 128, 128, 37)] {
+        let ych = 2 * nk * dk + nv * dv;
+        let y: Vec<f32> = xs(t * ych).iter().map(|v| 0.1 * v).collect();
+        let beta: Vec<f32> = xs(t * nv).iter().map(|v| 0.5 + 0.4 * v).collect();
+        let g: Vec<f32> = xs(t * nv + 1)[1..].iter().map(|v| -0.2 * v.abs()).collect();
+        let s_init: Vec<f32> = xs(nv * dv * dk + 2)[2..].iter().map(|v| 0.1 * v).collect();
+        let (dy, db, dg) = (up(gpu, &y), up(gpu, &beta), up(gpu, &g));
+        let scale = 1.0f32 / (dk as f32).sqrt();
+        for ilv in [false, true] {
+            let run = |kind: &str| -> (Vec<f32>, Vec<f32>) {
+                let ds = up(gpu, &s_init);
+                let out = gpu.zeros::<f32>(t * nv * dv).unwrap();
+                match kind {
+                    "legacy" => gpu_own.test_deltanet_kernel("deltanet_seq_lb2", dy.addr(), ds.addr(), db.addr(), dg.addr(),
+                                                             0, 0, out.addr(), nk, nv, ilv, dk, dv, scale, t, ych, 0, 0).unwrap(),
+                    "wy" => gpu_own.test_deltanet_wy(dy.addr(), ds.addr(), db.addr(), dg.addr(), out.addr(),
+                                                     nk, nv, ilv, dk, dv, scale, t, ych, false).unwrap(),
+                    "fallback" => gpu_own.test_deltanet_wy(dy.addr(), ds.addr(), db.addr(), dg.addr(), out.addr(),
+                                                           nk, nv, ilv, dk, dv, scale, t, ych, true).unwrap(),
+                    _ => unreachable!(),
+                }
+                gpu.sync().unwrap();
+                (down::<f32>(gpu, &out), down::<f32>(gpu, &ds))
+            };
+            let (o0, s0) = run("legacy");
+            let (o1, s1) = run("wy");
+            let (o2, s2) = run("fallback");
+            let stats = |a: &[f32], b: &[f32]| {
+                let e = rel_l2(a, b);
+                let mx = a.iter().zip(b).fold(0.0f32, |m, (x, y)| m.max((x - y).abs()));
+                let bits = a.iter().zip(b).filter(|(x, y)| x.to_bits() != y.to_bits()).count();
+                (e, mx, bits)
+            };
+            let (eo, mo, bo) = stats(&o1, &o0);
+            let (es, ms, bs) = stats(&s1, &s0);
+            let (eo2, mo2, _) = stats(&o2, &o0);
+            let (es2, ms2, _) = stats(&s2, &s0);
+            eprintln!("deltanet wy vs legacy (nk {nk} nv {nv} dk {dk} dv {dv} T {t} ilv {ilv}): wy out rel_l2 {eo:.2e} max {mo:.2e} {bo}/{} bits, state rel_l2 {es:.2e} max {ms:.2e} {bs}/{} bits; fallback out rel_l2 {eo2:.2e} max {mo2:.2e}, state rel_l2 {es2:.2e} max {ms2:.2e}",
+                      o1.len(), s1.len());
+            assert!(o1.iter().all(|v| v.is_finite()) && s1.iter().all(|v| v.is_finite()),
+                    "nk {nk} T {t} ilv {ilv}: WY produced non-finite output/state");
+            assert!(eo <= 2e-3 && es <= 2e-3,
+                    "nk {nk} T {t} ilv {ilv}: WY rel_l2 out {eo}, state {es} above 2e-3");
+            assert!(eo2 <= 1e-5 && es2 <= 1e-5,
+                    "nk {nk} T {t} ilv {ilv}: forced f32 fallback rel_l2 out {eo2}, state {es2} above 1e-5");
+        }
+    }
+}
+
+/// GPU test (ignored): chunked-WY DeltaNet edge cases on small shapes: T = 1/15/16/17/37, near-zero inputs, large
+/// negative decays, positive overflow decays, NaN/Inf injection. Checks no crash, finite/NaN pattern consistent with
+/// legacy and that invalid operands take the scalar fallback (bitwise equal to the forced fallback hook).
+/// `cargo test --locked --test kernels deltanet_wy_edge_cases -- --ignored --nocapture`
+#[test]
+#[ignore = "GPU: chunked-WY DeltaNet edge cases"]
+fn deltanet_wy_edge_cases() {
+    let gpu_own = match Gpu::new(0) {
+        Ok(g) => g,
+        Err(e) => { eprintln!("SKIP: cuda: {e:#}"); return; }
+    };
+    let gpu: &dyn Backend = &gpu_own;
+    let (nk, nv, dk, dv) = (2usize, 4usize, 128usize, 128usize);
+    let ych = 2 * nk * dk + nv * dv;
+    let scale = 1.0f32 / (dk as f32).sqrt();
+    let run = |y: &[f32], beta: &[f32], g: &[f32], s0: &[f32], t: usize, ilv: bool, kind: &str| -> (Vec<f32>, Vec<f32>) {
+        let (dy, db, dg) = (up(gpu, y), up(gpu, beta), up(gpu, g));
+        let ds = up(gpu, s0);
+        let out = gpu.zeros::<f32>(t * nv * dv).unwrap();
+        match kind {
+            "legacy" => gpu_own.test_deltanet_kernel("deltanet_seq_lb2", dy.addr(), ds.addr(), db.addr(), dg.addr(),
+                                                     0, 0, out.addr(), nk, nv, ilv, dk, dv, scale, t, ych, 0, 0).unwrap(),
+            "wy" => gpu_own.test_deltanet_wy(dy.addr(), ds.addr(), db.addr(), dg.addr(), out.addr(),
+                                             nk, nv, ilv, dk, dv, scale, t, ych, false).unwrap(),
+            "fallback" => gpu_own.test_deltanet_wy(dy.addr(), ds.addr(), db.addr(), dg.addr(), out.addr(),
+                                                   nk, nv, ilv, dk, dv, scale, t, ych, true).unwrap(),
+            _ => unreachable!(),
+        }
+        gpu.sync().unwrap();
+        (down::<f32>(gpu, &out), down::<f32>(gpu, &ds))
+    };
+    let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+    let check_pattern = |what: &str, a: &[f32], b: &[f32]| {
+        assert_eq!(a.len(), b.len(), "{what}: length");
+        for (i, (x, y)) in a.iter().zip(b).enumerate() {
+            assert_eq!(x.is_nan(), y.is_nan(), "{what}[{i}]: NaN pattern {x} vs {y}");
+            assert_eq!(x.is_finite(), y.is_finite(), "{what}[{i}]: finite pattern {x} vs {y}");
+        }
+    };
+    let base = |t: usize| {
+        let y: Vec<f32> = xs(t * ych).iter().map(|v| 0.1 * v).collect();
+        let beta: Vec<f32> = xs(t * nv).iter().map(|v| 0.5 + 0.4 * v).collect();
+        let g: Vec<f32> = xs(t * nv + 1)[1..].iter().map(|v| -0.2 * v.abs()).collect();
+        let s0: Vec<f32> = xs(nv * dv * dk + 2)[2..].iter().map(|v| 0.1 * v).collect();
+        (y, beta, g, s0)
+    };
+    // 1. Short and partial-chunk lengths through the forced test hook (the dispatch threshold keeps short calls legacy).
+    for t in [1usize, 15, 16, 17, 37] {
+        for ilv in [false, true] {
+            let (y, beta, g, s0) = base(t);
+            let (o0, s0v) = run(&y, &beta, &g, &s0, t, ilv, "legacy");
+            let (o1, s1v) = run(&y, &beta, &g, &s0, t, ilv, "wy");
+            let (o2, s2v) = run(&y, &beta, &g, &s0, t, ilv, "fallback");
+            let (eo, es) = (rel_l2(&o1, &o0), rel_l2(&s1v, &s0v));
+            let (eo2, es2) = (rel_l2(&o2, &o0), rel_l2(&s2v, &s0v));
+            eprintln!("deltanet wy edge T {t} ilv {ilv}: wy out {eo:.2e} state {es:.2e}; fallback out {eo2:.2e} state {es2:.2e}");
+            assert!(o1.iter().all(|v| v.is_finite()) && s1v.iter().all(|v| v.is_finite()), "T {t}: non-finite WY");
+            assert!(eo <= 2e-3 && es <= 2e-3, "T {t} ilv {ilv}: WY out {eo} state {es}");
+            assert!(eo2 <= 1e-5 && es2 <= 1e-5, "T {t} ilv {ilv}: fallback out {eo2} state {es2}");
+        }
+    }
+    // 2. Near-zero inputs and state (the f16 packet/state packing underflows; scalar fallback keeps it finite).
+    {
+        let t = 17;
+        let (y0, beta, g, s00) = base(t);
+        let y: Vec<f32> = y0.iter().map(|v| 1e-12 * v).collect();
+        let s0: Vec<f32> = s00.iter().map(|v| 1e-12 * v).collect();
+        let (o0, s0v) = run(&y, &beta, &g, &s0, t, false, "legacy");
+        let (o1, s1v) = run(&y, &beta, &g, &s0, t, false, "wy");
+        let (eo, es) = (rel_l2(&o1, &o0), rel_l2(&s1v, &s0v));
+        eprintln!("deltanet wy edge near-zero: out {eo:.2e} state {es:.2e}");
+        assert!(o1.iter().all(|v| v.is_finite()) && s1v.iter().all(|v| v.is_finite()), "near-zero: non-finite WY");
+        assert!(eo <= 1e-4 && es <= 1e-4, "near-zero: out {eo} state {es}");
+    }
+    // 3. Large negative decays (prefixes underflow to zero/subnormal, control stays finite and HMMA runs).
+    {
+        let t = 37;
+        let (y, beta, g0, s0) = base(t);
+        let g: Vec<f32> = g0.iter().map(|v| -100.0 + 0.001 * v).collect();
+        let (o0, s0v) = run(&y, &beta, &g, &s0, t, true, "legacy");
+        let (o1, s1v) = run(&y, &beta, &g, &s0, t, true, "wy");
+        let (eo, es) = (rel_l2(&o1, &o0), rel_l2(&s1v, &s0v));
+        eprintln!("deltanet wy edge large-negative-decay: out {eo:.2e} state {es:.2e}");
+        assert!(o1.iter().all(|v| v.is_finite()) && s1v.iter().all(|v| v.is_finite()), "large decay: non-finite WY");
+        assert!(eo <= 2e-3 && es <= 2e-3, "large decay: out {eo} state {es}");
+    }
+    // 4. Positive overflow decays: control flags fall back to the scalar path (bitwise equal to forced fallback).
+    {
+        let t = 17;
+        let (y, beta, _, s0) = base(t);
+        let g = vec![100.0f32; t * nv];
+        let (o0, s0v) = run(&y, &beta, &g, &s0, t, false, "legacy");
+        let (o1, s1v) = run(&y, &beta, &g, &s0, t, false, "wy");
+        let (o2, s2v) = run(&y, &beta, &g, &s0, t, false, "fallback");
+        assert_eq!(bits(&o1), bits(&o2), "overflow decay: WY did not take the scalar fallback (output)");
+        assert_eq!(bits(&s1v), bits(&s2v), "overflow decay: WY did not take the scalar fallback (state)");
+        check_pattern("overflow decay output", &o1, &o0);
+        check_pattern("overflow decay state", &s1v, &s0v);
+    }
+    // 5. NaN/Inf injection: invalid operands must take the scalar fallback and keep the legacy finite/NaN pattern.
+    {
+        let t = 17;
+        let (y, beta, g, s0) = base(t);
+        // beta = NaN everywhere -> control flags bad for every value head and chunk.
+        let bnan = vec![f32::NAN; t * nv];
+        let (o0, s0v) = run(&y, &bnan, &g, &s0, t, false, "legacy");
+        let (o1, s1v) = run(&y, &bnan, &g, &s0, t, false, "wy");
+        let (o2, s2v) = run(&y, &bnan, &g, &s0, t, false, "fallback");
+        assert_eq!(bits(&o1), bits(&o2), "beta NaN: WY did not take the scalar fallback (output)");
+        assert_eq!(bits(&s1v), bits(&s2v), "beta NaN: WY did not take the scalar fallback (state)");
+        check_pattern("beta NaN output", &o1, &o0);
+        check_pattern("beta NaN state", &s1v, &s0v);
+        // y q = Inf everywhere -> q/k packet invalid for every key head and chunk.
+        let mut yinf = y.clone();
+        for tok in 0..t {
+            for kh in 0..nk { yinf[tok * ych + kh * dk] = f32::INFINITY; }
+        }
+        let (o0, s0v) = run(&yinf, &beta, &g, &s0, t, false, "legacy");
+        let (o1, s1v) = run(&yinf, &beta, &g, &s0, t, false, "wy");
+        let (o2, s2v) = run(&yinf, &beta, &g, &s0, t, false, "fallback");
+        assert_eq!(bits(&o1), bits(&o2), "y Inf: WY did not take the scalar fallback (output)");
+        assert_eq!(bits(&s1v), bits(&s2v), "y Inf: WY did not take the scalar fallback (state)");
+        check_pattern("y Inf output", &o1, &o0);
+        check_pattern("y Inf state", &s1v, &s0v);
+        // Localized NaN in one q element: no crash, pattern matches legacy.
+        let mut ynan = y.clone();
+        ynan[5 * ych] = f32::NAN;
+        let (o0, s0v) = run(&ynan, &beta, &g, &s0, t, false, "legacy");
+        let (o1, s1v) = run(&ynan, &beta, &g, &s0, t, false, "wy");
+        check_pattern("localized NaN output", &o1, &o0);
+        check_pattern("localized NaN state", &s1v, &s0v);
+        // g = Inf everywhere -> control flags bad for every value head and chunk.
+        let ginf = vec![f32::INFINITY; t * nv];
+        let (o0, s0v) = run(&y, &beta, &ginf, &s0, t, false, "legacy");
+        let (o1, s1v) = run(&y, &beta, &ginf, &s0, t, false, "wy");
+        let (o2, s2v) = run(&y, &beta, &ginf, &s0, t, false, "fallback");
+        assert_eq!(bits(&o1), bits(&o2), "g Inf: WY did not take the scalar fallback (output)");
+        assert_eq!(bits(&s1v), bits(&s2v), "g Inf: WY did not take the scalar fallback (state)");
+        check_pattern("g Inf output", &o1, &o0);
+        check_pattern("g Inf state", &s1v, &s0v);
+    }
+}
+
+/// GPU test (ignored): standalone DeltaNet layer bench, Qwen4 shape (nk 16, nv 32, dk = dv = 128, T 4096), 50 timed
+/// calls of legacy `deltanet_seq_lb2` vs chunked-WY in the same process. Prints ms/layer and speedup; no timing
+/// assertion (the acceptance gate is recorded by the Reviewer).
+/// `cargo test --locked --test kernels deltanet_wy_bench -- --ignored --nocapture`
+#[test]
+#[ignore = "GPU: chunked-WY DeltaNet standalone bench (Qwen4 shape)"]
+fn deltanet_wy_bench() {
+    let gpu_own = match Gpu::new(0) {
+        Ok(g) => g,
+        Err(e) => { eprintln!("SKIP: cuda: {e:#}"); return; }
+    };
+    let gpu: &dyn Backend = &gpu_own;
+    let (nk, nv, dk, dv, t) = (16usize, 32usize, 128usize, 128usize, 4096usize);
+    let ych = 2 * nk * dk + nv * dv;
+    let y: Vec<f32> = xs(t * ych).iter().map(|v| 0.1 * v).collect();
+    let beta: Vec<f32> = xs(t * nv).iter().map(|v| 0.5 + 0.4 * v).collect();
+    let g: Vec<f32> = xs(t * nv + 1)[1..].iter().map(|v| -0.2 * v.abs()).collect();
+    let s_init: Vec<f32> = xs(nv * dv * dk + 2)[2..].iter().map(|v| 0.1 * v).collect();
+    let (dy, db, dg) = (up(gpu, &y), up(gpu, &beta), up(gpu, &g));
+    let scale = 1.0f32 / (dk as f32).sqrt();
+    let ds0 = up(gpu, &s_init);
+    let out0 = gpu.zeros::<f32>(t * nv * dv).unwrap();
+    let ds1 = up(gpu, &s_init);
+    let out1 = gpu.zeros::<f32>(t * nv * dv).unwrap();
+    let legacy = || gpu_own.test_deltanet_kernel("deltanet_seq_lb2", dy.addr(), ds0.addr(), db.addr(), dg.addr(), 0, 0,
+                                                 out0.addr(), nk, nv, false, dk, dv, scale, t, ych, 0, 0).unwrap();
+    let wy = || gpu_own.test_deltanet_wy(dy.addr(), ds1.addr(), db.addr(), dg.addr(), out1.addr(),
+                                         nk, nv, false, dk, dv, scale, t, ych, false).unwrap();
+    for _ in 0..3 { legacy(); }
+    for _ in 0..3 { wy(); }
+    gpu.sync().unwrap();
+    let reps = 50;
+    let t0 = std::time::Instant::now();
+    for _ in 0..reps { legacy(); }
+    gpu.sync().unwrap();
+    let legacy_ms = t0.elapsed().as_secs_f64() * 1000.0 / reps as f64;
+    let t1 = std::time::Instant::now();
+    for _ in 0..reps { wy(); }
+    gpu.sync().unwrap();
+    let wy_ms = t1.elapsed().as_secs_f64() * 1000.0 / reps as f64;
+    eprintln!("deltanet wy bench (nk {nk} nv {nv} dk {dk} dv {dv} T {t}, {reps} calls): legacy lb2 {legacy_ms:.3} ms/layer, wy {wy_ms:.3} ms/layer, speedup {:.2}x",
+              legacy_ms / wy_ms);
 }
 
 /// Chunked causal conv (conv_seq + conv_state) equals T single-token conv_silu steps, also for T < kernel width - 1.

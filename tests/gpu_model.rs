@@ -304,6 +304,59 @@ fn qwen4_gpu_matches_cpu() {
     spec_matches_greedy(&m, &tok);
 }
 
+/// Qwen4 full-model prefill parity for the opt-in chunked-WY DeltaNet path (issue #264): flag off vs on, prompt at
+/// least 128 tokens so the WY dispatch threshold is reached, plus one greedy decode step after each prefill (legacy
+/// decode reading the WY state). Reports max |dlogit|/argmax and uses the same 10%-of-range bound as the other Qwen4
+/// GPU-vs-CPU checks.
+#[test]
+fn deltanet_wy_qwen4_prefill_parity() {
+    let gpu_lock = common::gpu_lock();
+    let Some(p) = common::qwen4_path() else { return };
+    if common::backend("cuda").is_none() { return; }
+    let g = Gguf::open(&p).unwrap();
+    let m = Model::load(&g).unwrap();
+    let tok = Tokenizer::from_gguf(&g).unwrap();
+    let text = "Rust is a multi-paradigm, general-purpose programming language that emphasizes performance, type safety, \
+                and concurrency. It enforces memory safety, meaning that all references point to valid memory, without \
+                a garbage collector. To simultaneously enforce memory safety and prevent data races, its borrow checker \
+                tracks the object lifetime of all references in a program during compilation. Rust was influenced by";
+    let mut ids = tok.encode(text).unwrap();
+    while ids.len() < 160 {
+        let add = ids[..64.min(ids.len())].to_vec();
+        ids.extend_from_slice(&add);
+    }
+    assert!(ids.len() >= 128, "prompt {} tokens", ids.len());
+    let run = || -> (Vec<f32>, Vec<f32>) {
+        let gpu = common::backend("cuda").expect("cuda backend");
+        let mut gm = GpuModel::load(&m, gpu, 512, 256, 512 << 20, 1).unwrap();
+        gm.adapt_every = 0;
+        gm.short = 0;
+        let logits = gm.prefill(&ids).unwrap();
+        let next = ops::argmax(&logits) as u32;
+        let step = gm.step(next).unwrap();
+        (logits, step)
+    };
+    let (fallback, fallback_step) = {
+        let _off = common::EnvVar::set(&gpu_lock, "STRATA_DELTANET_WY", "0");
+        run()
+    };
+    let (wy, wy_step) = {
+        let _on = common::EnvVar::set(&gpu_lock, "STRATA_DELTANET_WY", "1");
+        run()
+    };
+    let cmp = |name: &str, a: &[f32], b: &[f32]| {
+        let range = b.iter().fold(f32::MIN, |x, &y| x.max(y)) - b.iter().fold(f32::MAX, |x, &y| x.min(y));
+        let diff = a.iter().zip(b).fold(0f32, |x, (p, q)| x.max((p - q).abs()));
+        eprintln!("deltanet wy qwen4 prefill parity {name}: argmax {} vs {}, max |dlogit| {diff:.4} (range {range:.2})",
+                  ops::argmax(a), ops::argmax(b));
+        assert!(a.iter().all(|v| v.is_finite()) && b.iter().all(|v| v.is_finite()), "{name}: non-finite logits");
+        assert!(b[ops::argmax(a)] >= b[ops::argmax(b)] - 2.0 * diff, "{name}: argmax {} vs {} too far", ops::argmax(a), ops::argmax(b));
+        assert!(diff <= 0.1 * range, "{name}: {diff} vs range {range}");
+    };
+    cmp("prefill", &wy, &fallback);
+    cmp("decode-after-wy", &wy_step, &fallback_step);
+}
+
 /// An image prompt drops the MTP head. The states the prompt cache kept with it (a parked system prompt, the stash)
 /// hold the head's buffers, so they must not come back after that: a prompt that starts with such a system prompt
 /// failed with "saved state does not fit". The image prompt (here without images) gets the logits of a fresh prefill.
