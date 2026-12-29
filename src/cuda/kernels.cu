@@ -5317,6 +5317,497 @@ extern "C" __global__ void LB NAME(const float* y, float* S, const float* beta, 
 DELTANET_SEQ(deltanet_seq, DELTANET_LB)
 DELTANET_SEQ(deltanet_seq_lb2, DELTANET_LB2_LB)
 
+// ---- chunked-WY Gated DeltaNet (issue #264, opt-in prefill path) ----
+// Two kernels share a growable work buffer. deltanet_wy_prepare builds, per (key head, 16-token chunk), the f16 q/k
+// packet and, per (value head, chunk), the cumulative decays and (I + L)^-1 diag(beta) control; deltanet_wy_chunk
+// carries the FP32 state [nv][dv][dk] across chunks in shared memory. Inputs are the existing post-conv/post-L2 y and
+// post-ssm_gates beta/g (dt_bias/a are not applied here). The host dispatch guard enforces dk = dv = 128, nv = 2 * nk,
+// no snapshots and sm_70. Exact expf is used for every decay (never __expf/ex2.approx). On Volta with GEMM_TC the
+// Gram and recurrence products use mma.sync.m8n8k4 with exact power-of-two f16 operand scaling; any invalid/non-finite
+// or inexact operand falls back to the scalar f32 per-chunk scan, which is also the only path on other architectures.
+#define WY_CK 16
+#define WY_DK 128
+#define WY_DV 128
+#define WY_STRIPE 32
+struct alignas(16) WyQkChunk {
+    u16 q[WY_CK * WY_DK];
+    u16 k[WY_CK * WY_DK];
+    int exp_q;
+    int exp_k;
+    int flags;  // bit 0: q/k f16 packet is exact for every element
+    int pad;
+};
+struct alignas(16) WyControl {
+    float solve[WY_CK * WY_CK];
+    float mqk[WY_CK * WY_CK];
+    float prefix[WY_CK];
+    float suffix[WY_CK];
+    float decay;
+    int flags;  // bit 0: decays, Gram and solve are finite/valid
+    int pad[2];
+};
+static_assert(sizeof(WyQkChunk) == 8208, "WyQkChunk layout");
+static_assert(sizeof(WyControl) == 2192, "WyControl layout");
+static_assert(sizeof(WyQkChunk) % 16 == 0 && sizeof(WyControl) % 16 == 0, "Wy packet alignment");
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700 && __CUDA_ARCH__ < 800 && GEMM_TC && !STRATA_HIP
+#define WY_HMMA 1
+#else
+#define WY_HMMA 0
+#endif
+
+__device__ __forceinline__ bool wy_isfinite(float x) { return x == x && fabsf(x) != __uint_as_float(0x7f800000u); }
+__device__ __forceinline__ float wy_pow2(int e) { return __uint_as_float((u32)(127 + e) << 23); }
+// e so max_abs * 2^e lies in [2^14, 2^15); ok = 0 for non-finite, subnormal or out-of-range magnitudes.
+__device__ __forceinline__ int wy_exp_for_max(float max_abs, int& ok) {
+    if (!wy_isfinite(max_abs)) { ok = 0; return 0; }
+    if (max_abs == 0.0f) return 0;
+    u32 u = __float_as_uint(max_abs);
+    int e2 = (int)((u >> 23) & 0xFFu);
+    if (e2 == 0 || e2 == 255) { ok = 0; return 0; }
+    int e = 141 - e2;
+    if (e < -100 || e > 100) { ok = 0; e = e < -100 ? -100 : 100; }
+    return e;
+}
+// Encode x * 2^e as f16. A non-zero operand must land in f16's normal range (finite code, exponent bits non-zero):
+// subnormal/zero codes mean underflow or a wide spread and trigger the scalar fallback. For values that are normal
+// in f16 themselves, the scaled/unscaled code must equal the direct f16 rounding of x exactly; a direct-subnormal
+// operand is allowed when its scaled code is normal, since the power-of-two scaling then carries more precision.
+__device__ __forceinline__ u16 wy_code(float x, float scale, float inv, int& bad) {
+    u16 code = f2h(x * scale);
+    float h = h2f(code);
+    if (!wy_isfinite(x) || !wy_isfinite(h) || (x != 0.0f && (code & 0x7C00u) == 0u)) bad = 1;
+    if (x != 0.0f && fabsf(x) >= 6.103515625e-5f) {
+        float back = h * inv;
+        float ref = h2f(f2h(x));
+        if (back != ref) bad = 1;
+    }
+    return code;
+}
+// Portable block OR using shared memory (HIP has no __syncthreads_or).
+__device__ __forceinline__ int wy_block_or(int v, unsigned int* slot) {
+    __syncthreads();
+    if (threadIdx.x == 0) *slot = 0u;
+    __syncthreads();
+    if (v) atomicOr(slot, 1u);
+    __syncthreads();
+    return (int)*slot;
+}
+#if WY_HMMA
+// C[16][16] = A[16][128] * B[16][128]^T from f16 codes (A scaled by 2^eA, B by 2^eB) on mma.sync.m8n8k4.
+// Warp 0 computes KK (A = K, B = K), warp 1 QK (A = Q, B = K). The four independent computations of mma884 select
+// n8 = c & 1; only lanes with c < 2 store (c >= 2 duplicate for fragment validity).
+__device__ __forceinline__ void wy_gram_hmma(const u16* A, const u16* B, float* out, int eA, int eB, int lane) {
+    int g = lane >> 2, t = lane & 3, c = g & 3, hi = g >> 2;
+    int n8 = c & 1;
+    #pragma unroll
+    for (int m8 = 0; m8 < 2; m8++) {
+        float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        const u16* pa = A + (m8 * 8 + t + 4 * hi) * WY_DK;
+        const u16* pb = B + (n8 * 8 + t + 4 * hi) * WY_DK;
+        #pragma unroll
+        for (int k0 = 0; k0 < WY_DK; k0 += 4)
+            mma884(acc, ld_s32(pa + k0), ld_s32(pa + k0 + 2), ld_s32(pb + k0), ld_s32(pb + k0 + 2));
+        if (c < 2) {
+            int un = -(eA + eB);
+            #pragma unroll
+            for (int p4 = 0; p4 < 2; p4++)
+                #pragma unroll
+                for (int p2 = 0; p2 < 2; p2++)
+                    #pragma unroll
+                    for (int e = 0; e < 2; e++) {
+                        int r = m8 * 8 + (t & 1) + 2 * p2 + 4 * hi;
+                        int col = n8 * 8 + (t & 2) + 4 * p4 + e;
+                        out[r * WY_CK + col] = ldexpf(acc[4 * p4 + 2 * p2 + e], un);
+                    }
+        }
+    }
+}
+#endif
+
+struct alignas(16) WyPrepareShared {
+    WyQkChunk qk;
+    float qf[WY_CK * WY_DK];
+    float kf[WY_CK * WY_DK];
+    float gram[2][WY_CK * WY_CK];
+    float lower[WY_CK * WY_CK];
+    float inv[WY_CK * WY_CK];
+    float beta[WY_CK];
+    float prefix[WY_CK];
+    WyControl ctl;
+    unsigned int flag;
+    int seq_bad;
+};
+static_assert(sizeof(WyPrepareShared) <= 48 * 1024, "WyPrepareShared fits default shared memory");
+
+// grid = (key heads, chunks), block = 256. One block prepares the q/k packet and the per-value-head controls of one
+// 16-token chunk of one key head. q/k are zero-padded past T; beta/g are read only for live tokens (zero-padded).
+extern "C" __global__ void __launch_bounds__(256) deltanet_wy_prepare(
+    const float* y, const float* beta, const float* g, WyQkChunk* qk_out, WyControl* ctl_out,
+    int nk, int nv, int ilv, int T, int ych, int chunks, int force_fallback) {
+    __shared__ WyPrepareShared sh;
+    int tid = threadIdx.x;
+    int kh = blockIdx.x, chunk = blockIdx.y;
+    int t0 = chunk * WY_CK, n = min(WY_CK, T - t0);
+    int G = nv / nk;
+    float lmq = 0.0f, lmk = 0.0f;
+    int badqk = 0;
+    for (int idx = tid; idx < WY_CK * WY_DK; idx += 256) {
+        int r = idx / WY_DK, c = idx % WY_DK;
+        float qv = 0.0f, kv = 0.0f;
+        if (r < n) {
+            const float* yt = y + (size_t)(t0 + r) * ych;
+            qv = yt[kh * WY_DK + c];
+            kv = yt[nk * WY_DK + kh * WY_DK + c];
+        }
+        sh.qf[idx] = qv;
+        sh.kf[idx] = kv;
+        if (!wy_isfinite(qv) || !wy_isfinite(kv)) badqk = 1;
+        lmq = fmaxf(lmq, fabsf(qv));
+        lmk = fmaxf(lmk, fabsf(kv));
+    }
+    float maxq = block_max(lmq), maxk = block_max(lmk);
+    int okq = 1, okk = 1;
+    int exp_q = wy_exp_for_max(maxq, okq), exp_k = wy_exp_for_max(maxk, okk);
+    if (!okq || !okk) badqk = 1;
+    float scale_q = wy_pow2(exp_q), inv_q = wy_pow2(-exp_q);
+    float scale_k = wy_pow2(exp_k), inv_k = wy_pow2(-exp_k);
+    for (int idx = tid; idx < WY_CK * WY_DK; idx += 256) {
+        sh.qk.q[idx] = wy_code(sh.qf[idx], scale_q, inv_q, badqk);
+        sh.qk.k[idx] = wy_code(sh.kf[idx], scale_k, inv_k, badqk);
+    }
+    int packet_bad = wy_block_or(badqk, &sh.flag);
+    if (tid == 0) {
+        sh.qk.exp_q = exp_q;
+        sh.qk.exp_k = exp_k;
+        sh.qk.flags = (packet_bad || force_fallback) ? 0 : 1;
+        sh.qk.pad = 0;
+    }
+    __syncthreads();
+#if WY_HMMA
+    if (!packet_bad) {
+        if (tid < 64) {
+            int w = tid >> 5, lane = tid & 31;
+            wy_gram_hmma(w == 0 ? sh.qk.k : sh.qk.q, sh.qk.k, sh.gram[w], w == 0 ? exp_k : exp_q, exp_k, lane);
+        }
+        __syncthreads();
+    } else
+#endif
+    {
+        int r = tid / WY_CK, c = tid % WY_CK;
+        float kk = 0.0f, qk = 0.0f;
+        const float* kr = sh.kf + r * WY_DK;
+        const float* kc = sh.kf + c * WY_DK;
+        const float* qr = sh.qf + r * WY_DK;
+        for (int i = 0; i < WY_DK; i++) {
+            kk = fmaf(kr[i], kc[i], kk);
+            qk = fmaf(qr[i], kc[i], qk);
+        }
+        sh.gram[0][tid] = kk;
+        sh.gram[1][tid] = qk;
+        __syncthreads();
+    }
+    for (int j = 0; j < G; j++) {
+        int vh = ilv ? kh * G + j : kh + j * nk;
+        if (tid == 0) {
+            int sb = 0;
+            float acc = 0.0f;
+            for (int r = 0; r < WY_CK; r++) {
+                float bv = 0.0f, gv = 0.0f;
+                if (r < n) {
+                    bv = beta[(size_t)(t0 + r) * nv + vh];
+                    gv = g[(size_t)(t0 + r) * nv + vh];
+                }
+                sh.beta[r] = bv;
+                acc += gv;
+                sh.prefix[r] = acc;
+                if (!wy_isfinite(bv) || !wy_isfinite(gv) || !wy_isfinite(acc)) sb = 1;
+            }
+            float last = sh.prefix[WY_CK - 1];
+            float D = expf(last);
+            if (!wy_isfinite(D)) sb = 1;
+            for (int r = 0; r < WY_CK; r++) {
+                float P = expf(sh.prefix[r]);
+                float S = expf(last - sh.prefix[r]);
+                if (!wy_isfinite(P) || !wy_isfinite(S)) sb = 1;
+                sh.ctl.prefix[r] = P;
+                sh.ctl.suffix[r] = S;
+            }
+            sh.ctl.decay = D;
+            sh.ctl.pad[0] = 0;
+            sh.ctl.pad[1] = 0;
+            sh.seq_bad = sb;
+        }
+        __syncthreads();
+        int bad = sh.seq_bad;
+        int r = tid / WY_CK, c = tid % WY_CK;
+        if (r > c) {
+            float dd = expf(sh.prefix[r] - sh.prefix[c]);
+            float lv = sh.beta[r] * dd * sh.gram[0][tid];
+            if (!wy_isfinite(dd) || !wy_isfinite(lv)) bad = 1;
+            sh.lower[tid] = lv;
+        } else sh.lower[tid] = 0.0f;
+        if (r >= c) {
+            float dd = (r == c) ? 1.0f : expf(sh.prefix[r] - sh.prefix[c]);
+            float mv = dd * sh.gram[1][tid];
+            if (!wy_isfinite(dd) || !wy_isfinite(mv)) bad = 1;
+            sh.ctl.mqk[tid] = mv;
+        } else sh.ctl.mqk[tid] = 0.0f;
+        int any_bad = wy_block_or(bad, &sh.flag);
+        int solve_bad = 0;
+        if (tid < WY_CK) {
+            int col = tid;
+            for (int rr = 0; rr < WY_CK; rr++) {
+                float v = rr == col ? 1.0f : 0.0f;
+                for (int kk = 0; kk < rr; kk++) v = fmaf(-sh.lower[rr * WY_CK + kk], sh.inv[kk * WY_CK + col], v);
+                if (!wy_isfinite(v)) solve_bad = 1;
+                sh.inv[rr * WY_CK + col] = v;
+                float sv = v * sh.beta[col];
+                if (!wy_isfinite(sv)) solve_bad = 1;
+                sh.ctl.solve[rr * WY_CK + col] = sv;
+            }
+        }
+        int any_solve_bad = wy_block_or(solve_bad, &sh.flag);
+        if (tid == 0) sh.ctl.flags = (any_bad || any_solve_bad || force_fallback) ? 0 : 1;
+        __syncthreads();
+        uint4* dst = reinterpret_cast<uint4*>(ctl_out + (size_t)vh * chunks + chunk);
+        const uint4* src = reinterpret_cast<const uint4*>(&sh.ctl);
+        for (int i = tid; i < (int)(sizeof(WyControl) / 16); i += 256) dst[i] = src[i];
+        __syncthreads();
+    }
+    uint4* dst = reinterpret_cast<uint4*>(qk_out + (size_t)kh * chunks + chunk);
+    const uint4* src = reinterpret_cast<const uint4*>(&sh.qk);
+    for (int i = tid; i < (int)(sizeof(WyQkChunk) / 16); i += 256) dst[i] = src[i];
+}
+
+struct alignas(16) WyChunkShared {
+    float s_sh[WY_STRIPE * WY_DK];
+    WyQkChunk qk;
+    WyControl ctl;
+    float v_sh[WY_CK * WY_STRIPE];
+    u16 s16[WY_STRIPE * WY_DK];
+    float pred_sh[WY_CK * WY_STRIPE];
+    float hist_sh[WY_CK * WY_STRIPE];
+    float delta_sh[WY_CK * WY_STRIPE];
+    u16 d16[WY_STRIPE * WY_CK];
+    int s_exp[WY_STRIPE];
+    int d_exp[WY_STRIPE];
+    unsigned int flag;
+};
+static_assert(sizeof(WyChunkShared) <= 48 * 1024, "WyChunkShared fits default shared memory");
+
+// Scalar f32 fallback for one chunk: the legacy per-token recurrence on this block's 32 value columns, in the same
+// order as deltanet_seq. Threads 0..31 own one column each.
+__device__ __forceinline__ void wy_scalar_chunk(WyChunkShared& sh, float* o, const float* y, const float* beta,
+                                                const float* g, int vh, int kh, int nk, int nv, int v0, float scale,
+                                                int t0, int T, int ych, int tid) {
+    if (tid >= WY_STRIPE) return;
+    int col = tid, j = v0 + col;
+    int n = min(WY_CK, T - t0);
+    for (int r = 0; r < n; r++) {
+        int tok = t0 + r;
+        const float* yt = y + (size_t)tok * ych;
+        const float* qp = yt + kh * WY_DK;
+        const float* kp = yt + nk * WY_DK + kh * WY_DK;
+        float decay = expf(g[(size_t)tok * nv + vh]);
+        float bt = beta[(size_t)tok * nv + vh];
+        float vt = sh.v_sh[r * WY_STRIPE + col];
+        float sk = 0.0f, oq = 0.0f;
+        for (int i = 0; i < WY_DK; i++) {
+            float s = sh.s_sh[col * WY_DK + i] * decay;
+            sh.s_sh[col * WY_DK + i] = s;
+            sk = fmaf(s, kp[i], sk);
+        }
+        float d = bt * (vt - sk);
+        for (int i = 0; i < WY_DK; i++) {
+            float s = fmaf(d, kp[i], sh.s_sh[col * WY_DK + i]);
+            sh.s_sh[col * WY_DK + i] = s;
+            oq = fmaf(s, qp[i], oq);
+        }
+        if (o) o[(size_t)tok * nv * WY_DV + vh * WY_DV + j] = oq * scale;
+    }
+}
+
+// grid = (value heads, dv / 32), block = 128. Each block carries its 32 value columns' FP32 state across all chunks in
+// shared memory (persistent layout [nv][dv][dk] on load/store). Warp w owns columns w*8..w*8+7 for the HMMA products.
+extern "C" __global__ void __launch_bounds__(128) deltanet_wy_chunk(
+    const float* y, float* S, const float* beta, const float* g, float* o,
+    const WyQkChunk* qk_in, const WyControl* ctl_in,
+    int nk, int nv, int ilv, float scale, int T, int ych, int chunks, int force_fallback) {
+    __shared__ WyChunkShared sh;
+    int tid = threadIdx.x;
+    int vh = blockIdx.x, v0 = blockIdx.y * WY_STRIPE;
+    int kh = ilv ? vh / (nv / nk) : vh % nk;
+    for (int e = tid; e < WY_STRIPE * WY_DK; e += 128) {
+        int col = e / WY_DK, i = e % WY_DK;
+        sh.s_sh[e] = S[((size_t)vh * WY_DV + v0 + col) * WY_DK + i];
+    }
+    __syncthreads();
+    for (int chunk = 0; chunk < chunks; chunk++) {
+        int t0 = chunk * WY_CK;
+        const uint4* qs = reinterpret_cast<const uint4*>(qk_in + (size_t)kh * chunks + chunk);
+        uint4* qd = reinterpret_cast<uint4*>(&sh.qk);
+        for (int i = tid; i < (int)(sizeof(WyQkChunk) / 16); i += 128) qd[i] = qs[i];
+        const uint4* cs = reinterpret_cast<const uint4*>(ctl_in + (size_t)vh * chunks + chunk);
+        uint4* cd = reinterpret_cast<uint4*>(&sh.ctl);
+        for (int i = tid; i < (int)(sizeof(WyControl) / 16); i += 128) cd[i] = cs[i];
+        for (int e = tid; e < WY_CK * WY_STRIPE; e += 128) {
+            int r = e / WY_STRIPE, col = e % WY_STRIPE;
+            int tok = t0 + r;
+            float vv = 0.0f;
+            if (tok < T) vv = y[(size_t)tok * ych + 2 * nk * WY_DK + vh * WY_DV + v0 + col];
+            sh.v_sh[e] = vv;
+        }
+        __syncthreads();
+        if (force_fallback || sh.qk.flags == 0 || sh.ctl.flags == 0) {
+            wy_scalar_chunk(sh, o, y, beta, g, vh, kh, nk, nv, v0, scale, t0, T, ych, tid);
+            __syncthreads();
+            continue;
+        }
+#if !WY_HMMA
+        wy_scalar_chunk(sh, o, y, beta, g, vh, kh, nk, nv, v0, scale, t0, T, ych, tid);
+        __syncthreads();
+#else
+        int warp = tid >> 5, lane = tid & 31;
+        int g8 = lane >> 2, t4 = lane & 3, c4 = g8 & 3, hi = g8 >> 2;
+        int col_p = tid / 4, part = tid % 4;
+        // Pack the block's f32 state slice per value column with one power-of-two f16 scale.
+        int i0 = part * 32;
+        float lm = 0.0f;
+        int bad = 0;
+        for (int i = i0; i < i0 + 32; i++) {
+            float x = sh.s_sh[col_p * WY_DK + i];
+            if (!wy_isfinite(x)) bad = 1;
+            lm = fmaxf(lm, fabsf(x));
+        }
+        lm = fmaxf(lm, __shfl_xor_sync(0xffffffffu, lm, 1));
+        lm = fmaxf(lm, __shfl_xor_sync(0xffffffffu, lm, 2));
+        int ok_s = 1;
+        int e_s = wy_exp_for_max(lm, ok_s);
+        if (!ok_s) bad = 1;
+        float sc_s = wy_pow2(e_s), inv_s = wy_pow2(-e_s);
+        for (int i = i0; i < i0 + 32; i++)
+            sh.s16[col_p * WY_DK + i] = wy_code(sh.s_sh[col_p * WY_DK + i], sc_s, inv_s, bad);
+        int bs = bad;
+        bs |= __shfl_xor_sync(0xffffffffu, bs, 1);
+        bs |= __shfl_xor_sync(0xffffffffu, bs, 2);
+        if (part == 0) sh.s_exp[col_p] = e_s;
+        if (wy_block_or(bs, &sh.flag)) {
+            wy_scalar_chunk(sh, o, y, beta, g, vh, kh, nk, nv, v0, scale, t0, T, ych, tid);
+            __syncthreads();
+            continue;
+        }
+        // pred = K S and hist = Q S on mma884: c4 selects (m8 = c4 >> 1, matrix = c4 & 1: 0 = K, 1 = Q).
+        int n8 = t4 + 4 * hi;
+        int col_b = warp * 8 + n8;
+        int m8 = c4 >> 1, is_q = c4 & 1;
+        const u16* A16 = is_q ? sh.qk.q : sh.qk.k;
+        const u16* pa = A16 + (m8 * 8 + t4 + 4 * hi) * WY_DK;
+        const u16* pb = sh.s16 + col_b * WY_DK;
+        float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        for (int k0 = 0; k0 < WY_DK; k0 += 4)
+            mma884(acc, ld_s32(pa + k0), ld_s32(pa + k0 + 2), ld_s32(pb + k0), ld_s32(pb + k0 + 2));
+        int a_exp = is_q ? sh.qk.exp_q : sh.qk.exp_k;
+        #pragma unroll
+        for (int p4 = 0; p4 < 2; p4++)
+            #pragma unroll
+            for (int p2 = 0; p2 < 2; p2++)
+                #pragma unroll
+                for (int e = 0; e < 2; e++) {
+                    int row = m8 * 8 + (t4 & 1) + 2 * p2 + 4 * hi;
+                    int col_out = warp * 8 + (t4 & 2) + 4 * p4 + e;
+                    float val = ldexpf(acc[4 * p4 + 2 * p2 + e], -(a_exp + sh.s_exp[col_out]));
+                    if (is_q) sh.hist_sh[row * WY_STRIPE + col_out] = val;
+                    else sh.pred_sh[row * WY_STRIPE + col_out] = val;
+                }
+        __syncthreads();
+        for (int e = tid; e < WY_CK * WY_STRIPE; e += 128) {
+            int r = e / WY_STRIPE;
+            sh.pred_sh[e] = sh.v_sh[e] - sh.ctl.prefix[r] * sh.pred_sh[e];
+        }
+        __syncthreads();
+        for (int e = tid; e < WY_CK * WY_STRIPE; e += 128) {
+            int r = e / WY_STRIPE, col = e % WY_STRIPE;
+            float d = 0.0f;
+            for (int c = 0; c < WY_CK; c++)
+                d = fmaf(sh.ctl.solve[r * WY_CK + c], sh.pred_sh[c * WY_STRIPE + col], d);
+            sh.delta_sh[e] = d;
+        }
+        __syncthreads();
+        for (int e = tid; e < WY_CK * WY_STRIPE; e += 128) {
+            int r = e / WY_STRIPE, col = e % WY_STRIPE;
+            int tok = t0 + r;
+            if (tok < T && o) {
+                float h = sh.ctl.prefix[r] * sh.hist_sh[e];
+                float m = 0.0f;
+                for (int c = 0; c <= r; c++)
+                    m = fmaf(sh.ctl.mqk[r * WY_CK + c], sh.delta_sh[c * WY_STRIPE + col], m);
+                o[(size_t)tok * nv * WY_DV + vh * WY_DV + v0 + col] = scale * (h + m);
+            }
+        }
+        // Pack Delta * suffix per value column for K^T (Delta * suffix).
+        int r0 = part * 4;
+        float dm = 0.0f;
+        int dbad_l = 0;
+        for (int r = r0; r < r0 + 4; r++) {
+            float x = sh.delta_sh[r * WY_STRIPE + col_p] * sh.ctl.suffix[r];
+            if (!wy_isfinite(x)) dbad_l = 1;
+            dm = fmaxf(dm, fabsf(x));
+        }
+        dm = fmaxf(dm, __shfl_xor_sync(0xffffffffu, dm, 1));
+        dm = fmaxf(dm, __shfl_xor_sync(0xffffffffu, dm, 2));
+        int ok_d = 1;
+        int e_d = wy_exp_for_max(dm, ok_d);
+        if (!ok_d) dbad_l = 1;
+        float sc_d = wy_pow2(e_d), inv_d = wy_pow2(-e_d);
+        for (int r = r0; r < r0 + 4; r++) {
+            float x = sh.delta_sh[r * WY_STRIPE + col_p] * sh.ctl.suffix[r];
+            sh.d16[col_p * WY_CK + r] = wy_code(x, sc_d, inv_d, dbad_l);
+        }
+        int bd = dbad_l;
+        bd |= __shfl_xor_sync(0xffffffffu, bd, 1);
+        bd |= __shfl_xor_sync(0xffffffffu, bd, 2);
+        if (part == 0) sh.d_exp[col_p] = e_d;
+        if (wy_block_or(bd, &sh.flag)) {
+            wy_scalar_chunk(sh, o, y, beta, g, vh, kh, nk, nv, v0, scale, t0, T, ych, tid);
+            __syncthreads();
+            continue;
+        }
+        // S = decay S + K^T (suffix * Delta): 4 groups of 32 key rows; c4 selects the 8-row tile within the group.
+        float decay = sh.ctl.decay;
+        int exp_k = sh.qk.exp_k;
+        for (int gk = 0; gk < 4; gk++) {
+            float acc2[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+            int key_a = gk * 32 + c4 * 8 + t4 + 4 * hi;
+            int col_d = warp * 8 + n8;
+            const u16* pd = sh.d16 + col_d * WY_CK;
+            for (int k0 = 0; k0 < WY_CK; k0 += 4) {
+                u32 a0 = (u32)sh.qk.k[(k0 + 0) * WY_DK + key_a] | ((u32)sh.qk.k[(k0 + 1) * WY_DK + key_a] << 16);
+                u32 a1 = (u32)sh.qk.k[(k0 + 2) * WY_DK + key_a] | ((u32)sh.qk.k[(k0 + 3) * WY_DK + key_a] << 16);
+                mma884(acc2, a0, a1, ld_s32(pd + k0), ld_s32(pd + k0 + 2));
+            }
+            #pragma unroll
+            for (int p4 = 0; p4 < 2; p4++)
+                #pragma unroll
+                for (int p2 = 0; p2 < 2; p2++)
+                    #pragma unroll
+                    for (int e = 0; e < 2; e++) {
+                        int key = gk * 32 + c4 * 8 + (t4 & 1) + 2 * p2 + 4 * hi;
+                        int col_out = warp * 8 + (t4 & 2) + 4 * p4 + e;
+                        float u = ldexpf(acc2[4 * p4 + 2 * p2 + e], -(exp_k + sh.d_exp[col_out]));
+                        float* sp = &sh.s_sh[col_out * WY_DK + key];
+                        *sp = fmaf(decay, *sp, u);
+                    }
+        }
+        __syncthreads();
+#endif
+    }
+    for (int e = tid; e < WY_STRIPE * WY_DK; e += 128) {
+        int col = e / WY_DK, i = e % WY_DK;
+        S[((size_t)vh * WY_DV + v0 + col) * WY_DK + i] = sh.s_sh[e];
+    }
+}
+
 // grid = heads: out = rmsnorm(o_h) * w * silu(z_h) (sigmoid(z_h) when sig), in place on o. xq not null: also quant_xq's layout of out (heads of
 // a token are contiguous, so its rows are tokens) for the out GEMV.
 extern "C" __global__ void norm_gate(float* o, const float* w, const float* z, int n, float eps, signed char* xq, int sig) {

@@ -50,6 +50,10 @@ If you helped and your name is missing here, that is our mistake. Open an issue 
 
 ## Ideas
 
+- [Infernix](https://github.com/Wallawalla47/Infernix) (Ian Ranson and contributors, Apache-2.0) and
+  [ninfer](https://github.com/Neroued/ninfer) (Neroued and contributors, Apache-2.0): the chunked gated-delta-rule
+  formulation and recurrence structure behind the opt-in `STRATA_DELTANET_WY` prefill kernels, written fresh for this
+  engine's f32 buffers and layout.
 - [FredWalter](https://github.com/FredWalter): asked for multi-GPU and Qwen3.8-Flash-Next (issue #1), and later
   whether the split should follow the speed of each card and its PCIe link (issues #40, #41). `calibrate` now
   measures the split because of that.

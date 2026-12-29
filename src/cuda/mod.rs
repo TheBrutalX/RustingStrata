@@ -23,9 +23,9 @@ pub(crate) const QTYPES: [GgmlType; 31] = {
     [F32, BF16, F8E4M3, Q8_0, Q2K, Q3K, Q4K, Q5K, Q6K, IQ1S, IQ1M, IQ2XXS, IQ2XS, IQ2S, IQ3XXS, IQ3S, IQ4XS, IQ4NL, Q2_0, TQ1_0, PTQ1_0, TQ2_0, TQ2T, TQK6, TQK7, Q4_1, Q5_1, Q4_0, Q5_0, NVFP4, MXFP4]
 };
 // Upstream's kernels (incl. qsa_score_s, dflash_capture, hy4_attn, ink_attn_128_q5, geglu, gather_mul, wsum, add_scale)
-// plus the fork's 3 cuBLASLt dequant helpers and deltanet_seq_lb2 in KERNELS.
-pub(crate) const KERNELS: [&str; 109] = [
-    "lora_a", "lora_b", "ds_rope", "rope_freq", "rope_cs", "qsa_pool", "qsa_score", "qsa_score_s", "qsa_select", "rms_norm", "quant_xq", "argmax_part", "argmax_rows", "topk_part", "topk_rows", "l2_norm", "rope_neox", "rms_norm_rope", "add", "swiglu", "geglu", "gather_mul", "wsum", "add_scale", "hy4_attn", "swiglu_clamp", "situ", "situ_q", "softcap", "swiglu_q", "ssm_gates", "conv_silu", "deltanet_seq", "deltanet_seq_lb2", "norm_gate",
+// plus the fork's 3 cuBLASLt dequant helpers, deltanet_seq_lb2 and the two chunked-WY DeltaNet kernels in KERNELS.
+pub(crate) const KERNELS: [&str; 111] = [
+    "lora_a", "lora_b", "ds_rope", "rope_freq", "rope_cs", "qsa_pool", "qsa_score", "qsa_score_s", "qsa_select", "rms_norm", "quant_xq", "argmax_part", "argmax_rows", "topk_part", "topk_rows", "l2_norm", "rope_neox", "rms_norm_rope", "add", "swiglu", "geglu", "gather_mul", "wsum", "add_scale", "hy4_attn", "swiglu_clamp", "situ", "situ_q", "softcap", "swiglu_q", "ssm_gates", "conv_silu", "deltanet_seq", "deltanet_seq_lb2", "deltanet_wy_prepare", "deltanet_wy_chunk", "norm_gate",
     "hc_mix_q", "hc_write_norm", "kv_store", "kv_store_turbo", "attn_merge", "ha_post", "ha_wait", "router_topk", "moe_combine", "moe_route", "conv_seq", "conv_state",
     "moe_combine_seq", "moe_prefetch", "attn_prefill_64", "attn_prefill_128", "attn_prefill_256", "attn_prefill_gather", "quant_q8", "gemm_splitk_sum", "x_to_f16",
     "cublas_dequant_h_iq4_xs", "cublas_dequant_h_q5_k", "gemm_swiglu_apply",
@@ -189,6 +189,14 @@ pub struct Gpu {
     turing: bool,
     /// sm_61 (Pascal): the CUDA-core path of the GTX 16 cards, and 48 KB of shared memory a block.
     pascal: bool,
+    /// Exact sm_70 (Volta): the only device class on which the chunked-WY DeltaNet m8n8k4 kernels are selected.
+    sm70: bool,
+    /// `STRATA_DELTANET_WY=1` on sm_70 without `STRATA_GEMM_FMA`: opt-in prefill chunked-WY DeltaNet dispatch.
+    deltanet_wy: bool,
+    /// Logged once when the chunked-WY scratch allocation fails and dispatch falls back to the legacy scan.
+    wy_alloc_logged: AtomicBool,
+    /// Grow-only chunked-WY DeltaNet work buffer (q/k packets then controls), allocated by `deltanet_wy_scratch`.
+    wy: std::sync::Mutex<Option<CudaSlice<u8>>>,
     /// The device's opt-in shared memory per block (96 KB on Ampere, 64 KB on Turing).
     max_smem: u32,
     /// `argmax_rows` partials, AMAX_PARTS per row.
@@ -646,6 +654,38 @@ fn deltanet_launch_plan(nv: usize, dv: usize, dk: usize, z: usize, sms: usize) -
     let grid = (nv as u32, dv.div_ceil(8 * rows) as u32, z as u32);
     let kernel = if deltanet_lb2_selected(deltanet_grid_blocks(nv, dv, dk, z), sms) { "deltanet_seq_lb2" } else { "deltanet_seq" };
     (kernel, grid)
+}
+
+/// Chunked-WY DeltaNet (issue #264) scratch layout constants, matching the `WyQkChunk` / `WyControl` static_asserts
+/// in `kernels.cu` and the fixed dk = dv = 128 / stripe 32 shapes of the two WY kernels.
+const WY_CK: usize = 16;
+const WY_STRIPE: usize = 32;
+const WY_QK_BYTES: usize = 8208;
+const WY_CTL_BYTES: usize = 2192;
+/// Minimum prompt length for the opt-in WY prefill path; short calls stay on the legacy scan.
+pub(crate) const DELTANET_WY_MIN_T: usize = 128;
+
+/// `STRATA_DELTANET_WY`: only the exact value `1` enables the chunked-WY DeltaNet prefill path; unset, `0`, empty or
+/// anything else keeps the legacy scan.
+fn deltanet_wy_flag_from(v: Option<&str>) -> bool { v == Some("1") }
+
+/// Pure dispatch guard for the opt-in chunked-WY DeltaNet prefill path: `STRATA_DELTANET_WY=1`, exact sm_70 device,
+/// tensor-core GEMM path not forced to CUDA cores, prompt at least `DELTANET_WY_MIN_T`, Qwen4/test shape
+/// (`dk == dv == 128`, `nk > 0`, `nv == 2 * nk`), gates already applied (`dt_bias == 0 && a == 0`), no snapshots and
+/// an output pointer. Everything else stays on the legacy scan (`deltanet_rows` and `deltanet_strided` never use WY).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn deltanet_wy_selected(flag: bool, sm70: bool, gemm_fma: bool, t: usize, nk: usize, nv: usize,
+                                   dk: usize, dv: usize, dt_bias: u64, a: u64, o: u64, snap: u64, nsnap: usize) -> bool {
+    flag && sm70 && !gemm_fma && t >= DELTANET_WY_MIN_T && t <= i32::MAX as usize
+        && dk == 128 && dv == 128 && nk > 0 && nv == 2 * nk
+        && dt_bias == 0 && a == 0 && o != 0 && snap == 0 && nsnap == 0
+}
+
+/// Work-buffer bytes of one chunked-WY DeltaNet call: chunks * (nk * WyQkChunk + nv * WyControl). `None` on overflow.
+pub(crate) fn deltanet_wy_scratch_bytes(t: usize, nk: usize, nv: usize) -> Option<usize> {
+    let chunks = t.div_ceil(WY_CK);
+    let per_chunk = nk.checked_mul(WY_QK_BYTES)?.checked_add(nv.checked_mul(WY_CTL_BYTES)?)?;
+    chunks.checked_mul(per_chunk)
 }
 
 /// `STRATA_CUDA_QSA_GATHER`: unset and `0` keep gather disabled, a positive integer is the exact prompt-position
@@ -1160,6 +1200,12 @@ impl Gpu {
         let mma_fma = turing_fma(&name, (maj, min), gemm_fma, std::env::var_os("STRATA_GEMM_TC").is_some());
         let fma_path = if pascal || (maj, min) >= (7, 5) { mma_fma } else { gemm_fma };  // the branch actually compiled
         crate::say!("{}", device_log(device, &name, arch, (maj, min), fma_path));
+        let wy_flag = deltanet_wy_flag_from(std::env::var("STRATA_DELTANET_WY").ok().as_deref());
+        let sm70 = (maj, min) == (7, 0);
+        let deltanet_wy = wy_flag && sm70 && !gemm_fma;
+        if wy_flag {
+            crate::detail!("cuda device {device}: STRATA_DELTANET_WY=1 (sm_70={sm70}, gemm_fma={gemm_fma}, active={deltanet_wy})");
+        }
         let stream = ctx.new_stream()?;
         // cuBLASLt loads by name (CUDA 12 and 13) and is used only for the dense prefill GEMM in gemm_raw. Create the
         // handle now, once the context exists: a missing library (or one without the symbols) is simply the fused path.
@@ -1244,7 +1290,7 @@ impl Gpu {
         let wait_policy = WaitPolicy::from_env();
         let done = ctx.new_event(wait_policy.event_flags())?;
         let sms = ctx.attribute(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)? as usize;
-        let g = Gpu { ctx, side: stream.fork()?, copy: stream.fork()?, in_copy: Default::default(), copy_ev: Default::default(), stream, nb: AtomicUsize::new(usize::MAX), fns, i8_gemm, dp4a_gemm, q8, prefill_input: Default::default(), moe_gate_q8: Default::default(), gd: Default::default(), sk: Default::default(), xh: Default::default(), xk: Default::default(), skc: Default::default(), sms, kv_mode: if kv_k_mode == kv_v_mode { kv_k_mode } else { 10 }, kv_k_mode, kv_v_mode, qsa_policy, qsa_auto_log: Default::default(), flags, int8_mma, turing, pascal, max_smem: max_optin, am, tk_part: Default::default(), tk_out: Default::default(), graphs: Default::default(), graphs_full: Default::default(), capturing: Default::default(), ring, marks: Default::default(), done, wait_policy, lag: Default::default(), fr: Default::default(), cs: Default::default(), mla_part: Default::default(), pinned: Default::default(), cb, margin: AtomicUsize::new(0), kv_quota: device_kv_quota("cuda", device) };
+        let g = Gpu { ctx, side: stream.fork()?, copy: stream.fork()?, in_copy: Default::default(), copy_ev: Default::default(), stream, nb: AtomicUsize::new(usize::MAX), fns, i8_gemm, dp4a_gemm, q8, prefill_input: Default::default(), moe_gate_q8: Default::default(), gd: Default::default(), sk: Default::default(), xh: Default::default(), xk: Default::default(), skc: Default::default(), sms, kv_mode: if kv_k_mode == kv_v_mode { kv_k_mode } else { 10 }, kv_k_mode, kv_v_mode, qsa_policy, qsa_auto_log: Default::default(), flags, int8_mma, turing, pascal, sm70, deltanet_wy, wy_alloc_logged: Default::default(), wy: Default::default(), max_smem: max_optin, am, tk_part: Default::default(), tk_out: Default::default(), graphs: Default::default(), graphs_full: Default::default(), capturing: Default::default(), ring, marks: Default::default(), done, wait_policy, lag: Default::default(), fr: Default::default(), cs: Default::default(), mla_part: Default::default(), pinned: Default::default(), cb, margin: AtomicUsize::new(0), kv_quota: device_kv_quota("cuda", device) };
         LIVE_GPUS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok(g)
     }
@@ -1572,6 +1618,57 @@ impl Gpu {
                                 ych: usize, snap: u64, nsnap: usize) -> anyhow::Result<()> {
         anyhow::ensure!(matches!(kernel, "deltanet_seq" | "deltanet_seq_lb2"), "test_deltanet_kernel: unknown kernel {kernel}");
         self.deltanet_with_kernel(kernel, y, s, beta, g, dt_bias, a, o, nk, nv, interleave, dk, dv, scale, t, ych, snap, nsnap)
+    }
+
+    /// Grow-only device scratch for the chunked-WY DeltaNet kernels, allocated on the main stream with the
+    /// `--vram-margin` / unified-KV floor. The caller falls back to the legacy scan when this fails.
+    fn deltanet_wy_scratch(&self, bytes: usize) -> anyhow::Result<u64> {
+        let mut slot = self.wy.lock().unwrap();
+        if slot.as_ref().is_none_or(|b| b.len() < bytes) {
+            // Return the old buffer to the stream pool before the floor check when growing, as q8_x does.
+            if self.margin.load(Relaxed) > 0 && slot.as_ref().is_some_and(|b| b.len() >= 1 << 20) {
+                *slot = Some(self.stream.alloc_zeros::<u8>(1)?);
+            }
+            self.check_floor(bytes)?;
+            *slot = Some(self.stream.alloc_zeros::<u8>(bytes.max(1))?);
+        }
+        Ok(self.ptr(slot.as_ref().unwrap()))
+    }
+
+    /// Two pinned launches of the chunked-WY DeltaNet path: prepare/control then recurrence, on the same stream and
+    /// counting as one `batch` slot so a batched follow-up GEMM still overlaps on the other stream.
+    #[allow(clippy::too_many_arguments)]
+    fn deltanet_wy_launch(&self, base: u64, y: u64, s: u64, beta: u64, g: u64, o: u64,
+                          nk: usize, nv: usize, interleave: bool, dk: usize, dv: usize, scale: f32, t: usize,
+                          ych: usize, force_fallback: bool) -> anyhow::Result<()> {
+        anyhow::ensure!(dk == 128 && dv == 128 && nk > 0 && nv == 2 * nk && t > 0, "deltanet_wy: unsupported shape");
+        let chunks = t.div_ceil(WY_CK);
+        let qk = base;
+        let ctl = base + (nk * chunks * WY_QK_BYTES) as u64;
+        let n0 = self.nb.load(Relaxed);
+        let pin = || if n0 < BESIDE { self.nb.store(n0, Relaxed); };
+        let ilv = interleave as i32;
+        let ff = force_fallback as i32;
+        pin();
+        launch!(self, "deltanet_wy_prepare", cfg((nk as u32, chunks as u32), 256, 0),
+            y, beta, g, qk, ctl, nk as i32, nv as i32, ilv, t as i32, ych as i32, chunks as i32, ff);
+        pin();
+        launch!(self, "deltanet_wy_chunk", cfg((nv as u32, (dv / WY_STRIPE) as u32), 128, 0),
+            y, s, beta, g, o, qk, ctl, nk as i32, nv as i32, ilv, scale, t as i32, ych as i32, chunks as i32, ff);
+        Ok(())
+    }
+
+    /// Test hook for the chunked-WY DeltaNet kernels: run both launches regardless of `STRATA_DELTANET_WY`, the
+    /// sm_70/shape/T guards or the flag. `force_fallback` forces the in-kernel scalar f32 path. Not used by the engine.
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn test_deltanet_wy(&self, y: u64, s: u64, beta: u64, g: u64, o: u64,
+                            nk: usize, nv: usize, interleave: bool, dk: usize, dv: usize, scale: f32, t: usize,
+                            ych: usize, force_fallback: bool) -> anyhow::Result<()> {
+        anyhow::ensure!(dk == 128 && dv == 128 && nk > 0 && nv == 2 * nk && t > 0, "test_deltanet_wy: unsupported shape");
+        let need = deltanet_wy_scratch_bytes(t, nk, nv).context("test_deltanet_wy: scratch overflow")?;
+        let base = self.deltanet_wy_scratch(need)?;
+        self.deltanet_wy_launch(base, y, s, beta, g, o, nk, nv, interleave, dk, dv, scale, t, ych, force_fallback)
     }
 
     /// Test hook for `tests/kernels.rs::cublas_grouped_experts_probe`: whether a cuBLASLt library loads.
@@ -2272,6 +2369,10 @@ impl Backend for Gpu {
             int8_mma: self.int8_mma,
             turing: self.turing,
             pascal: self.pascal,
+            sm70: self.sm70,
+            deltanet_wy: self.deltanet_wy,
+            wy_alloc_logged: Default::default(),
+            wy: Default::default(),
             max_smem: self.max_smem,
             am,
             tk_part: Default::default(),
@@ -3276,6 +3377,27 @@ impl Backend for Gpu {
     }
 
     fn deltanet(&self, y: u64, s: u64, beta: u64, g: u64, dt_bias: u64, a: u64, o: u64, nk: usize, nv: usize, interleave: bool, dk: usize, dv: usize, scale: f32, t: usize, ych: usize, snap: u64, nsnap: usize) -> anyhow::Result<()> {
+        if deltanet_wy_selected(self.deltanet_wy, self.sm70, gemm_fma(), t, nk, nv, dk, dv, dt_bias, a, o, snap, nsnap) {
+            match deltanet_wy_scratch_bytes(t, nk, nv)
+                .context("deltanet wy scratch overflow")
+                .and_then(|need| self.deltanet_wy_scratch(need)) {
+                Ok(base) => {
+                    self.deltanet_wy_launch(base, y, s, beta, g, o, nk, nv, interleave, dk, dv, scale, t, ych, false)?;
+                    return Ok(());
+                }
+                Err(e) => {
+                    if !self.wy_alloc_logged.swap(true, Relaxed) {
+                        crate::say!("cuda: STRATA_DELTANET_WY scratch unavailable ({e:#}); using the legacy DeltaNet scan");
+                    }
+                }
+            }
+        }
+        let (kernel, _) = deltanet_launch_plan(nv, dv, dk, 1, self.sms);
+        self.deltanet_with_kernel(kernel, y, s, beta, g, dt_bias, a, o, nk, nv, interleave, dk, dv, scale, t, ych, snap, nsnap)
+    }
+
+    /// Verify/rollback explicitly stay on the legacy scan even if the WY dispatch guards or callers change.
+    fn deltanet_strided(&self, y: u64, s: u64, beta: u64, g: u64, dt_bias: u64, a: u64, o: u64, nk: usize, nv: usize, interleave: bool, dk: usize, dv: usize, scale: f32, t: usize, ych: usize, snap: u64, nsnap: usize, _snap_stride: usize) -> anyhow::Result<()> {
         let (kernel, _) = deltanet_launch_plan(nv, dv, dk, 1, self.sms);
         self.deltanet_with_kernel(kernel, y, s, beta, g, dt_bias, a, o, nk, nv, interleave, dk, dv, scale, t, ych, snap, nsnap)
     }
@@ -4348,19 +4470,19 @@ mod tests {
     }
 
     /// M1-T5, CPU-only: the loaded name list drops `gemmi_*`/`gemmis_*` only on a device where kernels.cu compiles
-    /// them out. 620 names today (sm_80), 545 on sm_70.
+    /// them out. 626 names today (sm_80), 551 on sm_70.
     #[test]
     fn kernel_names() {
         let extra = usize::from(cfg!(feature = "cvec"));
         let (sm70, sm80) = (super::kernel_names_with(false, false), super::kernel_names_with(true, false));
-        // Upstream's 624/549 (incl. the later ops) plus the fork's 3 cuBLASLt helpers and deltanet_seq_lb2,
-        // plus the optional cvec kernel.
-        assert_eq!(sm80.len(), 624 + extra);
-        assert_eq!(sm70.len(), 549 + extra);
+        // Upstream's 624/549 (incl. the later ops) plus the fork's 3 cuBLASLt helpers, deltanet_seq_lb2 and the two
+        // chunked-WY DeltaNet kernels, plus the optional cvec kernel.
+        assert_eq!(sm80.len(), 626 + extra);
+        assert_eq!(sm70.len(), 551 + extra);
         assert!(sm70.contains(&"moe_gemv_mxfp4".to_string()));
         assert!(sm80.contains(&"gemmd_mxfp4".to_string()));
         assert!(sm70.iter().any(|n| n == "ink_attn_128_q5"));
-        for n in ["deltanet_seq", "deltanet_seq_lb2"] {
+        for n in ["deltanet_seq", "deltanet_seq_lb2", "deltanet_wy_prepare", "deltanet_wy_chunk"] {
             assert!(sm70.contains(&n.to_string()), "sm_70 missing {n}");
             assert!(sm80.contains(&n.to_string()), "sm_80 missing {n}");
         }
@@ -4378,10 +4500,10 @@ mod tests {
     fn kernel_names_tu11x_dp4a() {
         let extra = usize::from(cfg!(feature = "cvec"));
         let tu11x = super::kernel_names_with(false, true);
-        assert_eq!(tu11x.len(), 599 + extra); // upstream 595 + 3 fork cuBLASLt dequant kernels + deltanet_seq_lb2 + optional cvec
+        assert_eq!(tu11x.len(), 601 + extra); // upstream 595 + 3 fork cuBLASLt dequant kernels + deltanet_seq_lb2 + 2 WY kernels + optional cvec
         assert!(tu11x.contains(&"gemmi_q4_k".to_string()));
         assert!(tu11x.contains(&"gemmis_q8_0".to_string()));
-        for n in ["deltanet_seq", "deltanet_seq_lb2"] {
+        for n in ["deltanet_seq", "deltanet_seq_lb2", "deltanet_wy_prepare", "deltanet_wy_chunk"] {
             assert!(tu11x.contains(&n.to_string()), "tu11x missing {n}");
         }
         assert!(tu11x.iter().all(|n| !n.starts_with("gemmd")),
@@ -4410,6 +4532,41 @@ mod tests {
         assert!(!super::deltanet_lb2_selected(161, 80));
         assert!(!super::deltanet_lb2_selected(0, 80));
         assert_eq!(super::deltanet_launch_plan(32, 128, 128, 0, 80), ("deltanet_seq", (32, 4, 0)));
+    }
+
+    /// CPU-only: the opt-in chunked-WY DeltaNet flag parse, dispatch guard boundaries and scratch size on Qwen4 shapes.
+    #[test]
+    fn deltanet_wy_flag_and_guard() {
+        assert!(!super::deltanet_wy_flag_from(None));
+        assert!(!super::deltanet_wy_flag_from(Some("0")));
+        assert!(!super::deltanet_wy_flag_from(Some("")));
+        assert!(!super::deltanet_wy_flag_from(Some("true")));
+        assert!(!super::deltanet_wy_flag_from(Some(" 1")));
+        assert!(super::deltanet_wy_flag_from(Some("1")));
+        // Qwen4 shape (nk 16, nv 32, dk = dv = 128) at the threshold, and the small test shape (nk 2, nv 4).
+        let sel = |flag, sm70, fma, t, nk, nv, dk, dv, dt, a, o, snap, nsnap| {
+            super::deltanet_wy_selected(flag, sm70, fma, t, nk, nv, dk, dv, dt, a, o, snap, nsnap)
+        };
+        assert!(sel(true, true, false, super::DELTANET_WY_MIN_T, 16, 32, 128, 128, 0, 0, 1, 0, 0));
+        assert!(sel(true, true, false, 4096, 2, 4, 128, 128, 0, 0, 1, 0, 0));
+        assert!(!sel(true, true, false, super::DELTANET_WY_MIN_T - 1, 16, 32, 128, 128, 0, 0, 1, 0, 0));
+        assert!(!sel(false, true, false, 4096, 16, 32, 128, 128, 0, 0, 1, 0, 0));
+        assert!(!sel(true, false, false, 4096, 16, 32, 128, 128, 0, 0, 1, 0, 0));
+        assert!(!sel(true, true, true, 4096, 16, 32, 128, 128, 0, 0, 1, 0, 0));
+        assert!(!sel(true, true, false, 4096, 16, 32, 64, 128, 0, 0, 1, 0, 0));
+        assert!(!sel(true, true, false, 4096, 16, 32, 128, 64, 0, 0, 1, 0, 0));
+        assert!(!sel(true, true, false, 4096, 16, 16, 128, 128, 0, 0, 1, 0, 0));
+        assert!(!sel(true, true, false, 4096, 0, 0, 128, 128, 0, 0, 1, 0, 0));
+        assert!(!sel(true, true, false, 4096, 16, 32, 128, 128, 1, 0, 1, 0, 0));
+        assert!(!sel(true, true, false, 4096, 16, 32, 128, 128, 0, 1, 1, 0, 0));
+        assert!(!sel(true, true, false, 4096, 16, 32, 128, 128, 0, 0, 0, 0, 0));
+        assert!(!sel(true, true, false, 4096, 16, 32, 128, 128, 0, 0, 1, 1, 0));
+        assert!(!sel(true, true, false, 4096, 16, 32, 128, 128, 0, 0, 1, 0, 1));
+        // Qwen4 T=4096 (256 chunks) is ~49.2 MiB; T=16384 (1024 chunks) ~196.8 MiB.
+        assert_eq!(super::deltanet_wy_scratch_bytes(4096, 16, 32), Some(51_576_832));
+        assert_eq!(super::deltanet_wy_scratch_bytes(16384, 16, 32), Some(206_307_328));
+        assert_eq!(super::deltanet_wy_scratch_bytes(1, 2, 4), Some(2 * 8208 + 4 * 2192));
+        assert_eq!(super::deltanet_wy_scratch_bytes(usize::MAX, 16, 32), None);
     }
 
     /// TurboQuant is modes 4..=6 (`TURBO`), while q5 is mode 7. A raw `>= 4` preprocessor guard also matches q5
