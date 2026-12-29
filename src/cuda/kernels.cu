@@ -2113,6 +2113,227 @@ extern "C" __global__ void quant_q8(const float* x, int x_stride, u8* out, int c
     }
 }
 
+// ---- IQ4_XS routed-expert prefill on Volta HMMA (sm_70, mma.sync.m8n8k4, issue #263) ----
+// One block computes a 128-weight-row x 128-activation-row tile of one GemmTile (the prefill tile list): blockIdx.y
+// selects the tile (weight pointer, m0, cnt <= 128), blockIdx.x the 128-weight-row chunk. K steps are 64 values (two
+// IQ4_XS 32-value sub-blocks), 8 warps (2 M x 4 N, each 64 weight rows x 32 activation rows). IQ4_XS codebook values
+// are decoded with iq4nl_lut and staged as exact f16 (i8_to_f16); q8 activation rows from quant_q8 are widened to
+// exact f16. Each 32-value block's integer sum is accumulated by mma884 (|sum| < 2^24, exact) and folded once in f32
+// with dA * dB (per-32 weight scale and q8_1 activation scale). Shared memory (two stages): A 8x128 uint4 (16 KiB) +
+// B 8x128 uint4 (16 KiB) + dA 2x128 f32 (1 KiB) + dB 2x128 f32 (1 KiB) = 34 KiB a stage, 68 KiB both.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700 && __CUDA_ARCH__ < 800 && !STRATA_HIP
+namespace moe_hmma {
+constexpr int kBM = 128, kBN = 128, kBK = 64, kThreads = 256, kWarps = 8, kWarpsM = 2, kWarpsN = 4;
+constexpr int kMI = 4, kNI = 2, kChunks = kBK / 8;
+constexpr int kAWords = kChunks * kBM;      // uint4: [chunk][row]
+constexpr int kBWords = kChunks * kBN;      // uint4: [chunk][row]
+constexpr int kSAWords = 2 * kBM / 4;       // float dA [32-block][row]
+constexpr int kSBWords = 2 * kBN / 4;       // float dB [32-block][row]
+constexpr int kStageWords = kAWords + kBWords + kSAWords + kSBWords;
+constexpr int kSmemBytes = 16 * 2 * kStageWords;
+static_assert(kMI * kWarpsM * 16 == kBM && kNI * kWarpsN * 16 == kBN, "gemm_hmma_iq4_xs warp tile");
+static_assert(kSmemBytes == MOE_HMMA_SMEM, "gemm_hmma_iq4_xs shared memory must match MOE_HMMA_SMEM");
+
+// Row swizzle for the 16-byte value tiles: swap bits 2 and 3 so neither stores nor fragment loads conflict.
+__device__ __forceinline__ int perm(int r) { return (r & ~12) | ((r & 4) << 1) | ((r & 8) >> 1); }
+
+// Four int8 -> two f16x2 of the same integers: (x ^ 0x80) + 1024 in the f16 bits, minus 1152; exact for -127..127.
+__device__ __forceinline__ uint2 i8_to_f16(u32 w) {
+    const u32 u = w ^ 0x80808080u;
+    u32 lo = __byte_perm(u, 0x64646464u, 0x4140), hi = __byte_perm(u, 0x64646464u, 0x4342);
+    asm("sub.rn.f16x2 %0, %1, %2;" : "=r"(lo) : "r"(lo), "r"(0x64806480u));
+    asm("sub.rn.f16x2 %0, %1, %2;" : "=r"(hi) : "r"(hi), "r"(0x64806480u));
+    return make_uint2(lo, hi);
+}
+// Eight int8 (two words) -> one 16-byte chunk of f16 values for the shared A/B tiles.
+__device__ __forceinline__ uint4 i8x8_to_f16(u32 a, u32 b) {
+    const uint2 x = i8_to_f16(a), z = i8_to_f16(b);
+    return make_uint4(x.x, x.y, z.x, z.y);
+}
+__device__ __forceinline__ void mma884_0(float (&c)[8], u32 a0, u32 a1, u32 b0, u32 b1) {
+    const float z = 0.0f;
+    asm volatile("mma.sync.aligned.m8n8k4.row.col.f32.f16.f16.f32 {%0,%1,%2,%3,%4,%5,%6,%7}, {%8,%9}, {%10,%11}, {%12,%12,%12,%12,%12,%12,%12,%12};"
+                 : "=f"(c[0]), "=f"(c[1]), "=f"(c[2]), "=f"(c[3]), "=f"(c[4]), "=f"(c[5]), "=f"(c[6]), "=f"(c[7])
+                 : "r"(a0), "r"(a1), "r"(b0), "r"(b1), "f"(z));
+}
+}
+#endif
+
+extern "C" __global__ void __launch_bounds__(256, 1)
+gemm_hmma_iq4_xs(const GemmTile* __restrict__ tiles, const u8* __restrict__ q8x, const int* __restrict__ xrow,
+                 float* __restrict__ y, int y_stride, int rows, int cols, int act) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700 && __CUDA_ARCH__ < 800 && !STRATA_HIP
+    using namespace moe_hmma;
+    extern __shared__ uint4 smem[];
+#define MH_AS(st) (smem + (st) * kStageWords)
+#define MH_BS(st) (smem + (st) * kStageWords + kAWords)
+#define MH_SA(st) ((float*)(smem + (st) * kStageWords + kAWords + kBWords))
+#define MH_SB(st) ((float*)(smem + (st) * kStageWords + kAWords + kBWords + kSAWords))
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int n0 = blockIdx.x * kBM;
+    const GemmTile tl = tiles[blockIdx.y];
+    const int cnt = tl.cnt;  // 1..128 (validated by the host eligibility check)
+    const int nk = cols >> 6;
+    const size_t row_bytes = (size_t)cols * 136 / 256;
+    const size_t q8_row_bytes = (size_t)cols + (size_t)cols / 8 + (size_t)cols / 4;
+
+    // Weight staging: two threads a weight row; wh selects the step's 32-value sub-block (b = wh).
+    const int wr = tid >> 1, wh = tid & 1;
+    const u8* wrow = tl.w + (size_t)(n0 + wr) * row_bytes;
+    uint2 whd, wq0, wq1;  // 8-byte IQ4_XS header and the two 8-byte nibble loads of the prefetched step
+    auto load_w = [&](int s) {
+        const u8* blk = wrow + (size_t)(s >> 2) * 136;
+        const int ib = 2 * (s & 3) + wh;
+        whd = *(const uint2*)blk;
+        const u8* q = blk + 8 + 16 * ib;
+        wq0 = *(const uint2*)q;
+        wq1 = *(const uint2*)(q + 8);
+    };
+    auto conv_w = [&](int st, int s) {
+        const int ib = 2 * (s & 3) + wh;
+        const int ls = (int)(((whd.y >> (4 * ib)) & 0xF) | (((whd.x >> (16 + 2 * ib)) & 3) << 4));
+        const float dl = h2f((u16)whd.x) * (float)(ls - 32);
+        const int2 l0 = iq4nl_lut(wq0.x), l1 = iq4nl_lut(wq0.y);
+        const int2 l2 = iq4nl_lut(wq1.x), l3 = iq4nl_lut(wq1.y);
+        uint4* As = MH_AS(st);
+        As[(4 * wh + 0) * kBM + perm(wr)] = i8x8_to_f16((u32)l0.x, (u32)l1.x);
+        As[(4 * wh + 1) * kBM + perm(wr)] = i8x8_to_f16((u32)l2.x, (u32)l3.x);
+        As[(4 * wh + 2) * kBM + perm(wr)] = i8x8_to_f16((u32)l0.y, (u32)l1.y);
+        As[(4 * wh + 3) * kBM + perm(wr)] = i8x8_to_f16((u32)l2.y, (u32)l3.y);
+        MH_SA(st)[wh * kBM + wr] = dl;
+    };
+
+    // Activation staging: four threads an activation row (aq), two rows a thread (v = 0, 1).
+    const int aq = tid & 3;
+    size_t aoff[2];
+    #pragma unroll
+    for (int v = 0; v < 2; v++) {
+        const int ar = (tid >> 2) + v * 64;
+        const int src = xrow ? xrow[tl.m0 + min(ar, cnt - 1)] : tl.m0 + min(ar, cnt - 1);
+        aoff[v] = (size_t)src * q8_row_bytes;
+    }
+    uint4 ra[2] = {};
+    float rs[2] = {};
+    auto load_a = [&](int s) {
+        #pragma unroll
+        for (int v = 0; v < 2; v++) {
+            const u8* a = q8x + aoff[v] + (size_t)s * 64 + 16 * aq;
+            ra[v] = __ldg((const uint4*)a);
+            if ((aq & 1) == 0) rs[v] = __ldg((const float*)(q8x + aoff[v] + cols + (size_t)s * 8 + 4 * (aq >> 1)));
+        }
+    };
+    auto store_a = [&](int st, int v) {
+        uint4* Bs = MH_BS(st);
+        const int ar = (tid >> 2) + v * 64;
+        const uint2 a0 = i8_to_f16(ra[v].x), a1 = i8_to_f16(ra[v].y);
+        const uint2 a2 = i8_to_f16(ra[v].z), a3 = i8_to_f16(ra[v].w);
+        Bs[(2 * aq + 0) * kBN + perm(ar)] = make_uint4(a0.x, a0.y, a1.x, a1.y);
+        Bs[(2 * aq + 1) * kBN + perm(ar)] = make_uint4(a2.x, a2.y, a3.x, a3.y);
+        if ((aq & 1) == 0) MH_SB(st)[(aq >> 1) * kBN + ar] = rs[v];
+    };
+
+    // MMA roles: warp grid 2 M x 4 N; each warp computes 64 weight rows x 32 activation rows.
+    const int wm = warp % kWarpsM, wn = warp / kWarpsM;
+    const int qp = (lane >> 2) & 3, hi = (lane >> 4) & 1, pos = (lane & 3) + 4 * hi;
+    const int qm = qp & 1, qn = qp >> 1;
+    const int fa_row = perm(wm * 16 * kMI + qm * 8 + pos);
+    const int fb_row = perm(wn * 16 * kNI + qn * 8 + pos);
+    const int c_row = wm * 16 * kMI + qm * 8 + (lane & 1) + 4 * hi;
+    const int c_col = wn * 16 * kNI + qn * 8 + 2 * ((lane >> 1) & 1);
+    const bool active = wn * 16 * kNI < cnt;
+    float sum[kMI][kNI][8];
+    #pragma unroll
+    for (int mi = 0; mi < kMI; mi++)
+        #pragma unroll
+        for (int ni = 0; ni < kNI; ni++)
+            #pragma unroll
+            for (int e = 0; e < 8; e++) sum[mi][ni][e] = 0.0f;
+
+    // One 32-value block b (chunks 4b .. 4b+3): accumulate the exact integer products, then fold dA * dB in f32.
+    auto block = [&](const uint4* As, const uint4* Bs, const float* sA, const float* sB, int b) {
+        uint4 fb[4][kNI];
+        #pragma unroll
+        for (int c = 0; c < 4; c++)
+            #pragma unroll
+            for (int ni = 0; ni < kNI; ni++) fb[c][ni] = Bs[(4 * b + c) * kBN + fb_row + 16 * ni];
+        float2 dB[kNI][2];
+        #pragma unroll
+        for (int ni = 0; ni < kNI; ni++)
+            #pragma unroll
+            for (int cc = 0; cc < 2; cc++) dB[ni][cc] = *(const float2*)(sB + b * kBN + c_col + 16 * ni + 4 * cc);
+        #pragma unroll
+        for (int mi = 0; mi < kMI; mi++) {
+            float acc[kNI][8];
+            #pragma unroll
+            for (int c = 0; c < 4; c++) {
+                const uint4 fa = As[(4 * b + c) * kBM + fa_row + 16 * mi];
+                #pragma unroll
+                for (int ni = 0; ni < kNI; ni++) {
+                    if (c == 0) mma884_0(acc[ni], fa.x, fa.y, fb[c][ni].x, fb[c][ni].y);
+                    else mma884(acc[ni], fa.x, fa.y, fb[c][ni].x, fb[c][ni].y);
+                    mma884(acc[ni], fa.z, fa.w, fb[c][ni].z, fb[c][ni].w);
+                }
+            }
+            const int r = c_row + 16 * mi;
+            const float a0 = sA[b * kBM + r], a1 = sA[b * kBM + r + 2];
+            #pragma unroll
+            for (int ni = 0; ni < kNI; ni++)
+                #pragma unroll
+                for (int e = 0; e < 8; e++) {
+                    const float da = (e & 2) ? a1 : a0;
+                    const float2 db = dB[ni][e >> 2];
+                    const float dv = (e & 1) ? db.y : db.x;
+                    sum[mi][ni][e] = fmaf(acc[ni][e], da * dv, sum[mi][ni][e]);
+                }
+        }
+    };
+
+    // Prologue: stage 0 from step 0; step 1 into registers. Then one barrier per K step, double-buffered.
+    load_w(0);
+    load_a(0);
+    conv_w(0, 0);
+    store_a(0, 0);
+    store_a(0, 1);
+    if (nk > 1) { load_w(1); load_a(1); }
+    __syncthreads();
+    for (int s = 0; s < nk; s++) {
+        const int st = s & 1;
+        const uint4* As = MH_AS(st);
+        const uint4* Bs = MH_BS(st);
+        if (active) block(As, Bs, MH_SA(st), MH_SB(st), 0);
+        if (s + 1 < nk) {
+            conv_w(st ^ 1, s + 1);
+            store_a(st ^ 1, 0);
+            store_a(st ^ 1, 1);
+            if (s + 2 < nk) { load_w(s + 2); load_a(s + 2); }
+        }
+        if (active) block(As, Bs, MH_SA(st), MH_SB(st), 1);
+        __syncthreads();
+    }
+
+    // Epilogue: act 0 store, act 1 silu(gate in y) * result, act 2 add. Grouped experts have scale 1.0.
+    #pragma unroll
+    for (int ni = 0; ni < kNI; ni++)
+        #pragma unroll
+        for (int e = 0; e < 8; e++) {
+            const int col = c_col + 16 * ni + (e & 1) + 4 * (e >> 2);
+            if (col >= cnt) continue;
+            float* yr = y + (size_t)(tl.m0 + col) * y_stride;
+            #pragma unroll
+            for (int mi = 0; mi < kMI; mi++) {
+                const int row = n0 + c_row + 16 * mi + (e & 2);
+                if (row >= rows) continue;
+                const float v = sum[mi][ni][e];
+                yr[row] = act == 0 ? v : act == 1 ? silu(yr[row]) * v : yr[row] + v;
+            }
+        }
+#undef MH_AS
+#undef MH_BS
+#undef MH_SA
+#undef MH_SB
+#endif
+}
+
 // int8 tensor-core mma (sm_80+). On Turing the int8 path is not built: gemm_raw uses the f16 GEMM there.
 #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
 __device__ __forceinline__ void mma_s8_16816(int* c, u32 a0, u32 a1, u32 b0) {
