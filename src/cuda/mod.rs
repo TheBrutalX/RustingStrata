@@ -660,12 +660,29 @@ enum QsaGatherPolicy {
     Auto { factor: usize },
 }
 
-/// Default starting factor for `auto`; a heuristic suggested by Ampere/Qwen4 measurements, not a cross-GPU law.
+/// Default starting factor for `auto` on non-Volta CUDA; a heuristic suggested by Ampere/Qwen4 measurements, not a
+/// cross-GPU law.
 const QSA_GATHER_AUTO_FACTOR_DEFAULT: usize = 50;
+/// Default starting factor for `auto` on Volta mma884 CUDA, where gather is bit-exact with masked attention and its
+/// flat per-chunk cost crosses the masked sweep near 12k positions (factor 8 x `idx_top_k` 2048 = 16,384).
+const QSA_GATHER_AUTO_FACTOR_VOLTA: usize = 8;
+
+/// The `auto` default factor for the device: 8 on the Volta mma884 gather path, 50 on other CUDA architectures.
+fn qsa_gather_auto_factor(volta_mma: bool) -> usize {
+    if volta_mma { QSA_GATHER_AUTO_FACTOR_VOLTA } else { QSA_GATHER_AUTO_FACTOR_DEFAULT }
+}
+
+/// Whether `attn_prefill_gather` runs the Volta mma884 layout: Volta without `STRATA_GEMM_FMA` and without
+/// `--llama-numerics` (see GATHER_MMA884 in kernels.cu). Every other CUDA arch uses the legacy layout. Shared by
+/// the launcher and the `auto` factor choice so the threshold and compiled kernel cannot drift.
+fn volta_gather_mma(int8_mma: bool, turing: bool, pascal: bool, gemm_fma: bool, llama_numerics: bool) -> bool {
+    !int8_mma && !turing && !pascal && !gemm_fma && !llama_numerics
+}
 
 /// Pure parse of `STRATA_CUDA_QSA_GATHER` and `STRATA_CUDA_QSA_GATHER_FACTOR`. The second is read only in `auto`
-/// mode; a numeric threshold keeps precedence over any factor setting. Invalid input fails closed to disabled.
-fn parse_qsa_gather_policy(value: Option<&str>, factor: Option<&str>) -> (QsaGatherPolicy, Option<String>) {
+/// mode and falls back to `default_factor` when unset; a numeric threshold keeps precedence over any factor setting.
+/// Invalid input fails closed to disabled.
+fn parse_qsa_gather_policy(value: Option<&str>, factor: Option<&str>, default_factor: usize) -> (QsaGatherPolicy, Option<String>) {
     let value = value.map(str::trim);
     match value {
         None => (QsaGatherPolicy::Disabled, None),
@@ -674,7 +691,7 @@ fn parse_qsa_gather_policy(value: Option<&str>, factor: Option<&str>) -> (QsaGat
         Some("0") => (QsaGatherPolicy::Disabled, None),
         Some("auto") => {
             match factor.map(str::trim).filter(|v| !v.is_empty()) {
-                None => (QsaGatherPolicy::Auto { factor: QSA_GATHER_AUTO_FACTOR_DEFAULT }, None),
+                None => (QsaGatherPolicy::Auto { factor: default_factor }, None),
                 Some(f) => match f.parse::<usize>() {
                     Ok(n) if n > 0 => (QsaGatherPolicy::Auto { factor: n }, None),
                     Ok(_) => (QsaGatherPolicy::Disabled, Some(format!(
@@ -1252,11 +1269,6 @@ impl Gpu {
     }
 
     fn with_kv_modes(device: usize, kv_k_mode: u32, kv_v_mode: u32) -> anyhow::Result<Gpu> {
-        // `STRATA_CUDA_QSA_GATHER` and the auto factor, parsed once here; `Auto` resolves against the model's QSA top-k.
-        let (qsa_policy, qsa_diag) = parse_qsa_gather_policy(
-            std::env::var("STRATA_CUDA_QSA_GATHER").ok().as_deref(),
-            std::env::var("STRATA_CUDA_QSA_GATHER_FACTOR").ok().as_deref());
-        if let Some(diag) = qsa_diag { crate::say!("{diag}"); }
         anyhow::ensure!(!((kv_k_mode > 0 || kv_v_mode > 0) && llama_numerics()), "--llama-numerics requires --kv f16 for both keys and values");
         if !unsafe { sys::is_culib_present() } {
             return Err(anyhow::anyhow!(if cfg!(windows) { "no NVIDIA driver (nvcuda.dll)" } else { "no NVIDIA driver (libcuda.so)" })).context("CUDA init");
@@ -1307,6 +1319,14 @@ impl Gpu {
             crate::detail!("cuda device {device}: {} native __dp4a prefill GEMM + {attn} prefill attention enabled", if pascal { "Pascal" } else { "TU11x" });
         }
         let turing = !int8_mma && (maj, min) >= (7, 5);
+        // `STRATA_CUDA_QSA_GATHER` and the auto factor, parsed once the architecture is known; `Auto` resolves against
+        // the model's QSA top-k at first use. Volta's bit-exact mma884 gather uses factor 8; other arches keep 50.
+        let volta_mma = volta_gather_mma(int8_mma, turing, pascal, gemm_fma, llama_numerics());
+        let (qsa_policy, qsa_diag) = parse_qsa_gather_policy(
+            std::env::var("STRATA_CUDA_QSA_GATHER").ok().as_deref(),
+            std::env::var("STRATA_CUDA_QSA_GATHER_FACTOR").ok().as_deref(),
+            qsa_gather_auto_factor(volta_mma));
+        if let Some(diag) = qsa_diag { crate::say!("{diag}"); }
         // The per-block dynamic shared memory ceiling the driver reports: 96 KiB on Volta per the roadmap, but
         // possibly less (reserve), and shared with the function's static part. Never a constant.
         let optin = ctx.attribute(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN)? as usize;
@@ -3530,7 +3550,7 @@ impl Backend for Gpu {
                         "attn_prefill_gather: head_dim {hd} with {nh} heads on {nkv} KV heads unsupported (256, group 1/2/4/8/12/16)");
         // Volta without STRATA_GEMM_FMA compiles the mma884 layout (see GATHER_MMA884 in kernels.cu); every other
         // CUDA arch uses the legacy layout. The launch only asks for the layout the compiled kernel reads.
-        let volta_mma = !self.int8_mma && !self.turing && !self.pascal && !gemm_fma() && !llama_numerics();
+        let volta_mma = volta_gather_mma(self.int8_mma, self.turing, self.pascal, gemm_fma(), llama_numerics());
         let smem = if volta_mma { attn_prefill_gather_smem_mma(nh / nkv, hd) } else { attn_prefill_gather_smem_legacy(nh / nkv, hd) };
         anyhow::ensure!(smem <= self.max_smem as usize,
                         "attn_prefill_gather: {smem} B of shared memory, {} allowed", self.max_smem);
@@ -3549,12 +3569,19 @@ impl Backend for Gpu {
     /// reason). Unset or `0` keeps gather disabled; the factor is a heuristic, not a cross-GPU law.
     fn qsa_gather_min(&self, idx_top_k: usize) -> Option<usize> {
         let resolved = resolve_qsa_gather(self.qsa_policy, idx_top_k, self.has_qsa_gather());
-        if let QsaGatherPolicy::Auto { .. } = self.qsa_policy {
+        if let QsaGatherPolicy::Auto { factor } = self.qsa_policy {
             let line = match resolved {
-                Some(t) => format!(
-                    "CUDA QSA gather auto: threshold {t} = idx_top_k {idx_top_k} x factor (heuristic, not a cross-GPU law)"),
+                Some(t) => {
+                    let arch = if volta_gather_mma(self.int8_mma, self.turing, self.pascal, gemm_fma(), llama_numerics()) {
+                        "Volta mma884"
+                    } else {
+                        "legacy layout"
+                    };
+                    format!(
+                        "CUDA QSA gather auto: threshold {t} = idx_top_k {idx_top_k} x factor {factor} ({arch}; heuristic, not a cross-GPU law)")
+                }
                 None if idx_top_k == 0 => "CUDA QSA gather auto: the model has no QSA idx_top_k; gather stays disabled".to_string(),
-                None => format!("CUDA QSA gather auto: idx_top_k {idx_top_k} x factor overflows; gather stays disabled"),
+                None => format!("CUDA QSA gather auto: idx_top_k {idx_top_k} x factor {factor} overflows; gather stays disabled"),
             };
             // Log only on the first successful `set`: `qsa_gather_min` runs per chunk, so a later re-resolve must
             // not repeat the stored line. OnceLock::set returns Err after the first call.
@@ -3962,28 +3989,30 @@ mod tests {
 
     #[test]
     fn qsa_gather_policy_parsing() {
-        assert_eq!(super::parse_qsa_gather_policy(None, None).0, QsaGatherPolicy::Disabled);
-        let (_, d) = super::parse_qsa_gather_policy(None, None); assert!(d.is_none());
-        let (p, d) = super::parse_qsa_gather_policy(Some("0"), None);
+        assert_eq!(super::parse_qsa_gather_policy(None, None, 50).0, QsaGatherPolicy::Disabled);
+        let (_, d) = super::parse_qsa_gather_policy(None, None, 8); assert!(d.is_none());
+        let (p, d) = super::parse_qsa_gather_policy(Some("0"), None, 8);
         assert_eq!(p, QsaGatherPolicy::Disabled); assert!(d.is_none());
-        let (p, d) = super::parse_qsa_gather_policy(Some("65536"), None);
+        let (p, d) = super::parse_qsa_gather_policy(Some("65536"), None, 8);
         assert_eq!(p, QsaGatherPolicy::Threshold(65536)); assert!(d.is_none());
-        let (p, _) = super::parse_qsa_gather_policy(Some(" 4096 "), None);
+        let (p, _) = super::parse_qsa_gather_policy(Some(" 4096 "), None, 50);
         assert_eq!(p, QsaGatherPolicy::Threshold(4096));
-        let (p, d) = super::parse_qsa_gather_policy(Some("auto"), None);
+        let (p, d) = super::parse_qsa_gather_policy(Some("auto"), None, 50);
         assert_eq!(p, QsaGatherPolicy::Auto { factor: 50 }); assert!(d.is_none());
-        let (p, _) = super::parse_qsa_gather_policy(Some("auto"), Some("64"));
-        assert_eq!(p, QsaGatherPolicy::Auto { factor: 64 });
+        let (p, d) = super::parse_qsa_gather_policy(Some("auto"), None, 8);
+        assert_eq!(p, QsaGatherPolicy::Auto { factor: 8 }); assert!(d.is_none());
+        let (p, d) = super::parse_qsa_gather_policy(Some("auto"), Some("64"), 8);
+        assert_eq!(p, QsaGatherPolicy::Auto { factor: 64 }); assert!(d.is_none());
         // A numeric threshold keeps precedence over the factor setting.
-        let (p, d) = super::parse_qsa_gather_policy(Some("65536"), Some("garbage"));
+        let (p, d) = super::parse_qsa_gather_policy(Some("65536"), Some("garbage"), 8);
         assert_eq!(p, QsaGatherPolicy::Threshold(65536)); assert!(d.is_none());
         for bad in ["", "-1", "no", "1.5", "99999999999999999999999999"] {
-            let (p, d) = super::parse_qsa_gather_policy(Some(bad), None);
+            let (p, d) = super::parse_qsa_gather_policy(Some(bad), None, 8);
             assert_eq!(p, QsaGatherPolicy::Disabled, "{bad:?}");
             assert!(d.is_some(), "{bad:?} gets a diagnostic");
         }
         for bad in ["0", "-3", "abc", "99999999999999999999999999"] {
-            let (p, d) = super::parse_qsa_gather_policy(Some("auto"), Some(bad));
+            let (p, d) = super::parse_qsa_gather_policy(Some("auto"), Some(bad), 8);
             assert_eq!(p, QsaGatherPolicy::Disabled, "factor {bad:?}");
             assert!(d.is_some(), "factor {bad:?} gets a diagnostic");
         }
@@ -3997,10 +4026,44 @@ mod tests {
         assert_eq!(super::resolve_qsa_gather(QsaGatherPolicy::Threshold(65536), 2048, false), None);
         assert_eq!(super::resolve_qsa_gather(QsaGatherPolicy::Disabled, 2048, true), None);
         assert_eq!(super::resolve_qsa_gather(QsaGatherPolicy::Auto { factor: 50 }, 2048, true), Some(102_400));
+        assert_eq!(super::resolve_qsa_gather(QsaGatherPolicy::Auto { factor: 8 }, 2048, true), Some(16_384));
         assert_eq!(super::resolve_qsa_gather(QsaGatherPolicy::Auto { factor: 1 }, 1, true), Some(1));
         assert_eq!(super::resolve_qsa_gather(QsaGatherPolicy::Auto { factor: 50 }, 0, true), None);
         assert_eq!(super::resolve_qsa_gather(QsaGatherPolicy::Auto { factor: 50 }, usize::MAX, true), None);
         assert_eq!(super::resolve_qsa_gather(QsaGatherPolicy::Auto { factor: usize::MAX }, 2, true), None);
+    }
+
+    /// The `auto` default factor follows the same Volta mma884 predicate as the gather launcher: 8 on Volta
+    /// (`idx_top_k` 2048 -> 16,384), 50 on every other CUDA arch; explicit factor and numeric threshold still win.
+    #[test]
+    fn qsa_gather_auto_default_factor_follows_volta_mma() {
+        let volta = super::volta_gather_mma(false, false, false, false, false);
+        assert!(volta);
+        assert_eq!(super::qsa_gather_auto_factor(volta), 8);
+        let (p, d) = super::parse_qsa_gather_policy(Some("auto"), None, super::qsa_gather_auto_factor(volta));
+        assert!(d.is_none());
+        assert_eq!(p, QsaGatherPolicy::Auto { factor: 8 });
+        assert_eq!(super::resolve_qsa_gather(p, 2048, true), Some(16_384));
+
+        for (int8_mma, turing, pascal, gemm_fma, llama) in [
+            (true, false, false, false, false),
+            (false, true, false, false, false),
+            (false, false, true, false, false),
+            (false, false, false, true, false),
+            (false, false, false, false, true),
+        ] {
+            let volta = super::volta_gather_mma(int8_mma, turing, pascal, gemm_fma, llama);
+            assert!(!volta, "int8_mma={int8_mma} turing={turing} pascal={pascal} gemm_fma={gemm_fma} llama={llama}");
+            assert_eq!(super::qsa_gather_auto_factor(volta), 50);
+            let (p, _) = super::parse_qsa_gather_policy(Some("auto"), None, super::qsa_gather_auto_factor(volta));
+            assert_eq!(p, QsaGatherPolicy::Auto { factor: 50 });
+            assert_eq!(super::resolve_qsa_gather(p, 2048, true), Some(102_400));
+        }
+
+        // Explicit factor 50 still wins on Volta.
+        let (p, _) = super::parse_qsa_gather_policy(Some("auto"), Some("50"), super::qsa_gather_auto_factor(true));
+        assert_eq!(p, QsaGatherPolicy::Auto { factor: 50 });
+        assert_eq!(super::resolve_qsa_gather(p, 2048, true), Some(102_400));
     }
 
 
@@ -4098,7 +4161,7 @@ mod tests {
     /// masked tile path): on Volta the two routes are bit-identical, on other CUDA arches the scalar gather keeps
     /// its documented FP32/f16-rounding tolerance.
     fn gather_bit_exact(gpu: &Gpu) -> bool {
-        !gpu.int8_mma && !gpu.turing && !gpu.pascal && !super::gemm_fma() && !super::llama_numerics()
+        super::volta_gather_mma(gpu.int8_mma, gpu.turing, gpu.pascal, super::gemm_fma(), super::llama_numerics())
     }
 
     /// Qwen4 production shape (head_dim 256, 16 query heads, 2 KV heads, group 8, q4 KV): a 4096-token chunk through
