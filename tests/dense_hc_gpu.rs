@@ -195,15 +195,21 @@ fn qwen4_cpu_qsa_survives_partial_prefill_blocks() {
 
 #[test]
 fn dense_qwen4exp_hc_gpu_matches_cpu() {
-    check_qwen4_hc(false, 40, 64);
+    check_qwen4_hc(false, 40, 64, 16);
+}
+
+#[test]
+fn dense_qwen4exp_hc_long_prefill_chunk_gpu_matches_cpu() {
+    // One prefill chunk longer than HC_CNT (64): on CUDA hc_write_norm runs fused with cnt=0.
+    check_qwen4_hc(false, 80, 128, 128);
 }
 
 #[test]
 fn qwen4exp_grouped_qsa_gpu_matches_cpu() {
-    check_qwen4_hc(true, 101, 128);
+    check_qwen4_hc(true, 101, 128, 16);
 }
 
-fn check_qwen4_hc(qsa: bool, prompt: usize, ctx: usize) {
+fn check_qwen4_hc(qsa: bool, prompt: usize, ctx: usize, chunk: usize) {
     let _gpu = common::gpu_lock();
     let path = std::env::temp_dir().join(format!("strata_dense_hc_{}.gguf", std::process::id()));
     build_synthetic_dense_hc_qwen4(&path, qsa);
@@ -236,7 +242,7 @@ fn check_qwen4_hc(qsa: bool, prompt: usize, ctx: usize) {
     }
 
     for (bk, gpu) in backends {
-        let mut gm = GpuModel::load(&m, gpu, ctx, 16, 64 << 20, 0).unwrap();
+        let mut gm = GpuModel::load(&m, gpu, ctx, chunk, 64 << 20, 0).unwrap();
         for (i, (&t, w)) in ids.iter().zip(&want).enumerate() {
             let got = gm.step(t).unwrap();
             let diff = max_abs(&got, w);
@@ -252,7 +258,7 @@ fn check_qwen4_hc(qsa: bool, prompt: usize, ctx: usize) {
         gm.reset().unwrap();
         let pre = gm.prefill(&prefill_ids).unwrap();
         let diff_pre = max_abs(&pre, &want_pf);
-        eprintln!("[{bk}] prefill({prompt}, chunk=16) last: argmax {} vs {}, max |dlogit| {diff_pre:.6}", ops::argmax(&pre), ops::argmax(&want_pf));
+        eprintln!("[{bk}] prefill({prompt}, chunk={chunk}) last: argmax {} vs {}, max |dlogit| {diff_pre:.6}", ops::argmax(&pre), ops::argmax(&want_pf));
         assert_eq!(ops::argmax(&pre), ops::argmax(&want_pf), "[{bk}] prefill argmax mismatch");
         assert!(diff_pre < 1e-2, "[{bk}] prefill max |dlogit| = {diff_pre}");
         let after = gm.step(after_id).unwrap();
