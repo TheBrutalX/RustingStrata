@@ -222,9 +222,10 @@ settings: ctx 32768, kv q8, chunk 2048 (calibration), mtp 1 (preset), short 32 (
   KV cache of its full-attention layers for this many positions (sliding-window layers keep a bounded ring of rows),
   and reserves 4096 without the flag.
 - `--vram-margin`: without the flag the expert slots leave 512 MB free and nothing else changes. With it, the margin is
-  also a floor for every later allocation on the device (CUDA, HIP and Vulkan, every model, the vision encoder): an
-  allocation of 1 MiB or more that would leave less free fails as out of memory, and the caller's fallback (a CPU path,
-  a smaller expert pool) runs. Gemma 4, Kolibri and Raon
+  target for later device allocations too. The shared guard checks allocations of at least 1 MiB. It warns once
+  when a buffer dips into the margin and refuses it if less than half would remain. The driver reports free
+  memory after other applications' allocations. On a laptop, check which GPU drives the desktop and leave room
+  for other programs, scratch and KV growth even on an idle card. Gemma 4, Kolibri and Raon
   then also keep a reserve for their K/V cache and prompt scratch, and Inkling 2's pool leaves the margin on top of its
   K/V room, so a given margin loads fewer experts than the same run without the flag. `--vram-margin 256` keeps more
   experts in VRAM on a GPU that drives no display (+1-2% prefill). 128 runs out of memory. The floor is untested on CUDA.
@@ -300,8 +301,12 @@ settings: ctx 32768, kv q8, chunk 2048 (calibration), mtp 1 (preset), short 32 (
 
 | Flag | Default | What it does |
 |---|---|---|
-| `--kv TYPE` | `f16` | `f16`, `q8`, `q5`, `q4`, `q2`, `turbo4`, `turbo4-3`, `turbo4-2`, `turbo3`, `turbo2` or `turbo3-2`. |
-| `--k TYPE`, `--v TYPE` | from `--kv` | CUDA: one half alone, such as `--k f16 --v q4`. No `turbo4-3`, `turbo4-2`, `turbo3-2`. |
+| `--kv TYPE` | CPU: `f32`; GPU: `f16` | CPU: `f16` or `f32`. GPU: `f16`, `q8`, `q5`, `q4`, `q2`, `turbo4`, `turbo4-3`, `turbo4-2`, `turbo3`, `turbo2` or `turbo3-2`. |
+| `--k TYPE`, `--v TYPE` | from `--kv` | CUDA/Vulkan: one half alone, such as `--k f16 --v q4`. No `turbo4-3`, `turbo4-2`, `turbo3-2`. CPU accepts only matching `f16` or `f32`. |
+
+- On CPU, the default `--kv f32` preserves the legacy F32 history. Explicit `--kv f16` allocates 16-bit
+  `half::f16` K/V storage with F32 accumulation and can cause normal rounding differences. GPU-only quantized or
+  mixed modes are rejected on CPU, and `f32` is rejected on GPU.
 
 - `q8` halves the KV cache (345 instead of 650 MB at 32K). 32K decode is about 6% slower, 32K prefill 14%.
 - `q4` and `q2` take about 28% and 19% of the f16 size, for very long contexts. q2 differs most from f16.
@@ -490,9 +495,13 @@ naming the flag, regardless of which name was used.
   `STRATA_MAP_EXPERTS`, `STRATA_KV_GROW_MOE` other than `0`, and a load with no RAM for that host buffer keep a fixed
   4096-token chunk and say so, and an explicit `STRATA_EXPERT_MB` slot budget is not used (the arena sizes the pools).
   `--kv-unified` needs `--parallel` above 1, so it always keeps a fixed chunk and reports that fallback.
-- NemoChonk Nano takes `--chunk` too, with 1024 tokens as its default. With `STRATA_NEMO_FAST=1` on Vulkan the default is
-  8192, halved down to 1024 where the VRAM is short, and `dynamic` takes the largest chunk that fits each prompt, up to
+- NemoChonk Nano takes `--chunk` too, with 1024 tokens as its default. With `STRATA_NEMO_FAST=1` on Vulkan or HIP the default
+  is 8192, halved down to 1024 where the VRAM is short, and `dynamic` takes the largest chunk that fits each prompt, up to
   `STRATA_CHUNK_MAX`. Elsewhere `dynamic` runs 1024 and says so. See [MODELS.md](MODELS.md#vulkan-fast-mode-prompts).
+  If adding a second GPU moves recurrent layers to the CPU, check the device order. The GPU path needs all recurrent
+  projections on the first device. Try the card with more free VRAM first and set `STRATA_DS_PLAIN_FIRST=1` to keep
+  plain weights there while the budget and state reserve allow. Compare the same prompt with one card and look for
+  CPU fallback warnings. A smaller `--ctx` or `--chunk` can also leave more space for state and scratch.
 - `--mtp` needs a GGUF with an MTP head, such as the Qwen3.6-35B-A3B MTP files. [MODELS.md](MODELS.md) says which models
   have one and which need `--mtp-model`.
 - Drafts pay only when most experts are in VRAM. With CPU experts on most tokens, `--mtp 1` decodes slower than no
@@ -1104,6 +1113,8 @@ reports it as `usage.prompt_tokens_details.cached_tokens`.
   Pass a file for a single model, or a directory (existing, or ending with `/`) to store one
   `<model>-<hash>.stratapc` file per model path so switching models keeps each model's cache. Each file is only read
   by the same model layout, `--kv` and device split; an incompatible or unreadable existing file is left untouched.
+  Snapshot version 4 checks the GGUF headers and sizes, adapter weights and KV layout. Use a new path
+  for older snapshots, or if you replace weights without changing the model headers or sizes.
   With `--cache-ram 0` it parks up to 2048 MB per model. The v2 `Scope` (owner + optional conversation id) and the
   history before a kept reply are preserved. Under `--kv-unified` the prefill/admission path only parks into RAM;
   the file is written only when the runner finishes (model unload or server stop, via `Runner::finish()`), never by
@@ -1228,6 +1239,7 @@ Experts that do not fit in VRAM are read from the GGUF through the page cache.
 | `STRATA_VK_FAST_SUM=1` | Use native subgroup sums on Intel Vulkan. This changes rounding. `--llama-numerics` disables it. |
 | `STRATA_VK_F16_TRUNC=1` | Only `tests/kernels.rs` reads this. It makes the reference round f16 values toward zero for Vulkan drivers that do so. Any value enables it, including `0`. Unset it to turn it off. It has no effect on inference. |
 | `STRATA_ATT_GQA_MIN=N` | GPU decode attention switches to its long-context kernel at position N (default 2048; 0 = always). A test for drivers that print garbage from about 2048 tokens on. On AMD cards with the AMD driver (not RADV) decode never switches to the long-context kernel; setting this variable turns that off. |
+| `STRATA_QSA_STATS=1` | Log each QSA prefill chunk by first layer and position. `gather_layers` counts layers that invoked gather. `gather_chunks=X/Y` counts chunks with at least one such layer out of all chunks on that part since load. Take differences around a request to exclude warm-up. |
 | `STRATA_CUDA_QSA_GATHER=N`, `STRATA_CUDA_QSA_GATHER=auto` | CUDA QSA prefill only: from prompt position N on, eligible selected cells go through the gather kernel instead of the tile sweep. Unset or `0` keeps masked attention. `auto` resolves the model's QSA `idx_top_k` times `STRATA_CUDA_QSA_GATHER_FACTOR`; a missing top-k or overflow keeps gather off. Experimental, measure other models and GPUs before use. |
 | `STRATA_CUDA_QSA_GATHER_FACTOR=N` | The `auto` multiplier (default 50), read only when the gather threshold is `auto`. A numeric threshold keeps precedence. |
 | `STRATA_CHUNK_MIN=N`, `STRATA_CHUNK_MAX=N` | `--chunk dynamic`: tokens the buffer holds at rest (default 256, at most `--ctx`) and the most it grows to for a prompt (default 16384, at most `--ctx`); values under 64 are ignored. A longer prompt is prefilled in several passes, and more of them when the host buffer caps the growth. |

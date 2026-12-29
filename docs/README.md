@@ -5,6 +5,7 @@ Install, quick start and the headline numbers are in the [README](../README.md).
 ## Guides
 
 - [USAGE.md](USAGE.md): every command and flag, the chat page, the server API, prompt caching, several GPUs.
+- [COMPARE.md](COMPARE.md) shows matching RustingStrata and llama.cpp commands and how to check token agreement.
 - [MODELS.md](MODELS.md): supported models and GGUF types, and the notes for each model.
 - [HOSTING.md](HOSTING.md): running a server for other people (keys, TLS, systemd, usage log).
 - [SLOT-SAVE.md](SLOT-SAVE.md): explicit per-slot save/restore, `STRATASLOT` v1 format and HTTP API.

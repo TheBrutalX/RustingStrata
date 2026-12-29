@@ -4,6 +4,9 @@ use crate::gguf::Gguf;
 use crate::rope::RopeParams;
 use anyhow::{Context, bail, ensure};
 
+use crate::mellum::config as mellum;
+pub use crate::mellum::config::MellumRope;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LayerKind { Delta, Attn }
 
@@ -85,7 +88,7 @@ fn arch(name: &str) -> Option<Arch> {
         "qwen3next" => Arch { hybrid: true, q_gate: true, k_interleave: true, aliases: &[] },
         // Recursive Flint: Qwen-style attention with sliding windows, per-head QK norms and attention sinks.
         "flint" => Arch { hybrid: false, q_gate: false, k_interleave: false, aliases: FFN_NORM },
-        "qwen3" | "qwen3moe" | "minicpm5_moe" => Arch { hybrid: false, q_gate: false, k_interleave: false, aliases: FFN_NORM },
+        "qwen3" | "qwen3moe" | "mellum" | "minicpm5_moe" => Arch { hybrid: false, q_gate: false, k_interleave: false, aliases: FFN_NORM },
         _ => return None,
     })
 }
@@ -305,6 +308,7 @@ fn hadamard_dense_draft_block_is_plain() {
 
 #[derive(Clone, Debug)]
 pub struct ModelConfig {
+    pub mellum_rope: Option<MellumRope>,
     pub arch: String,
     pub n_layer: usize,
     pub n_nextn: usize,
@@ -315,6 +319,8 @@ pub struct ModelConfig {
     pub n_rot: usize,
     /// Qwen3-VL/3.5 M-RoPE section sizes (sum = `n_rot/2`); `None` uses 1-D RoPE.
     pub mrope_sections: Option<[usize; 4]>,
+    /// Base frequency of the model RoPE (`{arch}.rope.freq_base`).
+    pub rope_base: f32,
     /// RoPE plan: plain, linear or YaRN (`{arch}.rope.scaling.*`).
     pub rope: RopeParams,
     pub eps: f32,
@@ -380,12 +386,22 @@ pub fn is_supported_arch(name: &str) -> bool {
     arch(name).is_some() || OWN_ARCHS.contains(&name) || matches!(name, crate::spark::ARCH | crate::spark::ARCH11)
 }
 
+/// Whether `name` is supported for GPU execution (currently all supported architectures except CPU-only Mellum).
+pub fn supports_gpu_arch(name: &str) -> bool {
+    is_supported_arch(name) && name != mellum::ARCH
+}
+
+/// Whether `name` is supported for the requested execution mode (`gpu == true` requires GPU support).
+pub fn is_supported_arch_for(name: &str, gpu: bool) -> bool {
+    if gpu { supports_gpu_arch(name) } else { is_supported_arch(name) }
+}
+
 impl ModelConfig {
     pub fn from_gguf(g: &Gguf) -> anyhow::Result<ModelConfig> {
         let arch = g.get("general.architecture")?.as_str().context("general.architecture")?.to_string();
         let Some(a) = self::arch(&arch) else {
             ensure!(!OWN_ARCHS.contains(&arch.as_str()), "'{arch}' models run with chat, generate, bench and serve only");
-            bail!("unsupported architecture '{arch}' (supported: qwen3, qwen3moe, qwen3next, qwen35, qwen35moe, qwen4exp, flint, sensenova_loop, minicpm5_moe)")
+            bail!("unsupported architecture '{arch}' (supported: qwen3, qwen3moe, qwen3next, qwen35, qwen35moe, qwen4exp, flint, mellum, sensenova_loop, minicpm5_moe)")
         };
         let opt = |k: &str| g.meta.get(&format!("{arch}.{k}")).and_then(|v| v.as_u64()).unwrap_or(0) as usize;
         let req = |k: &str| -> anyhow::Result<usize> {
@@ -393,6 +409,7 @@ impl ModelConfig {
             Ok(g.get(&key)?.as_u64().with_context(|| format!("{key}: not an integer"))? as usize)
         };
         let f = |k: &str| g.meta.get(&format!("{arch}.{k}")).and_then(|v| v.as_f32());
+        let mellum_rope = if arch == mellum::ARCH { Some(mellum::validate_and_parse(g)?) } else { None };
         let n_nextn = opt("nextn_predict_layers");
         let n_layer = req("block_count")? - n_nextn;
         let flags = |k: &str| -> anyhow::Result<Option<Vec<bool>>> {
@@ -500,8 +517,10 @@ impl ModelConfig {
         anyhow::ensure!(!swa.contains(&true) || n_swa > 0, "sliding-window layers without attention.sliding_window");
         let emb = g.tensors.get("token_embd.weight").context("missing tensor token_embd.weight")?;
         let n_rot = match opt("rope.dimension_count") { 0 => head_dim, v => v };
-        let rope = crate::rope::from_gguf(g, &arch, f("rope.freq_base").unwrap_or(10000.0), n_rot)?;
+        let rope_base = f("rope.freq_base").unwrap_or(10000.0);
+        let rope = crate::rope::from_gguf(g, &arch, rope_base, n_rot)?;
         let c = ModelConfig {
+            mellum_rope,
             n_layer,
             n_nextn,
             n_embd,
@@ -515,6 +534,7 @@ impl ModelConfig {
                 for (o, v) in s.iter_mut().zip(a) { *o = v.as_u64()? as usize; }
                 Some(s)
             }),
+            rope_base,
             rope,
             eps: f("attention.layer_norm_rms_epsilon").context("missing rms epsilon")?,
             n_vocab: emb.dims[1] as usize,
@@ -553,6 +573,7 @@ impl ModelConfig {
             eagle3: None,
             dflash: None,
         };
+        if c.mellum_rope.is_some() { mellum::validate_config(&c, has_delta)?; }
         // Kernels divide by these and index value heads by nv / nk key heads.
         let (nk, nv) = (c.ssm_n_group, c.ssm_dt_rank);
         anyhow::ensure!(!has_delta || (nk > 0 && nv > 0 && nv % nk == 0 && c.ssm_d_inner % nv == 0),
@@ -561,6 +582,13 @@ impl ModelConfig {
     }
 
     pub fn is_moe(&self) -> bool { self.n_expert > 0 }
+    /// Whether this model architecture can be executed on a GPU backend.
+    pub fn supports_gpu(&self) -> bool { self.mellum_rope.is_none() && supports_gpu_arch(&self.arch) }
+    /// Reject GPU execution for CPU-only architectures with an actionable error.
+    pub fn ensure_gpu_supported(&self) -> anyhow::Result<()> {
+        ensure!(self.supports_gpu(), "Mellum requires CPU execution (omit --gpu) until GPU YaRN is supported");
+        Ok(())
+    }
     /// Layer `il` uses the MoE FFN (dense-lead architectures start with `n_dense` dense layers).
     pub fn is_moe_layer(&self, il: usize) -> bool { self.n_expert > 0 && il >= self.n_dense }
     /// DeltaNet value head size (0 without DeltaNet layers).

@@ -22,17 +22,36 @@ pub fn att_gqa_min() -> i32 {
 const _: () = assert!(ATT_SPLITS <= 256); // attn_merge keeps one weight per split in a 256-thread block
 /// Positions per GEMM tile. Prefill cuts its tile lists at this size.
 pub const GEMM_BM: usize = 128;
+/// High bit of `stride` in `moe_gemv` / `moe_down_combine`: when set, `w` is a device pointer to a `u64`
+/// per-slot base-address table (`slot_addrs_dev`) and the lower 63 bits of `stride` are the byte offset
+/// of the matrix within each expert's allocation. A zero entry in `slot_addrs_dev` is skipped safely.
+pub const INDIRECT_STRIDE_FLAG: usize = 1usize << 63;
 
 /// `len` bytes of device memory at device address `addr`, freed when the last clone drops.
 #[derive(Clone)]
 pub struct Buf {
     addr: u64,
     len: usize,
+    is_view: bool,
     _owner: std::sync::Arc<dyn Any + Send + Sync>,
 }
 
 impl Buf {
-    pub fn new(addr: u64, len: usize, owner: impl Any + Send + Sync) -> Buf { Buf { addr, len, _owner: std::sync::Arc::new(owner) } }
+    pub fn new(addr: u64, len: usize, owner: impl Any + Send + Sync) -> Buf {
+        Buf { addr, len, is_view: false, _owner: std::sync::Arc::new(owner) }
+    }
+    /// Share the original allocation directly, even for a view of another view.
+    pub(crate) fn view(&self, offset: usize, len: usize) -> anyhow::Result<Self> {
+        anyhow::ensure!(offset <= self.len && len <= self.len - offset, "device buffer view out of bounds");
+        let addr = self.addr.checked_add(offset as u64).ok_or_else(|| anyhow::anyhow!("device address overflow"))?;
+        Ok(Self { addr, len, is_view: true, _owner: self._owner.clone() })
+    }
+    /// Unique identifier for the underlying allocation owner, shared across clones and views.
+    pub(crate) fn owner_key(&self) -> usize {
+        std::sync::Arc::as_ptr(&self._owner) as *const () as usize
+    }
+    /// Whether this buffer is a non-owning sub-range alias created by [`Buf::view`].
+    pub(crate) fn is_view(&self) -> bool { self.is_view }
     pub(crate) fn owner<T: Any>(&self) -> Option<&T> { self._owner.downcast_ref() }
     pub fn addr(&self) -> u64 { self.addr }
     pub fn len(&self) -> usize { self.len }
@@ -204,6 +223,38 @@ pub trait DeviceTimer {
 
 /// Bytes copied on a second queue beside the kernels (Vulkan's transfer queue inside `beside`), for `STRATA_DS_PROF`.
 pub static SIDE_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Explicit asynchronous H2D transfer capability for dense weight streaming (`--weight-stream async`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AsyncCopyCapability {
+    /// Backend does not provide GPU-ordered asynchronous weight streaming (rejected when `async` is requested).
+    #[default]
+    Unsupported,
+    /// Backend submits non-blocking GPU-ordered copies without per-layer CPU sync, but shares one hardware queue
+    /// with compute (e.g. Vulkan devices without a dedicated transfer-only queue family).
+    SingleQueueGpuAsync,
+    /// Backend provides an independent asynchronous copy queue/stream with GPU-side event/semaphore ordering
+    /// (`copy_beside` / `copy_independent` / `copy_join` / `copy_waits` / `main_mark`).
+    DedicatedCopyQueue,
+}
+
+impl AsyncCopyCapability {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Unsupported => "unsupported",
+            Self::SingleQueueGpuAsync => "single_queue_gpu_async",
+            Self::DedicatedCopyQueue => "dedicated_copy_queue",
+        }
+    }
+
+    pub fn is_supported(self) -> bool {
+        !matches!(self, Self::Unsupported)
+    }
+
+    pub fn has_copy_queue_overlap(self) -> bool {
+        matches!(self, Self::DedicatedCopyQueue)
+    }
+}
+
 static MARGIN_FLOOR: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
 /// Whether `--vram-margin` is a floor for every allocation (the default), or only the margin the expert slots leave,
@@ -441,12 +492,33 @@ pub fn device_kv_quota(kind: &str, device: usize) -> Arc<KvQuota> {
     q
 }
 
-/// The `--vram-margin` floor check the backends share. The placement aims to keep the whole margin free; a buffer
-/// the engine makes later (scratch, K/V growth) may take up to half of it, with one warning, so a few MiB short of
-/// the margin does not fail a request. Past half the margin the allocation is refused as out of memory.
+thread_local! {
+    static STRICT_MARGIN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// RAII guard for placement allocations (`ExpertCache::alloc_pools`): while active on this thread, `check_margin`
+/// enforces the full `--vram-margin` rather than letting placement eat into the half-margin cushion reserved for
+/// later buffers.
+pub struct StrictMargin(std::marker::PhantomData<*const ()>);
+
+impl Drop for StrictMargin {
+    fn drop(&mut self) { STRICT_MARGIN.with(|d| d.set(d.get() - 1)); }
+}
+
+/// Enforce the full `--vram-margin` on the current thread for the lifetime of the returned guard.
+pub fn strict_margin() -> StrictMargin {
+    STRICT_MARGIN.with(|d| d.set(d.get() + 1));
+    StrictMargin(std::marker::PhantomData)
+}
+
+/// The `--vram-margin` floor check the backends share. Placement allocations (`ExpertCache::alloc_pools`) run
+/// inside [`strict_margin`], which enforces the whole margin; a later buffer the engine makes (scratch, K/V
+/// growth) may take up to half of it, with one warning, so a few MiB short of the margin does not fail a request.
+/// Past half the margin the allocation is refused as out of memory.
 pub fn check_margin(bytes: usize, free: usize, margin: usize) -> anyhow::Result<()> {
     if bytes + margin <= free { return Ok(()) }
-    anyhow::ensure!(bytes + margin / 2 <= free, "out of memory: {} MiB requested with {} MiB of VRAM free would cut into \
+    let strict = STRICT_MARGIN.with(|d| d.get() > 0);
+    anyhow::ensure!(!strict && bytes + margin / 2 <= free, "out of memory: {} MiB requested with {} MiB of VRAM free would cut into \
         the {} MiB --vram-margin", bytes >> 20, free >> 20, margin >> 20);
     static WARNED: std::sync::Once = std::sync::Once::new();
     WARNED.call_once(|| crate::say!("VRAM: a {} MiB buffer uses part of the {} MiB --vram-margin ({} MiB free)", bytes >> 20, margin >> 20, free >> 20));
@@ -544,6 +616,9 @@ pub trait Backend: Send {
     /// fails as out of memory, so the caller's fallback runs instead of the desktop losing its framebuffer. 0, the
     /// default, sets no floor. Backends that do not check it ignore it.
     fn set_vram_margin(&self, _bytes: usize) {}
+    /// Pre-allocate the growable int8 activation scratch for `bytes` at load time so the first full-chunk prompt
+    /// does not hit `--vram-margin` after other processes lower free VRAM while idle. Returns `true` if reserved.
+    fn reserve_q8(&self, _bytes: usize) -> anyhow::Result<bool> { Ok(false) }
     /// Zeroed buffer of `bytes` in host RAM the device reads over PCIe (CUDA: mapped pinned memory). Backends
     /// without it fall back to device memory.
     fn alloc_host(&self, bytes: usize) -> anyhow::Result<Buf> { self.alloc(bytes) }
@@ -638,6 +713,17 @@ pub trait Backend: Send {
         for &(s, d) in copies { self.htod_side(s, &Buf::new(d, s.len(), ()), 0)?; }
         Ok(())
     }
+    /// Explicit asynchronous weight-streaming transfer capability for this backend/device.
+    fn async_copy_capability(&self) -> AsyncCopyCapability { AsyncCopyCapability::Unsupported }
+    /// Enable the copy path for asynchronous weight streaming on this model-owned backend.
+    fn enable_stream_copy(&self) {}
+    /// Order the next `copy_independent` transfer after a previously recorded `main_mark` on the compute queue,
+    /// GPU-side, so a reused staging slot is never overwritten before its previous reader completes.
+    fn copy_waits(&self, _main_mark: usize) -> anyhow::Result<()> { Ok(()) }
+    /// Whether MoE layer streaming supports a partial GPU expert cache (CPU expert miss recovery).
+    /// Backends whose MoE combines can stall and resume via conditional rendering (Vulkan) require
+    /// every routed expert to remain resident in VRAM while layer streaming is active.
+    fn moe_stream_partial_cache_supported(&self) -> bool { false }
     fn side_mark(&self) -> anyhow::Result<usize> { Ok(0) }
     fn main_waits(&self, _side_mark: usize) -> anyhow::Result<()> { Ok(()) }
     fn main_mark(&self) -> anyhow::Result<usize> { Ok(0) }
@@ -766,6 +852,9 @@ pub trait Backend: Send {
     fn int8_gemm(&self, ty: GgmlType) -> bool;
     /// y[m] (op) W x[m] for positions m < n, x and y rows `x_stride` / `y_stride` floats apart.
     fn gemm_dense(&self, w: &GpuTensor, n: usize, x: u64, x_stride: usize, y: u64, y_stride: usize, act: i32) -> anyhow::Result<()>;
+    /// Whether `gemvn` (1 to 4 rows) or `gemm_dense` with `act` 0 takes `n` rows of `cols` floats on a matrix of type `ty` as the
+    /// backend's own buffers are now, without growing one. The launch can still fail. False where that is not known.
+    fn rows_ready(&self, _ty: GgmlType, _cols: usize, _n: usize) -> bool { false }
     fn prequant_gemm_x(&self, _w: &GpuTensor, _n: usize, _x: u64, _x_stride: usize) -> anyhow::Result<()> { Ok(()) }
     /// y = W x (all rows of `w`).
     fn gemv(&self, w: &GpuTensor, x: u64, y: u64) -> anyhow::Result<()>;
@@ -1444,6 +1533,8 @@ pub trait Backend: Send {
     /// `n` f32 of `SharedHost` memory, or None where the backend has none (the hand-off then copies through `Vec`s).
     fn alloc_shared_host(&self, _n: usize) -> anyhow::Result<Option<Box<dyn SharedHost>>> { Ok(None) }
 
+    /// Whether `moe_gemv` and `moe_down_combine` accept `INDIRECT_STRIDE_FLAG` in `stride`.
+    fn moe_indirect_supported(&self) -> bool { false }
     fn moe_mailbox_optional(&self) -> bool { false }
 
     /// Submit each partial-cache route and accumulate CPU misses separately from the GPU combine.
@@ -1523,6 +1614,41 @@ mod tests {
         assert!(check_margin(100 * M, 900 * M, 768 * M).is_ok());
         assert!(check_margin(400 * M, 751 * M, 768 * M).is_err());
         assert!(check_margin(0, 383 * M, 768 * M).is_err());
+    }
+
+    #[test]
+    fn strict_margin_refuses_dipping_into_margin_during_placement() {
+        const M: usize = 1 << 20;
+        let _g = super::strict_margin();
+        assert!(check_margin(100 * M, 900 * M, 768 * M).is_ok());
+        assert!(check_margin(22 * M, 751 * M, 768 * M).is_err());
+        assert!(check_margin(176 * M, 1197 * M, 1024 * M).is_err());
+    }
+
+    #[test]
+    fn strict_margin_nested_guards_keep_strict_mode_until_outer_drops() {
+        const M: usize = 1 << 20;
+        let outer = super::strict_margin();
+        {
+            let _inner = super::strict_margin();
+            assert!(check_margin(22 * M, 751 * M, 768 * M).is_err());
+        }
+        assert!(check_margin(22 * M, 751 * M, 768 * M).is_err());
+        drop(outer);
+        assert!(check_margin(22 * M, 751 * M, 768 * M).is_ok());
+    }
+
+    #[test]
+    fn buf_view_checks_bounds_and_shares_ownership() {
+        let base = super::Buf::new(0x1000, 1024, 42u32);
+        let v1 = base.view(256, 512).unwrap();
+        assert_eq!((v1.addr(), v1.len()), (0x1100, 512));
+        let v2 = v1.view(128, 256).unwrap();
+        assert_eq!((v2.addr(), v2.len()), (0x1180, 256));
+        assert!(std::sync::Arc::ptr_eq(&base._owner, &v2._owner));
+        assert!(base.view(1025, 0).is_err());
+        assert!(base.view(512, 513).is_err());
+        assert!(super::Buf::new(u64::MAX - 4, 16, ()).view(8, 1).is_err());
     }
 
     #[test]
