@@ -905,9 +905,9 @@ fn smem_log(family: &str, optin: usize, stat: usize, set: Option<usize>, carveou
 }
 
 /// Dynamic shared memory of `gemm_hmma_iq4_xs` (issue #263): two stages of A 8x128 uint4 (16 KiB) + B 8x128 uint4
-/// (16 KiB) + dA 2x128 f32 (1 KiB) + dB 2x128 f32 (1 KiB). Tied to the kernel's layout by `MOE_HMMA_SMEM` and its
-/// `static_assert`.
-pub(crate) const MOE_HMMA_SMEM: usize = 69_632;
+/// (16 KiB) + dA 2x128 f32 (1 KiB) = 33 KiB a stage, 66 KiB both. Tied to the kernel's layout by `MOE_HMMA_SMEM`
+/// and its `static_assert`.
+pub(crate) const MOE_HMMA_SMEM: usize = 67_584;
 
 /// `STRATA_MOE_HMMA`: off by default; only the exact value `1` enables the sm_70 IQ4_XS routed-expert HMMA path
 /// (unset, `0` and every other value keep the existing fused f16 `gemm` fallback).
@@ -1909,12 +1909,12 @@ impl Gpu {
         Ok(true)
     }
 
-    /// Quantize `x` into the shared q8 scratch unless the cache already holds the same rows; the key is
-    /// `[x, x_stride, n_x, cols]`. Allocation, growth, `--vram-margin` release and floor check are shared by `q8_x`
-    /// and the sm_70 IQ4_XS grouped HMMA path.
-    fn q8_quant(&self, q8: &mut (CudaSlice<u8>, Option<[u64; 4]>), cols: usize, n_x: usize, x: u64, x_stride: usize) -> anyhow::Result<u64> {
+    /// Quantize `x` for the int8 GEMM, unless the cache already holds the same rows; `None` when `ty` or `cols`
+    /// selects the f16 path. Shared by `gemm_raw` and `prequant_gemm_x`.
+    fn q8_x(&self, q8: &mut (CudaSlice<u8>, Option<[u64; 4]>), ty: GgmlType, cols: usize, n_x: usize, x: u64, x_stride: usize) -> anyhow::Result<Option<u64>> {
+        if !(self.int8_mma || self.dp4a_gemm) || !self.mmq_on(ty) || !cols.is_multiple_of(128) { return Ok(None); }
         let key = Some([x, x_stride as u64, n_x as u64, cols as u64]);
-        if q8.1 == key { return Ok(self.ptr(&q8.0)); }
+        if q8.1 == key { return Ok(Some(self.ptr(&q8.0))); }
         let need = n_x * (cols + cols / 8 + cols / 4);
         if q8.0.len() < need {
             // With --vram-margin, the smaller buffer goes back to the stream's pool before the floor check and the
@@ -1931,14 +1931,7 @@ impl Gpu {
         let xq = self.ptr(&q8.0);
         launch!(self, "quant_q8", cfg((n_x as u32, 1), 256, 0), x, x_stride as i32, xq, cols as i32);
         q8.1 = key;
-        Ok(xq)
-    }
-
-    /// Quantize `x` for the int8 GEMM, unless the cache already holds the same rows; `None` when `ty` or `cols`
-    /// selects the f16 path. Shared by `gemm_raw` and `prequant_gemm_x`.
-    fn q8_x(&self, q8: &mut (CudaSlice<u8>, Option<[u64; 4]>), ty: GgmlType, cols: usize, n_x: usize, x: u64, x_stride: usize) -> anyhow::Result<Option<u64>> {
-        if !(self.int8_mma || self.dp4a_gemm) || !self.mmq_on(ty) || !cols.is_multiple_of(128) { return Ok(None); }
-        Ok(Some(self.q8_quant(q8, cols, n_x, x, x_stride)?))
+        Ok(Some(xq))
     }
 
     /// Device properties for the sm_70 IQ4_XS grouped-expert HMMA eligibility helper.
@@ -1949,12 +1942,12 @@ impl Gpu {
         }
     }
 
-    /// Launch `gemm_hmma_iq4_xs` on an already validated shape/type/device/tile list. Mirrors `gemm_raw`'s cache
-    /// invalidation: `!SAME_X` clears `xk`, the cuBLASLt f16 x key and the q8 key; the gate/up `SAME_X` pair reuses
-    /// the q8 rows from the same x, and a down call without `SAME_X` invalidates and quantizes the group's rows.
+    /// Launch `gemm_hmma_iq4_xs` on an already validated shape/type/device/tile list. The kernel reads f16-rounded
+    /// activations directly from `x` (gate/up share the same x; down reads its own group's x); `!SAME_X` still mirrors
+    /// `gemm_raw`'s cache invalidation (`xk`, the cuBLASLt f16 x key and the int8 q8 key).
     #[allow(clippy::too_many_arguments)]
     fn gemm_grouped_hmma_raw(&self, _ty: GgmlType, rows: usize, cols: usize, tiles_dev: u64, n_tiles: usize,
-                             x: u64, x_stride: usize, n_x: usize, xrow: u64, y: u64, y_stride: usize, act: i32) -> anyhow::Result<()> {
+                             x: u64, x_stride: usize, _n_x: usize, xrow: u64, y: u64, y_stride: usize, act: i32) -> anyhow::Result<()> {
         let same = act & SAME_X != 0;
         if !same {
             *self.xk.lock().unwrap() = None;
@@ -1962,11 +1955,8 @@ impl Gpu {
             self.q8.lock().unwrap().1 = None;
         }
         if n_tiles == 0 { return Ok(()); }
-        let mut q8 = self.q8.lock().unwrap();
-        if !same { q8.1 = None; }
-        let xq = self.q8_quant(&mut q8, cols, n_x, x, x_stride)?;
         launch!(self, "gemm_hmma_iq4_xs", cfg(((rows / 128) as u32, n_tiles as u32), 256, MOE_HMMA_SMEM as u32),
-            tiles_dev, xq, xrow, y, y_stride as i32, rows as i32, cols as i32, (act & 3) as i32);
+            tiles_dev, x, x_stride as i32, xrow, y, y_stride as i32, rows as i32, cols as i32, (act & 3) as i32);
         self.hmma_dispatches.fetch_add(1, Relaxed);
         Ok(())
     }
@@ -4723,8 +4713,8 @@ mod tests {
         // gemvn caches nt quantized inputs of a runtime column count: the whole legal budget, not a guess.
         assert_eq!(super::dyn_shmem_need("gemvn_q2_k"), Some(("gemvn_*", usize::MAX)));
         assert_eq!(super::dyn_shmem_need("gemvn_f32"), Some(("gemvn_*", usize::MAX)));
-        // gemm_hmma_iq4_xs: two stages of A 16 KiB + B 16 KiB + dA 1 KiB + dB 1 KiB, tied to the injected constant.
-        assert_eq!(super::MOE_HMMA_SMEM, 69_632);
+        // gemm_hmma_iq4_xs: two stages of A 16 KiB + B 16 KiB + dA 1 KiB, tied to the injected constant.
+        assert_eq!(super::MOE_HMMA_SMEM, 67_584);
         assert_eq!(super::dyn_shmem_need("gemm_hmma_iq4_xs"), Some(("gemm_hmma_iq4_xs", super::MOE_HMMA_SMEM)));
         // Every other kernel stays within the 48 KiB default (attn_decode_* maxes out at 16 KiB).
         for n in ["attn_decode_256", "attn_merge", "gemv_q4_k", "gemm_q2_k", "gemms_q2_k", "quant_q8", "rope_freq"] {
@@ -4775,7 +4765,7 @@ mod tests {
         let src = super::source_with(0, 0, true, super::Tune::def());
         for define in [
             "#define GEMM_BM 128", "#define GEMM_BK 64", "#define GEMM_MIN_BLOCKS 1", "#define GEMV_LOADW 0",
-            "#define FA_BQ 64", "#define FA_BK 32", "#define MOE_HMMA_SMEM 69632",
+            "#define FA_BQ 64", "#define FA_BK 32", "#define MOE_HMMA_SMEM 67584",
             // kernels.cu reads STRATA_HIP in C++ expressions (`ATT_RUN_CP`), not only in `#if`, so NVRTC needs it
             // defined; hip/compat.h sets it to 1 for the HIP build.
             "#define STRATA_HIP 0",

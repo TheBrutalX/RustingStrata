@@ -2117,10 +2117,10 @@ extern "C" __global__ void quant_q8(const float* x, int x_stride, u8* out, int c
 // One block computes a 128-weight-row x 128-activation-row tile of one GemmTile (the prefill tile list): blockIdx.y
 // selects the tile (weight pointer, m0, cnt <= 128), blockIdx.x the 128-weight-row chunk. K steps are 64 values (two
 // IQ4_XS 32-value sub-blocks), 8 warps (2 M x 4 N, each 64 weight rows x 32 activation rows). IQ4_XS codebook values
-// are decoded with iq4nl_lut and staged as exact f16 (i8_to_f16); q8 activation rows from quant_q8 are widened to
-// exact f16. Each 32-value block's integer sum is accumulated by mma884 (|sum| < 2^24, exact) and folded once in f32
-// with dA * dB (per-32 weight scale and q8_1 activation scale). Shared memory (two stages): A 8x128 uint4 (16 KiB) +
-// B 8x128 uint4 (16 KiB) + dA 2x128 f32 (1 KiB) + dB 2x128 f32 (1 KiB) = 34 KiB a stage, 68 KiB both.
+// are decoded with iq4nl_lut and staged as exact f16 (i8_to_f16); f32 activations are rounded to f16 once per K step
+// (round-to-nearest) and read directly from x. Each 32-value block's product sum is accumulated by mma884 in f32 and
+// folded once with the per-32 weight scale dA in f32. Shared memory (two stages): A 8x128 uint4 (16 KiB) +
+// B 8x128 uint4 (16 KiB) + dA 2x128 f32 (1 KiB) = 33 KiB a stage, 66 KiB both (67,584 B).
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700 && __CUDA_ARCH__ < 800 && !STRATA_HIP
 namespace moe_hmma {
 constexpr int kBM = 128, kBN = 128, kBK = 64, kThreads = 256, kWarps = 8, kWarpsM = 2, kWarpsN = 4;
@@ -2128,8 +2128,7 @@ constexpr int kMI = 4, kNI = 2, kChunks = kBK / 8;
 constexpr int kAWords = kChunks * kBM;      // uint4: [chunk][row]
 constexpr int kBWords = kChunks * kBN;      // uint4: [chunk][row]
 constexpr int kSAWords = 2 * kBM / 4;       // float dA [32-block][row]
-constexpr int kSBWords = 2 * kBN / 4;       // float dB [32-block][row]
-constexpr int kStageWords = kAWords + kBWords + kSAWords + kSBWords;
+constexpr int kStageWords = kAWords + kBWords + kSAWords;
 constexpr int kSmemBytes = 16 * 2 * kStageWords;
 static_assert(kMI * kWarpsM * 16 == kBM && kNI * kWarpsN * 16 == kBN, "gemm_hmma_iq4_xs warp tile");
 static_assert(kSmemBytes == MOE_HMMA_SMEM, "gemm_hmma_iq4_xs shared memory must match MOE_HMMA_SMEM");
@@ -2160,22 +2159,20 @@ __device__ __forceinline__ void mma884_0(float (&c)[8], u32 a0, u32 a1, u32 b0, 
 #endif
 
 extern "C" __global__ void __launch_bounds__(256, 1)
-gemm_hmma_iq4_xs(const GemmTile* __restrict__ tiles, const u8* __restrict__ q8x, const int* __restrict__ xrow,
-                 float* __restrict__ y, int y_stride, int rows, int cols, int act) {
+gemm_hmma_iq4_xs(const GemmTile* __restrict__ tiles, const float* __restrict__ x, int x_stride,
+                 const int* __restrict__ xrow, float* __restrict__ y, int y_stride, int rows, int cols, int act) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700 && __CUDA_ARCH__ < 800 && !STRATA_HIP
     using namespace moe_hmma;
     extern __shared__ uint4 smem[];
 #define MH_AS(st) (smem + (st) * kStageWords)
 #define MH_BS(st) (smem + (st) * kStageWords + kAWords)
 #define MH_SA(st) ((float*)(smem + (st) * kStageWords + kAWords + kBWords))
-#define MH_SB(st) ((float*)(smem + (st) * kStageWords + kAWords + kBWords + kSAWords))
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     const int n0 = blockIdx.x * kBM;
     const GemmTile tl = tiles[blockIdx.y];
     const int cnt = tl.cnt;  // 1..128 (validated by the host eligibility check)
     const int nk = cols >> 6;
     const size_t row_bytes = (size_t)cols * 136 / 256;
-    const size_t q8_row_bytes = (size_t)cols + (size_t)cols / 8 + (size_t)cols / 4;
 
     // Weight staging: two threads a weight row; wh selects the step's 32-value sub-block (b = wh).
     const int wr = tid >> 1, wh = tid & 1;
@@ -2203,33 +2200,32 @@ gemm_hmma_iq4_xs(const GemmTile* __restrict__ tiles, const u8* __restrict__ q8x,
         MH_SA(st)[wh * kBM + wr] = dl;
     };
 
-    // Activation staging: four threads an activation row (aq), two rows a thread (v = 0, 1).
+    // Activation staging: four threads an activation row (aq), two rows a thread (v = 0, 1); 16 f32 values each,
+    // rounded to f16 (round-to-nearest, h2pack/f2h) once per K step and stored as two 8-value f16 chunks.
     const int aq = tid & 3;
     size_t aoff[2];
     #pragma unroll
     for (int v = 0; v < 2; v++) {
         const int ar = (tid >> 2) + v * 64;
         const int src = xrow ? xrow[tl.m0 + min(ar, cnt - 1)] : tl.m0 + min(ar, cnt - 1);
-        aoff[v] = (size_t)src * q8_row_bytes;
+        aoff[v] = (size_t)src * x_stride;
     }
-    uint4 ra[2] = {};
-    float rs[2] = {};
+    uint4 ba[2][2] = {};
     auto load_a = [&](int s) {
         #pragma unroll
         for (int v = 0; v < 2; v++) {
-            const u8* a = q8x + aoff[v] + (size_t)s * 64 + 16 * aq;
-            ra[v] = __ldg((const uint4*)a);
-            if ((aq & 1) == 0) rs[v] = __ldg((const float*)(q8x + aoff[v] + cols + (size_t)s * 8 + 4 * (aq >> 1)));
+            const float* a = x + aoff[v] + (size_t)s * 64 + 16 * aq;
+            const float4 f0 = *(const float4*)(a + 0), f1 = *(const float4*)(a + 4);
+            const float4 f2 = *(const float4*)(a + 8), f3 = *(const float4*)(a + 12);
+            ba[v][0] = make_uint4(h2pack(f0.x, f0.y), h2pack(f0.z, f0.w), h2pack(f1.x, f1.y), h2pack(f1.z, f1.w));
+            ba[v][1] = make_uint4(h2pack(f2.x, f2.y), h2pack(f2.z, f2.w), h2pack(f3.x, f3.y), h2pack(f3.z, f3.w));
         }
     };
     auto store_a = [&](int st, int v) {
         uint4* Bs = MH_BS(st);
         const int ar = (tid >> 2) + v * 64;
-        const uint2 a0 = i8_to_f16(ra[v].x), a1 = i8_to_f16(ra[v].y);
-        const uint2 a2 = i8_to_f16(ra[v].z), a3 = i8_to_f16(ra[v].w);
-        Bs[(2 * aq + 0) * kBN + perm(ar)] = make_uint4(a0.x, a0.y, a1.x, a1.y);
-        Bs[(2 * aq + 1) * kBN + perm(ar)] = make_uint4(a2.x, a2.y, a3.x, a3.y);
-        if ((aq & 1) == 0) MH_SB(st)[(aq >> 1) * kBN + ar] = rs[v];
+        Bs[(2 * aq + 0) * kBN + perm(ar)] = ba[v][0];
+        Bs[(2 * aq + 1) * kBN + perm(ar)] = ba[v][1];
     };
 
     // MMA roles: warp grid 2 M x 4 N; each warp computes 64 weight rows x 32 activation rows.
@@ -2249,18 +2245,14 @@ gemm_hmma_iq4_xs(const GemmTile* __restrict__ tiles, const u8* __restrict__ q8x,
             #pragma unroll
             for (int e = 0; e < 8; e++) sum[mi][ni][e] = 0.0f;
 
-    // One 32-value block b (chunks 4b .. 4b+3): accumulate the exact integer products, then fold dA * dB in f32.
-    auto block = [&](const uint4* As, const uint4* Bs, const float* sA, const float* sB, int b) {
+    // One 32-value block b (chunks 4b .. 4b+3): accumulate the f16 products in f32, then fold the per-32 weight
+    // scale dA in f32.
+    auto block = [&](const uint4* As, const uint4* Bs, const float* sA, int b) {
         uint4 fb[4][kNI];
         #pragma unroll
         for (int c = 0; c < 4; c++)
             #pragma unroll
             for (int ni = 0; ni < kNI; ni++) fb[c][ni] = Bs[(4 * b + c) * kBN + fb_row + 16 * ni];
-        float2 dB[kNI][2];
-        #pragma unroll
-        for (int ni = 0; ni < kNI; ni++)
-            #pragma unroll
-            for (int cc = 0; cc < 2; cc++) dB[ni][cc] = *(const float2*)(sB + b * kBN + c_col + 16 * ni + 4 * cc);
         #pragma unroll
         for (int mi = 0; mi < kMI; mi++) {
             float acc[kNI][8];
@@ -2281,9 +2273,7 @@ gemm_hmma_iq4_xs(const GemmTile* __restrict__ tiles, const u8* __restrict__ q8x,
                 #pragma unroll
                 for (int e = 0; e < 8; e++) {
                     const float da = (e & 2) ? a1 : a0;
-                    const float2 db = dB[ni][e >> 2];
-                    const float dv = (e & 1) ? db.y : db.x;
-                    sum[mi][ni][e] = fmaf(acc[ni][e], da * dv, sum[mi][ni][e]);
+                    sum[mi][ni][e] = fmaf(acc[ni][e], da, sum[mi][ni][e]);
                 }
         }
     };
@@ -2300,14 +2290,14 @@ gemm_hmma_iq4_xs(const GemmTile* __restrict__ tiles, const u8* __restrict__ q8x,
         const int st = s & 1;
         const uint4* As = MH_AS(st);
         const uint4* Bs = MH_BS(st);
-        if (active) block(As, Bs, MH_SA(st), MH_SB(st), 0);
+        if (active) block(As, Bs, MH_SA(st), 0);
         if (s + 1 < nk) {
             conv_w(st ^ 1, s + 1);
             store_a(st ^ 1, 0);
             store_a(st ^ 1, 1);
             if (s + 2 < nk) { load_w(s + 2); load_a(s + 2); }
         }
-        if (active) block(As, Bs, MH_SA(st), MH_SB(st), 1);
+        if (active) block(As, Bs, MH_SA(st), 1);
         __syncthreads();
     }
 
@@ -2330,7 +2320,6 @@ gemm_hmma_iq4_xs(const GemmTile* __restrict__ tiles, const u8* __restrict__ q8x,
 #undef MH_AS
 #undef MH_BS
 #undef MH_SA
-#undef MH_SB
 #endif
 }
 

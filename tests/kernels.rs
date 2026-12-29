@@ -845,27 +845,17 @@ fn iq4xs_cpu_blocks(wrow: &[u8], cols: usize) -> Vec<(f32, [i8; 32])> {
     out
 }
 
-/// q8 activation row of quant_q8 on the CPU: per-32 int8 codes (nearest even) and scale `max / 127`.
-fn q8_cpu_row(xrow: &[f32]) -> (Vec<i32>, Vec<f32>) {
-    let mut codes = Vec::with_capacity(xrow.len());
-    let mut scales = Vec::with_capacity(xrow.len() / 32);
-    for xb in xrow.chunks_exact(32) {
-        let mx = xb.iter().fold(0f32, |m, v| m.max(v.abs()));
-        let d = mx / 127.0;
-        let id = if mx > 0.0 { 127.0 / mx } else { 0.0 };
-        for &v in xb { codes.push((v * id).round_ties_even() as i32); }
-        scales.push(d);
-    }
-    (codes, scales)
-}
+/// f16 activation row of the HMMA kernel on the CPU: every f32 value rounded to nearest-even f16.
+fn f16_cpu_row(xrow: &[f32]) -> Vec<f32> { xrow.iter().map(|&v| f16r(v)).collect() }
 
-/// CPU reference of the new-math dot: exact integer sum per 32-value block, then fmaf(acc, dA * dB, sum) in K order.
-fn iq4xs_cpu_dot_blocks(wblocks: &[(f32, [i8; 32])], xq: &[i32], xd: &[f32]) -> f32 {
+/// CPU reference of the new-math dot: f16-rounded activations times exact IQ4_XS codebook values, summed per
+/// 32-value block in f32, then fmaf(acc, dA, sum) in K order with the per-32 weight scale dA.
+fn iq4xs_cpu_dot_blocks(wblocks: &[(f32, [i8; 32])], xf: &[f32]) -> f32 {
     let mut sum = 0f32;
     for (bi, (da, codes)) in wblocks.iter().enumerate() {
-        let mut acc = 0i32;
-        for j in 0..32 { acc += codes[j] as i32 * xq[bi * 32 + j]; }
-        sum = (acc as f32).mul_add(*da * xd[bi], sum);
+        let mut acc = 0f32;
+        for j in 0..32 { acc += codes[j] as f32 * xf[bi * 32 + j]; }
+        sum = acc.mul_add(*da, sum);
     }
     sum
 }
@@ -875,13 +865,13 @@ fn moe_hmma_cpu_ref(w: &[u8], rows: usize, cols: usize, x: &[f32], xrow: &[i32])
     let rb = cols * 136 / 256;
     let wb: Vec<_> = (0..rows).map(|r| iq4xs_cpu_blocks(&w[r * rb..(r + 1) * rb], cols)).collect();
     let n_x = x.len() / cols;
-    let q: Vec<_> = (0..n_x).map(|r| q8_cpu_row(&x[r * cols..(r + 1) * cols])).collect();
+    let xf: Vec<_> = (0..n_x).map(|r| f16_cpu_row(&x[r * cols..(r + 1) * cols])).collect();
     let m = xrow.len();
     let mut out = vec![0f32; m * rows];
     for col in 0..m {
         let xi = xrow[col] as usize;
         for row in 0..rows {
-            out[col * rows + row] = iq4xs_cpu_dot_blocks(&wb[row], &q[xi].0, &q[xi].1);
+            out[col * rows + row] = iq4xs_cpu_dot_blocks(&wb[row], &xf[xi]);
         }
     }
     out
@@ -890,8 +880,7 @@ fn moe_hmma_cpu_ref(w: &[u8], rows: usize, cols: usize, x: &[f32], xrow: &[i32])
 /// CPU reference dot for one sampled output (weight row bytes and one x row).
 fn moe_hmma_cpu_dot(wrow: &[u8], cols: usize, xrow: &[f32]) -> f32 {
     let wb = iq4xs_cpu_blocks(wrow, cols);
-    let (q, d) = q8_cpu_row(xrow);
-    iq4xs_cpu_dot_blocks(&wb, &q, &d)
+    iq4xs_cpu_dot_blocks(&wb, &f16_cpu_row(xrow))
 }
 
 /// Synthetic IQ4_XS tensor: controlled codebook nibbles (random, zero/max/min patterns), `ls` 31/32/33 and other
@@ -941,13 +930,13 @@ fn expert_of_slot(counts: &[usize], slot: usize) -> usize {
 fn silu_f32(x: f32) -> f32 { x / (1.0 + (-x).exp()) }
 
 /// GPU parity + standalone benchmark for the opt-in sm_70 IQ4_XS grouped-expert HMMA kernel (issue #263).
-/// Synthetic known-pattern tensors check the exact new arithmetic (q8 per-32 quantization, exact codebook values,
-/// per-32 f32 fold, nibble/scale/K order, act 0/1/2, xrow permutation and down offset) against a CPU reference
-/// (<= 1e-4 rel L2). Real Qwen4 layer-0 IQ4_XS gate/up/down (256 experts, k=8, uniform and skewed-hot16,
+/// Synthetic known-pattern tensors check the exact new arithmetic (f16-rounded activations, exact codebook values,
+/// per-32 f32 weight-scale fold, nibble/scale/K order, act 0/1/2, xrow permutation and down offset) against a CPU
+/// reference (<= 1e-4 rel L2). Real Qwen4 layer-0 IQ4_XS gate/up/down (256 experts, k=8, uniform and skewed-hot16,
 /// 1/16/128/4096 tokens) compare the kernel hook and public `gemm_grouped` against the existing fallback with
-/// documented per-stage tolerances (see `TOL_ACT_2048`/`TOL_DOWN`/`TOL_CHAIN`; the difference is q8_1 activation
-/// quantization, not a bit-exact contract) and sample the exact new-math CPU reference strictly (<= 1e-4 relative).
-/// Timings at 4096 tokens print
+/// documented per-stage tolerances (see `TOL_ACT_2048`/`TOL_DOWN`/`TOL_CHAIN`; the difference is the exact-codebook
+/// f32 weight-scale fold vs the fallback's f16-dequantized weights) and sample the exact new-math CPU reference
+/// strictly (<= 1e-4 relative). Timings at 4096 tokens print
 /// per-matrix and full-layer fallback vs candidate with the projected effect on the 1369.6 ms / 411.3 ms profile.
 /// `STRATA_MODEL=/mnt/models/nokeepai/Qwen4-35B-A3B-Unbound-GGUF/IQ4_XS/Qwen4-35B-A3B-Unbound-IQ4_XS-00001-of-00002.gguf`
 /// `STRATA_MOE_HMMA=1 cargo test --locked --test kernels moe_hmma_iq4_xs_grouped_expert_parity_and_bench -- --ignored --nocapture`
@@ -1012,7 +1001,7 @@ fn moe_hmma_iq4_xs_grouped_expert_parity_and_bench() {
             let max0 = got0.iter().zip(&want_v).fold(0f32, |m, (a, b)| m.max((a - b).abs()));
             eprintln!("synth {rows}x{cols} kind {kind} act 0: rel_l2 {e0:.2e}, max_abs {max0:.2e}");
             assert!(got0.iter().all(|v| v.is_finite()) && e0 <= 1e-4, "synthetic act 0 {rows}x{cols} kind {kind}: rel {e0}");
-            // act 1 with SAME_X: gate is already in y, q8 rows from the act 0 call are reused.
+            // act 1 with SAME_X: gate is already in y; activations are read directly from the same x.
             let dy1 = up(gpu, &gate);
             gpu_own.test_gemm_grouped_hmma(ty, rows, cols, dtiles.addr(), &tiles, dx.addr(), cols, n_x,
                                            dr.addr(), dy1.addr(), rows, 1 | SAME_X).unwrap();
@@ -1079,16 +1068,15 @@ fn moe_hmma_iq4_xs_grouped_expert_parity_and_bench() {
     let (gate_w_bytes, up_w_bytes, down_w_bytes) = ((gate_w.len() / NE) as f64, (up_w.len() / NE) as f64, (down_w.len() / NE) as f64);
     let lock = common::gpu_lock();
     eprintln!("\n== real Qwen4 IQ4_XS layer-0 parity (device {}) ==", gpu.device());
-    // Hook-vs-fallback is not a bit-exact contract: the hook quantizes activations to q8_1 per 32 values, while the
-    // fallback rounds f32 activations/weights to f16. On the Qwen4 layer-0 gate/up input `xs`, q8_1 alone has
-    // rel_l2 3.63e-3; the first GPU run measured gate rel_l2 3.66e-3 / max_abs 9.95e-3, and a CPU simulation of the
-    // exact new math vs the f16 fallback reproduces 3.660e-3 / 9.950e-3 and gives up ~3.3e-3, down ~8.8e-3 (the
-    // up output has a higher peak/RMS ratio for q8_1) and full gate+up+down chain ~1.0e-2. Keep synthetic parity and
-    // the exact new-math CPU-reference samples strict (<= 1e-4); these tolerances only cover the documented numeric
-    // difference from the less-accurate f16 fallback.
-    const TOL_ACT_2048: f64 = 5e-3;
-    const TOL_DOWN: f64 = 1.2e-2;
-    const TOL_CHAIN: f64 = 1.5e-2;
+    // Hook-vs-fallback is not a bit-exact contract: the hook stages exact IQ4_XS codebook weights as f16 and folds
+    // the per-32 weight scale dA in f32, while the fallback rounds dA * code to f16; both round activations to f16.
+    // CPU simulation of the new math vs the f16 fallback on Qwen4 layer-0 (chunks 1/16) gives gate rel_l2 ~2.05e-4,
+    // up ~1.80e-4, down ~1.99e-4 and full gate+up+down chain ~4.1e-4 (max_abs ~1.3e-3 at chunk 16); the GPU
+    // measurement is pending the next window. Keep synthetic parity and the exact new-math CPU-reference samples
+    // strict (<= 1e-4); these tolerances only cover the documented weight-rounding/fold difference from the fallback.
+    const TOL_ACT_2048: f64 = 5e-4;
+    const TOL_DOWN: f64 = 5e-4;
+    const TOL_CHAIN: f64 = 1e-3;
     let mut bench_saved: Option<(usize, usize, Vec<u64>, Vec<u64>, Vec<u64>, Vec<i32>, usize)> = None;
     for &(label, hot, seed) in &[("uniform", None, 0x251u32), ("skewed-hot16", Some(16usize), 0x252u32)] {
         for &chunk in &[1usize, 16, 128, 4096] {
