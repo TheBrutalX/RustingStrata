@@ -23,11 +23,11 @@ pub(crate) const QTYPES: [GgmlType; 31] = {
     [F32, BF16, F8E4M3, Q8_0, Q2K, Q3K, Q4K, Q5K, Q6K, IQ1S, IQ1M, IQ2XXS, IQ2XS, IQ2S, IQ3XXS, IQ3S, IQ4XS, IQ4NL, Q2_0, TQ1_0, PTQ1_0, TQ2_0, TQ2T, TQK6, TQK7, Q4_1, Q5_1, Q4_0, Q5_0, NVFP4, MXFP4]
 };
 // Upstream's kernels (incl. qsa_score_s, dflash_capture, hy4_attn, ink_attn_128_q5, geglu, gather_mul, wsum, add_scale)
-// plus the fork's 3 cuBLASLt dequant helpers and deltanet_seq_lb2 in KERNELS.
-pub(crate) const KERNELS: [&str; 109] = [
+// plus the fork's 3 cuBLASLt dequant helpers, deltanet_seq_lb2 and gemm_hmma_iq4_xs in KERNELS.
+pub(crate) const KERNELS: [&str; 110] = [
     "lora_a", "lora_b", "ds_rope", "rope_freq", "rope_cs", "qsa_pool", "qsa_score", "qsa_score_s", "qsa_select", "rms_norm", "quant_xq", "argmax_part", "argmax_rows", "topk_part", "topk_rows", "l2_norm", "rope_neox", "rms_norm_rope", "add", "swiglu", "geglu", "gather_mul", "wsum", "add_scale", "hy4_attn", "swiglu_clamp", "situ", "situ_q", "softcap", "swiglu_q", "ssm_gates", "conv_silu", "deltanet_seq", "deltanet_seq_lb2", "norm_gate",
     "hc_mix_q", "hc_write_norm", "kv_store", "kv_store_turbo", "attn_merge", "ha_post", "ha_wait", "router_topk", "moe_combine", "moe_route", "conv_seq", "conv_state",
-    "moe_combine_seq", "moe_prefetch", "attn_prefill_64", "attn_prefill_128", "attn_prefill_256", "attn_prefill_gather", "quant_q8", "gemm_splitk_sum", "x_to_f16",
+    "moe_combine_seq", "moe_prefetch", "attn_prefill_64", "attn_prefill_128", "attn_prefill_256", "attn_prefill_gather", "quant_q8", "gemm_hmma_iq4_xs", "gemm_splitk_sum", "x_to_f16",
     "cublas_dequant_h_iq4_xs", "cublas_dequant_h_q5_k", "gemm_swiglu_apply",
     "hc_silu", "hc_mix", "hc_write", "ple_gate", "ple_conv", "dflash_capture", "dflash2_conv", "hadamard",
     "ink_mix", "ink_ctrl_gate", "ink_ctrl_out", "ink_ctrl_gate_b", "ink_ctrl_out_b", "ink_conv", "ink_conv_batch", "ink_clip", "ink_attn", "ink_attn_128", "ink_attn_128_g3", "ink_attn_128_q4", "ink_attn_128_q5", "ink_attn_merge", "ink_attn_merge_ws",
@@ -157,6 +157,8 @@ pub struct Gpu {
     /// q8 rows of the last integer GEMM's X (see quant_q8 in kernels.cu), grown on demand, and which x they hold
     /// (x, x_stride, n_x, cols) for a `SAME_X` call; None after a call without it that did not quantize.
     q8: std::sync::Mutex<(CudaSlice<u8>, Option<[u64; 4]>)>,
+    /// Successful `gemm_hmma_iq4_xs` launches since creation (test hook `test_moe_hmma_dispatches`).
+    hmma_dispatches: AtomicUsize,
     prefill_input: std::sync::Mutex<Option<PrefillInput>>,
     moe_gate_q8: std::sync::Mutex<Option<(CudaSlice<u8>, Option<[u64; 4]>)>>,
     /// `gemmd_*` scratch for a GEMM that two blocks share the columns of: a slot per stream (see `GEMMD_SLOT`),
@@ -559,7 +561,7 @@ fn source_with(k_mode: u32, v_mode: u32, gemm_tc: bool, tune: Tune) -> String {
          __device__ const float tq_lut[4096] = {{{}}};\n\
           #define LLAMA_Q8 {}\n#define KV_MODE {}\n#define K_MODE {}\n#define V_MODE {}\n#define TQ_KBITS {}\n#define TQ_VBITS {}\n#define GEMM_TC {}\n\
          #define GEMM_BM {}\n#define GEMM_BK {}\n#define GEMM_MIN_BLOCKS {}\n#define GEMV_LOADW {}\n\
-         #define FA_BQ {}\n#define FA_BK {}\n#define STRATA_HIP 0\n{}",
+         #define FA_BQ {}\n#define FA_BK {}\n#define MOE_HMMA_SMEM {}\n#define STRATA_HIP 0\n{}",
         join(IQ2XS_GRID.iter().map(|v| format!("{v:#x}ULL")).collect()),
         join(IQ2XXS_GRID.iter().map(|v| format!("{v:#x}ULL")).collect()),
         join(IQ2S_GRID.iter().map(|v| format!("{v:#x}ULL")).collect()),
@@ -582,6 +584,7 @@ fn source_with(k_mode: u32, v_mode: u32, gemm_tc: bool, tune: Tune) -> String {
         tune.gemv_loadw,
         FA_BQ,
         FA_BK,
+        MOE_HMMA_SMEM,
         include_str!("kernels.cu"),
     )
 }
@@ -799,6 +802,7 @@ fn int8_gemm_arch(cc: (i32, i32)) -> bool { cc.0 >= 8 }
 pub(crate) fn dyn_shmem_need(name: &str) -> Option<(&'static str, usize)> {
     // attn_prefill_gather_wmma (HIP) keeps its tiles in static shared memory and launches with none dynamic.
     if name == "attn_prefill_gather_wmma" { return None }
+    if name == "gemm_hmma_iq4_xs" { return Some(("gemm_hmma_iq4_xs", MOE_HMMA_SMEM)); }
     let family = if name.starts_with("attn_prefill_gather") { "attn_prefill_gather" }
         else if name.starts_with("attn_prefill") { "attn_prefill_*" }
         else if name.starts_with("attn_decode_gqa") { "attn_decode_gqa*" }
@@ -898,6 +902,76 @@ fn smem_log(family: &str, optin: usize, stat: usize, set: Option<usize>, carveou
     let dynamic = set.map_or_else(|| "default (48 KiB)".to_string(), |v| format!("{v} B"));
     let carveout = carveout.map_or_else(|| "default".to_string(), |p| format!("{p}%"));
     format!("cuda shared memory: opt-in {optin} B per block, {family}: {stat} B static, dynamic max {dynamic}, carveout {carveout}")
+}
+
+/// Dynamic shared memory of `gemm_hmma_iq4_xs` (issue #263): two stages of A 8x128 uint4 (16 KiB) + B 8x128 uint4
+/// (16 KiB) = 32 KiB a stage, 64 KiB both. Tied to the kernel's layout by `MOE_HMMA_SMEM` and its `static_assert`.
+pub(crate) const MOE_HMMA_SMEM: usize = 65_536;
+
+/// `STRATA_MOE_HMMA`: off by default; only the exact value `1` enables the sm_70 IQ4_XS routed-expert HMMA path
+/// (unset, `0` and every other value keep the existing fused f16 `gemm` fallback).
+fn moe_hmma_enabled(v: Option<&str>) -> bool { v == Some("1") }
+
+/// Device properties that gate the sm_70 IQ4_XS grouped-expert HMMA path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct MoeHmmaDevice {
+    int8_mma: bool,
+    turing: bool,
+    pascal: bool,
+    gemm_fma: bool,
+    llama_numerics: bool,
+    max_smem: u32,
+    sms: usize,
+}
+
+/// Tile-list summary `(n_tiles, active_experts, total_rows)` for `[weight_ptr, m0 | cnt << 32]` pairs, or `None`
+/// for a malformed list (empty, odd, too many tiles, or a tile count outside 1..=128). Consecutive tiles with the same
+/// weight pointer count as one active expert, matching the prefill tile list.
+fn moe_hmma_tiles(tiles_host: &[u64]) -> Option<(usize, usize, usize)> {
+    if tiles_host.len() < 2 || !tiles_host.len().is_multiple_of(2) { return None; }
+    let n_tiles = tiles_host.len() / 2;
+    if n_tiles > 65535 { return None; }
+    let (mut active, mut total) = (0usize, 0usize);
+    let mut prev: Option<u64> = None;
+    for i in 0..n_tiles {
+        let w = tiles_host[2 * i];
+        let cnt = (tiles_host[2 * i + 1] >> 32) as u32 as usize;
+        if !(1..=128).contains(&cnt) { return None; }
+        total = total.checked_add(cnt)?;
+        if prev != Some(w) { active += 1; prev = Some(w); }
+    }
+    Some((n_tiles, active, total))
+}
+
+/// Shape/type/device/tile checks for `gemm_hmma_iq4_xs` (no flag or worthwhile-grid threshold): IQ4_XS only, Volta
+/// without the FMA or llama-numerics fallback, shared memory fits, rows/cols aligned, act 0..=2, valid tile list.
+fn moe_hmma_supported(ty: GgmlType, rows: usize, cols: usize, act: i32, tiles_dev: u64,
+                      tiles_host: &[u64], dev: MoeHmmaDevice) -> bool {
+    if ty != GgmlType::IQ4XS || dev.int8_mma || dev.turing || dev.pascal || dev.gemm_fma || dev.llama_numerics
+        || MOE_HMMA_SMEM > dev.max_smem as usize {
+        return false;
+    }
+    if rows < 128 || rows % 128 != 0 || cols < 256 || cols % 256 != 0 || (act & 3) > 2 { return false; }
+    if tiles_dev == 0 { return false; }
+    moe_hmma_tiles(tiles_host).is_some()
+}
+
+/// Worthwhile-grid threshold for the 128x128 tile: at least two blocks per SM and at least 32 activation rows per
+/// active expert; small or sparse grouped products fall back to the existing f16 path.
+fn moe_hmma_worthwhile(rows: usize, tiles_host: &[u64], sms: usize) -> bool {
+    let Some((n_tiles, active, total_rows)) = moe_hmma_tiles(tiles_host) else { return false; };
+    if active == 0 { return false; }
+    let blocks = (rows / 128) as u128 * n_tiles as u128;
+    let total = total_rows as u128;
+    let active = active as u128;
+    2 * blocks >= sms as u128 && total >= 32 * active
+}
+
+/// Pure eligibility for the `STRATA_MOE_HMMA=1` dispatch: every rule from the issue #263 plan.
+fn moe_hmma_eligible(flag: bool, ty: GgmlType, rows: usize, cols: usize, act: i32, tiles_dev: u64,
+                     tiles_host: &[u64], dev: MoeHmmaDevice) -> bool {
+    flag && moe_hmma_supported(ty, rows, cols, act, tiles_dev, tiles_host, dev)
+        && moe_hmma_worthwhile(rows, tiles_host, dev.sms)
 }
 
 /// The kernel names to load from the cubin: the full list on sm_80+, without the int8 GEMM (`gemmi_*`, `gemmis_*` and
@@ -1244,7 +1318,7 @@ impl Gpu {
         let wait_policy = WaitPolicy::from_env();
         let done = ctx.new_event(wait_policy.event_flags())?;
         let sms = ctx.attribute(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)? as usize;
-        let g = Gpu { ctx, side: stream.fork()?, copy: stream.fork()?, in_copy: Default::default(), copy_ev: Default::default(), stream, nb: AtomicUsize::new(usize::MAX), fns, i8_gemm, dp4a_gemm, q8, prefill_input: Default::default(), moe_gate_q8: Default::default(), gd: Default::default(), sk: Default::default(), xh: Default::default(), xk: Default::default(), skc: Default::default(), sms, kv_mode: if kv_k_mode == kv_v_mode { kv_k_mode } else { 10 }, kv_k_mode, kv_v_mode, qsa_policy, qsa_auto_log: Default::default(), flags, int8_mma, turing, pascal, max_smem: max_optin, am, tk_part: Default::default(), tk_out: Default::default(), graphs: Default::default(), graphs_full: Default::default(), capturing: Default::default(), ring, marks: Default::default(), done, wait_policy, lag: Default::default(), fr: Default::default(), cs: Default::default(), mla_part: Default::default(), pinned: Default::default(), cb, margin: AtomicUsize::new(0), kv_quota: device_kv_quota("cuda", device) };
+        let g = Gpu { ctx, side: stream.fork()?, copy: stream.fork()?, in_copy: Default::default(), copy_ev: Default::default(), stream, nb: AtomicUsize::new(usize::MAX), fns, i8_gemm, dp4a_gemm, q8, hmma_dispatches: Default::default(), prefill_input: Default::default(), moe_gate_q8: Default::default(), gd: Default::default(), sk: Default::default(), xh: Default::default(), xk: Default::default(), skc: Default::default(), sms, kv_mode: if kv_k_mode == kv_v_mode { kv_k_mode } else { 10 }, kv_k_mode, kv_v_mode, qsa_policy, qsa_auto_log: Default::default(), flags, int8_mma, turing, pascal, max_smem: max_optin, am, tk_part: Default::default(), tk_out: Default::default(), graphs: Default::default(), graphs_full: Default::default(), capturing: Default::default(), ring, marks: Default::default(), done, wait_policy, lag: Default::default(), fr: Default::default(), cs: Default::default(), mla_part: Default::default(), pinned: Default::default(), cb, margin: AtomicUsize::new(0), kv_quota: device_kv_quota("cuda", device) };
         LIVE_GPUS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok(g)
     }
@@ -1670,6 +1744,32 @@ impl Gpu {
         self.cb.as_ref().map_or(0, |cb| cb.dispatches.load(Relaxed))
     }
 
+    /// Test hook: successful `gemm_hmma_iq4_xs` launches since this `Gpu` was created.
+    #[doc(hidden)]
+    pub fn test_moe_hmma_dispatches(&self) -> usize { self.hmma_dispatches.load(Relaxed) }
+
+    /// Test hook: whether this device can run `gemm_hmma_iq4_xs` (Volta, shared-memory opt-in, not FMA or llama
+    /// numerics). Not used by the engine.
+    #[doc(hidden)]
+    pub fn test_moe_hmma_available(&self) -> bool {
+        let dev = self.moe_hmma_device();
+        !dev.int8_mma && !dev.turing && !dev.pascal && !dev.gemm_fma && !dev.llama_numerics
+            && MOE_HMMA_SMEM <= dev.max_smem as usize
+    }
+
+    /// Test hook for `tests/kernels.rs::moe_hmma_iq4_xs_grouped_expert_parity_and_bench`: run the sm_70 IQ4_XS
+    /// grouped-expert HMMA kernel after the type/shape/device/tile checks, bypassing `STRATA_MOE_HMMA` and the
+    /// worthwhile-grid threshold so small token counts can be exercised. Not used by the engine.
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn test_gemm_grouped_hmma(&self, ty: GgmlType, rows: usize, cols: usize, tiles_dev: u64, tiles_host: &[u64],
+                                  x: u64, x_stride: usize, n_x: usize, xrow: u64, y: u64, y_stride: usize, act: i32) -> anyhow::Result<()> {
+        anyhow::ensure!(moe_hmma_supported(ty, rows, cols, act, tiles_dev, tiles_host, self.moe_hmma_device()),
+            "gemm_hmma_iq4_xs: unsupported type/shape/device/tile list");
+        self.gemm_grouped_hmma_raw(ty, rows, cols, tiles_dev, tiles_host.len() / 2,
+            x, x_stride, n_x, xrow, y, y_stride, act)
+    }
+
     /// Test hook: the largest aggregate scratch (w + x + act=1 result + workspace) one cuBLASLt prefill asked for.
     #[doc(hidden)]
     pub fn test_cublas_peak_bytes(&self) -> usize {
@@ -1831,6 +1931,33 @@ impl Gpu {
         launch!(self, "quant_q8", cfg((n_x as u32, 1), 256, 0), x, x_stride as i32, xq, cols as i32);
         q8.1 = key;
         Ok(Some(xq))
+    }
+
+    /// Device properties for the sm_70 IQ4_XS grouped-expert HMMA eligibility helper.
+    fn moe_hmma_device(&self) -> MoeHmmaDevice {
+        MoeHmmaDevice {
+            int8_mma: self.int8_mma, turing: self.turing, pascal: self.pascal,
+            gemm_fma: gemm_fma(), llama_numerics: llama_numerics(), max_smem: self.max_smem, sms: self.sms,
+        }
+    }
+
+    /// Launch `gemm_hmma_iq4_xs` on an already validated shape/type/device/tile list. The kernel reads f16-rounded
+    /// activations directly from `x` (gate/up share the same x; down reads its own group's x); `!SAME_X` still mirrors
+    /// `gemm_raw`'s cache invalidation (`xk`, the cuBLASLt f16 x key and the int8 q8 key).
+    #[allow(clippy::too_many_arguments)]
+    fn gemm_grouped_hmma_raw(&self, _ty: GgmlType, rows: usize, cols: usize, tiles_dev: u64, n_tiles: usize,
+                             x: u64, x_stride: usize, _n_x: usize, xrow: u64, y: u64, y_stride: usize, act: i32) -> anyhow::Result<()> {
+        let same = act & SAME_X != 0;
+        if !same {
+            *self.xk.lock().unwrap() = None;
+            if let Some(cb) = &self.cb { cb.x.lock().unwrap().1 = None; }
+            self.q8.lock().unwrap().1 = None;
+        }
+        if n_tiles == 0 { return Ok(()); }
+        launch!(self, "gemm_hmma_iq4_xs", cfg(((rows / 128) as u32, n_tiles as u32), 256, MOE_HMMA_SMEM as u32),
+            tiles_dev, x, x_stride as i32, xrow, y, y_stride as i32, rows as i32, cols as i32, (act & 3) as i32);
+        self.hmma_dispatches.fetch_add(1, Relaxed);
+        Ok(())
     }
 
     /// Shared memory for x quantized to int8 plus per-32 scales (quantized weight types only).
@@ -2255,6 +2382,7 @@ impl Backend for Gpu {
             i8_gemm: self.i8_gemm,
             dp4a_gemm: self.dp4a_gemm,
             q8,
+            hmma_dispatches: Default::default(),
             prefill_input: Default::default(),
             moe_gate_q8: Default::default(),
             gd: Default::default(),
@@ -2746,6 +2874,21 @@ impl Backend for Gpu {
     /// Tensor-core GEMM (see `GemmTile` in kernels.cu); integer weight types quantize x to int8 first.
     fn gemm(&self, ty: GgmlType, rows: usize, cols: usize, tiles: u64, n_tiles: usize, x: u64, x_stride: usize, n_x: usize, xrow: u64, y: u64, y_stride: usize, act: i32) -> anyhow::Result<()> {
         self.gemm_raw(ty, rows, cols, tiles, n_tiles, 0, 0, x, x_stride, n_x, xrow, y, y_stride, act, 1.0f32)
+    }
+
+    /// Grouped experts: opt-in (`STRATA_MOE_HMMA=1`) sm_70 IQ4_XS HMMA kernel on the existing tile list when every
+    /// eligibility rule holds; otherwise the default `gemm` path with the exact same arguments.
+    fn gemm_grouped(&self, ty: GgmlType, rows: usize, cols: usize, tiles_dev: u64, tiles_host: &[u64],
+                    x: u64, x_stride: usize, n_x: usize, xrow: u64, y: u64, y_stride: usize, act: i32) -> anyhow::Result<()> {
+        let flag = moe_hmma_enabled(std::env::var("STRATA_MOE_HMMA").ok().as_deref());
+        if moe_hmma_eligible(flag, ty, rows, cols, act, tiles_dev, tiles_host, self.moe_hmma_device()) {
+            match self.gemm_grouped_hmma_raw(ty, rows, cols, tiles_dev, tiles_host.len() / 2,
+                                             x, x_stride, n_x, xrow, y, y_stride, act) {
+                Ok(()) => return Ok(()),
+                Err(e) => crate::detail!("gemm_hmma_iq4_xs failed ({e:#}); falling back to the fused GEMM"),
+            }
+        }
+        self.gemm(ty, rows, cols, tiles_dev, tiles_host.len() / 2, x, x_stride, n_x, xrow, y, y_stride, act)
     }
 
     fn gemm_dense(&self, w: &GpuTensor, n: usize, x: u64, x_stride: usize, y: u64, y_stride: usize, act: i32) -> anyhow::Result<()> {
@@ -4349,19 +4492,19 @@ mod tests {
     }
 
     /// M1-T5, CPU-only: the loaded name list drops `gemmi_*`/`gemmis_*` only on a device where kernels.cu compiles
-    /// them out. 620 names today (sm_80), 545 on sm_70.
+    /// them out. 625 names today (sm_80), 550 on sm_70.
     #[test]
     fn kernel_names() {
         let extra = usize::from(cfg!(feature = "cvec"));
         let (sm70, sm80) = (super::kernel_names_with(false, false), super::kernel_names_with(true, false));
-        // Upstream's 624/549 (incl. the later ops) plus the fork's 3 cuBLASLt helpers and deltanet_seq_lb2,
-        // plus the optional cvec kernel.
-        assert_eq!(sm80.len(), 624 + extra);
-        assert_eq!(sm70.len(), 549 + extra);
+        // Upstream's 624/549 (incl. the later ops) plus the fork's 3 cuBLASLt helpers, deltanet_seq_lb2 and
+        // gemm_hmma_iq4_xs, plus the optional cvec kernel.
+        assert_eq!(sm80.len(), 625 + extra);
+        assert_eq!(sm70.len(), 550 + extra);
         assert!(sm70.contains(&"moe_gemv_mxfp4".to_string()));
         assert!(sm80.contains(&"gemmd_mxfp4".to_string()));
         assert!(sm70.iter().any(|n| n == "ink_attn_128_q5"));
-        for n in ["deltanet_seq", "deltanet_seq_lb2"] {
+        for n in ["deltanet_seq", "deltanet_seq_lb2", "gemm_hmma_iq4_xs"] {
             assert!(sm70.contains(&n.to_string()), "sm_70 missing {n}");
             assert!(sm80.contains(&n.to_string()), "sm_80 missing {n}");
         }
@@ -4379,14 +4522,136 @@ mod tests {
     fn kernel_names_tu11x_dp4a() {
         let extra = usize::from(cfg!(feature = "cvec"));
         let tu11x = super::kernel_names_with(false, true);
-        assert_eq!(tu11x.len(), 599 + extra); // upstream 595 + 3 fork cuBLASLt dequant kernels + deltanet_seq_lb2 + optional cvec
+        assert_eq!(tu11x.len(), 600 + extra); // upstream 595 + 3 fork cuBLASLt dequant kernels + deltanet_seq_lb2 + gemm_hmma_iq4_xs + optional cvec
         assert!(tu11x.contains(&"gemmi_q4_k".to_string()));
         assert!(tu11x.contains(&"gemmis_q8_0".to_string()));
-        for n in ["deltanet_seq", "deltanet_seq_lb2"] {
+        for n in ["deltanet_seq", "deltanet_seq_lb2", "gemm_hmma_iq4_xs"] {
             assert!(tu11x.contains(&n.to_string()), "tu11x missing {n}");
         }
         assert!(tu11x.iter().all(|n| !n.starts_with("gemmd")),
             "TU11x dp4a path must not require sm_80 gemmd_* kernels");
+    }
+
+    fn moe_hmma_dev() -> super::MoeHmmaDevice {
+        super::MoeHmmaDevice { int8_mma: false, turing: false, pascal: false, gemm_fma: false,
+                               llama_numerics: false, max_smem: 96 << 10, sms: 80 }
+    }
+
+    /// Same deterministic routing as `tests/kernels.rs::grouped_probe_route` (chunk tokens pick k distinct experts;
+    /// with `hot` a token picks from the hot experts 70% of the time). Returns per-expert row counts.
+    fn moe_hmma_route_counts(chunk: usize, k: usize, ne: usize, hot: Option<usize>, seed: u32) -> Vec<usize> {
+        let mut s = seed | 1;
+        let mut rand = move || { s ^= s << 13; s ^= s >> 17; s ^= s << 5; s };
+        let mut counts = vec![0usize; ne];
+        let mut picked = Vec::with_capacity(k);
+        for _ in 0..chunk {
+            picked.clear();
+            let hot_token = if hot.is_some() && rand() % 10 < 7 { hot } else { None };
+            while picked.len() < k {
+                let e = match hot_token { Some(h) => rand() as usize % h, None => rand() as usize % ne };
+                if !picked.contains(&e) { picked.push(e); }
+            }
+            for &e in &picked { counts[e] += 1; }
+        }
+        counts
+    }
+
+    /// Prefill-style tile list `[weight_ptr, m0 | cnt << 32]`, one tile per 128 rows of each expert.
+    fn moe_hmma_tile_list(base: u64, expert_bytes: usize, counts: &[usize]) -> Vec<u64> {
+        let mut tiles = Vec::new();
+        let mut start = 0usize;
+        for (e, &count) in counts.iter().enumerate() {
+            for r in (0..count).step_by(128) {
+                let take = 128.min(count - r);
+                tiles.extend([base + (e * expert_bytes) as u64, (start + r) as u64 | ((take as u64) << 32)]);
+            }
+            start += count;
+        }
+        tiles
+    }
+
+    /// CPU-only: `STRATA_MOE_HMMA` parsing and every eligibility rule of the sm_70 IQ4_XS grouped HMMA dispatch.
+    #[test]
+    fn moe_hmma_eligibility_and_thresholds() {
+        use GgmlType::*;
+        let dev = moe_hmma_dev();
+        let base = 0x1000u64;
+        let eb = |rows: usize, cols: usize| rows * cols / 256 * 136;
+        let uniform = moe_hmma_route_counts(4096, 8, 256, None, 0x251);
+        let hot16 = moe_hmma_route_counts(4096, 8, 256, Some(16), 0x252);
+        let gate_tiles = moe_hmma_tile_list(base, eb(512, 2048), &uniform);
+        let down_tiles = moe_hmma_tile_list(base, eb(2048, 512), &uniform);
+        let gate_hot = moe_hmma_tile_list(base, eb(512, 2048), &hot16);
+        let down_hot = moe_hmma_tile_list(base, eb(2048, 512), &hot16);
+        let ok = |flag, ty, rows, cols, act, tiles_dev, tiles: &[u64], d: super::MoeHmmaDevice| {
+            super::moe_hmma_eligible(flag, ty, rows, cols, act, tiles_dev, tiles, d)
+        };
+        assert!(ok(true, IQ4XS, 512, 2048, super::MOE_GATE_X, base, &gate_tiles, dev));
+        assert!(ok(true, IQ4XS, 2048, 512, 0, base, &down_tiles, dev));
+        assert!(ok(true, IQ4XS, 512, 2048, 1 | SAME_X | super::MOE_GATE_X, base, &gate_tiles, dev));
+        assert!(ok(true, IQ4XS, 2048, 512, 2, base, &down_tiles, dev));
+        assert!(ok(true, IQ4XS, 512, 2048, 0, base, &gate_hot, dev));
+        assert!(ok(true, IQ4XS, 2048, 512, 0, base, &down_hot, dev));
+        // Flag parsing and opt-in default.
+        assert!(!ok(false, IQ4XS, 512, 2048, 0, base, &gate_tiles, dev));
+        for v in [None, Some("0"), Some("true"), Some(""), Some(" 1")] {
+            assert!(!super::moe_hmma_enabled(v), "{v:?}");
+        }
+        assert!(super::moe_hmma_enabled(Some("1")));
+        // Weight type: only IQ4_XS.
+        for ty in [Q4K, Q6K, Q5K, Q8_0, IQ4NL] {
+            assert!(!ok(true, ty, 512, 2048, 0, base, &gate_tiles, dev), "{}", ty.name());
+        }
+        // Alignment and act.
+        for (rows, cols) in [(64, 2048), (192, 2048), (512, 128), (512, 384)] {
+            assert!(!ok(true, IQ4XS, rows, cols, 0, base, &gate_tiles, dev), "{rows}x{cols}");
+        }
+        for act in [3, 7, -1] {
+            assert!(!ok(true, IQ4XS, 512, 2048, act, base, &gate_tiles, dev), "act {act}");
+        }
+        // Tile list: empty, odd, zero device pointer, cnt 0, cnt > 128.
+        assert!(!ok(true, IQ4XS, 512, 2048, 0, base, &[], dev));
+        assert!(!ok(true, IQ4XS, 512, 2048, 0, base, &[base], dev));
+        assert!(!ok(true, IQ4XS, 512, 2048, 0, 0, &gate_tiles, dev));
+        assert!(!ok(true, IQ4XS, 512, 2048, 0, base, &[base, 0u64], dev));
+        assert!(!ok(true, IQ4XS, 512, 2048, 0, base, &[base, 129u64 << 32], dev));
+        assert_eq!(super::moe_hmma_tiles(&[]), None);
+        assert_eq!(super::moe_hmma_tiles(&[base]), None);
+        assert_eq!(super::moe_hmma_tiles(&[base, 64u64 << 32, base, 64u64 << 32, base + 7, 1u64 << 32]),
+            Some((3, 2, 129)));
+        // Arch, shared memory, FMA fallback, llama numerics.
+        for d in [
+            super::MoeHmmaDevice { int8_mma: true, ..dev },
+            super::MoeHmmaDevice { turing: true, ..dev },
+            super::MoeHmmaDevice { pascal: true, ..dev },
+            super::MoeHmmaDevice { gemm_fma: true, ..dev },
+            super::MoeHmmaDevice { llama_numerics: true, ..dev },
+            super::MoeHmmaDevice { max_smem: (super::MOE_HMMA_SMEM - 1) as u32, ..dev },
+        ] {
+            assert!(!ok(true, IQ4XS, 512, 2048, 0, base, &gate_tiles, d), "{d:?}");
+        }
+        let tight = super::MoeHmmaDevice { max_smem: super::MOE_HMMA_SMEM as u32, ..dev };
+        assert!(ok(true, IQ4XS, 512, 2048, 0, base, &gate_tiles, tight));
+        // Worthwhile threshold: 1/16/128-token uniform routing falls back, 4096-token uniform and skewed-hot16 pass.
+        for chunk in [1usize, 16, 128] {
+            let counts = moe_hmma_route_counts(chunk, 8, 256, None, 0x251);
+            let g = moe_hmma_tile_list(base, eb(512, 2048), &counts);
+            let d = moe_hmma_tile_list(base, eb(2048, 512), &counts);
+            assert!(!ok(true, IQ4XS, 512, 2048, 0, base, &g, dev), "gate chunk {chunk}");
+            assert!(!ok(true, IQ4XS, 2048, 512, 0, base, &d, dev), "down chunk {chunk}");
+        }
+        // Threshold boundaries: 2*blocks >= sms and total_rows >= 32*active_experts.
+        let one = |cnt: u64| vec![base, cnt << 32];
+        let two = |cnt: u64| vec![base, cnt << 32, base, cnt << 32];
+        let d2 = super::MoeHmmaDevice { sms: 2, ..dev };
+        let d3 = super::MoeHmmaDevice { sms: 3, ..dev };
+        let d4 = super::MoeHmmaDevice { sms: 4, ..dev };
+        let d5 = super::MoeHmmaDevice { sms: 5, ..dev };
+        assert!(ok(true, IQ4XS, 128, 256, 0, base, &one(32), d2));
+        assert!(!ok(true, IQ4XS, 128, 256, 0, base, &one(31), d2));
+        assert!(!ok(true, IQ4XS, 128, 256, 0, base, &one(128), d3));
+        assert!(ok(true, IQ4XS, 128, 256, 0, base, &two(64), d4));
+        assert!(!ok(true, IQ4XS, 128, 256, 0, base, &two(64), d5));
     }
 
     /// CPU-only: the grid-aware DeltaNet kernel choice. Qwen4 (dk 128, nv 32, dv 128) launches 32 x 4 = 128 blocks:
@@ -4448,6 +4713,9 @@ mod tests {
         // gemvn caches nt quantized inputs of a runtime column count: the whole legal budget, not a guess.
         assert_eq!(super::dyn_shmem_need("gemvn_q2_k"), Some(("gemvn_*", usize::MAX)));
         assert_eq!(super::dyn_shmem_need("gemvn_f32"), Some(("gemvn_*", usize::MAX)));
+        // gemm_hmma_iq4_xs: two stages of A 16 KiB + B 16 KiB, tied to the injected constant.
+        assert_eq!(super::MOE_HMMA_SMEM, 65_536);
+        assert_eq!(super::dyn_shmem_need("gemm_hmma_iq4_xs"), Some(("gemm_hmma_iq4_xs", super::MOE_HMMA_SMEM)));
         // Every other kernel stays within the 48 KiB default (attn_decode_* maxes out at 16 KiB).
         for n in ["attn_decode_256", "attn_merge", "gemv_q4_k", "gemm_q2_k", "gemms_q2_k", "quant_q8", "rope_freq"] {
             assert_eq!(super::dyn_shmem_need(n), None, "{n}");
@@ -4497,7 +4765,7 @@ mod tests {
         let src = super::source_with(0, 0, true, super::Tune::def());
         for define in [
             "#define GEMM_BM 128", "#define GEMM_BK 64", "#define GEMM_MIN_BLOCKS 1", "#define GEMV_LOADW 0",
-            "#define FA_BQ 64", "#define FA_BK 32",
+            "#define FA_BQ 64", "#define FA_BK 32", "#define MOE_HMMA_SMEM 65536",
             // kernels.cu reads STRATA_HIP in C++ expressions (`ATT_RUN_CP`), not only in `#if`, so NVRTC needs it
             // defined; hip/compat.h sets it to 1 for the HIP build.
             "#define STRATA_HIP 0",

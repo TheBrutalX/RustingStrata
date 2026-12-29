@@ -802,6 +802,505 @@ fn grouped_probe_rel_err(gpu: &dyn Backend, a: &Buf, b: &Buf, chunk: usize) -> (
     ((num / den.max(1e-30)).sqrt(), nf)
 }
 
+/// Relative L2, max absolute difference and non-finite count between two equal-length f32 device buffers.
+fn moe_hmma_diff(gpu: &dyn Backend, a: &Buf, b: &Buf, chunk: usize) -> (f64, f64, usize) {
+    assert_eq!(a.len(), b.len(), "buffers of different sizes");
+    let total = a.len() / 4;
+    let (mut num, mut den, mut max_abs, mut nf, mut off) = (0f64, 0f64, 0f64, 0usize, 0usize);
+    while off < total {
+        let n = chunk.min(total - off);
+        let va = gpu.get::<f32>(a, off, n).unwrap();
+        let vb = gpu.get::<f32>(b, off, n).unwrap();
+        for (&x, &y) in va.iter().zip(&vb) {
+            if !x.is_finite() || !y.is_finite() { nf += 1; }
+            let d = f64::from(x) - f64::from(y);
+            num += d * d;
+            den += f64::from(y) * f64::from(y);
+            max_abs = max_abs.max(d.abs());
+        }
+        off += n;
+    }
+    ((num / den.max(1e-30)).sqrt(), max_abs, nf)
+}
+
+/// CPU blocks of one IQ4_XS row: f16-rounded `dl * codebook` values (same rounding as deq8<23> + h2pack) per 32
+/// values, in K order.
+fn iq4xs_cpu_blocks(wrow: &[u8], cols: usize) -> Vec<[f32; 32]> {
+    let mut out = Vec::with_capacity(cols / 32);
+    for sb in 0..cols / 256 {
+        let blk = &wrow[sb * 136..(sb + 1) * 136];
+        let d = half::f16::from_le_bytes([blk[0], blk[1]]).to_f32();
+        let sh = u16::from_le_bytes([blk[2], blk[3]]) as u32;
+        for ib in 0..8 {
+            let ls = (((blk[4 + ib / 2] >> (4 * (ib & 1))) & 0xF) as u32) | (((sh >> (2 * ib)) & 3) << 4);
+            let dl = d * (ls as i32 - 32) as f32;
+            let q = &blk[8 + 16 * ib..8 + 16 * ib + 16];
+            let mut vals = [0f32; 32];
+            for j in 0..32 {
+                let nib = if j < 16 { q[j] & 0xF } else { q[j - 16] >> 4 };
+                let code = rusting_strata::quant::tables::KVALUES_IQ4NL[nib as usize];
+                vals[j] = f16r(dl * code as f32);
+            }
+            out.push(vals);
+        }
+    }
+    out
+}
+
+/// f16 activation row of the HMMA kernel on the CPU: every f32 value rounded to nearest-even f16.
+fn f16_cpu_row(xrow: &[f32]) -> Vec<f32> { xrow.iter().map(|&v| f16r(v)).collect() }
+
+/// CPU reference of the new-math dot: f16-rounded dequantized weights times f16-rounded activations, accumulated
+/// in f32 in K order (the kernel's mma884 K/chunk order).
+fn iq4xs_cpu_dot_blocks(wblocks: &[[f32; 32]], xf: &[f32]) -> f32 {
+    let mut sum = 0f32;
+    for (bi, wb) in wblocks.iter().enumerate() {
+        for j in 0..32 { sum += wb[j] * xf[bi * 32 + j]; }
+    }
+    sum
+}
+
+/// Full CPU reference matrix for one weight matrix and `m` activation positions selected by `xrow`.
+fn moe_hmma_cpu_ref(w: &[u8], rows: usize, cols: usize, x: &[f32], xrow: &[i32]) -> Vec<f32> {
+    let rb = cols * 136 / 256;
+    let wb: Vec<_> = (0..rows).map(|r| iq4xs_cpu_blocks(&w[r * rb..(r + 1) * rb], cols)).collect();
+    let n_x = x.len() / cols;
+    let xf: Vec<_> = (0..n_x).map(|r| f16_cpu_row(&x[r * cols..(r + 1) * cols])).collect();
+    let m = xrow.len();
+    let mut out = vec![0f32; m * rows];
+    for col in 0..m {
+        let xi = xrow[col] as usize;
+        for row in 0..rows {
+            out[col * rows + row] = iq4xs_cpu_dot_blocks(&wb[row], &xf[xi]);
+        }
+    }
+    out
+}
+
+/// CPU reference dot for one sampled output (weight row bytes and one x row).
+fn moe_hmma_cpu_dot(wrow: &[u8], cols: usize, xrow: &[f32]) -> f32 {
+    let wb = iq4xs_cpu_blocks(wrow, cols);
+    iq4xs_cpu_dot_blocks(&wb, &f16_cpu_row(xrow))
+}
+
+/// Synthetic IQ4_XS tensor: controlled codebook nibbles (random, zero/max/min patterns), `ls` 31/32/33 and other
+/// values, and scale extremes (tiny, large, zero).
+fn iq4xs_synthetic_tensor(rows: usize, cols: usize, kind: usize) -> Vec<u8> {
+    let n_sb = rows * cols / 256;
+    let mut out = Vec::with_capacity(n_sb * 136);
+    for sb in 0..n_sb {
+        let mut blk = [0u8; 136];
+        // kind 2 is the large-but-f16-representable scale case: the kernel (like fallback deq8<23>) rounds
+        // dl * code to f16, and max |dl * code| = d * 32 * 127 = 32,512 < 65,504 for d = 8.0; d = 64.0 would
+        // overflow f16 to inf (outside the representable weight domain of both paths).
+        let d: f32 = match kind { 0 => 0.01 + (sb % 17) as f32 * 0.003, 1 => 1.0e-4, 2 => 8.0, 3 => 0.0, _ => 0.05 };
+        blk[0..2].copy_from_slice(&half::f16::from_f32(d).to_le_bytes());
+        let ls: [u32; 8] = if kind == 4 { [32; 8] } else { [31, 32, 33, 0, 63, 1, 47, 16] };
+        let (mut sh, mut sl) = (0u16, [0u8; 4]);
+        for ib in 0..8 {
+            let v = ls[ib] & 63;
+            sl[ib / 2] |= ((v & 0xF) as u8) << (4 * (ib & 1));
+            sh |= (((v >> 4) & 3) as u16) << (2 * ib);
+        }
+        blk[2..4].copy_from_slice(&sh.to_le_bytes());
+        blk[4..8].copy_from_slice(&sl);
+        for ib in 0..8 {
+            let q = &mut blk[8 + 16 * ib..8 + 16 * ib + 16];
+            match kind {
+                0 => {
+                    let mut s = (sb as u32).wrapping_mul(2654435761).wrapping_add((ib as u32).wrapping_mul(97)).wrapping_add(1) | 1;
+                    for b in q.iter_mut() { s ^= s << 13; s ^= s >> 17; s ^= s << 5; *b = s as u8; }
+                }
+                1 => for (j, b) in q.iter_mut().enumerate() { *b = if (sb + ib + j) % 2 == 0 { 0x00 } else { 0xFF }; },
+                2 => for (j, b) in q.iter_mut().enumerate() { *b = match (sb + ib + j) % 4 { 0 => 0x0F, 1 => 0xF0, 2 => 0xFF, _ => 0x00 }; },
+                _ => for (j, b) in q.iter_mut().enumerate() { *b = ((j * 17 + ib * 31 + sb) % 256) as u8; },
+            }
+        }
+        out.extend_from_slice(&blk);
+    }
+    out
+}
+
+fn expert_of_slot(counts: &[usize], slot: usize) -> usize {
+    let mut acc = 0usize;
+    for (e, &c) in counts.iter().enumerate() {
+        if slot < acc + c { return e; }
+        acc += c;
+    }
+    panic!("slot {slot} out of range");
+}
+
+fn silu_f32(x: f32) -> f32 { x / (1.0 + (-x).exp()) }
+
+/// GPU parity + standalone benchmark for the opt-in sm_70 IQ4_XS grouped-expert HMMA kernel (issue #263).
+/// Synthetic known-pattern tensors check the exact new arithmetic (f16-rounded dequantized weights, f16-rounded
+/// activations, f32 accumulation, nibble/scale/K order, act 0/1/2, xrow permutation and down offset) against a CPU
+/// reference (<= 1e-4 rel L2). Real Qwen4 layer-0 IQ4_XS gate/up/down (256 experts, k=8, uniform and skewed-hot16,
+/// 1/16/128/4096 tokens) compare the kernel hook and public `gemm_grouped` against the existing fallback with
+/// documented per-stage tolerances (see `TOL_ACT_2048`/`TOL_DOWN`/`TOL_CHAIN`; weights and activations are rounded
+/// to f16 as in the fallback, so only f32 accumulation order may differ) and sample the exact new-math CPU reference
+/// strictly (<= 1e-4 relative). Timings at 4096 tokens print
+/// per-matrix and full-layer fallback vs candidate with the projected effect on the 1369.6 ms / 411.3 ms profile.
+/// `STRATA_MODEL=/mnt/models/nokeepai/Qwen4-35B-A3B-Unbound-GGUF/IQ4_XS/Qwen4-35B-A3B-Unbound-IQ4_XS-00001-of-00002.gguf`
+/// `STRATA_MOE_HMMA=1 cargo test --locked --test kernels moe_hmma_iq4_xs_grouped_expert_parity_and_bench -- --ignored --nocapture`
+#[test]
+#[ignore = "GPU: sm_70 IQ4_XS grouped-expert HMMA parity and standalone benchmark; run manually with STRATA_MODEL"]
+fn moe_hmma_iq4_xs_grouped_expert_parity_and_bench() {
+    let Some(p) = common::model_path() else { return };
+    let g = match Gguf::open_with_moe_options(&p, rusting_strata::gguf::MoeOptions { defer_preload: true, ..Default::default() }) {
+        Ok(g) => g,
+        Err(e) => { eprintln!("SKIP: cannot open {}: {e:#}", p.display()); return; }
+    };
+    const NE: usize = 256;
+    const K: usize = 8;
+    const MATS: [(&str, usize, usize); 3] = [("ffn_gate_exps", 512, 2048), ("ffn_up_exps", 512, 2048), ("ffn_down_exps", 2048, 512)];
+    for &(suffix, rows, cols) in &MATS {
+        let name = format!("blk.0.{suffix}.weight");
+        let Some(info) = g.tensors.get(&name) else { eprintln!("SKIP: missing {name} in {}", p.display()); return; };
+        if info.dims != [cols as u64, rows as u64, NE as u64] || GgmlType::from_u32(info.ty).ok() != Some(GgmlType::IQ4XS) {
+            eprintln!("SKIP: {name} is dims {:?} type {}; expected [{cols}, {rows}, {NE}] IQ4_XS", info.dims, info.ty);
+            return;
+        }
+    }
+    let gpu_own = match Gpu::new(0) {
+        Ok(g) => g,
+        Err(e) => { eprintln!("SKIP: cuda: {e:#}"); return; }
+    };
+    if !gpu_own.test_moe_hmma_available() {
+        eprintln!("SKIP: device {} is not the sm_70 Volta HMMA path", gpu_own.device());
+        return;
+    }
+    let gpu: &dyn Backend = &gpu_own;
+    let ty = GgmlType::IQ4XS;
+    let rb = |cols: usize| cols * 136 / 256;
+    let expert_bytes = |rows: usize, cols: usize| rows * rb(cols);
+
+    // ---- Synthetic known-pattern parity against the exact new-math CPU reference ----
+    eprintln!("== synthetic IQ4_XS known-pattern parity ==");
+    for &(rows, cols) in &[(128usize, 256usize), (256, 512), (128, 512), (256, 256)] {
+        for kind in 0..5usize {
+            let w = iq4xs_synthetic_tensor(rows, cols, kind);
+            let wb = up(gpu, &w);
+            let m = 9usize;
+            let n_x = 13usize;
+            let xrow_perm: Vec<i32> = (0..m as i32).map(|i| ((i * 5 + 3) % 13) as i32).collect();
+            let x_data: Vec<f32> = (0..n_x * cols).map(|i| {
+                let v = ((i as f32 * 0.6180339).fract() - 0.5) * 2.0;
+                if i % 37 == 0 { v * 2.5 } else { v }
+            }).collect();
+            let dx = up(gpu, &x_data);
+            let dr = up(gpu, &xrow_perm);
+            let tiles = vec![wb.addr(), (m as u64) << 32];
+            let dtiles = up(gpu, &tiles);
+            let want_v = moe_hmma_cpu_ref(&w, rows, cols, &x_data, &xrow_perm);
+            assert!(want_v.iter().all(|v| v.is_finite()), "synthetic CPU reference non-finite: {rows}x{cols} kind {kind}");
+            let gate: Vec<f32> = (0..m * rows).map(|i| ((i as f32 * 0.37).fract() - 0.5) * 1.5).collect();
+            let resid: Vec<f32> = (0..m * rows).map(|i| ((i as f32 * 0.19).fract() - 0.5) * 0.75).collect();
+            let init = vec![0f32; m * rows];
+            let dy0 = up(gpu, &init);
+            gpu_own.test_gemm_grouped_hmma(ty, rows, cols, dtiles.addr(), &tiles, dx.addr(), cols, n_x,
+                                           dr.addr(), dy0.addr(), rows, 0).unwrap();
+            let got0 = down::<f32>(gpu, &dy0);
+            let e0 = rel_l2(&got0, &want_v);
+            let max0 = got0.iter().zip(&want_v).fold(0f32, |m, (a, b)| m.max((a - b).abs()));
+            eprintln!("synth {rows}x{cols} kind {kind} act 0: rel_l2 {e0:.2e}, max_abs {max0:.2e}");
+            assert!(got0.iter().all(|v| v.is_finite()) && e0 <= 1e-4, "synthetic act 0 {rows}x{cols} kind {kind}: rel {e0}");
+            // act 1 with SAME_X: gate is already in y; activations are read directly from the same x.
+            let dy1 = up(gpu, &gate);
+            gpu_own.test_gemm_grouped_hmma(ty, rows, cols, dtiles.addr(), &tiles, dx.addr(), cols, n_x,
+                                           dr.addr(), dy1.addr(), rows, 1 | SAME_X).unwrap();
+            let got1 = down::<f32>(gpu, &dy1);
+            let want1: Vec<f32> = gate.iter().zip(&want_v).map(|(&g, &v)| silu_f32(g) * v).collect();
+            let e1 = rel_l2(&got1, &want1);
+            let max1 = got1.iter().zip(&want1).fold(0f32, |m, (a, b)| m.max((a - b).abs()));
+            eprintln!("synth {rows}x{cols} kind {kind} act 1: rel_l2 {e1:.2e}, max_abs {max1:.2e}");
+            assert!(got1.iter().all(|v| v.is_finite()) && e1 <= 1e-4, "synthetic act 1 {rows}x{cols} kind {kind}: rel {e1}");
+            // act 2 without SAME_X: residual add.
+            let dy2 = up(gpu, &resid);
+            gpu_own.test_gemm_grouped_hmma(ty, rows, cols, dtiles.addr(), &tiles, dx.addr(), cols, n_x,
+                                           dr.addr(), dy2.addr(), rows, 2).unwrap();
+            let got2 = down::<f32>(gpu, &dy2);
+            let want2: Vec<f32> = resid.iter().zip(&want_v).map(|(&r, &v)| r + v).collect();
+            let e2 = rel_l2(&got2, &want2);
+            let max2 = got2.iter().zip(&want2).fold(0f32, |m, (a, b)| m.max((a - b).abs()));
+            eprintln!("synth {rows}x{cols} kind {kind} act 2: rel_l2 {e2:.2e}, max_abs {max2:.2e}");
+            assert!(got2.iter().all(|v| v.is_finite()) && e2 <= 1e-4, "synthetic act 2 {rows}x{cols} kind {kind}: rel {e2}");
+        }
+    }
+    // Down-style offset: xrow == 0, x offset by the group lo, tile m0 relative to lo; outputs at rows m0..m0+cnt.
+    {
+        let (rows, cols, n_x, m0, cnt) = (128usize, 256usize, 16usize, 5usize, 7usize);
+        let w = iq4xs_synthetic_tensor(rows, cols, 0);
+        let wb = up(gpu, &w);
+        let x_data: Vec<f32> = (0..n_x * cols).map(|i| ((i as f32 * 0.7548777).fract() - 0.5) * 2.0).collect();
+        let dx = up(gpu, &x_data);
+        let tiles = vec![wb.addr(), m0 as u64 | ((cnt as u64) << 32)];
+        let dtiles = up(gpu, &tiles);
+        let xrow_ref: Vec<i32> = (m0..m0 + cnt as usize).map(|i| i as i32).collect();
+        let want = moe_hmma_cpu_ref(&w, rows, cols, &x_data, &xrow_ref);
+        let dy = up(gpu, &vec![0f32; n_x * rows]);
+        gpu_own.test_gemm_grouped_hmma(ty, rows, cols, dtiles.addr(), &tiles, dx.addr(), cols, n_x,
+                                       0, dy.addr(), rows, 0).unwrap();
+        let got = down::<f32>(gpu, &dy);
+        let mut worst = 0f32;
+        for col in 0..cnt {
+            for row in 0..rows {
+                let a = got[(m0 + col) * rows + row];
+                let b = want[col * rows + row];
+                assert!(a.is_finite());
+                worst = worst.max((a - b).abs());
+                assert!((a - b).abs() <= 1e-4 * b.abs().max(1.0), "down offset ({col},{row}): got {a} want {b}");
+            }
+        }
+        for row in 0..m0 {
+            assert!(got[row * rows..(row + 1) * rows].iter().all(|&v| v == 0.0), "down offset wrote below m0");
+        }
+        for row in m0 + cnt..n_x {
+            assert!(got[row * rows..(row + 1) * rows].iter().all(|&v| v == 0.0), "down offset wrote past m0+cnt");
+        }
+        eprintln!("synth down offset xrow=0 m0={m0} cnt={cnt}: max_abs {worst:.2e}");
+    }
+
+    // ---- Real Qwen4 layer-0 IQ4_XS gate/up/down parity and dispatch ----
+    let (gate_name, up_name, down_name) = ("blk.0.ffn_gate_exps.weight", "blk.0.ffn_up_exps.weight", "blk.0.ffn_down_exps.weight");
+    let (gate_data, up_data, down_data) = (g.bytes(&g.tensors[gate_name]), g.bytes(&g.tensors[up_name]), g.bytes(&g.tensors[down_name]));
+    let upload = |data: &[u8]| -> Buf { let b = gpu.alloc(data.len()).unwrap(); gpu.htod(data, &b, 0).unwrap(); b };
+    let gate_w = upload(gate_data);
+    let up_w = upload(up_data);
+    let down_w = upload(down_data);
+    let (gate_eb, up_eb, down_eb) = (expert_bytes(512, 2048), expert_bytes(512, 2048), expert_bytes(2048, 512));
+    let (gate_w_bytes, up_w_bytes, down_w_bytes) = ((gate_w.len() / NE) as f64, (up_w.len() / NE) as f64, (down_w.len() / NE) as f64);
+    let lock = common::gpu_lock();
+    eprintln!("\n== real Qwen4 IQ4_XS layer-0 parity (device {}) ==", gpu.device());
+    // Hook-vs-fallback now uses the same f16 rounding as the fallback: weights are f16(dl * codebook) as deq8<23> +
+    // h2pack, activations are f16(x) as h2pack, and mma884 accumulates in f32 in K order. The only expected
+    // difference is the f32 accumulation order (different warp/tile layout), expected ~1e-6..1e-5 rel_l2; the GPU
+    // measurement is pending the next window. Use 1e-4 max for all stages (do not loosen without evidence). Keep
+    // synthetic parity and the exact new-math CPU-reference samples strict (<= 1e-4).
+    const TOL_ACT_2048: f64 = 1e-4;
+    const TOL_DOWN: f64 = 1e-4;
+    const TOL_CHAIN: f64 = 1e-4;
+    let mut bench_saved: Option<(usize, usize, Vec<u64>, Vec<u64>, Vec<u64>, Vec<i32>, usize)> = None;
+    for &(label, hot, seed) in &[("uniform", None, 0x251u32), ("skewed-hot16", Some(16usize), 0x252u32)] {
+        for &chunk in &[1usize, 16, 128, 4096] {
+            let (xrow, counts) = grouped_probe_route(chunk, K, NE, hot, seed);
+            let pairs: usize = counts.iter().sum();
+            assert_eq!(pairs, chunk * K);
+            let active = counts.iter().filter(|&&c| c > 0).count();
+            let hidden_data = xs(chunk * 2048);
+            let hidden = up(gpu, &hidden_data);
+            let xrow_buf = up(gpu, &xrow);
+            let gate_tiles = grouped_probe_tiles(gate_w.addr(), gate_eb, &counts);
+            let up_tiles = grouped_probe_tiles(up_w.addr(), up_eb, &counts);
+            let down_tiles = grouped_probe_tiles(down_w.addr(), down_eb, &counts);
+            let gate_tiles_buf = up(gpu, &gate_tiles);
+            let up_tiles_buf = up(gpu, &up_tiles);
+            let down_tiles_buf = up(gpu, &down_tiles);
+            let ge_f = gpu.zeros::<f32>(pairs * 512).unwrap();
+            let ge_c = gpu.zeros::<f32>(pairs * 512).unwrap();
+            let ye_f = gpu.zeros::<f32>(pairs * 2048).unwrap();
+            let ye_c = gpu.zeros::<f32>(pairs * 2048).unwrap();
+            let sample_slots = [0usize, pairs / 2, pairs - 1];
+            let sample_rows = [0usize, 511];
+            // Gate: fallback act 0 (MOE_GATE_X) vs hook.
+            gpu.gemm(ty, 512, 2048, gate_tiles_buf.addr(), gate_tiles.len() / 2, hidden.addr(), 2048, chunk,
+                     xrow_buf.addr(), ge_f.addr(), 512, MOE_GATE_X).unwrap();
+            gpu_own.test_gemm_grouped_hmma(ty, 512, 2048, gate_tiles_buf.addr(), &gate_tiles, hidden.addr(), 2048, chunk,
+                                           xrow_buf.addr(), ge_c.addr(), 512, MOE_GATE_X).unwrap();
+            let (rel, max_abs, nf) = moe_hmma_diff(gpu, &ge_f, &ge_c, 1 << 20);
+            eprintln!("[{label}] {chunk:4} gate  act 0: rel_l2 {rel:.2e}, max_abs {max_abs:.2e}, nonfinite {nf}");
+            assert!(nf == 0 && rel <= TOL_ACT_2048, "[{label}] {chunk} gate parity: rel {rel}, nf {nf}");
+            // CPU reference samples (gate output).
+            for &slot in &sample_slots {
+                let e = expert_of_slot(&counts, slot);
+                let tok = xrow[slot] as usize;
+                let xr = &hidden_data[tok * 2048..(tok + 1) * 2048];
+                for &row in &sample_rows {
+                    let wr = &gate_data[e * gate_eb + row * rb(2048)..][..rb(2048)];
+                    let want = moe_hmma_cpu_dot(wr, 2048, xr);
+                    let got = gpu.get::<f32>(&ge_c, slot * 512 + row, 1).unwrap()[0];
+                    assert!((got - want).abs() <= 1e-4 * want.abs().max(1.0), "gate CPU ref ({slot},{row}): got {got} want {want}");
+                }
+            }
+            // Up: identical gate input (copy fallback gate), fallback vs hook with SAME_X.
+            gpu.sync().unwrap();
+            gpu.dtod(&ge_f, 0, &ge_c, 0, pairs * 512 * 4).unwrap();
+            gpu.sync().unwrap();
+            let gate_vals: Vec<Vec<f32>> = sample_slots.iter().map(|&s| {
+                sample_rows.iter().map(|&r| gpu.get::<f32>(&ge_f, s * 512 + r, 1).unwrap()[0]).collect()
+            }).collect();
+            gpu.gemm(ty, 512, 2048, up_tiles_buf.addr(), up_tiles.len() / 2, hidden.addr(), 2048, chunk,
+                     xrow_buf.addr(), ge_f.addr(), 512, 1 | SAME_X | MOE_GATE_X).unwrap();
+            gpu_own.test_gemm_grouped_hmma(ty, 512, 2048, up_tiles_buf.addr(), &up_tiles, hidden.addr(), 2048, chunk,
+                                           xrow_buf.addr(), ge_c.addr(), 512, 1 | SAME_X | MOE_GATE_X).unwrap();
+            let (rel, max_abs, nf) = moe_hmma_diff(gpu, &ge_f, &ge_c, 1 << 20);
+            eprintln!("[{label}] {chunk:4} up    act 1: rel_l2 {rel:.2e}, max_abs {max_abs:.2e}, nonfinite {nf}");
+            assert!(nf == 0 && rel <= TOL_ACT_2048, "[{label}] {chunk} up parity: rel {rel}, nf {nf}");
+            for (si, &slot) in sample_slots.iter().enumerate() {
+                let e = expert_of_slot(&counts, slot);
+                let tok = xrow[slot] as usize;
+                let xr = &hidden_data[tok * 2048..(tok + 1) * 2048];
+                for (ri, &row) in sample_rows.iter().enumerate() {
+                    let wr = &up_data[e * up_eb + row * rb(2048)..][..rb(2048)];
+                    let v = moe_hmma_cpu_dot(wr, 2048, xr);
+                    let want = silu_f32(gate_vals[si][ri]) * v;
+                    let got = gpu.get::<f32>(&ge_c, slot * 512 + row, 1).unwrap()[0];
+                    assert!((got - want).abs() <= 1e-4 * want.abs().max(1.0), "up CPU ref ({slot},{row}): got {got} want {want}");
+                }
+            }
+            // Down act 0: identical up input, fallback vs hook (xrow == 0, x offset to lo).
+            gpu.sync().unwrap();
+            gpu.dtod(&ge_f, 0, &ge_c, 0, pairs * 512 * 4).unwrap();
+            gpu.sync().unwrap();
+            gpu.gemm(ty, 2048, 512, down_tiles_buf.addr(), down_tiles.len() / 2, ge_f.addr(), 512, pairs,
+                     0, ye_f.addr(), 2048, 0).unwrap();
+            gpu_own.test_gemm_grouped_hmma(ty, 2048, 512, down_tiles_buf.addr(), &down_tiles, ge_c.addr(), 512, pairs,
+                                           0, ye_c.addr(), 2048, 0).unwrap();
+            let (rel, max_abs, nf) = moe_hmma_diff(gpu, &ye_f, &ye_c, 1 << 20);
+            eprintln!("[{label}] {chunk:4} down  act 0: rel_l2 {rel:.2e}, max_abs {max_abs:.2e}, nonfinite {nf}");
+            assert!(nf == 0 && rel <= TOL_DOWN, "[{label}] {chunk} down parity: rel {rel}, nf {nf}");
+            for &slot in &sample_slots {
+                let e = expert_of_slot(&counts, slot);
+                let xr = gpu.get::<f32>(&ge_f, slot * 512, 512).unwrap();
+                for &row in &[0usize, 2047] {
+                    let wr = &down_data[e * down_eb + row * rb(512)..][..rb(512)];
+                    let want = moe_hmma_cpu_dot(wr, 512, &xr);
+                    let got = gpu.get::<f32>(&ye_c, slot * 2048 + row, 1).unwrap()[0];
+                    assert!((got - want).abs() <= 1e-4 * want.abs().max(1.0), "down CPU ref ({slot},{row}): got {got} want {want}");
+                }
+            }
+            // Down act 2: same residual in y, fallback vs hook.
+            let resid: Vec<f32> = (0..pairs * 2048).map(|i| ((i as f32 * 0.37).fract() - 0.5) * 0.5).collect();
+            let dy_f = up(gpu, &resid);
+            let dy_c = up(gpu, &resid);
+            gpu.gemm(ty, 2048, 512, down_tiles_buf.addr(), down_tiles.len() / 2, ge_f.addr(), 512, pairs,
+                     0, dy_f.addr(), 2048, 2).unwrap();
+            gpu_own.test_gemm_grouped_hmma(ty, 2048, 512, down_tiles_buf.addr(), &down_tiles, ge_c.addr(), 512, pairs,
+                                           0, dy_c.addr(), 2048, 2).unwrap();
+            let (rel, max_abs, nf) = moe_hmma_diff(gpu, &dy_f, &dy_c, 1 << 20);
+            eprintln!("[{label}] {chunk:4} down  act 2: rel_l2 {rel:.2e}, max_abs {max_abs:.2e}, nonfinite {nf}");
+            assert!(nf == 0 && rel <= TOL_DOWN, "[{label}] {chunk} down act2 parity: rel {rel}, nf {nf}");
+            for &slot in &sample_slots {
+                let e = expert_of_slot(&counts, slot);
+                let xr = gpu.get::<f32>(&ge_f, slot * 512, 512).unwrap();
+                for &row in &[0usize, 2047] {
+                    let wr = &down_data[e * down_eb + row * rb(512)..][..rb(512)];
+                    let want = resid[slot * 2048 + row] + moe_hmma_cpu_dot(wr, 512, &xr);
+                    let got = gpu.get::<f32>(&dy_c, slot * 2048 + row, 1).unwrap()[0];
+                    assert!((got - want).abs() <= 1e-4 * want.abs().max(1.0), "down act2 CPU ref ({slot},{row}): got {got} want {want}");
+                }
+            }
+            // Full gate+up+down chain: fallback vs hook.
+            gpu.gemm(ty, 512, 2048, gate_tiles_buf.addr(), gate_tiles.len() / 2, hidden.addr(), 2048, chunk,
+                     xrow_buf.addr(), ge_f.addr(), 512, MOE_GATE_X).unwrap();
+            gpu.gemm(ty, 512, 2048, up_tiles_buf.addr(), up_tiles.len() / 2, hidden.addr(), 2048, chunk,
+                     xrow_buf.addr(), ge_f.addr(), 512, 1 | SAME_X | MOE_GATE_X).unwrap();
+            gpu.gemm(ty, 2048, 512, down_tiles_buf.addr(), down_tiles.len() / 2, ge_f.addr(), 512, pairs,
+                     0, ye_f.addr(), 2048, 0).unwrap();
+            gpu_own.test_gemm_grouped_hmma(ty, 512, 2048, gate_tiles_buf.addr(), &gate_tiles, hidden.addr(), 2048, chunk,
+                                           xrow_buf.addr(), ge_c.addr(), 512, MOE_GATE_X).unwrap();
+            gpu_own.test_gemm_grouped_hmma(ty, 512, 2048, up_tiles_buf.addr(), &up_tiles, hidden.addr(), 2048, chunk,
+                                           xrow_buf.addr(), ge_c.addr(), 512, 1 | SAME_X | MOE_GATE_X).unwrap();
+            gpu_own.test_gemm_grouped_hmma(ty, 2048, 512, down_tiles_buf.addr(), &down_tiles, ge_c.addr(), 512, pairs,
+                                           0, ye_c.addr(), 2048, 0).unwrap();
+            let (rel, max_abs, nf) = moe_hmma_diff(gpu, &ye_f, &ye_c, 1 << 20);
+            eprintln!("[{label}] {chunk:4} chain full: rel_l2 {rel:.2e}, max_abs {max_abs:.2e}, nonfinite {nf}");
+            assert!(nf == 0 && rel <= TOL_CHAIN, "[{label}] {chunk} chain parity: rel {rel}, nf {nf}");
+
+            // Public gemm_grouped dispatch / fallback threshold via the dispatch counter.
+            gpu.gemm(ty, 512, 2048, gate_tiles_buf.addr(), gate_tiles.len() / 2, hidden.addr(), 2048, chunk,
+                     xrow_buf.addr(), ge_f.addr(), 512, MOE_GATE_X).unwrap();
+            {
+                let _on = common::EnvVar::set(&lock, "STRATA_MOE_HMMA", "1");
+                let before = gpu_own.test_moe_hmma_dispatches();
+                let py = gpu.zeros::<f32>(pairs * 512).unwrap();
+                gpu.gemm_grouped(ty, 512, 2048, gate_tiles_buf.addr(), &gate_tiles, hidden.addr(), 2048, chunk,
+                                 xrow_buf.addr(), py.addr(), 512, MOE_GATE_X).unwrap();
+                let after = gpu_own.test_moe_hmma_dispatches();
+                if chunk == 4096 {
+                    assert_eq!(after - before, 1, "[{label}] 4096 gate must dispatch HMMA");
+                    let (rel, _, nf) = moe_hmma_diff(gpu, &ge_f, &py, 1 << 20);
+                    assert!(nf == 0 && rel <= TOL_ACT_2048, "[{label}] public 4096 gate vs fallback: rel {rel}");
+                } else {
+                    assert_eq!(after, before, "[{label}] {chunk} gate must fall back (threshold)");
+                    let (rel, _, nf) = moe_hmma_diff(gpu, &ge_f, &py, 1 << 20);
+                    assert!(nf == 0 && rel == 0.0, "[{label}] {chunk} fallback gate must match gpu.gemm: rel {rel}");
+                }
+            }
+            if chunk == 4096 {
+                let _off = common::EnvVar::set(&lock, "STRATA_MOE_HMMA", "0");
+                let before = gpu_own.test_moe_hmma_dispatches();
+                let py = gpu.zeros::<f32>(pairs * 512).unwrap();
+                gpu.gemm_grouped(ty, 512, 2048, gate_tiles_buf.addr(), &gate_tiles, hidden.addr(), 2048, chunk,
+                                 xrow_buf.addr(), py.addr(), 512, MOE_GATE_X).unwrap();
+                assert_eq!(gpu_own.test_moe_hmma_dispatches(), before, "flag off must not dispatch HMMA");
+                let (rel, _, nf) = moe_hmma_diff(gpu, &ge_f, &py, 1 << 20);
+                assert!(nf == 0 && rel == 0.0, "[{label}] flag off gate must match gpu.gemm: rel {rel}");
+                if label == "uniform" {
+                    bench_saved = Some((chunk, active, gate_tiles.clone(), up_tiles.clone(), down_tiles.clone(), xrow.clone(), pairs));
+                }
+            }
+        }
+    }
+
+    // ---- Standalone timings at 4096 tokens (uniform routing) ----
+    if let Some((chunk, active, gate_tiles, up_tiles, down_tiles, xrow, pairs)) = bench_saved {
+        let hidden_data = xs(chunk * 2048);
+        let hidden = up(gpu, &hidden_data);
+        let xrow_buf = up(gpu, &xrow);
+        let gate_tiles_buf = up(gpu, &gate_tiles);
+        let up_tiles_buf = up(gpu, &up_tiles);
+        let down_tiles_buf = up(gpu, &down_tiles);
+        let ge_f = gpu.zeros::<f32>(pairs * 512).unwrap();
+        let ge_c = gpu.zeros::<f32>(pairs * 512).unwrap();
+        let ye_f = gpu.zeros::<f32>(pairs * 2048).unwrap();
+        let ye_c = gpu.zeros::<f32>(pairs * 2048).unwrap();
+        let f_gate = || gpu.gemm(ty, 512, 2048, gate_tiles_buf.addr(), gate_tiles.len() / 2, hidden.addr(), 2048, chunk,
+                                 xrow_buf.addr(), ge_f.addr(), 512, MOE_GATE_X).unwrap();
+        let f_up = || gpu.gemm(ty, 512, 2048, up_tiles_buf.addr(), up_tiles.len() / 2, hidden.addr(), 2048, chunk,
+                               xrow_buf.addr(), ge_f.addr(), 512, 1 | SAME_X | MOE_GATE_X).unwrap();
+        let f_down = || gpu.gemm(ty, 2048, 512, down_tiles_buf.addr(), down_tiles.len() / 2, ge_f.addr(), 512, pairs,
+                                 0, ye_f.addr(), 2048, 0).unwrap();
+        let _on = common::EnvVar::set(&lock, "STRATA_MOE_HMMA", "1");
+        let c_gate = || gpu.gemm_grouped(ty, 512, 2048, gate_tiles_buf.addr(), &gate_tiles, hidden.addr(), 2048, chunk,
+                                         xrow_buf.addr(), ge_c.addr(), 512, MOE_GATE_X).unwrap();
+        let c_up = || gpu.gemm_grouped(ty, 512, 2048, up_tiles_buf.addr(), &up_tiles, hidden.addr(), 2048, chunk,
+                                       xrow_buf.addr(), ge_c.addr(), 512, 1 | SAME_X | MOE_GATE_X).unwrap();
+        let c_down = || gpu.gemm_grouped(ty, 2048, 512, down_tiles_buf.addr(), &down_tiles, ge_c.addr(), 512, pairs,
+                                         0, ye_c.addr(), 2048, 0).unwrap();
+        const ROUNDS: usize = 5;
+        const REPS: usize = 5;
+        for _ in 0..3 { f_gate(); f_up(); f_down(); c_gate(); c_up(); c_down(); }
+        let fg = grouped_probe_time(gpu, ROUNDS, REPS, &f_gate);
+        let fu = grouped_probe_time(gpu, ROUNDS, REPS, &f_up);
+        let fd = grouped_probe_time(gpu, ROUNDS, REPS, &f_down);
+        let fl = grouped_probe_time(gpu, ROUNDS, REPS, || { f_gate(); f_up(); f_down(); });
+        let cg = grouped_probe_time(gpu, ROUNDS, REPS, &c_gate);
+        let cu = grouped_probe_time(gpu, ROUNDS, REPS, &c_up);
+        let cd = grouped_probe_time(gpu, ROUNDS, REPS, &c_down);
+        let cl = grouped_probe_time(gpu, ROUNDS, REPS, || { c_gate(); c_up(); c_down(); });
+        let sp = |a: f64, b: f64| a / b.max(f64::MIN_POSITIVE);
+        let flops = 2.0 * pairs as f64 * 512.0 * 2048.0;
+        eprintln!("\n== standalone benchmark 4096 tokens uniform ({active}/{NE} experts, {pairs} pairs) ==");
+        eprintln!("{:>18} {:>10} {:>10} {:>9} {:>12} {:>10}", "", "fallback ms", "HMMA ms", "speedup", "weight GB/s", "TFLOP/s");
+        for (name, fm, cm, wb) in [
+            ("gate 512x2048", fg, cg, gate_w_bytes),
+            ("up   512x2048", fu, cu, up_w_bytes),
+            ("down 2048x512", fd, cd, down_w_bytes),
+        ] {
+            eprintln!("{name:>18} {fm:10.3} {cm:10.3} {:8.2}x {:.0}/{:.0} {:9.1}/{:.1}",
+                      sp(fm, cm), active as f64 * wb / fm / 1e6, active as f64 * wb / cm / 1e6,
+                      flops / fm / 1e9, flops / cm / 1e9);
+        }
+        eprintln!("{:>18} {fl:10.3} {cl:10.3} {:8.2}x", "full layer", sp(fl, cl));
+        let speedup = sp(fl, cl);
+        let moe_proj = 411.3 / speedup;
+        let total_proj = 1369.6 - 411.3 + moe_proj;
+        eprintln!("projected Qwen4 prefill (1369.6 ms chunk, routed experts 411.3 ms = 30%): routed {:.1} -> {:.1} ms, total {:.1} -> {:.1} ms ({:+.1} ms, {:+.1}%)",
+                  411.3, moe_proj, 1369.6, total_proj, total_proj - 1369.6, (total_proj - 1369.6) / 1369.6 * 100.0);
+    }
+}
+
 /// GPU probe (ignored): experimental grouped-expert cuBLASLt f16 path vs the fused `gemm_grouped` on the local Qwen4
 /// IQ4_XS expert shapes (layer 0 gate/up 512x2048, down 2048x512, 256 experts), chunk 4096 k=8 with uniform and skewed
 /// routing. Measures fused and cuBLASLt paths per matrix and per layer with CUDA events, checks output parity, and

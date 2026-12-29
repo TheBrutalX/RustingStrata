@@ -529,6 +529,17 @@ naming the flag, regardless of which name was used.
   support). It is off by default because the accumulation order can change near-tie greedy tokens.
   `STRATA_PREFILL_CUBLAS_SCRATCH_MB` caps each scratch buffer (default 256 MiB, 0 = no cap); a missing library or an
   over-cap matrix falls back to the fused kernel. `STRATA_PREFILL_CUBLAS=0` disables it.
+- `STRATA_MOE_HMMA=1` (CUDA, opt-in, off by default) runs the IQ4_XS routed-expert prefill on the sm_70/Volta HMMA
+  tensor cores through the existing grouped tile list (`128` weight rows x `128` activation rows x `K64`, 8 warps,
+  two-stage shared memory). Weights are dequantized as in the fused f16 path (`dl = h2f(d) * (ls - 32)` in f32, each
+  signed IQ4_XS codebook value times `dl` rounded to f16) and activations are read directly from the f32 input and
+  rounded to f16 (round-to-nearest) once per K step; `mma884` accumulates f16 products in f32 in K order (gate/up
+  share the same input via `SAME_X`, down reads its group's rows). Only Volta (not sm_80+, Turing or Pascal),
+  IQ4_XS, aligned shapes (`rows % 128 == 0`, `cols % 256 == 0`), `act` 0..=2, a valid tile list, sufficient shared
+  memory, non-`STRATA_GEMM_FMA`, non-`--llama-numerics` and a worthwhile grouped grid dispatch; every other
+  type/shape/small or sparse group and all decode/verify keep the existing fused f16 path. `STRATA_MOE_HMMA=0` or
+  unset disables it. Weight and activation rounding match the fused path, but the f32 accumulation order can differ,
+  so near-tie greedy tokens can differ; it stays opt-in off by default.
 - Inkling 2 drafts with `--draft-model` (a DSpark file) and `--spec-type`, on the GPU only. It ignores `--mtp` and
   `--mtp-model` with a warning.
 
