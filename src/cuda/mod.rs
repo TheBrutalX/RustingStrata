@@ -490,6 +490,21 @@ fn cublas_scratch_cap_from(v: Option<&str>) -> usize {
 
 fn cublas_scratch_fits(bytes: usize, cap: usize) -> bool { bytes <= cap }
 
+/// Eligibility and scratch size (in f16 elements) of HC norm f16 priming (`rms_norm_streams_f16` /
+/// `hc_write_norm_f16`): `nt >= CUBLAS_MIN_ROWS`, `cols = hc * n` a multiple of 256 (the cuBLASLt dense gate), not
+/// capturing or inside a batch, `xq` unused, and a ticket buffer when `clear`. `None` falls back to the plain norm.
+fn hc_f16_prime_plan(nt: usize, cols: usize, cap: usize, capture_ok: bool, batched: bool, xq: u64, clear: bool, cnt: u64) -> Option<usize> {
+    if nt == 0 || nt < CUBLAS_MIN_ROWS || cols == 0 || cols % 256 != 0 || !capture_ok || batched { return None; }
+    if xq != 0 || (clear && cnt == 0) { return None; }
+    let x_need = nt.checked_mul(cols)?;
+    cublas_scratch_fits(x_need.checked_mul(2)?, cap).then_some(x_need)
+}
+
+/// The key `cublas_prefill` looks for when a norm primed the f16 x scratch of `out` (nt rows of cols = hc * n).
+fn hc_f16_prime_key(out: u64, cols: usize, nt: usize) -> [u64; 4] {
+    [out, cols as u64, nt as u64, cols as u64]
+}
+
 /// Row padding of the attention shared-memory tiles (`PQ = HD + 8`, `FA_BK + 8` in `attn_prefill_t`).
 const ATTN_SMEM_PAD: usize = 8;
 
@@ -1834,6 +1849,50 @@ impl Gpu {
         self.q8.lock().unwrap().1 = key;
     }
 
+    /// Test hook: the first `len` f16 values of the cuBLASLt x scratch (`None` when it has never been allocated).
+    /// Lets `tests/kernels.rs` check the bits a primed norm wrote without a GEMM.
+    #[doc(hidden)]
+    pub fn test_cublas_x_f16(&self, len: usize) -> Option<Vec<u16>> {
+        let cb = self.cb.as_ref()?;
+        let slot = cb.x.lock().unwrap();
+        let b = slot.0.as_ref()?;
+        if b.len() < len { return None; }
+        let mut v = vec![0u16; len];
+        let dst = unsafe { std::slice::from_raw_parts_mut(v.as_mut_ptr().cast::<u8>(), len * 2) };
+        unsafe { result::memcpy_dtoh_async(dst, b.device_ptr(&self.stream).0, self.stream.cu_stream()) }.ok()?;
+        self.stream.synchronize().ok()?;
+        Some(v)
+    }
+
+    /// Prime the cuBLASLt f16 x scratch from an HC norm kernel: grow `cb.x`, clear the other cached x keys, launch the
+    /// norm with the scratch pointer, and set the key a `SAME_X` GEMM on `xn` looks for. Returns false without
+    /// launching anything when the cuBLASLt path cannot take it (disabled, capture, batch, shape, cap or allocation).
+    fn prime_hc_x_f16(&self, xn: u64, cols: usize, nt: usize, xq: u64, clear: bool, cnt: u64,
+                      launch: impl FnOnce(u64) -> anyhow::Result<()>) -> anyhow::Result<bool> {
+        let Some(cb) = &self.cb else { return Ok(false) };
+        let capture_ok = matches!(self.stream.capture_status(),
+            Ok(sys::CUstreamCaptureStatus::CU_STREAM_CAPTURE_STATUS_NONE));
+        let Some(x_need) = hc_f16_prime_plan(nt, cols, cb.cap.load(Relaxed), capture_ok && !self.capturing(),
+            self.nb.load(Relaxed) != usize::MAX, xq, clear, cnt) else { return Ok(false) };
+        if self.ctx.bind_to_thread().is_err() { return Ok(false); }
+        let mut slot = cb.x.lock().unwrap();
+        if slot.0.as_ref().is_none_or(|b| b.len() < x_need) {
+            if self.check_floor(2 * x_need).is_err() { return Ok(false); }
+            match self.stream.alloc_zeros::<u16>(x_need) {
+                Ok(b) => slot.0 = Some(b),
+                Err(_) => return Ok(false),
+            }
+        }
+        let p = self.ptr(slot.0.as_ref().unwrap());
+        // The norm replaces `xn`: forget every other cached representation of it. `cb.x` is replaced below.
+        *self.xk.lock().unwrap() = None;
+        self.q8.lock().unwrap().1 = None;
+        if let Some(gate) = self.moe_gate_q8.lock().unwrap().as_mut() { gate.1 = None; }
+        launch(p)?;
+        slot.1 = Some(hc_f16_prime_key(xn, cols, nt));
+        Ok(true)
+    }
+
     /// One dense prefill GEMM through cuBLASLt: dequantize the CUDA-supported integer weight matrix to f16 in `cb.w`,
     /// convert x to f16 once (cached across `SAME_X`), and run `y = W x^T` with f32 accumulation. `act` is already
     /// masked to 0/1/2.
@@ -3063,12 +3122,20 @@ impl Backend for Gpu {
     }
 
     fn rms_norm_q(&self, x: u64, x_stride: usize, w: u64, out: u64, out_stride: usize, n: usize, rows: usize, eps: f32, xq: u64, res: u64) -> anyhow::Result<()> {
-        launch!(self, "rms_norm", cfg((rows as u32, 1), 512, 0), x, x_stride as i32, w, out, out_stride as i32, n as i32, eps, xq, res, 1i32);
+        launch!(self, "rms_norm", cfg((rows as u32, 1), 512, 0), x, x_stride as i32, w, out, out_stride as i32, n as i32, eps, xq, res, 1i32, 0u64);
         Ok(())
     }
 
+    fn rms_norm_streams_f16(&self, x: u64, w: u64, out: u64, n: usize, hc: usize, nt: usize, eps: f32) -> anyhow::Result<bool> {
+        let Some(cols) = hc.checked_mul(n) else { return Ok(false) };
+        self.prime_hc_x_f16(out, cols, nt, 0, false, 0, |xh| {
+            launch!(self, "rms_norm", cfg(((nt * hc) as u32, 1), 512, 0), x, n as i32, w, out, n as i32, n as i32, eps, 0u64, 0u64, hc as i32, xh);
+            Ok(())
+        })
+    }
+
     fn rms_norm_streams(&self, x: u64, w: u64, out: u64, n: usize, hc: usize, nt: usize, eps: f32, xq: u64) -> anyhow::Result<()> {
-        launch!(self, "rms_norm", cfg(((nt * hc) as u32, 1), 512, 0), x, n as i32, w, out, n as i32, n as i32, eps, xq, 0u64, hc as i32);
+        launch!(self, "rms_norm", cfg(((nt * hc) as u32, 1), 512, 0), x, n as i32, w, out, n as i32, n as i32, eps, xq, 0u64, hc as i32, 0u64);
         Ok(())
     }
 
@@ -3690,7 +3757,8 @@ impl Backend for Gpu {
     }
 
     fn hc_mix(&self, xn: u64, g: u64, out: u64, n: usize, hc: usize, nt: usize) -> anyhow::Result<()> {
-        launch!(self, "hc_mix", cfg((n.div_ceil(256) as u32, nt as u32), 256, 0), xn, g, out, n as i32, hc as i32);
+        let gx = if hc & 0x100 != 0 { n.div_ceil(256) } else { n.div_ceil(2048) };
+        launch!(self, "hc_mix", cfg((gx as u32, nt as u32), 256, 0), xn, g, out, n as i32, hc as i32);
         Ok(())
     }
 
@@ -3700,8 +3768,16 @@ impl Backend for Gpu {
             self.hc_write(r, out, inj, n, hc, nt, clear)?;
             return self.rms_norm_streams(r, w, xn, n, hc, nt, eps, xq);
         }
-        launch!(self, "hc_write_norm", cfg((hc as u32, nt as u32), 512, 0), r, out, inj, w, xn, n as i32, hc as i32, clear as i32, eps, cnt, xq);
+        launch!(self, "hc_write_norm", cfg((hc as u32, nt as u32), 512, 0), r, out, inj, w, xn, n as i32, hc as i32, clear as i32, eps, cnt, xq, 0u64);
         Ok(())
+    }
+
+    fn hc_write_norm_f16(&self, r: u64, out: u64, inj: u64, w: u64, xn: u64, n: usize, hc: usize, nt: usize, clear: bool, eps: f32, cnt: u64, xq: u64) -> anyhow::Result<bool> {
+        let Some(cols) = hc.checked_mul(n) else { return Ok(false) };
+        self.prime_hc_x_f16(xn, cols, nt, xq, clear, cnt, |xh| {
+            launch!(self, "hc_write_norm", cfg((hc as u32, nt as u32), 512, 0), r, out, inj, w, xn, n as i32, hc as i32, clear as i32, eps, cnt, xq, xh);
+            Ok(())
+        })
     }
 
     fn hc_mix_q(&self, xn: u64, g: u64, out: u64, n: usize, hc: usize, nt: usize, xq: u64) -> anyhow::Result<()> {
@@ -4662,6 +4738,29 @@ mod tests {
         assert!(super::cublas_scratch_fits(17408 * 5120 * 2, 256 << 20));
         assert!(!super::cublas_scratch_fits(151936 * 5120 * 2, 256 << 20));
         assert!(super::cublas_scratch_fits(usize::MAX, usize::MAX));
+    }
+
+    /// CPU-only: HC norm f16 priming only runs where the cuBLASLt dense GEMM can consume it (rows >= 64, cols a
+    /// multiple of 256, no capture/batch/xq, clear=true needs tickets, scratch cap), and keys the scratch exactly as
+    /// `cublas_prefill` does.
+    #[test]
+    fn hc_f16_prime_plan_gates_shape_cap_capture_and_key() {
+        let cap = 256 << 20;
+        let (n, hc, nt) = (2048usize, 4usize, 64usize);
+        let cols = hc * n;
+        assert_eq!(super::hc_f16_prime_plan(nt, cols, cap, true, false, 0, false, 0), Some(nt * cols));
+        assert_eq!(super::hc_f16_prime_plan(63, cols, cap, true, false, 0, false, 0), None, "below CUBLAS_MIN_ROWS");
+        assert_eq!(super::hc_f16_prime_plan(nt, cols - 128, cap, true, false, 0, false, 0), None, "cols % 256");
+        assert_eq!(super::hc_f16_prime_plan(nt, cols, cap, false, false, 0, false, 0), None, "capturing");
+        assert_eq!(super::hc_f16_prime_plan(nt, cols, cap, true, true, 0, false, 0), None, "inside batch");
+        assert_eq!(super::hc_f16_prime_plan(nt, cols, cap, true, false, 1, false, 0), None, "xq output");
+        assert_eq!(super::hc_f16_prime_plan(nt, cols, cap, true, false, 0, true, 0), None, "clear without tickets");
+        assert_eq!(super::hc_f16_prime_plan(nt, cols, cap, true, false, 0, true, 0x1000), Some(nt * cols));
+        let bytes = nt * cols * 2;
+        assert_eq!(super::hc_f16_prime_plan(nt, cols, bytes, true, false, 0, false, 0), Some(nt * cols));
+        assert_eq!(super::hc_f16_prime_plan(nt, cols, bytes - 1, true, false, 0, false, 0), None, "scratch cap");
+        assert_eq!(super::hc_f16_prime_plan(usize::MAX / 2, 512, usize::MAX, true, false, 0, false, 0), None, "overflow");
+        assert_eq!(super::hc_f16_prime_key(0x2000, cols, nt), [0x2000, cols as u64, nt as u64, cols as u64]);
     }
 
     /// CPU-only: the cuBLASLt dense prefill path accepts every CUDA-supported integer quant type (`ITYPES`) and

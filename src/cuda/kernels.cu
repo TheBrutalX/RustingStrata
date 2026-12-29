@@ -3279,8 +3279,9 @@ ITYPES(DEF_GEMMD)
 
 // grid = rows. out[r] = rmsnorm(x[r]) * w (same w for every row). xq (optional): out also quantized as quant_xq does.
 // Row r takes gamma row r % wr of w (wr > 1: hyper-connection streams, one gamma per stream).
+// xh (optional): out also stored as f16 rows (the same f2h rounding x_to_f16 applies).
 extern "C" __global__ void rms_norm(float* x, int x_stride, const float* w, float* out, int out_stride, int n, float eps,
-                                    signed char* xq, const float* res, int wr) {
+                                    signed char* xq, const float* res, int wr, u16* xh) {
     w += (size_t)(blockIdx.x % wr) * n;
     float* xr = x + (size_t)blockIdx.x * x_stride;
     float* o = out + (size_t)blockIdx.x * out_stride;
@@ -3305,6 +3306,7 @@ extern "C" __global__ void rms_norm(float* x, int x_stride, const float* w, floa
         for (; i < n; i += 256) s += xr[i] * xr[i];
     }
     float sc = 1.0f / sqrtf(block_sum(s) / (float)n + eps);
+    u16* h = xh ? xh + (size_t)blockIdx.x * n : 0;
     if (xq) {  // each thread scales, stores and quantizes its own 8 values, as quant_x would map them
         signed char* q = xq + (size_t)blockIdx.x * n;
         float* qd = (float*)(xq + (size_t)gridDim.x * n) + blockIdx.x * (n / 32);
@@ -3317,6 +3319,7 @@ extern "C" __global__ void rms_norm(float* x, int x_stride, const float* w, floa
             a = make_float4(a.x * sc * wa.x, a.y * sc * wa.y, a.z * sc * wa.z, a.w * sc * wa.w);
             c = make_float4(c.x * sc * wc.x, c.y * sc * wc.y, c.z * sc * wc.z, c.w * sc * wc.w);
             *(float4*)(o + i) = a; *(float4*)(o + i + 4) = c;
+            if (h) *(uint4*)(h + i) = make_uint4(h2pack(a.x, a.y), h2pack(a.z, a.w), h2pack(c.x, c.y), h2pack(c.z, c.w));
             quant8(a, c, i, q, qd, m);
         }
         return;
@@ -3325,8 +3328,13 @@ extern "C" __global__ void rms_norm(float* x, int x_stride, const float* w, floa
     for (; i + 3 * bd < n; i += 4 * bd) {
         float a = xr[i] * sc * w[i], b = xr[i + bd] * sc * w[i + bd], c = xr[i + 2 * bd] * sc * w[i + 2 * bd], d = xr[i + 3 * bd] * sc * w[i + 3 * bd];
         o[i] = a; o[i + bd] = b; o[i + 2 * bd] = c; o[i + 3 * bd] = d;
+        if (h) { h[i] = f2h(a); h[i + bd] = f2h(b); h[i + 2 * bd] = f2h(c); h[i + 3 * bd] = f2h(d); }
     }
-    for (; i < n; i += bd) o[i] = xr[i] * sc * w[i];
+    for (; i < n; i += bd) {
+        float a = xr[i] * sc * w[i];
+        o[i] = a;
+        if (h) h[i] = f2h(a);
+    }
 }
 
 #if STRATA_HIP
@@ -5545,11 +5553,25 @@ extern "C" __global__ void dflash_capture(const float* x, float* dst, const floa
     dst[t * layers * n + i] = s;
 }
 
-// grid.y = tokens: out[t][i] = sum over streams c of xn[t][c n + i] * sigmoid(g[t][c n + i]) / hc (or mHC branch when hc & 0x100).
+// One stream's term of hc_mix for 8 values: a, c += x * sigmoid(g) / hc. hc_mix, hc_mix_q and hc_up_mix_q8_0 all mix
+// through it, so they round alike.
+__device__ __forceinline__ void hc_mix8(float4& a, float4& c, const float* x, const float* g, int hc) {
+    float4 xa = *(const float4*)x, xc = *(const float4*)(x + 4);
+    float4 ga = *(const float4*)g, gc = *(const float4*)(g + 4);
+    a.x += xa.x * sigmoid(ga.x) / (float)hc; a.y += xa.y * sigmoid(ga.y) / (float)hc;
+    a.z += xa.z * sigmoid(ga.z) / (float)hc; a.w += xa.w * sigmoid(ga.w) / (float)hc;
+    c.x += xc.x * sigmoid(gc.x) / (float)hc; c.y += xc.y * sigmoid(gc.y) / (float)hc;
+    c.z += xc.z * sigmoid(gc.z) / (float)hc; c.w += xc.w * sigmoid(gc.w) / (float)hc;
+}
+
+// grid.y = tokens: out[t][i] = sum over streams c of xn[t][c n + i] * sigmoid(g[t][c n + i]) / hc (or mHC branch when
+// hc & 0x100). Plain streams: 8 values a thread (block 256, grid x = ceil(n / 2048)); mHC: one value a thread (grid x =
+// ceil(n / 256), block 256).
 extern "C" __global__ void hc_mix(const float* xn, const float* g, float* out, int n, int hc) {
-    int i = blockIdx.x * blockDim.x + threadIdx.x, t = blockIdx.y;
-    if (i >= n) return;
+    int t = blockIdx.y;
     if ((hc & 0x100) != 0) {
+        int i = blockIdx.x * blockDim.x + threadIdx.x;
+        if (i >= n) return;
         int streams = hc & 0xFF;
         int out_dim = (hc >> 16) & 0xFF;
         size_t b = (size_t)t * streams * n + i;
@@ -5559,10 +5581,24 @@ extern "C" __global__ void hc_mix(const float* xn, const float* g, float* out, i
         out[(size_t)t * n + i] = s;
         return;
     }
+    int i = (blockIdx.x * blockDim.x + threadIdx.x) * 8;
+    if (i >= n) return;
     size_t b = (size_t)t * hc * n + i;
-    float s = 0.0f;
-    for (int c = 0; c < hc; c++) s += xn[b + (size_t)c * n] * sigmoid(g[b + (size_t)c * n]) / (float)hc;
-    out[(size_t)t * n + i] = s;
+    bool aligned = (n & 3) == 0
+        && (((size_t)(xn + b) | (size_t)(g + b) | (size_t)(out + (size_t)t * n + i)) & 15) == 0;
+    if (i + 8 <= n && aligned) {
+        float4 a = make_float4(0.0f, 0.0f, 0.0f, 0.0f), c = a;
+        for (int k = 0; k < hc; k++) hc_mix8(a, c, xn + b + (size_t)k * n, g + b + (size_t)k * n, hc);
+        float* o = out + (size_t)t * n + i;
+        *(float4*)o = a; *(float4*)(o + 4) = c;
+    } else {
+        for (int j = 0; j < 8 && i + j < n; j++) {
+            size_t idx = (size_t)t * hc * n + i + j;
+            float s = 0.0f;
+            for (int k = 0; k < hc; k++) s += xn[idx + (size_t)k * n] * sigmoid(g[idx + (size_t)k * n]) / (float)hc;
+            out[(size_t)t * n + i + j] = s;
+        }
+    }
 }
 
 // hc_write (plain streams) and then rms_norm_streams of the streams it wrote, in one launch with the bits of the two:
@@ -5570,8 +5606,9 @@ extern "C" __global__ void hc_mix(const float* xn, const float* g, float* out, i
 // rms_norm's code on it. `out` is cleared (clear) by the last block of the token to finish (ticket counter `cnt`,
 // which that block puts back to 0), so no block clears it while another still reads it.
 // xq not null: the norm also goes there as quant_xq writes tokens of hc * n, with rms_norm's code for it.
+// xh not null: the norm output is also stored as f16 rows (the same f2h rounding x_to_f16 applies).
 extern "C" __global__ void hc_write_norm(float* r, float* out, const float* inj, const float* w, float* xn, int n, int hc,
-                                         int clear, float eps, unsigned int* cnt, signed char* xq) {
+                                         int clear, float eps, unsigned int* cnt, signed char* xq, u16* xh) {
     int c = blockIdx.x, t = blockIdx.y;
     float* xr = r + ((size_t)t * hc + c) * n;
     float* ot = out + (size_t)t * n;
@@ -5590,6 +5627,7 @@ extern "C" __global__ void hc_write_norm(float* r, float* out, const float* inj,
         for (; i < n; i += 256) s += xr[i] * xr[i];
     }
     float sc = 1.0f / sqrtf(block_sum(s) / (float)n + eps);
+    u16* h = xh ? xh + ((size_t)t * hc + c) * n : 0;
     if (xq) {
         int row = t * hc + c;
         signed char* q = xq + (size_t)row * n;
@@ -5603,6 +5641,7 @@ extern "C" __global__ void hc_write_norm(float* r, float* out, const float* inj,
             a = make_float4(a.x * sc * wa.x, a.y * sc * wa.y, a.z * sc * wa.z, a.w * sc * wa.w);
             b = make_float4(b.x * sc * wb.x, b.y * sc * wb.y, b.z * sc * wb.z, b.w * sc * wb.w);
             *(float4*)(o + i) = a; *(float4*)(o + i + 4) = b;
+            if (h) *(uint4*)(h + i) = make_uint4(h2pack(a.x, a.y), h2pack(a.z, a.w), h2pack(b.x, b.y), h2pack(b.z, b.w));
             quant8(a, b, i, q, qd, m);
         }
     } else {
@@ -5610,8 +5649,13 @@ extern "C" __global__ void hc_write_norm(float* r, float* out, const float* inj,
         for (; i + 3 * bd < n; i += 4 * bd) {
             float a = xr[i] * sc * w[i], b = xr[i + bd] * sc * w[i + bd], cc = xr[i + 2 * bd] * sc * w[i + 2 * bd], d = xr[i + 3 * bd] * sc * w[i + 3 * bd];
             o[i] = a; o[i + bd] = b; o[i + 2 * bd] = cc; o[i + 3 * bd] = d;
+            if (h) { h[i] = f2h(a); h[i + bd] = f2h(b); h[i + 2 * bd] = f2h(cc); h[i + 3 * bd] = f2h(d); }
         }
-        for (; i < n; i += bd) o[i] = xr[i] * sc * w[i];
+        for (; i < n; i += bd) {
+            float a = xr[i] * sc * w[i];
+            o[i] = a;
+            if (h) h[i] = f2h(a);
+        }
     }
     if (!clear) return;
     __shared__ unsigned int ticket;
@@ -5622,17 +5666,6 @@ extern "C" __global__ void hc_write_norm(float* r, float* out, const float* inj,
     if (ticket != (unsigned)hc - 1) return;
     for (int j = threadIdx.x; j < n; j += blockDim.x) ot[j] = 0.0f;
     if (threadIdx.x == 0) cnt[t] = 0;
-}
-
-// One stream's term of hc_mix for 8 values: a, c += x * sigmoid(g) / hc. hc_mix_q and hc_up_mix_q8_0 both mix through
-// it, so the two round alike.
-__device__ __forceinline__ void hc_mix8(float4& a, float4& c, const float* x, const float* g, int hc) {
-    float4 xa = *(const float4*)x, xc = *(const float4*)(x + 4);
-    float4 ga = *(const float4*)g, gc = *(const float4*)(g + 4);
-    a.x += xa.x * sigmoid(ga.x) / (float)hc; a.y += xa.y * sigmoid(ga.y) / (float)hc;
-    a.z += xa.z * sigmoid(ga.z) / (float)hc; a.w += xa.w * sigmoid(ga.w) / (float)hc;
-    c.x += xc.x * sigmoid(gc.x) / (float)hc; c.y += xc.y * sigmoid(gc.y) / (float)hc;
-    c.z += xc.z * sigmoid(gc.z) / (float)hc; c.w += xc.w * sigmoid(gc.w) / (float)hc;
 }
 
 // hc_mix (plain streams) and then quant_xq of its output in one launch, with the bits of the two: each thread mixes 8
