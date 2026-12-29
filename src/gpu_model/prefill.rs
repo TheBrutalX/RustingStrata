@@ -1499,18 +1499,21 @@ impl GpuModel<'_> {
                     // The qkv GEMM above already quantized `h`; when it did not (IQ2_XS, or a shape the int8 GEMM
                     // skips), prepare it now so beta, alpha and the gate can all reuse one copy.
                     if dense.is_none() { g.prequant_gemm_x(gate, t, h, ne)?; }
+                    let fused_l2 = rows.is_none();
                     match rows {
                         // A row a slot: each its own conv state, in row order.
                         Some((sl, _)) => for (r0, r1) in runs(sl) {
                             let (st, o) = (sl[r0..r1].iter().map(|&s| conv[s].addr()).collect::<Vec<_>>(), (4 * r0 * channels) as u64);
                             g.conv_silu_rows(at(l.a) + o, tab(r0), &st, conv_w.ptr, at(l.c) + o, channels, c.ssm_conv, eps)?;
                         },
-                        None => g.conv_seq(at(l.a), conv[self.cur].addr(), conv_w.ptr, at(l.c), channels, c.ssm_conv, t, 0, 0)?,
+                        // Single-sequence prefill: fused conv+SiLU+l2 (bit-identical to conv_seq then l2_norm).
+                        None => g.conv_seq_l2(at(l.a), conv[self.cur].addr(), conv_w.ptr, at(l.c), channels, c.ssm_conv, t, dk, 2 * nk, nv, eps)?,
                     }
-                    // The beta and alpha GEMMs (16 blocks each) run beside the norm: batch launches alternate streams.
+                    // The beta and alpha GEMMs (16 blocks each) run beside the norm when rows keep the separate l2_norm:
+                    // batch launches alternate streams.
                     g.batch(&mut || {
                         g.gemm_dense(beta, t, h, ne, eb, nv, sx | bf)?;
-                        g.l2_norm(at(l.c), dk, 2 * nk, channels, t * 2 * nk, eps)?;
+                        if !fused_l2 { g.l2_norm(at(l.c), dk, 2 * nk, channels, t * 2 * nk, eps)?; }
                         g.gemm_dense(alpha, t, h, ne, eg, nv, SAME_X | bf)
                     })?;
                     g.ssm_gates(eb, eg, dt_bias.ptr, a.ptr, t * nv, nv)?;

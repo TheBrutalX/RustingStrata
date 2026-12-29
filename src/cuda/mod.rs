@@ -23,10 +23,10 @@ pub(crate) const QTYPES: [GgmlType; 31] = {
     [F32, BF16, F8E4M3, Q8_0, Q2K, Q3K, Q4K, Q5K, Q6K, IQ1S, IQ1M, IQ2XXS, IQ2XS, IQ2S, IQ3XXS, IQ3S, IQ4XS, IQ4NL, Q2_0, TQ1_0, PTQ1_0, TQ2_0, TQ2T, TQK6, TQK7, Q4_1, Q5_1, Q4_0, Q5_0, NVFP4, MXFP4]
 };
 // Upstream's kernels (incl. qsa_score_s, dflash_capture, hy4_attn, ink_attn_128_q5, geglu, gather_mul, wsum, add_scale)
-// plus the fork's 3 cuBLASLt dequant helpers, deltanet_seq_lb2 and gemm_hmma_iq4_xs in KERNELS.
-pub(crate) const KERNELS: [&str; 110] = [
-    "lora_a", "lora_b", "ds_rope", "rope_freq", "rope_cs", "qsa_pool", "qsa_score", "qsa_score_s", "qsa_select", "rms_norm", "quant_xq", "argmax_part", "argmax_rows", "topk_part", "topk_rows", "l2_norm", "rope_neox", "rms_norm_rope", "add", "swiglu", "geglu", "gather_mul", "wsum", "add_scale", "hy4_attn", "swiglu_clamp", "situ", "situ_q", "softcap", "swiglu_q", "ssm_gates", "conv_silu", "deltanet_seq", "deltanet_seq_lb2", "norm_gate",
-    "hc_mix_q", "hc_write_norm", "kv_store", "kv_store_turbo", "attn_merge", "ha_post", "ha_wait", "router_topk", "moe_combine", "moe_route", "conv_seq", "conv_state",
+// plus the fork's 3 cuBLASLt dequant helpers, deltanet_seq_lb2, deltanet_seq_lb2_pf, conv_seq_l2 and gemm_hmma_iq4_xs in KERNELS.
+pub(crate) const KERNELS: [&str; 112] = [
+    "lora_a", "lora_b", "ds_rope", "rope_freq", "rope_cs", "qsa_pool", "qsa_score", "qsa_score_s", "qsa_select", "rms_norm", "quant_xq", "argmax_part", "argmax_rows", "topk_part", "topk_rows", "l2_norm", "rope_neox", "rms_norm_rope", "add", "swiglu", "geglu", "gather_mul", "wsum", "add_scale", "hy4_attn", "swiglu_clamp", "situ", "situ_q", "softcap", "swiglu_q", "ssm_gates", "conv_silu", "deltanet_seq", "deltanet_seq_lb2", "deltanet_seq_lb2_pf", "norm_gate",
+    "hc_mix_q", "hc_write_norm", "kv_store", "kv_store_turbo", "attn_merge", "ha_post", "ha_wait", "router_topk", "moe_combine", "moe_route", "conv_seq", "conv_seq_l2", "conv_state",
     "moe_combine_seq", "moe_prefetch", "attn_prefill_64", "attn_prefill_128", "attn_prefill_256", "attn_prefill_gather", "quant_q8", "gemm_hmma_iq4_xs", "gemm_splitk_sum", "x_to_f16",
     "cublas_dequant_h_iq4_xs", "cublas_dequant_h_q5_k", "gemm_swiglu_apply",
     "hc_silu", "hc_mix", "hc_write", "ple_gate", "ple_conv", "dflash_capture", "dflash2_conv", "hadamard",
@@ -651,6 +651,28 @@ fn deltanet_launch_plan(nv: usize, dv: usize, dk: usize, z: usize, sms: usize) -
     (kernel, grid)
 }
 
+/// Whether the prefill-specialized `deltanet_seq_lb2_pf` (issue #274) can run instead of `deltanet_seq_lb2`: only the
+/// single-sequence prefill call in `gpu_model/prefill.rs` (raw gates already applied, no snapshots, output present,
+/// no rows table), dk = dv = 128, nv = 2 nk, and a grid that selects the relaxed lb2 launch bounds. Decode/verify/
+/// rollback (`o = 0` or snapshots), `deltanet_rows` (`tab != 0`), other shapes and small-SM grids keep the generic
+/// kernels. Pure for the CPU test.
+#[allow(clippy::too_many_arguments)]
+fn deltanet_pf_selected(nv: usize, dv: usize, dk: usize, sms: usize, nk: usize,
+                        dt_bias: u64, a: u64, o: u64, snap: u64, nsnap: usize, tab: u64) -> bool {
+    deltanet_lb2_selected(deltanet_grid_blocks(nv, dv, dk, 1), sms)
+        && dt_bias == 0 && a == 0 && snap == 0 && nsnap == 0 && o != 0 && tab == 0
+        && dk == 128 && dv == 128 && nk > 0 && nv == nk.saturating_mul(2)
+}
+
+/// Whether `conv_seq_l2` can run the fused conv+SiLU+l2 kernel for a single-sequence prefill chunk: t > 1, kw = 4,
+/// dk = dv = 128 and channels = (2 nk + nv) * 128 = (per + nv) * 128 (`n` is the normalized row width, `per` the
+/// number of normalized 128-channel groups, `2 nk`). Rows, decode and other shapes keep conv_seq + l2_norm.
+fn conv_seq_l2_selected(t: usize, kw: usize, ch: usize, n: usize, per: usize, nv: usize) -> bool {
+    t > 1 && kw == 4 && n == 128 && per >= 2 && per % 2 == 0 && nv > 0
+        && ch % 128 == 0 && per.checked_add(nv).and_then(|g| g.checked_mul(128)) == Some(ch)
+        && t <= 0x7fff_ffff && ch / 128 <= 0xffff
+}
+
 /// `STRATA_CUDA_QSA_GATHER`: unset and `0` keep gather disabled, a positive integer is the exact prompt-position
 /// threshold, `auto` opts into the `idx_top_k * factor` formula, and anything invalid fails closed with one diagnostic.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1176,11 +1198,12 @@ fn kprof_dump() {
 macro_rules! launch {
     ($g:expr, $name:expr, $cfg:expr, $($a:expr),* $(,)?) => {{
         let f = $g.f($name);
-        let mut b = $g.st().launch_builder(f);
+        let st = $g.st();
+        let mut b = st.launch_builder(f);
         $( let v = $a; b.arg(&v); )*
         let kt = if *KPROF {
             let fl = Some(sys::CUevent_flags::CU_EVENT_BLOCKING_SYNC);
-            Some(CudaTimer { stream: $g.st().clone(), start: $g.st().record_event(fl)?, end: $g.ctx.new_event(fl)? })
+            Some(CudaTimer { stream: st.clone(), start: st.record_event(fl)?, end: $g.ctx.new_event(fl)? })
         } else { None };
         unsafe { b.launch($cfg) }.with_context(|| format!("launch {}", $name))?;
         if let Some(mut kt) = kt {
@@ -1655,15 +1678,19 @@ impl Gpu {
         Ok(())
     }
 
-    /// Test hook for `tests/kernels.rs::deltanet_lb2_matches_legacy`: run one `deltanet` launch with the named kernel
-    /// (`deltanet_seq` or `deltanet_seq_lb2`) instead of the grid-aware choice, so both variants run in one process.
-    /// Not used by the engine.
+    /// Test hook for `tests/kernels.rs::deltanet_lb2_matches_legacy` / `deltanet_prefill_parity_and_bench`: run one
+    /// `deltanet` launch with the named kernel (`deltanet_seq`, `deltanet_seq_lb2` or `deltanet_seq_lb2_pf`) instead of
+    /// the grid-aware choice, so all variants run in one process. Not used by the engine.
     #[doc(hidden)]
     #[allow(clippy::too_many_arguments)]
     pub fn test_deltanet_kernel(&self, kernel: &str, y: u64, s: u64, beta: u64, g: u64, dt_bias: u64, a: u64, o: u64,
                                 nk: usize, nv: usize, interleave: bool, dk: usize, dv: usize, scale: f32, t: usize,
                                 ych: usize, snap: u64, nsnap: usize) -> anyhow::Result<()> {
-        anyhow::ensure!(matches!(kernel, "deltanet_seq" | "deltanet_seq_lb2"), "test_deltanet_kernel: unknown kernel {kernel}");
+        anyhow::ensure!(matches!(kernel, "deltanet_seq" | "deltanet_seq_lb2" | "deltanet_seq_lb2_pf"), "test_deltanet_kernel: unknown kernel {kernel}");
+        if kernel == "deltanet_seq_lb2_pf" {
+            anyhow::ensure!(dk == 128 && dv == 128 && nk > 0 && nv == nk.saturating_mul(2) && dt_bias == 0 && a == 0
+                            && o != 0 && snap == 0 && nsnap == 0, "test_deltanet_kernel: deltanet_seq_lb2_pf shape/args");
+        }
         self.deltanet_with_kernel(kernel, y, s, beta, g, dt_bias, a, o, nk, nv, interleave, dk, dv, scale, t, ych, snap, nsnap)
     }
 
@@ -3438,7 +3465,10 @@ impl Backend for Gpu {
     }
 
     fn deltanet(&self, y: u64, s: u64, beta: u64, g: u64, dt_bias: u64, a: u64, o: u64, nk: usize, nv: usize, interleave: bool, dk: usize, dv: usize, scale: f32, t: usize, ych: usize, snap: u64, nsnap: usize) -> anyhow::Result<()> {
-        let (kernel, _) = deltanet_launch_plan(nv, dv, dk, 1, self.sms);
+        let (mut kernel, _) = deltanet_launch_plan(nv, dv, dk, 1, self.sms);
+        if deltanet_pf_selected(nv, dv, dk, self.sms, nk, dt_bias, a, o, snap, nsnap, 0) {
+            kernel = "deltanet_seq_lb2_pf";
+        }
         self.deltanet_with_kernel(kernel, y, s, beta, g, dt_bias, a, o, nk, nv, interleave, dk, dv, scale, t, ych, snap, nsnap)
     }
 
@@ -3460,6 +3490,17 @@ impl Backend for Gpu {
     fn conv_seq(&self, qkv: u64, state: u64, w: u64, y: u64, ch: usize, kw: usize, t: usize, snap: u64, nsnap: usize) -> anyhow::Result<()> {
         launch!(self, "conv_seq", Self::grid(t * ch), qkv, state, w, y, ch as i32, kw as i32, t as i32);
         launch!(self, "conv_state", Self::grid(ch), qkv, state, ch as i32, kw as i32, t as i32, snap, nsnap as i32);
+        Ok(())
+    }
+
+    fn conv_seq_l2(&self, qkv: u64, state: u64, w: u64, y: u64, ch: usize, kw: usize, t: usize, n: usize, per: usize, nv: usize, eps: f32) -> anyhow::Result<()> {
+        if conv_seq_l2_selected(t, kw, ch, n, per, nv) {
+            launch!(self, "conv_seq_l2", cfg((t as u32, (ch / 128) as u32), 128, 0), qkv, state, w, y, ch as i32, kw as i32, per as i32, eps);
+            launch!(self, "conv_state", Self::grid(ch), qkv, state, ch as i32, kw as i32, t as i32, 0u64, 0i32);
+        } else {
+            self.conv_seq(qkv, state, w, y, ch, kw, t, 0, 0)?;
+            self.l2_norm(y, n, per, ch, t * per, eps)?;
+        }
         Ok(())
     }
 
@@ -4351,6 +4392,27 @@ mod tests {
         super::ptx(&lw, "sm_80", (8, 0)).expect("the GEMV_LOADW candidate must compile for sm_80");
     }
 
+    /// Targeted full-source NVRTC compile check for issue #274's DeltaNet prefill kernels, one arch and KV mode per
+    /// run (`STRATA_NVRTC_ARCH`, default sm_70; `STRATA_NVRTC_KV`, default 0; 2 = q4). Ignored because the full
+    /// multi-variant tests above already cover the shipped arches; run
+    /// `cargo test --locked --lib nvrtc_compiles_deltanet_prefill_source -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "slow: full kernels.cu NVRTC compile for one arch; run manually with STRATA_NVRTC_ARCH/STRATA_NVRTC_KV"]
+    fn nvrtc_compiles_deltanet_prefill_source() {
+        if !super::nvrtc::present() {
+            crate::say!("skipping: NVRTC library not present");
+            return;
+        }
+        let arch = std::env::var("STRATA_NVRTC_ARCH").unwrap_or_else(|_| "sm_70".to_string());
+        let kv: u32 = std::env::var("STRATA_NVRTC_KV").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+        let cc = match arch.as_str() {
+            "sm_61" => (6, 1), "sm_70" => (7, 0), "sm_75" => (7, 5), "sm_80" => (8, 0),
+            _ => panic!("STRATA_NVRTC_ARCH: unknown arch {arch}"),
+        };
+        let src = if matches!(arch.as_str(), "sm_61" | "sm_75") { super::device_source(kv, kv, false, true) } else { super::source(kv, kv, true) };
+        super::ptx(&src, &arch, cc).unwrap_or_else(|e| panic!("{arch} kv {kv} must compile: {e:#}"));
+    }
+
     /// Compile-only check of the Turing (sm_75) source: m16n8k8 `mma16816`, 16-key head_dim 256 prefill tile, no m8n8k4.
     #[test]
     fn nvrtc_compiles_full_source_for_sm75() {
@@ -4666,19 +4728,19 @@ mod tests {
     }
 
     /// M1-T5, CPU-only: the loaded name list drops `gemmi_*`/`gemmis_*` only on a device where kernels.cu compiles
-    /// them out. 625 names today (sm_80), 550 on sm_70.
+    /// them out. 627 names today (sm_80), 552 on sm_70.
     #[test]
     fn kernel_names() {
         let extra = usize::from(cfg!(feature = "cvec"));
         let (sm70, sm80) = (super::kernel_names_with(false, false), super::kernel_names_with(true, false));
-        // Upstream's 624/549 (incl. the later ops) plus the fork's 3 cuBLASLt helpers, deltanet_seq_lb2 and
-        // gemm_hmma_iq4_xs, plus the optional cvec kernel.
-        assert_eq!(sm80.len(), 625 + extra);
-        assert_eq!(sm70.len(), 550 + extra);
+        // Upstream's 624/549 (incl. the later ops) plus the fork's 3 cuBLASLt helpers, deltanet_seq_lb2,
+        // deltanet_seq_lb2_pf, conv_seq_l2 and gemm_hmma_iq4_xs, plus the optional cvec kernel.
+        assert_eq!(sm80.len(), 627 + extra);
+        assert_eq!(sm70.len(), 552 + extra);
         assert!(sm70.contains(&"moe_gemv_mxfp4".to_string()));
         assert!(sm80.contains(&"gemmd_mxfp4".to_string()));
         assert!(sm70.iter().any(|n| n == "ink_attn_128_q5"));
-        for n in ["deltanet_seq", "deltanet_seq_lb2", "gemm_hmma_iq4_xs"] {
+        for n in ["deltanet_seq", "deltanet_seq_lb2", "deltanet_seq_lb2_pf", "conv_seq_l2", "gemm_hmma_iq4_xs"] {
             assert!(sm70.contains(&n.to_string()), "sm_70 missing {n}");
             assert!(sm80.contains(&n.to_string()), "sm_80 missing {n}");
         }
@@ -4696,10 +4758,10 @@ mod tests {
     fn kernel_names_tu11x_dp4a() {
         let extra = usize::from(cfg!(feature = "cvec"));
         let tu11x = super::kernel_names_with(false, true);
-        assert_eq!(tu11x.len(), 600 + extra); // upstream 595 + 3 fork cuBLASLt dequant kernels + deltanet_seq_lb2 + gemm_hmma_iq4_xs + optional cvec
+        assert_eq!(tu11x.len(), 602 + extra); // upstream 595 + 3 fork cuBLASLt dequant kernels + deltanet_seq_lb2 + deltanet_seq_lb2_pf + conv_seq_l2 + gemm_hmma_iq4_xs + optional cvec
         assert!(tu11x.contains(&"gemmi_q4_k".to_string()));
         assert!(tu11x.contains(&"gemmis_q8_0".to_string()));
-        for n in ["deltanet_seq", "deltanet_seq_lb2", "gemm_hmma_iq4_xs"] {
+        for n in ["deltanet_seq", "deltanet_seq_lb2", "deltanet_seq_lb2_pf", "conv_seq_l2", "gemm_hmma_iq4_xs"] {
             assert!(tu11x.contains(&n.to_string()), "tu11x missing {n}");
         }
         assert!(tu11x.iter().all(|n| !n.starts_with("gemmd")),
@@ -4850,6 +4912,50 @@ mod tests {
         assert!(!super::deltanet_lb2_selected(161, 80));
         assert!(!super::deltanet_lb2_selected(0, 80));
         assert_eq!(super::deltanet_launch_plan(32, 128, 128, 0, 80), ("deltanet_seq", (32, 4, 0)));
+    }
+
+    /// CPU-only: the prefill-specialized DeltaNet kernel is selected only for the single-sequence prefill call
+    /// (raw gates already applied, no snapshots, output present, no rows table) with dk = dv = 128, nv = 2 nk, on a
+    /// grid that selects lb2; decode/verify/rollback, rows, other shapes and small-SM grids keep the generic kernels.
+    #[test]
+    fn deltanet_prefill_dispatch_by_shape_and_args() {
+        let q = |dt_bias, a, o, snap, nsnap, tab| {
+            super::deltanet_pf_selected(32, 128, 128, 80, 16, dt_bias, a, o, snap, nsnap, tab)
+        };
+        assert!(q(0, 0, 1, 0, 0, 0));
+        // Other nv = 2 nk shapes on a grid that fits two blocks/SM also select PF.
+        assert!(super::deltanet_pf_selected(4, 128, 128, 80, 2, 0, 0, 1, 0, 0, 0));
+        assert!(super::deltanet_pf_selected(8, 128, 128, 28, 4, 0, 0, 1, 0, 0, 0)); // 32 blocks <= 2 * 28
+        // Guard conditions: every one keeps the generic kernel.
+        assert!(!q(1, 0, 1, 0, 0, 0), "raw gates (dt_bias)");
+        assert!(!q(0, 1, 1, 0, 0, 0), "raw gates (a)");
+        assert!(!q(0, 0, 0, 0, 0, 0), "rollback: no output");
+        assert!(!q(0, 0, 1, 1, 0, 0), "snapshot buffer");
+        assert!(!q(0, 0, 1, 0, 1, 0), "snapshot count");
+        assert!(!q(0, 0, 1, 0, 0, 1), "rows tab");
+        assert!(!super::deltanet_pf_selected(32, 64, 128, 80, 16, 0, 0, 1, 0, 0, 0), "dv != 128");
+        assert!(!super::deltanet_pf_selected(32, 128, 64, 80, 16, 0, 0, 1, 0, 0, 0), "dk != 128");
+        assert!(!super::deltanet_pf_selected(31, 128, 128, 80, 16, 0, 0, 1, 0, 0, 0), "nv != 2 nk");
+        assert!(!super::deltanet_pf_selected(32, 128, 128, 80, 0, 0, 0, 1, 0, 0, 0), "nk == 0");
+        assert!(!super::deltanet_pf_selected(32, 128, 128, 28, 16, 0, 0, 1, 0, 0, 0), "128 blocks > 2 * 28");
+        // deltanet_rows (z = states.len()) never takes the single-sequence PF path.
+        assert_eq!(super::deltanet_launch_plan(32, 128, 128, 3, 80), ("deltanet_seq", (32, 4, 3)));
+    }
+
+    /// CPU-only: the fused conv+SiLU+l2 kernel covers only the single-sequence prefill Qwen4 DeltaNet shape
+    /// (t > 1, kw 4, dk = dv = 128, channels = (2 nk + nv) * 128); rows, decode and other shapes keep the two calls.
+    #[test]
+    fn conv_seq_l2_selection_by_shape() {
+        assert!(super::conv_seq_l2_selected(4096, 4, 8192, 128, 32, 32));
+        assert!(super::conv_seq_l2_selected(2, 4, 8192, 128, 32, 32), "T < kw");
+        assert!(!super::conv_seq_l2_selected(1, 4, 8192, 128, 32, 32), "single token");
+        assert!(!super::conv_seq_l2_selected(4096, 3, 8192, 128, 32, 32), "kw != 4");
+        assert!(!super::conv_seq_l2_selected(4096, 4, 8192, 64, 32, 32), "dk != 128");
+        assert!(!super::conv_seq_l2_selected(4096, 4, 8192, 128, 32, 16), "channels != (2 nk + nv) * 128");
+        assert!(!super::conv_seq_l2_selected(4096, 4, 8192, 128, 0, 32), "no normalized groups");
+        assert!(!super::conv_seq_l2_selected(4096, 4, 8192, 128, 31, 32), "per not 2 nk");
+        assert!(!super::conv_seq_l2_selected(4096, 4, 8192, 128, 32, 0), "no value groups");
+        assert!(!super::conv_seq_l2_selected(4096, 4, 8000, 128, 32, 32), "ch % 128 != 0");
     }
 
     /// TurboQuant is modes 4..=6 (`TURBO`), while q5 is mode 7. A raw `>= 4` preprocessor guard also matches q5

@@ -1327,6 +1327,13 @@ pub trait Backend: Send {
     }
     /// Causal conv + SiLU over `t` tokens of `ch` channels, then roll the conv state forward (snapshots as in `deltanet`).
     fn conv_seq(&self, qkv: u64, state: u64, w: u64, y: u64, ch: usize, kw: usize, t: usize, snap: u64, nsnap: usize) -> anyhow::Result<()>;
+    /// `conv_seq` then `l2_norm` of the first `t * per` rows of `y` (`n` floats each, `per` per token; `nv` value
+    /// heads): a backend may fuse the two bit-identically. Default: the two calls. `nv` only feeds the fused shape gate.
+    fn conv_seq_l2(&self, qkv: u64, state: u64, w: u64, y: u64, ch: usize, kw: usize, t: usize, n: usize, per: usize, nv: usize, eps: f32) -> anyhow::Result<()> {
+        let _ = nv;
+        self.conv_seq(qkv, state, w, y, ch, kw, t, 0, 0)?;
+        self.l2_norm(y, n, per, ch, t * per, eps)
+    }
     /// Store one DFlash target layer at [token, layer, channel]. For hyper-connections,
     /// collapse streams with the same constant gate as decode. Scratch holds one tile.
     fn dflash_capture(&self, x: &Buf, out: &Buf, gate: &Buf, scratch: &Buf, n: usize, hc: usize, nt: usize, layer: usize, layers: usize) -> anyhow::Result<()> {
