@@ -3498,11 +3498,12 @@ impl Backend for Gpu {
     }
 
     fn hc_write_norm(&self, r: u64, out: u64, inj: u64, w: u64, xn: u64, n: usize, hc: usize, nt: usize, clear: bool, eps: f32, cnt: u64, xq: u64) -> anyhow::Result<()> {
-        if cnt == 0 {
+        // The ticket buffer is required only for `clear`: the kernel returns before touching `cnt` when clear is false.
+        if cnt == 0 && clear {
             self.hc_write(r, out, inj, n, hc, nt, clear)?;
             return self.rms_norm_streams(r, w, xn, n, hc, nt, eps, xq);
         }
-                launch!(self, "hc_write_norm", cfg((hc as u32, nt as u32), 512, 0), r, out, inj, w, xn, n as i32, hc as i32, clear as i32, eps, cnt, xq);
+        launch!(self, "hc_write_norm", cfg((hc as u32, nt as u32), 512, 0), r, out, inj, w, xn, n as i32, hc as i32, clear as i32, eps, cnt, xq);
         Ok(())
     }
 

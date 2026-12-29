@@ -1680,10 +1680,7 @@ impl GpuModel<'_> {
             } else {
                 match (&ly.post_norm, &ly.hc) {
                     (Some(pn), _) => g.rms_norm(x, ne, pn.ptr, h, ne, ne, t, eps)?,
-                    (None, Some(hr)) => {
-                        g.hc_write(x, mx, at(l.inj), ne, c.hc_n, t, false)?;
-                        self.hc_read(&hr[1], x, t, &ha, None)?;
-                    }
+                    (None, Some(hr)) => self.hc_read(&hr[1], x, t, &ha, Some((mx, false)))?,
                     _ => unreachable!(),
                 }
             }
