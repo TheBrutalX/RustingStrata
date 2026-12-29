@@ -1134,9 +1134,9 @@ fn q8_cache_invalidation_before_cublas_dispatch() {
     assert!(seen.len() >= 2, "expected at least two eligible CUDA integer types in the model, saw {seen:?}");
 }
 
-/// CPU reference of the sm_70 Q8_0 HMMA math: f16-rounded x, exact `code * d` f32 weights folded per 32-value
-/// block in K order (`mul_add` like the kernel's fmaf), then `* w_scale` and act 0/1/2. `f16_weights` selects the
-/// current gemm_q/cuBLASLt f16-rounded `code * d` weights for the fallback comparison.
+/// CPU reference of the sm_70 Q8_0 HMMA math: f16-rounded x, exact int8 codes with the per-32 block scale folded
+/// in K order (`mul_add` like the kernel's fmaf), then `* w_scale` and act 0/1/2. `f16_weights` selects the current
+/// gemm_q/cuBLASLt f16-rounded `code * d` weights (summed over K, then `* w_scale`) for the fallback comparison.
 fn q8_hmma_reference(t: &Tensor<'_>, rows: usize, cols: usize, x: &[f32], x_stride: usize, nd: usize,
                      act: i32, w_scale: f32, gate: Option<&[f32]>, resid: Option<&[f32]>,
                      f16_weights: bool) -> Vec<f32> {
@@ -1151,8 +1151,10 @@ fn q8_hmma_reference(t: &Tensor<'_>, rows: usize, cols: usize, x: &[f32], x_stri
             let dw = half::f16::from_bits(u16::from_le_bytes([b[0], b[1]])).to_f32();
             d[r * nb + blk] = dw;
             for i in 0..32 {
-                let v = (b[2 + i] as i8 as f32) * dw;
-                w[r * cols + blk * 32 + i] = if f16_weights { f16r(v) } else { v };
+                let code = b[2 + i] as i8 as f32;
+                // Exact path keeps the raw code so the block sum is folded by dw exactly once; the fallback path
+                // uses f16(code * dw) weights like gemm_q/cuBLASLt.
+                w[r * cols + blk * 32 + i] = if f16_weights { f16r(code * dw) } else { code };
             }
         }
     }
@@ -1186,6 +1188,24 @@ fn q8_hmma_reference(t: &Tensor<'_>, rows: usize, cols: usize, x: &[f32], x_stri
         }
     }
     out
+}
+
+/// CPU-only: the exact Q8_0 reference folds the per-32 block scale once, not once in the weights and again at the
+/// fold (the first GPU run caught a double-scale exact reference: rel_exact 6.04e1 while rel_f16w was 2.08e-4).
+#[test]
+fn q8_hmma_reference_folds_block_scale_once() {
+    let (rows, cols) = (1usize, 32usize);
+    let mut data = Vec::with_capacity(34);
+    data.extend_from_slice(&half::f16::from_f32(2.0).to_le_bytes());
+    for i in 1..=32i8 { data.push(i as u8); }
+    let t = Tensor { ty: GgmlType::Q8_0, rows, cols, data: &data, scale: 0.5 };
+    let x = vec![1.0f32; cols];
+    let exact = q8_hmma_reference(&t, rows, cols, &x, cols, 1, 0, 0.5, None, None, false);
+    let f16w = q8_hmma_reference(&t, rows, cols, &x, cols, 1, 0, 0.5, None, None, true);
+    let want_exact: f32 = (1..=32).map(|v| v as f32).sum::<f32>() * 2.0 * 0.5;
+    let want_f16: f32 = (1..=32).map(|v| f16r(v as f32 * 2.0)).sum::<f32>() * 0.5;
+    assert_eq!(exact, vec![want_exact], "exact reference must fold the block scale once");
+    assert_eq!(f16w, vec![want_f16], "f16-weight reference must use f16(code * d) weights");
 }
 
 /// Open a CUDA `Gpu` with `STRATA_Q8_HMMA` temporarily set to `value` (the flag is read once in `Gpu::new`), then
