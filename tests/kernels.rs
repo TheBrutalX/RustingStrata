@@ -943,9 +943,11 @@ fn silu_f32(x: f32) -> f32 { x / (1.0 + (-x).exp()) }
 /// GPU parity + standalone benchmark for the opt-in sm_70 IQ4_XS grouped-expert HMMA kernel (issue #263).
 /// Synthetic known-pattern tensors check the exact new arithmetic (q8 per-32 quantization, exact codebook values,
 /// per-32 f32 fold, nibble/scale/K order, act 0/1/2, xrow permutation and down offset) against a CPU reference
-/// (provisional <= 1e-4 rel L2). Real Qwen4 layer-0 IQ4_XS gate/up/down (256 experts, k=8, uniform and skewed-hot16,
-/// 1/16/128/4096 tokens) compare the kernel hook and public `gemm_grouped` against the existing fallback (provisional
-/// <= 2e-3 rel L2 vs fallback; record the measured values) and sample the CPU reference. Timings at 4096 tokens print
+/// (<= 1e-4 rel L2). Real Qwen4 layer-0 IQ4_XS gate/up/down (256 experts, k=8, uniform and skewed-hot16,
+/// 1/16/128/4096 tokens) compare the kernel hook and public `gemm_grouped` against the existing fallback with
+/// documented per-stage tolerances (see `TOL_ACT_2048`/`TOL_DOWN`/`TOL_CHAIN`; the difference is q8_1 activation
+/// quantization, not a bit-exact contract) and sample the exact new-math CPU reference strictly (<= 1e-4 relative).
+/// Timings at 4096 tokens print
 /// per-matrix and full-layer fallback vs candidate with the projected effect on the 1369.6 ms / 411.3 ms profile.
 /// `STRATA_MODEL=/mnt/models/nokeepai/Qwen4-35B-A3B-Unbound-GGUF/IQ4_XS/Qwen4-35B-A3B-Unbound-IQ4_XS-00001-of-00002.gguf`
 /// `STRATA_MOE_HMMA=1 cargo test --locked --test kernels moe_hmma_iq4_xs_grouped_expert_parity_and_bench -- --ignored --nocapture`
@@ -1077,7 +1079,16 @@ fn moe_hmma_iq4_xs_grouped_expert_parity_and_bench() {
     let (gate_w_bytes, up_w_bytes, down_w_bytes) = ((gate_w.len() / NE) as f64, (up_w.len() / NE) as f64, (down_w.len() / NE) as f64);
     let lock = common::gpu_lock();
     eprintln!("\n== real Qwen4 IQ4_XS layer-0 parity (device {}) ==", gpu.device());
-    const TOL_FALLBACK: f64 = 2e-3; // provisional per issue #263 plan; record the measured values before tightening
+    // Hook-vs-fallback is not a bit-exact contract: the hook quantizes activations to q8_1 per 32 values, while the
+    // fallback rounds f32 activations/weights to f16. On the Qwen4 layer-0 gate/up input `xs`, q8_1 alone has
+    // rel_l2 3.63e-3; the first GPU run measured gate rel_l2 3.66e-3 / max_abs 9.95e-3, and a CPU simulation of the
+    // exact new math vs the f16 fallback reproduces 3.660e-3 / 9.950e-3 and gives up ~3.3e-3, down ~8.8e-3 (the
+    // up output has a higher peak/RMS ratio for q8_1) and full gate+up+down chain ~1.0e-2. Keep synthetic parity and
+    // the exact new-math CPU-reference samples strict (<= 1e-4); these tolerances only cover the documented numeric
+    // difference from the less-accurate f16 fallback.
+    const TOL_ACT_2048: f64 = 5e-3;
+    const TOL_DOWN: f64 = 1.2e-2;
+    const TOL_CHAIN: f64 = 1.5e-2;
     let mut bench_saved: Option<(usize, usize, Vec<u64>, Vec<u64>, Vec<u64>, Vec<i32>, usize)> = None;
     for &(label, hot, seed) in &[("uniform", None, 0x251u32), ("skewed-hot16", Some(16usize), 0x252u32)] {
         for &chunk in &[1usize, 16, 128, 4096] {
@@ -1107,7 +1118,7 @@ fn moe_hmma_iq4_xs_grouped_expert_parity_and_bench() {
                                            xrow_buf.addr(), ge_c.addr(), 512, MOE_GATE_X).unwrap();
             let (rel, max_abs, nf) = moe_hmma_diff(gpu, &ge_f, &ge_c, 1 << 20);
             eprintln!("[{label}] {chunk:4} gate  act 0: rel_l2 {rel:.2e}, max_abs {max_abs:.2e}, nonfinite {nf}");
-            assert!(nf == 0 && rel <= TOL_FALLBACK, "[{label}] {chunk} gate parity: rel {rel}, nf {nf}");
+            assert!(nf == 0 && rel <= TOL_ACT_2048, "[{label}] {chunk} gate parity: rel {rel}, nf {nf}");
             // CPU reference samples (gate output).
             for &slot in &sample_slots {
                 let e = expert_of_slot(&counts, slot);
@@ -1133,7 +1144,7 @@ fn moe_hmma_iq4_xs_grouped_expert_parity_and_bench() {
                                            xrow_buf.addr(), ge_c.addr(), 512, 1 | SAME_X | MOE_GATE_X).unwrap();
             let (rel, max_abs, nf) = moe_hmma_diff(gpu, &ge_f, &ge_c, 1 << 20);
             eprintln!("[{label}] {chunk:4} up    act 1: rel_l2 {rel:.2e}, max_abs {max_abs:.2e}, nonfinite {nf}");
-            assert!(nf == 0 && rel <= TOL_FALLBACK, "[{label}] {chunk} up parity: rel {rel}, nf {nf}");
+            assert!(nf == 0 && rel <= TOL_ACT_2048, "[{label}] {chunk} up parity: rel {rel}, nf {nf}");
             for (si, &slot) in sample_slots.iter().enumerate() {
                 let e = expert_of_slot(&counts, slot);
                 let tok = xrow[slot] as usize;
@@ -1156,7 +1167,7 @@ fn moe_hmma_iq4_xs_grouped_expert_parity_and_bench() {
                                            0, ye_c.addr(), 2048, 0).unwrap();
             let (rel, max_abs, nf) = moe_hmma_diff(gpu, &ye_f, &ye_c, 1 << 20);
             eprintln!("[{label}] {chunk:4} down  act 0: rel_l2 {rel:.2e}, max_abs {max_abs:.2e}, nonfinite {nf}");
-            assert!(nf == 0 && rel <= TOL_FALLBACK, "[{label}] {chunk} down parity: rel {rel}, nf {nf}");
+            assert!(nf == 0 && rel <= TOL_DOWN, "[{label}] {chunk} down parity: rel {rel}, nf {nf}");
             for &slot in &sample_slots {
                 let e = expert_of_slot(&counts, slot);
                 let xr = gpu.get::<f32>(&ge_f, slot * 512, 512).unwrap();
@@ -1177,7 +1188,7 @@ fn moe_hmma_iq4_xs_grouped_expert_parity_and_bench() {
                                            0, dy_c.addr(), 2048, 2).unwrap();
             let (rel, max_abs, nf) = moe_hmma_diff(gpu, &dy_f, &dy_c, 1 << 20);
             eprintln!("[{label}] {chunk:4} down  act 2: rel_l2 {rel:.2e}, max_abs {max_abs:.2e}, nonfinite {nf}");
-            assert!(nf == 0 && rel <= TOL_FALLBACK, "[{label}] {chunk} down act2 parity: rel {rel}, nf {nf}");
+            assert!(nf == 0 && rel <= TOL_DOWN, "[{label}] {chunk} down act2 parity: rel {rel}, nf {nf}");
             for &slot in &sample_slots {
                 let e = expert_of_slot(&counts, slot);
                 let xr = gpu.get::<f32>(&ge_f, slot * 512, 512).unwrap();
@@ -1203,7 +1214,7 @@ fn moe_hmma_iq4_xs_grouped_expert_parity_and_bench() {
                                            0, ye_c.addr(), 2048, 0).unwrap();
             let (rel, max_abs, nf) = moe_hmma_diff(gpu, &ye_f, &ye_c, 1 << 20);
             eprintln!("[{label}] {chunk:4} chain full: rel_l2 {rel:.2e}, max_abs {max_abs:.2e}, nonfinite {nf}");
-            assert!(nf == 0 && rel <= TOL_FALLBACK, "[{label}] {chunk} chain parity: rel {rel}, nf {nf}");
+            assert!(nf == 0 && rel <= TOL_CHAIN, "[{label}] {chunk} chain parity: rel {rel}, nf {nf}");
 
             // Public gemm_grouped dispatch / fallback threshold via the dispatch counter.
             gpu.gemm(ty, 512, 2048, gate_tiles_buf.addr(), gate_tiles.len() / 2, hidden.addr(), 2048, chunk,
@@ -1218,7 +1229,7 @@ fn moe_hmma_iq4_xs_grouped_expert_parity_and_bench() {
                 if chunk == 4096 {
                     assert_eq!(after - before, 1, "[{label}] 4096 gate must dispatch HMMA");
                     let (rel, _, nf) = moe_hmma_diff(gpu, &ge_f, &py, 1 << 20);
-                    assert!(nf == 0 && rel <= TOL_FALLBACK, "[{label}] public 4096 gate vs fallback: rel {rel}");
+                    assert!(nf == 0 && rel <= TOL_ACT_2048, "[{label}] public 4096 gate vs fallback: rel {rel}");
                 } else {
                     assert_eq!(after, before, "[{label}] {chunk} gate must fall back (threshold)");
                     let (rel, _, nf) = moe_hmma_diff(gpu, &ge_f, &py, 1 << 20);
