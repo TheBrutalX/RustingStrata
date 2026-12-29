@@ -905,9 +905,8 @@ fn smem_log(family: &str, optin: usize, stat: usize, set: Option<usize>, carveou
 }
 
 /// Dynamic shared memory of `gemm_hmma_iq4_xs` (issue #263): two stages of A 8x128 uint4 (16 KiB) + B 8x128 uint4
-/// (16 KiB) + dA 2x128 f32 (1 KiB) = 33 KiB a stage, 66 KiB both. Tied to the kernel's layout by `MOE_HMMA_SMEM`
-/// and its `static_assert`.
-pub(crate) const MOE_HMMA_SMEM: usize = 67_584;
+/// (16 KiB) = 32 KiB a stage, 64 KiB both. Tied to the kernel's layout by `MOE_HMMA_SMEM` and its `static_assert`.
+pub(crate) const MOE_HMMA_SMEM: usize = 65_536;
 
 /// `STRATA_MOE_HMMA`: off by default; only the exact value `1` enables the sm_70 IQ4_XS routed-expert HMMA path
 /// (unset, `0` and every other value keep the existing fused f16 `gemm` fallback).
@@ -4713,8 +4712,8 @@ mod tests {
         // gemvn caches nt quantized inputs of a runtime column count: the whole legal budget, not a guess.
         assert_eq!(super::dyn_shmem_need("gemvn_q2_k"), Some(("gemvn_*", usize::MAX)));
         assert_eq!(super::dyn_shmem_need("gemvn_f32"), Some(("gemvn_*", usize::MAX)));
-        // gemm_hmma_iq4_xs: two stages of A 16 KiB + B 16 KiB + dA 1 KiB, tied to the injected constant.
-        assert_eq!(super::MOE_HMMA_SMEM, 67_584);
+        // gemm_hmma_iq4_xs: two stages of A 16 KiB + B 16 KiB, tied to the injected constant.
+        assert_eq!(super::MOE_HMMA_SMEM, 65_536);
         assert_eq!(super::dyn_shmem_need("gemm_hmma_iq4_xs"), Some(("gemm_hmma_iq4_xs", super::MOE_HMMA_SMEM)));
         // Every other kernel stays within the 48 KiB default (attn_decode_* maxes out at 16 KiB).
         for n in ["attn_decode_256", "attn_merge", "gemv_q4_k", "gemm_q2_k", "gemms_q2_k", "quant_q8", "rope_freq"] {
@@ -4765,7 +4764,7 @@ mod tests {
         let src = super::source_with(0, 0, true, super::Tune::def());
         for define in [
             "#define GEMM_BM 128", "#define GEMM_BK 64", "#define GEMM_MIN_BLOCKS 1", "#define GEMV_LOADW 0",
-            "#define FA_BQ 64", "#define FA_BK 32", "#define MOE_HMMA_SMEM 67584",
+            "#define FA_BQ 64", "#define FA_BK 32", "#define MOE_HMMA_SMEM 65536",
             // kernels.cu reads STRATA_HIP in C++ expressions (`ATT_RUN_CP`), not only in `#if`, so NVRTC needs it
             // defined; hip/compat.h sets it to 1 for the HIP build.
             "#define STRATA_HIP 0",

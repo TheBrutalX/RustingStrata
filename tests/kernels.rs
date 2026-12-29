@@ -823,8 +823,9 @@ fn moe_hmma_diff(gpu: &dyn Backend, a: &Buf, b: &Buf, chunk: usize) -> (f64, f64
     ((num / den.max(1e-30)).sqrt(), max_abs, nf)
 }
 
-/// CPU blocks of one IQ4_XS row: `(d * (ls - 32), exact codebook values)` per 32 values, in K order.
-fn iq4xs_cpu_blocks(wrow: &[u8], cols: usize) -> Vec<(f32, [i8; 32])> {
+/// CPU blocks of one IQ4_XS row: f16-rounded `dl * codebook` values (same rounding as deq8<23> + h2pack) per 32
+/// values, in K order.
+fn iq4xs_cpu_blocks(wrow: &[u8], cols: usize) -> Vec<[f32; 32]> {
     let mut out = Vec::with_capacity(cols / 32);
     for sb in 0..cols / 256 {
         let blk = &wrow[sb * 136..(sb + 1) * 136];
@@ -832,14 +833,15 @@ fn iq4xs_cpu_blocks(wrow: &[u8], cols: usize) -> Vec<(f32, [i8; 32])> {
         let sh = u16::from_le_bytes([blk[2], blk[3]]) as u32;
         for ib in 0..8 {
             let ls = (((blk[4 + ib / 2] >> (4 * (ib & 1))) & 0xF) as u32) | (((sh >> (2 * ib)) & 3) << 4);
-            let da = d * (ls as i32 - 32) as f32;
+            let dl = d * (ls as i32 - 32) as f32;
             let q = &blk[8 + 16 * ib..8 + 16 * ib + 16];
-            let mut codes = [0i8; 32];
+            let mut vals = [0f32; 32];
             for j in 0..32 {
                 let nib = if j < 16 { q[j] & 0xF } else { q[j - 16] >> 4 };
-                codes[j] = rusting_strata::quant::tables::KVALUES_IQ4NL[nib as usize];
+                let code = rusting_strata::quant::tables::KVALUES_IQ4NL[nib as usize];
+                vals[j] = f16r(dl * code as f32);
             }
-            out.push((da, codes));
+            out.push(vals);
         }
     }
     out
@@ -848,14 +850,12 @@ fn iq4xs_cpu_blocks(wrow: &[u8], cols: usize) -> Vec<(f32, [i8; 32])> {
 /// f16 activation row of the HMMA kernel on the CPU: every f32 value rounded to nearest-even f16.
 fn f16_cpu_row(xrow: &[f32]) -> Vec<f32> { xrow.iter().map(|&v| f16r(v)).collect() }
 
-/// CPU reference of the new-math dot: f16-rounded activations times exact IQ4_XS codebook values, summed per
-/// 32-value block in f32, then fmaf(acc, dA, sum) in K order with the per-32 weight scale dA.
-fn iq4xs_cpu_dot_blocks(wblocks: &[(f32, [i8; 32])], xf: &[f32]) -> f32 {
+/// CPU reference of the new-math dot: f16-rounded dequantized weights times f16-rounded activations, accumulated
+/// in f32 in K order (the kernel's mma884 K/chunk order).
+fn iq4xs_cpu_dot_blocks(wblocks: &[[f32; 32]], xf: &[f32]) -> f32 {
     let mut sum = 0f32;
-    for (bi, (da, codes)) in wblocks.iter().enumerate() {
-        let mut acc = 0f32;
-        for j in 0..32 { acc += codes[j] as f32 * xf[bi * 32 + j]; }
-        sum = acc.mul_add(*da, sum);
+    for (bi, wb) in wblocks.iter().enumerate() {
+        for j in 0..32 { sum += wb[j] * xf[bi * 32 + j]; }
     }
     sum
 }
@@ -930,12 +930,12 @@ fn expert_of_slot(counts: &[usize], slot: usize) -> usize {
 fn silu_f32(x: f32) -> f32 { x / (1.0 + (-x).exp()) }
 
 /// GPU parity + standalone benchmark for the opt-in sm_70 IQ4_XS grouped-expert HMMA kernel (issue #263).
-/// Synthetic known-pattern tensors check the exact new arithmetic (f16-rounded activations, exact codebook values,
-/// per-32 f32 weight-scale fold, nibble/scale/K order, act 0/1/2, xrow permutation and down offset) against a CPU
+/// Synthetic known-pattern tensors check the exact new arithmetic (f16-rounded dequantized weights, f16-rounded
+/// activations, f32 accumulation, nibble/scale/K order, act 0/1/2, xrow permutation and down offset) against a CPU
 /// reference (<= 1e-4 rel L2). Real Qwen4 layer-0 IQ4_XS gate/up/down (256 experts, k=8, uniform and skewed-hot16,
 /// 1/16/128/4096 tokens) compare the kernel hook and public `gemm_grouped` against the existing fallback with
-/// documented per-stage tolerances (see `TOL_ACT_2048`/`TOL_DOWN`/`TOL_CHAIN`; the difference is the exact-codebook
-/// f32 weight-scale fold vs the fallback's f16-dequantized weights) and sample the exact new-math CPU reference
+/// documented per-stage tolerances (see `TOL_ACT_2048`/`TOL_DOWN`/`TOL_CHAIN`; weights and activations are rounded
+/// to f16 as in the fallback, so only f32 accumulation order may differ) and sample the exact new-math CPU reference
 /// strictly (<= 1e-4 relative). Timings at 4096 tokens print
 /// per-matrix and full-layer fallback vs candidate with the projected effect on the 1369.6 ms / 411.3 ms profile.
 /// `STRATA_MODEL=/mnt/models/nokeepai/Qwen4-35B-A3B-Unbound-GGUF/IQ4_XS/Qwen4-35B-A3B-Unbound-IQ4_XS-00001-of-00002.gguf`
@@ -1068,15 +1068,14 @@ fn moe_hmma_iq4_xs_grouped_expert_parity_and_bench() {
     let (gate_w_bytes, up_w_bytes, down_w_bytes) = ((gate_w.len() / NE) as f64, (up_w.len() / NE) as f64, (down_w.len() / NE) as f64);
     let lock = common::gpu_lock();
     eprintln!("\n== real Qwen4 IQ4_XS layer-0 parity (device {}) ==", gpu.device());
-    // Hook-vs-fallback is not a bit-exact contract: the hook stages exact IQ4_XS codebook weights as f16 and folds
-    // the per-32 weight scale dA in f32, while the fallback rounds dA * code to f16; both round activations to f16.
-    // CPU simulation of the new math vs the f16 fallback on Qwen4 layer-0 (chunks 1/16) gives gate rel_l2 ~2.05e-4,
-    // up ~1.80e-4, down ~1.99e-4 and full gate+up+down chain ~4.1e-4 (max_abs ~1.3e-3 at chunk 16); the GPU
-    // measurement is pending the next window. Keep synthetic parity and the exact new-math CPU-reference samples
-    // strict (<= 1e-4); these tolerances only cover the documented weight-rounding/fold difference from the fallback.
-    const TOL_ACT_2048: f64 = 5e-4;
-    const TOL_DOWN: f64 = 5e-4;
-    const TOL_CHAIN: f64 = 1e-3;
+    // Hook-vs-fallback now uses the same f16 rounding as the fallback: weights are f16(dl * codebook) as deq8<23> +
+    // h2pack, activations are f16(x) as h2pack, and mma884 accumulates in f32 in K order. The only expected
+    // difference is the f32 accumulation order (different warp/tile layout), expected ~1e-6..1e-5 rel_l2; the GPU
+    // measurement is pending the next window. Use 1e-4 max for all stages (do not loosen without evidence). Keep
+    // synthetic parity and the exact new-math CPU-reference samples strict (<= 1e-4).
+    const TOL_ACT_2048: f64 = 1e-4;
+    const TOL_DOWN: f64 = 1e-4;
+    const TOL_CHAIN: f64 = 1e-4;
     let mut bench_saved: Option<(usize, usize, Vec<u64>, Vec<u64>, Vec<u64>, Vec<i32>, usize)> = None;
     for &(label, hot, seed) in &[("uniform", None, 0x251u32), ("skewed-hot16", Some(16usize), 0x252u32)] {
         for &chunk in &[1usize, 16, 128, 4096] {
