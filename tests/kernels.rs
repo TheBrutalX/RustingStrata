@@ -916,7 +916,7 @@ fn iq4xs_synthetic_tensor(rows: usize, cols: usize, kind: usize) -> Vec<u8> {
             let q = &mut blk[8 + 16 * ib..8 + 16 * ib + 16];
             match kind {
                 0 => {
-                    let mut s = (sb as u32 * 2654435761 + ib as u32 * 97 + 1) | 1;
+                    let mut s = (sb as u32).wrapping_mul(2654435761).wrapping_add((ib as u32).wrapping_mul(97)).wrapping_add(1) | 1;
                     for b in q.iter_mut() { s ^= s << 13; s ^= s >> 17; s ^= s << 5; *b = s as u8; }
                 }
                 1 => for (j, b) in q.iter_mut().enumerate() { *b = if (sb + ib + j) % 2 == 0 { 0x00 } else { 0xFF }; },
