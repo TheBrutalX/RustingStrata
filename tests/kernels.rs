@@ -890,7 +890,10 @@ fn iq4xs_synthetic_tensor(rows: usize, cols: usize, kind: usize) -> Vec<u8> {
     let mut out = Vec::with_capacity(n_sb * 136);
     for sb in 0..n_sb {
         let mut blk = [0u8; 136];
-        let d: f32 = match kind { 0 => 0.01 + (sb % 17) as f32 * 0.003, 1 => 1.0e-4, 2 => 64.0, 3 => 0.0, _ => 0.05 };
+        // kind 2 is the large-but-f16-representable scale case: the kernel (like fallback deq8<23>) rounds
+        // dl * code to f16, and max |dl * code| = d * 32 * 127 = 32,512 < 65,504 for d = 8.0; d = 64.0 would
+        // overflow f16 to inf (outside the representable weight domain of both paths).
+        let d: f32 = match kind { 0 => 0.01 + (sb % 17) as f32 * 0.003, 1 => 1.0e-4, 2 => 8.0, 3 => 0.0, _ => 0.05 };
         blk[0..2].copy_from_slice(&half::f16::from_f32(d).to_le_bytes());
         let ls: [u32; 8] = if kind == 4 { [32; 8] } else { [31, 32, 33, 0, 63, 1, 47, 16] };
         let (mut sh, mut sl) = (0u16, [0u8; 4]);
@@ -990,6 +993,7 @@ fn moe_hmma_iq4_xs_grouped_expert_parity_and_bench() {
             let tiles = vec![wb.addr(), (m as u64) << 32];
             let dtiles = up(gpu, &tiles);
             let want_v = moe_hmma_cpu_ref(&w, rows, cols, &x_data, &xrow_perm);
+            assert!(want_v.iter().all(|v| v.is_finite()), "synthetic CPU reference non-finite: {rows}x{cols} kind {kind}");
             let gate: Vec<f32> = (0..m * rows).map(|i| ((i as f32 * 0.37).fract() - 0.5) * 1.5).collect();
             let resid: Vec<f32> = (0..m * rows).map(|i| ((i as f32 * 0.19).fract() - 0.5) * 0.75).collect();
             let init = vec![0f32; m * rows];
