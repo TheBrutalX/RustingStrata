@@ -1743,6 +1743,23 @@ __device__ __forceinline__ void mma884(float* d, u32 a0, u32 a1, u32 b0, u32 b1)
                  : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3]), "+f"(d[4]), "+f"(d[5]), "+f"(d[6]), "+f"(d[7])
                  : "r"(a0), "r"(a1), "r"(b0), "r"(b1));
 }
+// The first k4 step of a 32-value block: C from zero (the Q8_0 HMMA kernel folds each block's sum into acc).
+__device__ __forceinline__ void mma884_zero(float* d, u32 a0, u32 a1, u32 b0, u32 b1) {
+    const float z = 0.0f;
+    asm volatile("mma.sync.aligned.m8n8k4.row.col.f32.f16.f16.f32 "
+                 "{%0,%1,%2,%3,%4,%5,%6,%7}, {%8,%9}, {%10,%11}, {%12,%12,%12,%12,%12,%12,%12,%12};"
+                 : "=f"(d[0]), "=f"(d[1]), "=f"(d[2]), "=f"(d[3]), "=f"(d[4]), "=f"(d[5]), "=f"(d[6]), "=f"(d[7])
+                 : "r"(a0), "r"(a1), "r"(b0), "r"(b1), "f"(z));
+}
+// Four signed int8 codes in `w` widened exactly to f16: lo = codes 0,1 and hi = codes 2,3 (0x64xx is 1024 + xx,
+// xx the unsigned code after the sign-bit flip; subtract f16x2 1152 leaves the exact signed value).
+__device__ __forceinline__ void q8_hmma_i8x4(u32 w, u32& lo, u32& hi) {
+    const u32 u = w ^ 0x80808080u;
+    lo = __byte_perm(u, 0x64646464u, 0x5140);
+    hi = __byte_perm(u, 0x64646464u, 0x5342);
+    asm("sub.f16x2 %0, %0, %1;" : "+r"(lo) : "r"(0x64806480u));
+    asm("sub.f16x2 %0, %0, %1;" : "+r"(hi) : "r"(0x64806480u));
+}
 #endif
 __device__ __forceinline__ u32 h2pack(float a, float b) { return (u32)f2h(a) | ((u32)f2h(b) << 16); }
 #if !STRATA_HIP && !STRATA_PASCAL
@@ -2055,6 +2072,164 @@ extern "C" __global__ void x_to_f16(const float* x, int x_stride, int nd, int co
     int r = i / c4, c = i % c4 * 4;
     float4 v = *(const float4*)(x + (size_t)r * x_stride + c);
     *(uint2*)(out + (size_t)r * cols + c) = make_uint2(h2pack(v.x, v.y), h2pack(v.z, v.w));
+}
+
+// sm_70 Q8_0 dense prefill GEMM: 128 weight rows x 128 tokens x K64 stages (two 32-value Q8_0 blocks), 8 warps of
+// 64x32, two shared stages of f16 tiles plus f32 weight scales (75,776 B dynamic). Raw Q8_0 codes are staged and
+// widened exactly to f16; f32 x is converted to f16 with h2pack during staging. Each 32-value block is summed from
+// zero in f32 HMMA and folded in K order with its weight scale; the tensor scale is applied once at the epilogue.
+// act: 0 store, 1 y = silu(y) * result, 2 y += result (gemm_q's store loop). The body is a no-op symbol on other
+// architectures and HIP so KERNELS can be loaded everywhere.
+extern "C" __global__ void __launch_bounds__(256, 1) gemm_q8_hmma(
+        const u8* __restrict__ wd, const float* __restrict__ x, int x_stride, float* __restrict__ y, int y_stride,
+        int rows, int cols, int nd, int act, float sc) {
+#if __CUDA_ARCH__ >= 700 && __CUDA_ARCH__ < 800 && !STRATA_HIP
+    constexpr int BR = 128, BT = 128, BK = 64;
+    constexpr int LD = 144;                 // 64 f16 (128 B) + 16 B pad per shared row
+    constexpr int STAGE = (BR + BT) * LD;   // 36,864 B of f16 tiles
+    constexpr int SCN = 2 * BR;             // f32 weight scales: [block][row]
+    constexpr int OLD = BR + 4;             // epilogue [token][row] f32 stride
+    static_assert(BT * OLD * 4 <= 2 * STAGE, "epilogue tile inside the two stage buffers");
+    extern __shared__ __align__(16) u8 qsm[];
+    float* const ssc = reinterpret_cast<float*>(qsm + 2 * STAGE);
+
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int row0 = (int)blockIdx.x * BR, tok0 = (int)blockIdx.y * BT;
+    const int nk = cols / BK;
+    const int qp = (lane >> 2) & 3, hf = lane >> 4, li = lane & 3;
+    const int wr = warp & 1, wt = warp >> 1;
+    const int fa = (wr * 64 + hf * 8 + (qp & 1) * 4 + li) * LD;
+    const int fb = (BR + wt * 32 + hf * 8 + (qp >> 1) * 4 + li) * LD;
+    const int cr = wr * 64 + hf * 8 + (qp & 1) * 4 + (lane & 1);
+    const int ct = wt * 32 + (qp >> 1) * 4 + (lane & 2);
+    const int wrow = tid >> 1, wblk = tid & 1;   // weight staging: one (row, block) pair per thread
+    const int xrow = tid >> 1, xhalf = tid & 1;  // x staging: one (token row, half) pair per thread
+    const u8* const wbase = wd + (size_t)(row0 + wrow) * ROWB(cols, 272) + wblk * 34;
+
+    struct Ld {
+        u32 w[8];
+        float sw;
+        float4 xv[8];
+    };
+    auto load = [&](Ld& L, int kt) {
+        const u8* const wp = wbase + (size_t)kt * 68;
+        L.sw = ldh(wp);
+        const u8* const q = wp + 2;
+        #pragma unroll
+        for (int i = 0; i < 8; i++) L.w[i] = ld16(q + 4 * i) | (ld16(q + 4 * i + 2) << 16);
+        const bool ok = tok0 + xrow < nd;
+        const size_t xoff = (size_t)(tok0 + xrow) * x_stride + kt * BK + xhalf * 32;
+        if (ok) {
+            #pragma unroll
+            for (int i = 0; i < 8; i++) L.xv[i] = *(const float4*)(x + xoff + 4 * i);
+        } else {
+            #pragma unroll
+            for (int i = 0; i < 8; i++) L.xv[i] = make_float4(0.f, 0.f, 0.f, 0.f);
+        }
+    };
+    auto store = [&](const Ld& L, int b) {
+        u8* const s = qsm + b * STAGE;
+        uint4 wv[4];
+        #pragma unroll
+        for (int i = 0; i < 4; i++) {
+            q8_hmma_i8x4(L.w[2 * i], wv[i].x, wv[i].y);
+            q8_hmma_i8x4(L.w[2 * i + 1], wv[i].z, wv[i].w);
+        }
+        u8* const dstw = s + wrow * LD + wblk * 64;
+        #pragma unroll
+        for (int i = 0; i < 4; i++) ((uint4*)dstw)[i] = wv[i];
+        u8* const dstx = s + (BR + xrow) * LD + xhalf * 64;
+        #pragma unroll
+        for (int i = 0; i < 4; i++) {
+            const float4 a = L.xv[2 * i], c = L.xv[2 * i + 1];
+            ((uint4*)dstx)[i] = make_uint4(h2pack(a.x, a.y), h2pack(a.z, a.w), h2pack(c.x, c.y), h2pack(c.z, c.w));
+        }
+        float* const wsc = ssc + b * SCN;
+        wsc[wblk * BR + wrow] = L.sw;
+    };
+
+    float acc[4][2][8];
+    #pragma unroll
+    for (int g = 0; g < 4; g++)
+        #pragma unroll
+        for (int h = 0; h < 2; h++)
+            #pragma unroll
+            for (int j = 0; j < 8; j++) acc[g][h][j] = 0.0f;
+
+    Ld L;
+    load(L, 0);
+    store(L, 0);
+    __syncthreads();
+    for (int kt = 0; kt < nk; kt++) {
+        if (kt + 1 < nk) load(L, kt + 1);
+        const u8* const s = qsm + (kt & 1) * STAGE;
+        const float* const wsc = ssc + (kt & 1) * SCN;
+        #pragma unroll
+        for (int blk = 0; blk < 2; blk++) {
+            #pragma unroll
+            for (int g = 0; g < 4; g++) {
+                float part[2][8] = {};
+                #pragma unroll
+                for (int k8 = 0; k8 < 4; k8++) {
+                    const int kk = blk * 4 + k8;
+                    const uint4 av = *(const uint4*)(s + fa + g * 16 * LD + 16 * kk);
+                    const uint4 b0 = *(const uint4*)(s + fb + 16 * kk);
+                    const uint4 b1 = *(const uint4*)(s + fb + 16 * LD + 16 * kk);
+                    if (k8 == 0) {
+                        mma884_zero(part[0], av.x, av.y, b0.x, b0.y);
+                        mma884_zero(part[1], av.x, av.y, b1.x, b1.y);
+                    } else {
+                        mma884(part[0], av.x, av.y, b0.x, b0.y);
+                        mma884(part[1], av.x, av.y, b1.x, b1.y);
+                    }
+                    mma884(part[0], av.z, av.w, b0.z, b0.w);
+                    mma884(part[1], av.z, av.w, b1.z, b1.w);
+                }
+                const float dw0 = wsc[blk * BR + cr + 16 * g];
+                const float dw1 = wsc[blk * BR + cr + 16 * g + 2];
+                #pragma unroll
+                for (int h = 0; h < 2; h++)
+                    #pragma unroll
+                    for (int j = 0; j < 8; j++)
+                        acc[g][h][j] = fmaf(part[h][j], (j & 2) ? dw1 : dw0, acc[g][h][j]);
+            }
+        }
+        if (kt + 1 < nk) store(L, (kt + 1) & 1);
+        __syncthreads();
+    }
+
+    float* const t32 = reinterpret_cast<float*>(qsm);
+    #pragma unroll
+    for (int g = 0; g < 4; g++)
+        #pragma unroll
+        for (int h = 0; h < 2; h++)
+            #pragma unroll
+            for (int j = 0; j < 8; j++) {
+                const int r = cr + 16 * g + (j & 2);
+                const int t = ct + 16 * h + (j & 1) + 8 * (j >> 2);
+                t32[t * OLD + r] = acc[g][h][j];
+            }
+    __syncthreads();
+    const int rp = (tid & 63) * 2;
+    const int r = row0 + rp;
+    #pragma unroll 4
+    for (int t = tid >> 6; t < BT; t += 4) {
+        const int tk = tok0 + t;
+        if (tk >= nd) break;
+        const float* const src = t32 + t * OLD + rp;
+        const float v0 = src[0] * sc;
+        const float v1 = src[1] * sc;
+        float* const yr = y + (size_t)tk * y_stride + r;
+        if (act == 0) {
+            yr[0] = v0; yr[1] = v1;
+        } else if (act == 1) {
+            yr[0] = silu(yr[0]) * v0;
+            yr[1] = silu(yr[1]) * v1;
+        } else {
+            yr[0] += v0; yr[1] += v1;
+        }
+    }
+#endif
 }
 
 // Sums the ks segments of a split-K gemm (part: ks x nd x rows) in order into y, with gemm_q's act.

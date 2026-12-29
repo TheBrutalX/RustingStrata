@@ -639,6 +639,8 @@ fn cublas_check_tensor(gpu: &dyn Backend, gpu_own: &rusting_strata::cuda::Gpu, n
 /// model, once with the path on and once with the fused fallback:
 /// `STRATA_MODEL=<orca> STRATA_PREFILL_CUBLAS=1 cargo test --test kernels cublas_prefill -- --ignored --nocapture`
 /// `STRATA_MODEL=<orca> STRATA_PREFILL_CUBLAS=0 cargo test --test kernels cublas_prefill -- --ignored --nocapture`
+/// Run with `STRATA_Q8_HMMA` unset/0: `STRATA_Q8_HMMA=1` changes eligible Q8_0 dense dispatch to the sm_70 HMMA
+/// kernel (the 64-row cap here stays below its 128-row gate, so these tests still reach cuBLASLt).
 #[test]
 #[ignore = "GPU: cuBLASLt prefill GEMM; run manually with STRATA_MODEL"]
 fn cublas_prefill_gemm_matches_reference() {
@@ -675,6 +677,8 @@ fn cublas_prefill_gemm_matches_reference() {
 /// GPU test (ignored): a 1 MiB per-buffer scratch cap forces the fused path for an eligible CUDA integer quant weight
 /// that the default cap serves through cuBLASLt; both outputs match. Run alone on a mixed-quant model:
 /// `STRATA_MODEL=<model> STRATA_PREFILL_CUBLAS=1 cargo test --test kernels cublas_over_cap_falls_back -- --ignored --nocapture`
+/// Run with `STRATA_Q8_HMMA` unset/0: `STRATA_Q8_HMMA=1` changes eligible Q8_0 dense dispatch (the 64-row cap here
+/// stays below its 128-row gate, so these tests still reach cuBLASLt).
 #[test]
 #[ignore = "GPU: cuBLASLt over-cap fallback; run manually with STRATA_MODEL"]
 fn cublas_over_cap_falls_back() {
@@ -995,6 +999,8 @@ fn cublas_grouped_experts_probe() {
 /// intercepted at nd >= 64 when the flag is on). Run on a mixed-quant model:
 /// `STRATA_MODEL=<model> STRATA_PREFILL_CUBLAS=1 cargo test --test kernels q8_cache_invalidation -- --ignored --nocapture`
 /// `STRATA_MODEL=<model> STRATA_PREFILL_CUBLAS=0 cargo test --test kernels q8_cache_invalidation -- --ignored --nocapture`
+/// Run with `STRATA_Q8_HMMA` unset/0: `STRATA_Q8_HMMA=1` changes eligible Q8_0 dense dispatch (the 64-row cap here
+/// stays below its 128-row gate, so these tests still reach cuBLASLt).
 #[test]
 #[ignore = "GPU: q8 activation cache invalidation; run manually with STRATA_MODEL"]
 fn q8_cache_invalidation_before_cublas_dispatch() {
@@ -1126,6 +1132,293 @@ fn q8_cache_invalidation_before_cublas_dispatch() {
         }
     }
     assert!(seen.len() >= 2, "expected at least two eligible CUDA integer types in the model, saw {seen:?}");
+}
+
+/// CPU reference of the sm_70 Q8_0 HMMA math: f16-rounded x, exact `code * d` f32 weights folded per 32-value
+/// block in K order (`mul_add` like the kernel's fmaf), then `* w_scale` and act 0/1/2. `f16_weights` selects the
+/// current gemm_q/cuBLASLt f16-rounded `code * d` weights for the fallback comparison.
+fn q8_hmma_reference(t: &Tensor<'_>, rows: usize, cols: usize, x: &[f32], x_stride: usize, nd: usize,
+                     act: i32, w_scale: f32, gate: Option<&[f32]>, resid: Option<&[f32]>,
+                     f16_weights: bool) -> Vec<f32> {
+    let rb = t.ty.row_bytes(cols as u64);
+    let nb = cols / 32;
+    let mut w = vec![0f32; rows * cols];
+    let mut d = vec![0f32; rows * nb];
+    for r in 0..rows {
+        let row = &t.data[r * rb..(r + 1) * rb];
+        for blk in 0..nb {
+            let b = &row[blk * 34..(blk + 1) * 34];
+            let dw = half::f16::from_bits(u16::from_le_bytes([b[0], b[1]])).to_f32();
+            d[r * nb + blk] = dw;
+            for i in 0..32 {
+                let v = (b[2 + i] as i8 as f32) * dw;
+                w[r * cols + blk * 32 + i] = if f16_weights { f16r(v) } else { v };
+            }
+        }
+    }
+    let x16: Vec<f32> = (0..nd * cols).map(|i| f16r(x[(i / cols) * x_stride + i % cols])).collect();
+    let mut out = vec![0f32; nd * rows];
+    for tok in 0..nd {
+        let xr = &x16[tok * cols..(tok + 1) * cols];
+        for r in 0..rows {
+            let wr = &w[r * cols..(r + 1) * cols];
+            let acc = if f16_weights {
+                let mut a = 0f32;
+                for c in 0..cols { a += wr[c] * xr[c]; }
+                a
+            } else {
+                let mut a = 0f32;
+                for blk in 0..nb {
+                    let mut sum = 0f32;
+                    for i in 0..32 { sum += wr[blk * 32 + i] * xr[blk * 32 + i]; }
+                    a = sum.mul_add(d[r * nb + blk], a);
+                }
+                a
+            };
+            let v = acc * w_scale;
+            let i = tok * rows + r;
+            out[i] = match act {
+                0 => v,
+                1 => { let g = gate.unwrap()[i]; (g / (1.0 + (-g).exp())) * v }
+                2 => resid.unwrap()[i] + v,
+                _ => unreachable!(),
+            };
+        }
+    }
+    out
+}
+
+/// Open a CUDA `Gpu` with `STRATA_Q8_HMMA` temporarily set to `value` (the flag is read once in `Gpu::new`), then
+/// restore the environment. The ignored test runs alone (the plan filters its exact name), so the window is local.
+fn gpu_with_q8_hmma(value: &str) -> anyhow::Result<Gpu> {
+    let old = std::env::var_os("STRATA_Q8_HMMA");
+    // SAFETY: the ignored parity test is run alone; the value is restored immediately after `Gpu::new`.
+    unsafe { std::env::set_var("STRATA_Q8_HMMA", value) };
+    let g = Gpu::new(0);
+    // SAFETY: as above.
+    match old {
+        Some(v) => unsafe { std::env::set_var("STRATA_Q8_HMMA", v) },
+        None => unsafe { std::env::remove_var("STRATA_Q8_HMMA") },
+    }
+    g
+}
+
+/// GPU test (ignored): the sm_70 Q8_0 dense prefill HMMA kernel (`STRATA_Q8_HMMA=1`) against a CPU reference
+/// (f16-rounded x, exact `code * d` weights folded per 32-value block in K order) and against the flag-off path.
+/// Synthetic shapes cover the 48-tile gate, partial token tiles, multi-stage K, act 0/1/2, SAME_X and strides;
+/// negative cases cover HC-inject (4x8192), cols % 64, batched and nd < 64 (no new dispatch); real Qwen4 Q8_0
+/// tensors compare flag-on vs flag-off (cuBLASLt on/off) and time both with CUDA events. Run alone on a Qwen4
+/// Q8_0 shard with `STRATA_Q8_HMMA=1` and `STRATA_PREFILL_CUBLAS=0`/`=1`, then the `STRATA_Q8_HMMA=0` control:
+/// `STRATA_MODEL=<qwen4-shard> STRATA_TEST_BACKENDS=cuda STRATA_Q8_HMMA=1 cargo test --locked --test kernels q8_hmma_gemm_matches_reference -- --ignored --nocapture`
+#[test]
+#[ignore = "GPU: sm_70 Q8_0 HMMA prefill GEMM parity; run manually with STRATA_MODEL and STRATA_Q8_HMMA=1"]
+fn q8_hmma_gemm_matches_reference() {
+    let Some(p) = common::model_path() else { return };
+    let gpu_own = match Gpu::new(0) {
+        Ok(g) => g,
+        Err(e) => { eprintln!("SKIP: cuda: {e:#}"); return; }
+    };
+    let gpu: &dyn Backend = &gpu_own;
+    let flag = std::env::var("STRATA_Q8_HMMA").ok();
+    let enabled = gpu_own.test_q8_hmma_enabled();
+    let cublas_env = std::env::var("STRATA_PREFILL_CUBLAS").ok();
+    let cublas_on = cublas_env.as_deref().is_some_and(|v| !matches!(v, "0" | "off" | "false" | "no" | "auto"));
+    eprintln!("q8_hmma: STRATA_Q8_HMMA={flag:?} enabled={enabled} STRATA_PREFILL_CUBLAS={cublas_env:?} device {}", gpu.device());
+
+    // Synthetic shapes that pass the 48-tile gate on an 80-SM V100, with padded x/y strides, partial token tile
+    // (nd 96), multi-stage K (cols 192) and act 0/1/2 on the same x with SAME_X.
+    let cases: &[(usize, usize, usize, usize, usize, f32, u32, &str, &[i32])] = &[
+        (6144, 64, 64, 64, 6144, 0.75, 11, "48-tile gate nd64", &[0, 1, 2]),
+        (6144, 192, 96, 196, 6148, 1.0, 12, "multi-K partial token tile nd96", &[0]),
+    ];
+    for &(rows, cols, nd, x_stride, y_stride, scale, seed, label, acts) in cases {
+        let data = random_tensor(GgmlType::Q8_0, rows, cols, seed);
+        let t = Tensor { ty: GgmlType::Q8_0, rows, cols, data: &data, scale };
+        let dt = gpu.upload(&t).unwrap();
+        let base = xs(nd * cols);
+        let mut x = vec![0f32; nd * x_stride];
+        for tok in 0..nd { x[tok * x_stride..tok * x_stride + cols].copy_from_slice(&base[tok * cols..(tok + 1) * cols]); }
+        let dx = up(gpu, &x);
+        let gate: Vec<f32> = (0..nd * rows).map(|i| (i as f32 * 0.37).sin()).collect();
+        let resid: Vec<f32> = (0..nd * rows).map(|i| (i as f32 * 0.11).cos()).collect();
+        for &act in acts {
+            let mut init = vec![0f32; nd * y_stride];
+            for tok in 0..nd {
+                for r in 0..rows {
+                    init[tok * y_stride + r] = match act { 1 => gate[tok * rows + r], 2 => resid[tok * rows + r], _ => 0.0 };
+                }
+            }
+            let y = up(gpu, &init);
+            let (d0, c0) = (gpu_own.test_q8_hmma_dispatches(), gpu_own.test_cublas_dispatches());
+            gpu.gemm_dense(&dt, nd, dx.addr(), x_stride, y.addr(), y_stride, act | SAME_X).unwrap();
+            let dd = gpu_own.test_q8_hmma_dispatches() - d0;
+            let dc = gpu_own.test_cublas_dispatches() - c0;
+            let got_full = down::<f32>(gpu, &y);
+            let mut got = vec![0f32; nd * rows];
+            for tok in 0..nd { got[tok * rows..(tok + 1) * rows].copy_from_slice(&got_full[tok * y_stride..tok * y_stride + rows]); }
+            let want_exact = q8_hmma_reference(&t, rows, cols, &x, x_stride, nd, act, scale, Some(&gate), Some(&resid), false);
+            let want_f16 = q8_hmma_reference(&t, rows, cols, &x, x_stride, nd, act, scale, Some(&gate), Some(&resid), true);
+            let (ee, ef) = (rel_l2(&got, &want_exact), rel_l2(&got, &want_f16));
+            let nf = got.iter().filter(|v| !v.is_finite()).count();
+            eprintln!("q8_hmma synth {label} act {act}: {rows}x{cols} nd={nd} stride={x_stride}/{y_stride} q8h_dispatch={dd} cublas={dc} rel_exact={ee:.2e} rel_f16w={ef:.2e} nonfinite={nf}");
+            assert_eq!(nf, 0, "{label} act {act}: non-finite outputs");
+            assert_eq!(dc, 0, "{label} act {act}: synthetic cols % 256 != 0 must not use cuBLASLt");
+            if enabled {
+                assert_eq!(dd, 1, "{label} act {act}: expected one q8_hmma dispatch");
+                assert!(ee <= 1e-4, "{label} act {act}: candidate vs exact reference rel err {ee}");
+                assert!(ef <= 1e-3, "{label} act {act}: candidate vs f16-weight reference rel err {ef}");
+            } else {
+                assert_eq!(dd, 0, "{label} act {act}: flag off must not dispatch q8_hmma");
+                assert!(ef <= 1e-3, "{label} act {act}: fallback vs f16-weight reference rel err {ef}");
+            }
+        }
+    }
+
+    // Fallback/negative cases: none may dispatch q8_hmma; outputs must stay finite and match the fallback reference.
+    let fallback_case = |rows: usize, cols: usize, nd: usize, label: &str, extra_act: i32, expect_err: bool| {
+        let data = random_tensor(GgmlType::Q8_0, rows, cols, 31 + rows as u32);
+        let t = Tensor { ty: GgmlType::Q8_0, rows, cols, data: &data, scale: 1.0 };
+        let dt = gpu.upload(&t).unwrap();
+        let x = xs(nd * cols);
+        let dx = up(gpu, &x);
+        let y = gpu.zeros::<f32>(nd * rows).unwrap();
+        let (d0, c0) = (gpu_own.test_q8_hmma_dispatches(), gpu_own.test_cublas_dispatches());
+        let r = gpu.gemm_dense(&dt, nd, dx.addr(), cols, y.addr(), rows, extra_act);
+        let dd = gpu_own.test_q8_hmma_dispatches() - d0;
+        let dc = gpu_own.test_cublas_dispatches() - c0;
+        assert_eq!(dd, 0, "{label}: must not dispatch q8_hmma");
+        if expect_err {
+            assert!(r.is_err(), "{label}: expected an error (cols % 64 != 0)");
+            eprintln!("q8_hmma fallback {label}: {rows}x{cols} nd={nd} q8h_dispatch={dd} err={:?}", r.err().map(|e| e.to_string()));
+            return;
+        }
+        r.unwrap();
+        let got = down::<f32>(gpu, &y);
+        let want = q8_hmma_reference(&t, rows, cols, &x, cols, nd, extra_act & 3, 1.0, None, None, true);
+        let e = rel_l2(&got, &want);
+        let nf = got.iter().filter(|v| !v.is_finite()).count();
+        eprintln!("q8_hmma fallback {label}: {rows}x{cols} nd={nd} act={} q8h_dispatch={dd} cublas={dc} rel_f16w={e:.2e} nonfinite={nf}",
+                  extra_act & 3);
+        assert_eq!(nf, 0, "{label}: non-finite outputs");
+        assert!(e <= 2e-3, "{label}: fallback vs f16-weight reference rel err {e}");
+    };
+    fallback_case(4, 8192, 64, "HC inject 4x8192", 0, false);
+    fallback_case(6144, 96, 64, "cols % 64 != 0", 0, true);
+    fallback_case(6144, 64, 64, "batched", BATCHED, false);
+    fallback_case(6144, 64, 63, "nd < 64", 0, false);
+
+    // Real Qwen4 Q8_0 shapes: cap rows to 256/512 (preserving rows % 128 == 0), choose nd to reach 48 CTA tiles,
+    // compare flag-on vs flag-off (cuBLASLt on/off) and time both with CUDA events.
+    let gpu_off = if enabled {
+        match gpu_with_q8_hmma("0") {
+            Ok(g) => Some(g),
+            Err(e) => { eprintln!("SKIP: could not open the flag-off Gpu: {e:#}"); None }
+        }
+    } else { None };
+    let g = Gguf::open(&p).unwrap();
+    let w = Weights::new(&g).unwrap();
+    let mut seen = std::collections::BTreeSet::new();
+    let mut covered = std::collections::BTreeSet::new();
+    let mut inject_src: Option<Tensor<'_>> = None;
+    for (name, info) in &g.tensors {
+        let Ok(ty) = GgmlType::from_u32(info.ty) else { continue };
+        if ty != GgmlType::Q8_0 || info.dims.len() != 2 { continue; }
+        let t = match w.get(name) { Ok(t) => t, Err(_) => continue };
+        if t.cols == 0 || t.cols % 64 != 0 { continue; }
+        if name.contains("down_inject") && inject_src.is_none() { inject_src = Some(t); }
+        if t.rows < 128 { continue; }
+        let rows = if t.rows >= 512 { 512 } else if t.rows >= 256 { 256 } else { 128 };
+        if !seen.insert((rows, t.cols)) { continue; }
+        for kw in ["attn_q.", "attn_k.", "attn_v.", "attn_output", "ssm_out", "hc_attn_down", "hc_attn_up",
+                   "hc_ffn_down", "hc_ffn_up", "ple_key", "ple_value", "ffn_gate", "ffn_up", "ffn_down"] {
+            if name.contains(kw) { covered.insert(kw); }
+        }
+        let row_tiles = rows / 128;
+        let tok_tiles = (48 + row_tiles - 1) / row_tiles;
+        let nd = tok_tiles * 128;
+        let rb = t.row_bytes();
+        let capped = Tensor { rows, data: &t.data[..rows * rb], ..t };
+        let x = xs(nd * t.cols);
+        let dt_on = gpu.upload(&capped).unwrap();
+        let dx_on = up(gpu, &x);
+        let y_on = gpu.zeros::<f32>(nd * rows).unwrap();
+        let (d0, c0) = (gpu_own.test_q8_hmma_dispatches(), gpu_own.test_cublas_dispatches());
+        gpu.gemm_dense(&dt_on, nd, dx_on.addr(), t.cols, y_on.addr(), rows, 0).unwrap();
+        let dd = gpu_own.test_q8_hmma_dispatches() - d0;
+        let dc = gpu_own.test_cublas_dispatches() - c0;
+        let got_on = down::<f32>(gpu, &y_on);
+        let nf_on = got_on.iter().filter(|v| !v.is_finite()).count();
+        if enabled {
+            let Some(off) = gpu_off.as_ref() else {
+                eprintln!("SKIP: no flag-off Gpu for real-shape comparison");
+                return;
+            };
+            assert_eq!(dd, 1, "{name} {rows}x{}: expected one q8_hmma dispatch", t.cols);
+            assert_eq!(dc, 0, "{name}: q8_hmma must precede cuBLASLt");
+            let off_dyn: &dyn Backend = off;
+            let dt_off = off_dyn.upload(&capped).unwrap();
+            let dx_off = up(off_dyn, &x);
+            let y_off = off_dyn.zeros::<f32>(nd * rows).unwrap();
+            let (d0o, c0o) = (off.test_q8_hmma_dispatches(), off.test_cublas_dispatches());
+            off_dyn.gemm_dense(&dt_off, nd, dx_off.addr(), t.cols, y_off.addr(), rows, 0).unwrap();
+            let ddo = off.test_q8_hmma_dispatches() - d0o;
+            let dco = off.test_cublas_dispatches() - c0o;
+            assert_eq!(ddo, 0, "{name}: flag-off Gpu dispatched q8_hmma");
+            if cublas_on { assert!(dco > 0, "{name}: flag-off with STRATA_PREFILL_CUBLAS=1 did not use cuBLASLt"); }
+            else { assert_eq!(dco, 0, "{name}: flag-off with STRATA_PREFILL_CUBLAS=0 used cuBLASLt"); }
+            let got_off = down::<f32>(off_dyn, &y_off);
+            let nf_off = got_off.iter().filter(|v| !v.is_finite()).count();
+            let e = rel_l2(&got_on, &got_off);
+            eprintln!("q8_hmma real {name}: {rows}x{} nd={nd} q8h={dd} cublas={dc} fallback_q8h={ddo} fallback_cublas={dco} rel_on_off={e:.2e} nonfinite={nf_on}/{nf_off}", t.cols);
+            assert_eq!((nf_on, nf_off), (0, 0), "{name}: non-finite outputs");
+            assert!(e <= 1e-3, "{name}: candidate vs fallback rel err {e}");
+            let t_on_ms = grouped_probe_time(gpu, 3, 5, || { gpu.gemm_dense(&dt_on, nd, dx_on.addr(), t.cols, y_on.addr(), rows, 0).unwrap(); });
+            let t_off_ms = grouped_probe_time(off_dyn, 3, 5, || { off_dyn.gemm_dense(&dt_off, nd, dx_off.addr(), t.cols, y_off.addr(), rows, 0).unwrap(); });
+            eprintln!("q8_hmma timing {name}: {rows}x{} nd={nd} candidate {t_on_ms:.3} ms, fallback {t_off_ms:.3} ms, speedup {:.2}x",
+                      t.cols, t_off_ms / t_on_ms.max(1e-9));
+        } else {
+            assert_eq!(dd, 0, "{name}: flag off must not dispatch q8_hmma");
+            if cublas_on { assert!(dc > 0, "{name}: STRATA_PREFILL_CUBLAS=1 did not use cuBLASLt"); }
+            else { assert_eq!(dc, 0, "{name}: STRATA_PREFILL_CUBLAS=0 used cuBLASLt"); }
+            assert_eq!(nf_on, 0, "{name}: non-finite outputs");
+            let rb = t.row_bytes();
+            let slice_t = Tensor { rows: 128, data: &t.data[..128 * rb], ..t };
+            let want = q8_hmma_reference(&slice_t, 128, t.cols, &x, t.cols, 1, 0, t.scale, None, None, true);
+            let e = rel_l2(&got_on[..128], &want);
+            eprintln!("q8_hmma real control {name}: {rows}x{} nd={nd} q8h={dd} cublas={dc} slice_rel_f16w={e:.2e} nonfinite={nf_on}", t.cols);
+            assert!(e <= 1e-3, "{name}: flag-off slice vs f16-weight reference rel err {e}");
+        }
+    }
+    eprintln!("q8_hmma real shapes: {} unique capped shapes, categories {:?}", seen.len(), covered);
+    if seen.is_empty() { eprintln!("SKIP: no Q8_0 2-D tensors with rows >= 128 in this model"); }
+
+    // HC inject (4 rows) must fall back: rows is not a multiple of 128.
+    if let Some(t) = inject_src {
+        let rb = t.row_bytes();
+        let rows = 4.min(t.rows);
+        let it = Tensor { rows, data: &t.data[(t.rows - rows) * rb..], ..t };
+        let cols = it.cols;
+        let nd = 64;
+        let dt = gpu.upload(&it).unwrap();
+        let x = xs(nd * cols);
+        let dx = up(gpu, &x);
+        let y = gpu.zeros::<f32>(nd * rows).unwrap();
+        let (d0, c0) = (gpu_own.test_q8_hmma_dispatches(), gpu_own.test_cublas_dispatches());
+        gpu.gemm_dense(&dt, nd, dx.addr(), cols, y.addr(), rows, 0).unwrap();
+        let dd = gpu_own.test_q8_hmma_dispatches() - d0;
+        let dc = gpu_own.test_cublas_dispatches() - c0;
+        let got = down::<f32>(gpu, &y);
+        let want = q8_hmma_reference(&it, rows, cols, &x, cols, nd, 0, it.scale, None, None, true);
+        let e = rel_l2(&got, &want);
+        let nf = got.iter().filter(|v| !v.is_finite()).count();
+        eprintln!("q8_hmma real inject fallback: {rows}x{cols} nd={nd} q8h={dd} cublas={dc} rel_f16w={e:.2e} nonfinite={nf}");
+        assert_eq!(dd, 0, "HC inject must fall back");
+        assert_eq!(nf, 0);
+        assert!(e <= 2e-3, "HC inject fallback rel err {e}");
+    } else {
+        eprintln!("SKIP: no Q8_0 down_inject tensor in this model");
+    }
+    if !enabled { assert_eq!(gpu_own.test_q8_hmma_dispatches(), 0, "flag off must never dispatch q8_hmma"); }
 }
 
 /// The small-batch GEMM (a `BATCHED` `gemm_dense` of at most 64 rows of x, the decode of a batch) against per-row dot products of the

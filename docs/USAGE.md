@@ -529,6 +529,14 @@ naming the flag, regardless of which name was used.
   support). It is off by default because the accumulation order can change near-tie greedy tokens.
   `STRATA_PREFILL_CUBLAS_SCRATCH_MB` caps each scratch buffer (default 256 MiB, 0 = no cap); a missing library or an
   over-cap matrix falls back to the fused kernel. `STRATA_PREFILL_CUBLAS=0` disables it.
+- `STRATA_Q8_HMMA=1` (CUDA, opt-in, sm_70 only) runs eligible dense prefill Q8_0 GEMMs on the native Volta HMMA
+  kernel instead of the fused `gemm_q` path or cuBLASLt: raw Q8_0 codes are staged to shared memory and widened
+  exactly to f16, the per-32 block scale is folded in K order after a block-local tensor-core sum, and x is
+  converted to f16 on the fly. Only aligned shapes (`rows % 128 == 0`, `cols % 64 == 0`, `nd >= 64`, enough
+  128x128 tiles for the card) use it; everything else falls through to cuBLASLt or the fused kernel. It takes
+  precedence over `STRATA_PREFILL_CUBLAS` when both are set. It is off by default because the block-scale fold is
+  not bit-identical to the f16-rounded weight paths, so near-tie greedy tokens can change. Ignored on other
+  architectures, with `STRATA_GEMM_FMA`, and on HIP/Vulkan.
 - Inkling 2 drafts with `--draft-model` (a DSpark file) and `--spec-type`, on the GPU only. It ignores `--mtp` and
   `--mtp-model` with a warning.
 

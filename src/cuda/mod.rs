@@ -23,11 +23,11 @@ pub(crate) const QTYPES: [GgmlType; 31] = {
     [F32, BF16, F8E4M3, Q8_0, Q2K, Q3K, Q4K, Q5K, Q6K, IQ1S, IQ1M, IQ2XXS, IQ2XS, IQ2S, IQ3XXS, IQ3S, IQ4XS, IQ4NL, Q2_0, TQ1_0, PTQ1_0, TQ2_0, TQ2T, TQK6, TQK7, Q4_1, Q5_1, Q4_0, Q5_0, NVFP4, MXFP4]
 };
 // Upstream's kernels (incl. qsa_score_s, dflash_capture, hy4_attn, ink_attn_128_q5, geglu, gather_mul, wsum, add_scale)
-// plus the fork's 3 cuBLASLt dequant helpers and deltanet_seq_lb2 in KERNELS.
-pub(crate) const KERNELS: [&str; 109] = [
+// plus the fork's 3 cuBLASLt dequant helpers, deltanet_seq_lb2 and gemm_q8_hmma in KERNELS.
+pub(crate) const KERNELS: [&str; 110] = [
     "lora_a", "lora_b", "ds_rope", "rope_freq", "rope_cs", "qsa_pool", "qsa_score", "qsa_score_s", "qsa_select", "rms_norm", "quant_xq", "argmax_part", "argmax_rows", "topk_part", "topk_rows", "l2_norm", "rope_neox", "rms_norm_rope", "add", "swiglu", "geglu", "gather_mul", "wsum", "add_scale", "hy4_attn", "swiglu_clamp", "situ", "situ_q", "softcap", "swiglu_q", "ssm_gates", "conv_silu", "deltanet_seq", "deltanet_seq_lb2", "norm_gate",
     "hc_mix_q", "hc_write_norm", "kv_store", "kv_store_turbo", "attn_merge", "ha_post", "ha_wait", "router_topk", "moe_combine", "moe_route", "conv_seq", "conv_state",
-    "moe_combine_seq", "moe_prefetch", "attn_prefill_64", "attn_prefill_128", "attn_prefill_256", "attn_prefill_gather", "quant_q8", "gemm_splitk_sum", "x_to_f16",
+    "moe_combine_seq", "moe_prefetch", "attn_prefill_64", "attn_prefill_128", "attn_prefill_256", "attn_prefill_gather", "quant_q8", "gemm_splitk_sum", "x_to_f16", "gemm_q8_hmma",
     "cublas_dequant_h_iq4_xs", "cublas_dequant_h_q5_k", "gemm_swiglu_apply",
     "hc_silu", "hc_mix", "hc_write", "ple_gate", "ple_conv", "dflash_capture", "dflash2_conv", "hadamard",
     "ink_mix", "ink_ctrl_gate", "ink_ctrl_out", "ink_ctrl_gate_b", "ink_ctrl_out_b", "ink_conv", "ink_conv_batch", "ink_clip", "ink_attn", "ink_attn_128", "ink_attn_128_g3", "ink_attn_128_q4", "ink_attn_128_q5", "ink_attn_merge", "ink_attn_merge_ws",
@@ -152,6 +152,10 @@ pub struct Gpu {
     fns: HashMap<String, CudaFunction>,
     /// The int8 prefill GEMM (`gemmi_*`/`gemmis_*`) is compiled in and loaded: sm_80+ only (see `int8_gemm_arch`).
     i8_gemm: bool,
+    /// `STRATA_Q8_HMMA=1` on sm_70 without `STRATA_GEMM_FMA`: the native Q8_0 dense prefill HMMA kernel is available.
+    q8_hmma: bool,
+    /// Successful `gemm_q8_hmma` dispatches (test-only observability).
+    q8_hmma_dispatches: AtomicUsize,
     /// Pascal (sm_61) and TU116/TU117 (sm_75 without tensor cores) native `__dp4a` path for `gemmi_*`/`gemmis_*`.
     dp4a_gemm: bool,
     /// q8 rows of the last integer GEMM's X (see quant_q8 in kernels.cu), grown on demand, and which x they hold
@@ -791,6 +795,40 @@ fn device_source(k_mode: u32, v_mode: u32, gemm_tc: bool, mma_fma: bool) -> Stri
 /// This is the CUDA launch gate only: `Gpu::mmq` stays the pure type policy shared with Vulkan and the tests.
 fn int8_gemm_arch(cc: (i32, i32)) -> bool { cc.0 >= 8 }
 
+/// Dynamic shared memory of `gemm_q8_hmma`: two stages of (128 weight + 128 token) rows of 144 B f16 tiles plus
+/// 2 blocks x 128 rows f32 weight scales: 2 * (256 * 144 + 1024) = 75,776 B (74 KiB), within the 96 KiB V100 opt-in.
+pub(crate) const Q8_HMMA_SMEM: usize = 75_776;
+
+/// `STRATA_Q8_HMMA`: strict `1` opts into the sm_70 Q8_0 HMMA dense prefill kernel; unset/`0`/anything else keeps
+/// every existing path unchanged.
+fn q8_hmma_requested(v: Option<&str>) -> bool { v == Some("1") }
+
+/// The Q8_0 HMMA kernel is compiled for exactly sm_70 (Volta m8n8k4), needs its 75,776 B dynamic shared memory
+/// opt-in and is disabled by `STRATA_GEMM_FMA` (the CUDA-core fallback wins).
+fn q8_hmma_available(requested: bool, cc: (i32, i32), gemm_fma: bool, max_smem: usize, loaded: bool) -> bool {
+    requested && !gemm_fma && cc == (7, 0) && max_smem >= Q8_HMMA_SMEM && loaded
+}
+
+/// Minimum 128x128 CTA tiles for the sm_70 Q8_0 HMMA kernel: `ceil(3 * sms / 5)` (V100 80 SMs -> 48).
+fn q8_hmma_min_tiles(sms: usize) -> usize { sms.saturating_mul(3).div_ceil(5) }
+
+/// Exact shape/state/runtime gate for the sm_70 Q8_0 HMMA dense prefill GEMM. Pure so the CPU tests can pin the
+/// shape matrix; any false falls through to cuBLASLt/gemm_q without allocating scratch.
+#[allow(clippy::too_many_arguments)]
+fn q8_hmma_eligible(
+    ty: GgmlType, rows: usize, cols: usize, nd: usize, tiles: u64, xrow: u64, batched: bool,
+    n0: usize, moe_gate: bool, sms: usize, x: u64, x_stride: usize, y_stride: usize, max_smem: usize,
+) -> bool {
+    if ty != GgmlType::Q8_0 || tiles != 0 || xrow != 0 || batched || n0 != usize::MAX || moe_gate { return false; }
+    if rows == 0 || !rows.is_multiple_of(128) || cols == 0 || !cols.is_multiple_of(64) || nd < 64 { return false; }
+    let (row_tiles, tok_tiles) = (rows / 128, nd.div_ceil(128));
+    let Some(tiles) = row_tiles.checked_mul(tok_tiles) else { return false; };
+    if tiles < q8_hmma_min_tiles(sms) { return false; }
+    if x % 16 != 0 || !x_stride.is_multiple_of(4) || max_smem < Q8_HMMA_SMEM { return false; }
+    let i32_max = i32::MAX as usize;
+    rows <= i32_max && cols <= i32_max && nd <= i32_max && x_stride <= i32_max && y_stride <= i32_max
+}
+
 /// The dynamic shared memory a launch of kernel `name` can request, with its family for the startup log: the fixed
 /// maximum of the attention prefill (`attn_prefill_smem`, the only place that knows the tile layout) and of the
 /// decode GQA kernels (8 query slices per head group plus the cp.async K/V chunks at head_dim 128/256, `attn`),
@@ -799,6 +837,7 @@ fn int8_gemm_arch(cc: (i32, i32)) -> bool { cc.0 >= 8 }
 pub(crate) fn dyn_shmem_need(name: &str) -> Option<(&'static str, usize)> {
     // attn_prefill_gather_wmma (HIP) keeps its tiles in static shared memory and launches with none dynamic.
     if name == "attn_prefill_gather_wmma" { return None }
+    if name == "gemm_q8_hmma" { return Some(("gemm_q8_hmma", Q8_HMMA_SMEM)); }
     let family = if name.starts_with("attn_prefill_gather") { "attn_prefill_gather" }
         else if name.starts_with("attn_prefill") { "attn_prefill_*" }
         else if name.starts_with("attn_decode_gqa") { "attn_decode_gqa*" }
@@ -1233,6 +1272,12 @@ impl Gpu {
         if chain {
             fns.insert("ds_transpose".to_string(), module.load_function("ds_transpose").context("kernel ds_transpose")?);
         }
+        let q8_hmma = q8_hmma_available(
+            q8_hmma_requested(std::env::var("STRATA_Q8_HMMA").ok().as_deref()),
+            (maj, min), gemm_fma, max_optin as usize, fns.contains_key("gemm_q8_hmma"));
+        if q8_hmma {
+            crate::say!("cuda device {device}: Q8_0 HMMA prefill GEMM enabled (sm_70, {Q8_HMMA_SMEM} B dynamic shared memory)");
+        }
         let flags = InkFlags::from_env();
         if kv_k_mode == 1 && kv_v_mode == 1 && flags.attn_q8_hd128 {
             let name = "ink_attn_q8_hd128";
@@ -1244,7 +1289,7 @@ impl Gpu {
         let wait_policy = WaitPolicy::from_env();
         let done = ctx.new_event(wait_policy.event_flags())?;
         let sms = ctx.attribute(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)? as usize;
-        let g = Gpu { ctx, side: stream.fork()?, copy: stream.fork()?, in_copy: Default::default(), copy_ev: Default::default(), stream, nb: AtomicUsize::new(usize::MAX), fns, i8_gemm, dp4a_gemm, q8, prefill_input: Default::default(), moe_gate_q8: Default::default(), gd: Default::default(), sk: Default::default(), xh: Default::default(), xk: Default::default(), skc: Default::default(), sms, kv_mode: if kv_k_mode == kv_v_mode { kv_k_mode } else { 10 }, kv_k_mode, kv_v_mode, qsa_policy, qsa_auto_log: Default::default(), flags, int8_mma, turing, pascal, max_smem: max_optin, am, tk_part: Default::default(), tk_out: Default::default(), graphs: Default::default(), graphs_full: Default::default(), capturing: Default::default(), ring, marks: Default::default(), done, wait_policy, lag: Default::default(), fr: Default::default(), cs: Default::default(), mla_part: Default::default(), pinned: Default::default(), cb, margin: AtomicUsize::new(0), kv_quota: device_kv_quota("cuda", device) };
+        let g = Gpu { ctx, side: stream.fork()?, copy: stream.fork()?, in_copy: Default::default(), copy_ev: Default::default(), stream, nb: AtomicUsize::new(usize::MAX), fns, i8_gemm, q8_hmma, q8_hmma_dispatches: AtomicUsize::new(0), dp4a_gemm, q8, prefill_input: Default::default(), moe_gate_q8: Default::default(), gd: Default::default(), sk: Default::default(), xh: Default::default(), xk: Default::default(), skc: Default::default(), sms, kv_mode: if kv_k_mode == kv_v_mode { kv_k_mode } else { 10 }, kv_k_mode, kv_v_mode, qsa_policy, qsa_auto_log: Default::default(), flags, int8_mma, turing, pascal, max_smem: max_optin, am, tk_part: Default::default(), tk_out: Default::default(), graphs: Default::default(), graphs_full: Default::default(), capturing: Default::default(), ring, marks: Default::default(), done, wait_policy, lag: Default::default(), fr: Default::default(), cs: Default::default(), mla_part: Default::default(), pinned: Default::default(), cb, margin: AtomicUsize::new(0), kv_quota: device_kv_quota("cuda", device) };
         LIVE_GPUS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok(g)
     }
@@ -1403,6 +1448,17 @@ impl Gpu {
         let n0 = self.nb.load(Relaxed);
         let odd = n0 < BESIDE && n0 % 2 == 1;
         let pin = || if n0 < BESIDE { self.nb.store(n0, Relaxed) };
+        // Native sm_70 Q8_0 dense prefill HMMA kernel (`STRATA_Q8_HMMA=1`): checked before cuBLASLt so eligible
+        // shapes use it when both flags are on; non-eligible shapes fall through to cuBLASLt, then the fused kernel.
+        if self.q8_hmma && q8_hmma_eligible(
+            ty, rows, cols, nd, tiles, xrow, batched, n0, moe_gate, self.sms,
+            x, x_stride, y_stride, self.max_smem as usize,
+        ) {
+            launch!(self, "gemm_q8_hmma", cfg(((rows / 128) as u32, nd.div_ceil(128) as u32), 256, Q8_HMMA_SMEM as u32),
+                wd, x, x_stride as i32, y, y_stride as i32, rows as i32, cols as i32, nd as i32, act, w_scale);
+            self.q8_hmma_dispatches.fetch_add(1, Relaxed);
+            return Ok(());
+        }
         // cuBLASLt f16 prefill: dequantize a CUDA-supported integer weight into an f16 scratch matrix, then one
         // tensor-core GEMM. Dense prefill calls only (no tile list, no gathered x, outside `batch`); the fused kernels
         // below remain the fallback for everything else and for any failure of the library call.
@@ -1669,6 +1725,14 @@ impl Gpu {
     pub fn test_cublas_dispatches(&self) -> usize {
         self.cb.as_ref().map_or(0, |cb| cb.dispatches.load(Relaxed))
     }
+
+    /// Test hook: whether the sm_70 Q8_0 HMMA dense prefill path is enabled on this handle.
+    #[doc(hidden)]
+    pub fn test_q8_hmma_enabled(&self) -> bool { self.q8_hmma }
+
+    /// Test hook: successful `gemm_q8_hmma` dispatches since this `Gpu` was created.
+    #[doc(hidden)]
+    pub fn test_q8_hmma_dispatches(&self) -> usize { self.q8_hmma_dispatches.load(Relaxed) }
 
     /// Test hook: the largest aggregate scratch (w + x + act=1 result + workspace) one cuBLASLt prefill asked for.
     #[doc(hidden)]
@@ -2253,6 +2317,8 @@ impl Backend for Gpu {
             nb: AtomicUsize::new(usize::MAX),
             fns: self.fns.clone(),
             i8_gemm: self.i8_gemm,
+            q8_hmma: self.q8_hmma,
+            q8_hmma_dispatches: AtomicUsize::new(0),
             dp4a_gemm: self.dp4a_gemm,
             q8,
             prefill_input: Default::default(),
@@ -4301,6 +4367,94 @@ mod tests {
         assert!(super::int8_gemm_arch((9, 0)));
     }
 
+    /// CPU-only: `STRATA_Q8_HMMA` is strict `1`; only exact sm_70 with the 75,776 B shared opt-in, the kernel
+    /// loaded and no `STRATA_GEMM_FMA` fallback enables the native Q8_0 HMMA kernel.
+    #[test]
+    fn q8_hmma_flag_and_arch() {
+        for flag in [None, Some("0"), Some("true"), Some("auto"), Some(""), Some(" 1")] {
+            assert!(!super::q8_hmma_requested(flag), "{flag:?}");
+        }
+        assert!(super::q8_hmma_requested(Some("1")));
+        assert!(super::q8_hmma_available(true, (7, 0), false, super::Q8_HMMA_SMEM, true));
+        assert!(super::q8_hmma_available(true, (7, 0), false, 96 << 10, true));
+        for (req, cc, fma, smem, loaded) in [
+            (false, (7, 0), false, super::Q8_HMMA_SMEM, true),
+            (true, (7, 0), true, super::Q8_HMMA_SMEM, true),
+            (true, (7, 5), false, super::Q8_HMMA_SMEM, true),
+            (true, (8, 0), false, super::Q8_HMMA_SMEM, true),
+            (true, (8, 6), false, super::Q8_HMMA_SMEM, true),
+            (true, (6, 1), false, super::Q8_HMMA_SMEM, true),
+            (true, (7, 0), false, super::Q8_HMMA_SMEM - 1, true),
+            (true, (7, 0), false, super::Q8_HMMA_SMEM, false),
+        ] {
+            assert!(!super::q8_hmma_available(req, cc, fma, smem, loaded), "{req} {cc:?} {fma} {smem} {loaded}");
+        }
+    }
+
+    /// CPU-only: the exact Q8_0 dense prefill shape/state/runtime gate: Q8_0 only, dense outside batch and tile
+    /// lists, 128-row and 64-column multiples, >= 64 tokens, at least ceil(3*sms/5) 128x128 CTA tiles (48 on a
+    /// V100), 16-byte-aligned x with x_stride % 4, 75,776 B shared memory and i32 bounds. Covers the Qwen4 Q8_0
+    /// prefill shapes at chunk 4096 and the HC inject fallback.
+    #[test]
+    fn q8_hmma_shape_gate() {
+        let ok = |ty: GgmlType, rows: usize, cols: usize, nd: usize, sms: usize| {
+            super::q8_hmma_eligible(ty, rows, cols, nd, 0, 0, false, usize::MAX, false, sms,
+                                    0x1000, cols, rows, 96 << 10)
+        };
+        let call = |tiles: u64, xrow: u64, batched: bool, n0: usize, moe_gate: bool| {
+            super::q8_hmma_eligible(GgmlType::Q8_0, 256, 2048, 4096, tiles, xrow, batched, n0, moe_gate, 80,
+                                    0x1000, 2048, 256, 96 << 10)
+        };
+        assert!(ok(GgmlType::Q8_0, 256, 2048, 4096, 80));
+        for ty in [GgmlType::Q4K, GgmlType::F32, GgmlType::BF16] { assert!(!ok(ty, 256, 2048, 4096, 80)); }
+        assert!(!call(1, 0, false, usize::MAX, false), "tile list");
+        assert!(!call(0, 1, false, usize::MAX, false), "gathered x");
+        assert!(!call(0, 0, true, usize::MAX, false), "batched");
+        assert!(!call(0, 0, false, 0, false), "inside batch");
+        assert!(!call(0, 0, false, usize::MAX, true), "moe gate");
+        for rows in [0usize, 4, 127, 129, 255] { assert!(!ok(GgmlType::Q8_0, rows, 2048, 4096, 80), "rows {rows}"); }
+        for cols in [0usize, 32, 63, 96, 100] { assert!(!ok(GgmlType::Q8_0, 256, cols, 4096, 80), "cols {cols}"); }
+        assert!(!ok(GgmlType::Q8_0, 8192, 256, 63, 80));
+        assert!(ok(GgmlType::Q8_0, 8192, 256, 64, 80));
+        // 3*sms/5 tile boundary on 80 SMs: 48 tiles pass, 47 do not.
+        assert_eq!(super::q8_hmma_min_tiles(80), 48);
+        assert!(ok(GgmlType::Q8_0, 48 * 128, 64, 64, 80));
+        assert!(!ok(GgmlType::Q8_0, 47 * 128, 64, 64, 80));
+        assert!(!ok(GgmlType::Q8_0, 47 * 128, 64, 128, 80));
+        assert!(ok(GgmlType::Q8_0, 24 * 128, 64, 192, 80));
+        // Qwen4 Q8_0 dense prefill shapes at chunk 4096.
+        for (rows, cols, want) in [
+            (256usize, 8192usize, true),   // HC down
+            (4, 8192, false),              // HC inject: not a 128-row multiple
+            (8192, 256, true),             // HC up
+            (8192, 2048, true),            // PLE key / attn q
+            (2048, 2048, true),            // PLE value
+            (2048, 4096, true),            // ssm_out / attn output
+            (12288, 2048, true),           // attn qkv gate
+            (512, 2048, true),             // attn k/v, shared gate/up
+            (2048, 512, true),             // shared down
+        ] { assert_eq!(ok(GgmlType::Q8_0, rows, cols, 4096, 80), want, "{rows}x{cols}"); }
+        // PLE tiled slices use their slice nd: a 2048-row value slice qualifies at nd 512, not at nd 128.
+        assert!(ok(GgmlType::Q8_0, 2048, 2048, 512, 80));
+        assert!(!ok(GgmlType::Q8_0, 2048, 2048, 128, 80));
+        // Runtime alignment, stride, shared-memory and i32 bounds.
+        let runtime = |x: u64, x_stride: usize, y_stride: usize, max_smem: usize| {
+            super::q8_hmma_eligible(GgmlType::Q8_0, 256, 2048, 4096, 0, 0, false, usize::MAX, false, 80,
+                                    x, x_stride, y_stride, max_smem)
+        };
+        assert!(runtime(0x1000, 2048, 256, 96 << 10));
+        assert!(!runtime(0x1008, 2048, 256, 96 << 10), "x not 16-byte aligned");
+        assert!(!runtime(0x1000, 2049, 256, 96 << 10), "x_stride not a multiple of 4");
+        assert!(!runtime(0x1000, 2048, 256, super::Q8_HMMA_SMEM - 1), "shared memory");
+        assert!(runtime(0x1000, 2048, 256, super::Q8_HMMA_SMEM));
+        let huge_rows = (i32::MAX as usize / 128 + 1) * 128;
+        let over_i32 = (i32::MAX as usize / 4 + 1) * 4;
+        assert!(!runtime(0x1000, over_i32, 256, 96 << 10), "x_stride > i32");
+        assert!(!runtime(0x1000, 2048, over_i32, 96 << 10), "y_stride > i32");
+        assert!(!super::q8_hmma_eligible(GgmlType::Q8_0, huge_rows, 2048, 4096, 0, 0, false, usize::MAX, false, 80,
+                                         0x1000, 2048, 256, 96 << 10), "rows > i32");
+    }
+
     /// The cuBLASLt scratch cap: default 256 MiB, explicit 0 unlimited, and the sizes that matter (the largest Orca
     /// weight passes, a vocab-sized one does not).
     #[test]
@@ -4348,19 +4502,20 @@ mod tests {
     }
 
     /// M1-T5, CPU-only: the loaded name list drops `gemmi_*`/`gemmis_*` only on a device where kernels.cu compiles
-    /// them out. 620 names today (sm_80), 545 on sm_70.
+    /// them out. 625 names today (sm_80), 550 on sm_70.
     #[test]
     fn kernel_names() {
         let extra = usize::from(cfg!(feature = "cvec"));
         let (sm70, sm80) = (super::kernel_names_with(false, false), super::kernel_names_with(true, false));
-        // Upstream's 624/549 (incl. the later ops) plus the fork's 3 cuBLASLt helpers and deltanet_seq_lb2,
-        // plus the optional cvec kernel.
-        assert_eq!(sm80.len(), 624 + extra);
-        assert_eq!(sm70.len(), 549 + extra);
+        // Upstream's 624/549 (incl. the later ops) plus the fork's 3 cuBLASLt helpers, deltanet_seq_lb2 and
+        // gemm_q8_hmma, plus the optional cvec kernel.
+        assert_eq!(super::KERNELS.len(), 110);
+        assert_eq!(sm80.len(), 625 + extra);
+        assert_eq!(sm70.len(), 550 + extra);
         assert!(sm70.contains(&"moe_gemv_mxfp4".to_string()));
         assert!(sm80.contains(&"gemmd_mxfp4".to_string()));
         assert!(sm70.iter().any(|n| n == "ink_attn_128_q5"));
-        for n in ["deltanet_seq", "deltanet_seq_lb2"] {
+        for n in ["deltanet_seq", "deltanet_seq_lb2", "gemm_q8_hmma"] {
             assert!(sm70.contains(&n.to_string()), "sm_70 missing {n}");
             assert!(sm80.contains(&n.to_string()), "sm_80 missing {n}");
         }
@@ -4378,10 +4533,10 @@ mod tests {
     fn kernel_names_tu11x_dp4a() {
         let extra = usize::from(cfg!(feature = "cvec"));
         let tu11x = super::kernel_names_with(false, true);
-        assert_eq!(tu11x.len(), 599 + extra); // upstream 595 + 3 fork cuBLASLt dequant kernels + deltanet_seq_lb2 + optional cvec
+        assert_eq!(tu11x.len(), 600 + extra); // upstream 595 + 3 fork cuBLASLt dequant kernels + deltanet_seq_lb2 + gemm_q8_hmma + optional cvec
         assert!(tu11x.contains(&"gemmi_q4_k".to_string()));
         assert!(tu11x.contains(&"gemmis_q8_0".to_string()));
-        for n in ["deltanet_seq", "deltanet_seq_lb2"] {
+        for n in ["deltanet_seq", "deltanet_seq_lb2", "gemm_q8_hmma"] {
             assert!(tu11x.contains(&n.to_string()), "tu11x missing {n}");
         }
         assert!(tu11x.iter().all(|n| !n.starts_with("gemmd")),
@@ -4447,6 +4602,10 @@ mod tests {
         // gemvn caches nt quantized inputs of a runtime column count: the whole legal budget, not a guess.
         assert_eq!(super::dyn_shmem_need("gemvn_q2_k"), Some(("gemvn_*", usize::MAX)));
         assert_eq!(super::dyn_shmem_need("gemvn_f32"), Some(("gemvn_*", usize::MAX)));
+        // Q8_0 HMMA: two 128x128x64 stages of 144 B f16 rows + f32 weight scales = 75,776 B (within the 96 KiB opt-in).
+        assert_eq!(super::dyn_shmem_need("gemm_q8_hmma"), Some(("gemm_q8_hmma", 75_776)));
+        assert_eq!(super::Q8_HMMA_SMEM, 75_776);
+        assert!(super::Q8_HMMA_SMEM <= 96 << 10);
         // Every other kernel stays within the 48 KiB default (attn_decode_* maxes out at 16 KiB).
         for n in ["attn_decode_256", "attn_merge", "gemv_q4_k", "gemm_q2_k", "gemms_q2_k", "quant_q8", "rope_freq"] {
             assert_eq!(super::dyn_shmem_need(n), None, "{n}");
@@ -4464,6 +4623,7 @@ mod tests {
         assert_eq!(super::dyn_shmem_optin(DEFAULT + 1, 0, 96 << 10), Some(DEFAULT + 1));
         // static == 0: the device ceiling is entirely available.
         assert_eq!(super::dyn_shmem_optin(67584, 0, 96 << 10), Some(67584));
+        assert_eq!(super::dyn_shmem_optin(75_776, 0, 96 << 10), Some(75_776));
         // Static comes out of the same ceiling (attn_decode_gqa_256: 2112 B static, 73728 B needed).
         assert_eq!(super::dyn_shmem_optin(73728, 2112, 96 << 10), Some(73728));
         // A shape-dependent request takes ceiling - static.
