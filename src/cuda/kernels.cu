@@ -3325,6 +3325,15 @@ extern "C" __global__ void rms_norm(float* x, int x_stride, const float* w, floa
         return;
     }
     int i = threadIdx.x, bd = blockDim.x;
+    if (h && (n & 3) == 0 && (((size_t)xr | (size_t)w | (size_t)o | (size_t)h) & 15) == 0) {
+        for (int j = threadIdx.x * 4; j < n; j += bd * 4) {
+            float4 v = *(const float4*)(xr + j), wv = *(const float4*)(w + j);
+            v = make_float4(v.x * sc * wv.x, v.y * sc * wv.y, v.z * sc * wv.z, v.w * sc * wv.w);
+            *(float4*)(o + j) = v;
+            *(uint2*)(h + j) = make_uint2(h2pack(v.x, v.y), h2pack(v.z, v.w));
+        }
+        return;
+    }
     for (; i + 3 * bd < n; i += 4 * bd) {
         float a = xr[i] * sc * w[i], b = xr[i + bd] * sc * w[i + bd], c = xr[i + 2 * bd] * sc * w[i + 2 * bd], d = xr[i + 3 * bd] * sc * w[i + 3 * bd];
         o[i] = a; o[i + bd] = b; o[i + 2 * bd] = c; o[i + 3 * bd] = d;
@@ -5646,6 +5655,15 @@ extern "C" __global__ void hc_write_norm(float* r, float* out, const float* inj,
         }
     } else {
         int i = threadIdx.x, bd = blockDim.x;
+        if (h && (n & 3) == 0 && (((size_t)xr | (size_t)w | (size_t)o | (size_t)h) & 15) == 0) {
+            for (int j = threadIdx.x * 4; j < n; j += bd * 4) {
+                float4 v = *(const float4*)(xr + j), wv = *(const float4*)(w + j);
+                v = make_float4(v.x * sc * wv.x, v.y * sc * wv.y, v.z * sc * wv.z, v.w * sc * wv.w);
+                *(float4*)(o + j) = v;
+                *(uint2*)(h + j) = make_uint2(h2pack(v.x, v.y), h2pack(v.z, v.w));
+            }
+            i = n;
+        }
         for (; i + 3 * bd < n; i += 4 * bd) {
             float a = xr[i] * sc * w[i], b = xr[i + bd] * sc * w[i + bd], cc = xr[i + 2 * bd] * sc * w[i + 2 * bd], d = xr[i + 3 * bd] * sc * w[i + 3 * bd];
             o[i] = a; o[i + bd] = b; o[i + 2 * bd] = cc; o[i + 3 * bd] = d;
