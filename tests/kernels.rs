@@ -3405,6 +3405,148 @@ fn qsa_selection_orders_tied_blocks() {
     }
 }
 
+/// One pooled key value repeated over a block's 128 dimensions (with a ones query this gives a controlled block score).
+fn qsa_pool_by_block(nbs: usize, f: impl Fn(usize) -> f32) -> Vec<f32> {
+    let mut v = vec![0f32; nbs * 128];
+    for b in 0..nbs { v[b * 128..(b + 1) * 128].fill(f(b)); }
+    v
+}
+
+/// Run `qsa_select` on `STRATA_QSA_TOPK=old` (legacy `qsa_select`) and on the default sampled-floor path with fresh
+/// sentinel-initialized `sel`/`mask` buffers, then assert the whole buffers match byte for byte. `mw == 0` compares
+/// cell lists (`rows * sst` ints), `mw > 0` compares masks (`rows * mw` words).
+fn qsa_select_topk_parity(g: &dyn Backend, bk: &str, name: &str, q: &[f32], pool: &[f32], rows: usize, nbs: usize,
+                          top: usize, sst: usize, mw: usize, p0: usize, win: usize) {
+    assert_eq!(q.len(), rows * 512, "{bk}: {name}: q rows");
+    assert_eq!(pool.len(), nbs * 128, "{bk}: {name}: pool blocks");
+    let (dq, dpool, dstep) = (up(g, q), up(g, pool), up(g, &[p0 as i32, 0]));
+    let (sel_len, mask_len) = (if mw == 0 { rows * sst } else { 0 }, if mw != 0 { rows * mw } else { 0 });
+    let sel_seed: Vec<i32> = (0..sel_len).map(|i| 0x5a5a_0000u32.wrapping_add(i as u32) as i32).collect();
+    let mask_seed: Vec<u32> = (0..mask_len).map(|i| 0xa5a5_0000u32.wrapping_add(i as u32)).collect();
+    let dscore = g.zeros::<f32>(rows * nbs).unwrap();
+    let prev = std::env::var_os("STRATA_QSA_TOPK");
+    let run = |old: bool| -> (Vec<i32>, Vec<u32>) {
+        // SAFETY: kernel tests tolerate either kernel (both must give identical outputs); the value is restored below.
+        unsafe { if old { std::env::set_var("STRATA_QSA_TOPK", "old") } else { std::env::remove_var("STRATA_QSA_TOPK") } };
+        let dsel = (sel_len > 0).then(|| up(g, &sel_seed));
+        let dmask = (mask_len > 0).then(|| up(g, &mask_seed));
+        g.qsa_select(dq.addr(), dpool.addr(), dscore.addr(), dsel.as_ref().map_or(0, |b| b.addr()), dmask.as_ref().map_or(0, |b| b.addr()),
+                     dstep.addr(), 0, rows, nbs, top, sst, mw, win, false).unwrap();
+        (dsel.map_or_else(Vec::new, |b| down::<i32>(g, &b)), dmask.map_or_else(Vec::new, |b| down::<u32>(g, &b)))
+    };
+    let old = run(true);
+    let new = run(false);
+    // SAFETY: restore the environment as it was before this helper.
+    unsafe { match &prev { Some(v) => std::env::set_var("STRATA_QSA_TOPK", v), None => std::env::remove_var("STRATA_QSA_TOPK") } };
+    let same = |what: &str, a: &[u32], b: &[u32]| {
+        if a == b { return; }
+        let i = a.iter().zip(b).position(|(x, y)| x != y).unwrap_or_else(|| a.len().min(b.len()));
+        panic!("{bk}: {name}: {what} differ from legacy qsa_select at {i} (lens {} vs {}): got {:?} want {:?}",
+            a.len(), b.len(), a.get(i), b.get(i));
+    };
+    same("cell lists", &new.0.iter().map(|&x| x as u32).collect::<Vec<_>>(), &old.0.iter().map(|&x| x as u32).collect::<Vec<_>>());
+    same("masks", &new.1, &old.1);
+}
+
+/// Sampled-floor `qsa_select_topk` parity against the legacy kernel: exact ties at the cutoff (repeated score groups,
+/// top 12/73/512, nbs 2048/4096/16384), cutoff/tail positions (`pos % 4` 0..3), zero threshold ties, dense/sparse
+/// mixed batches, cell-list (`mw = 0`) and mask (`mw > 0`) modes with full sentinel comparison, small rows/decode
+/// (1/3/15 keep legacy) vs prefill batches (16/64), and sliding-window rows (`win > 0`, boundary inside a block,
+/// dense and sparse). CUDA-only fast path; other backends compare legacy against legacy.
+#[test]
+fn qsa_select_topk_parity_matches_legacy() {
+    for (bk, gpu) in common::backends() {
+        let g = &*gpu;
+        for &(nbs, top) in &[(2048usize, 12usize), (2048, 73), (4096, 73), (16384, 73), (2048, 512), (4096, 512)] {
+            let rows = 16usize;
+            let sst = 1 + 4 * top + 3;
+            let mw = (nbs + 1).div_ceil(32);
+            let p0 = 4 * nbs - 17; // sparse rows covering all four pos % 4 tail lengths
+            let q_rand = xs(rows * 512 + 5)[5..].to_vec();
+            let pool_rand = xs(nbs * 128 + 9)[9..].to_vec();
+            let q_ones = vec![1.0f32; rows * 512];
+            let pool_tied = qsa_pool_by_block(nbs, |b| (b % 50) as f32);
+            let pool_zeros = qsa_pool_by_block(nbs, |b| if b % 16 == 0 { 1.0 } else { -1.0 });
+            for (mode, mwv, sstv) in [("sel", 0, sst), ("mask", mw, 0)] {
+                for (kind, q, pool) in [("random", &q_rand, &pool_rand), ("ties", &q_ones, &pool_tied), ("zeros", &q_ones, &pool_zeros)] {
+                    qsa_select_topk_parity(g, bk, &format!("{kind} nbs {nbs} top {top} {mode}"), q, pool, rows, nbs, top, sstv, mwv, p0, 0);
+                }
+            }
+            for &(rows2, p02) in &[(16usize, 4 * top - 8), (64, 4 * top - 8), (64, 4 * nbs - 66), (20, 4 * top - 8), (24, 4 * nbs - 31)] {
+                let q = xs(rows2 * 512 + 3)[3..].to_vec();
+                let pool = xs(nbs * 128 + 7)[7..].to_vec();
+                qsa_select_topk_parity(g, bk, &format!("chunk rows {rows2} p0 {p02} nbs {nbs} top {top} sel"), &q, &pool, rows2, nbs, top, sst, 0, p02, 0);
+                qsa_select_topk_parity(g, bk, &format!("chunk rows {rows2} p0 {p02} nbs {nbs} top {top} mask"), &q, &pool, rows2, nbs, top, 0, mw, p02, 0);
+            }
+        }
+        for &rows in &[1usize, 3, 15, 16, 64] {
+            let (nbs, top) = (4096usize, 73usize);
+            let sst = 1 + 4 * top + 3;
+            let mw = (nbs + 1).div_ceil(32);
+            let q = xs(rows * 512 + 11)[11..].to_vec();
+            let pool = xs(nbs * 128 + 17)[17..].to_vec();
+            let p0 = 4 * nbs - 4 * rows - 1;
+            qsa_select_topk_parity(g, bk, &format!("rows {rows} sel"), &q, &pool, rows, nbs, top, sst, 0, p0, 0);
+            qsa_select_topk_parity(g, bk, &format!("rows {rows} mask"), &q, &pool, rows, nbs, top, 0, mw, p0, 0);
+        }
+        {
+            let (nbs, top, rows) = (4096usize, 73usize, 16usize);
+            let sst = 1 + 4 * top + 3;
+            let mw = (nbs + 1).div_ceil(32);
+            let q = xs(rows * 512 + 19)[19..].to_vec();
+            let pool = xs(nbs * 128 + 23)[23..].to_vec();
+            for &(p0, win) in &[(4 * nbs - 1, 4 * 3000 + 2), (4 * nbs - 5, 4 * 3000 + 1), (4 * nbs - 9, 4 * 3000 + 3),
+                                 (4 * 3500 + 2, 4 * 3000 + 4), (4 * nbs - 1, 4 * (top - 1) + 2), (4 * nbs - 1, 4 * top + 3),
+                                 (4 * nbs - 1, 1), (4 * nbs - 1, 5)] {
+                qsa_select_topk_parity(g, bk, &format!("win {win} p0 {p0} sel"), &q, &pool, rows, nbs, top, sst, 0, p0, win);
+                qsa_select_topk_parity(g, bk, &format!("win {win} p0 {p0} mask"), &q, &pool, rows, nbs, top, 0, mw, p0, win);
+            }
+        }
+    }
+}
+
+/// Sampled-floor `qsa_select_topk` wide-row fallback and production-shape parity (CUDA only: only CUDA dispatches the
+/// new kernel). A 16-row batch crosses the 48 KiB bitmap boundary: rows with active `nb = 76800` (2400 words) take the
+/// fast path, rows with `nb = 76801` (2401 words) take the exact row fallback; `nb = 90000` is a wide fallback far
+/// past the boundary. The production-shape batch (`rows = 64`, `nbs = 250000` = 1M-context stride, `pos ~= 230000`,
+/// active `nb ~= 57500`, `top = 512`, `sst = 2053`, `mw = 7813`) proves the per-row active-width fast path works when
+/// `nbs` itself exceeds 48 KiB, in both cell-list and mask modes.
+#[test]
+fn qsa_select_topk_wide_fallback_and_production_shape() {
+    for (bk, gpu) in common::backends() {
+        if bk != "cuda" {
+            eprintln!("SKIP: qsa_select_topk wide/production parity is CUDA-only (backend {bk})");
+            continue;
+        }
+        let g = &*gpu;
+        {
+            let (nbs, top, rows) = (100000usize, 512usize, 16usize);
+            let sst = 1 + 4 * top + 3;
+            let mw = (nbs + 1).div_ceil(32);
+            let q = vec![1.0f32; rows * 512];
+            let pool = qsa_pool_by_block(nbs, |b| (nbs - b) as f32);
+            let p0 = 4 * 76800 - 1; // rows 0..3: nb = 76800 (fast); rows 4..15: nb = 76801 (exact fallback)
+            qsa_select_topk_parity(g, bk, "boundary nb 76800/76801 sel", &q, &pool, rows, nbs, top, sst, 0, p0, 0);
+            qsa_select_topk_parity(g, bk, "boundary nb 76800/76801 mask", &q, &pool, rows, nbs, top, 0, mw, p0, 0);
+            let q2 = xs(rows * 512 + 7)[7..].to_vec();
+            let pool2 = xs(nbs * 128 + 11)[11..].to_vec();
+            let p1 = 4 * 90000 - 1;
+            qsa_select_topk_parity(g, bk, "wide nb 90000 sel", &q2, &pool2, rows, nbs, top, sst, 0, p1, 0);
+            qsa_select_topk_parity(g, bk, "wide nb 90000 mask", &q2, &pool2, rows, nbs, top, 0, mw, p1, 0);
+        }
+        {
+            let (nbs, top, rows) = (250000usize, 512usize, 64usize);
+            let sst = 1 + 4 * top + 4; // 2053 as the model sizes it
+            let mw = (nbs + 1).div_ceil(32); // 7813
+            let q = vec![1.0f32; rows * 512];
+            let pool = qsa_pool_by_block(nbs, |b| (nbs - b) as f32);
+            let p0 = 230000usize; // active nb ~= 57500
+            qsa_select_topk_parity(g, bk, "production shape 1M stride sel", &q, &pool, rows, nbs, top, sst, 0, p0, 0);
+            qsa_select_topk_parity(g, bk, "production shape 1M stride mask", &q, &pool, rows, nbs, top, 0, mw, p0, 0);
+        }
+    }
+}
+
 /// The QSA tile skip (CUDA): with a sparse mask the masked prefill loads and walks only the key tiles some row of the
 /// 64-query block can see. The warps skip every other tile anyway, so the output must be the full sweep's to the bit
 /// (`STRATA_QSA_TILE_SKIP=0`). Deep and shallow starts, a chunk that is not a multiple of 64 (padding rows), rows that
