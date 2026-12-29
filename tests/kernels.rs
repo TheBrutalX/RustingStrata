@@ -3278,30 +3278,37 @@ fn ple_conv_tiled_matches_whole_bits() {
 /// and the norms' quantized output those of `quant_xq` on the norm.
 #[test]
 fn hc_fused_kernels_match_unfused_bits() {
-    let (n, hc, nt) = (2048, 4, 3);
+    let (n, hc) = (2048, 4);
     for (bk, gpu) in common::backends() {
         let gpu = &*gpu;
         let bits = |v: Vec<f32>| v.into_iter().map(f32::to_bits).collect::<Vec<_>>();
-        let (r0, o, inj) = (xs(nt * hc * n + 1)[1..].to_vec(), xs(nt * n + 5)[5..].to_vec(), xs(nt * hc + 2)[2..].iter().map(|v| 4.0 * v).collect::<Vec<f32>>());
-        let w: Vec<f32> = xs(hc * n + 9)[9..].iter().map(|v| 1.0 + v).collect();
-        let (injb, wb) = (up(gpu, &inj), up(gpu, &w));
-        for clear in [false, true] {
+        // (nt, clear, with_cnt): `cnt=0` is the prefill `nt > HC_CNT` case; `clear=true, cnt=0` must stay on the
+        // two-kernel fallback because the ticket buffer is required there.
+        for (nt, clear, with_cnt) in [(3, false, true), (3, true, true), (3, false, false), (3, true, false), (65, false, false), (65, true, false)] {
+            let (r0, o, inj) = (xs(nt * hc * n + 1)[1..].to_vec(), xs(nt * n + 5)[5..].to_vec(), xs(nt * hc + 2)[2..].iter().map(|v| 4.0 * v).collect::<Vec<f32>>());
+            let w: Vec<f32> = xs(hc * n + 9)[9..].iter().map(|v| 1.0 + v).collect();
+            let (injb, wb) = (up(gpu, &inj), up(gpu, &w));
             let (ra, oa, xa) = (up(gpu, &r0), up(gpu, &o), gpu.zeros::<f32>(nt * hc * n).unwrap());
             gpu.hc_write(ra.addr(), oa.addr(), injb.addr(), n, hc, nt, clear).unwrap();
             let nq = nt * hc * (n + n / 8);
             let (q0, qa, qb) = (gpu.zeros::<u8>(nq).unwrap(), gpu.zeros::<u8>(nq).unwrap(), gpu.zeros::<u8>(nq).unwrap());
             gpu.rms_norm_streams(ra.addr(), wb.addr(), xa.addr(), n, hc, nt, 1e-6, qa.addr()).unwrap();
             gpu.quant_xq(xa.addr(), hc * n, hc * n, nt, q0.addr()).unwrap();
-            let (rb, ob, xb, cnt) = (up(gpu, &r0), up(gpu, &o), gpu.zeros::<f32>(nt * hc * n).unwrap(), gpu.zeros::<u32>(nt).unwrap());
-            gpu.hc_write_norm(rb.addr(), ob.addr(), injb.addr(), wb.addr(), xb.addr(), n, hc, nt, clear, 1e-6, cnt.addr(), qb.addr()).unwrap();
-            assert_eq!(down::<u8>(gpu, &q0), down::<u8>(gpu, &qa), "{bk} rms_norm_streams xq (clear {clear})");
-            assert_eq!(down::<u8>(gpu, &q0), down::<u8>(gpu, &qb), "{bk} hc_write_norm xq (clear {clear})");
-            assert_eq!(bits(down(gpu, &ra)), bits(down(gpu, &rb)), "{bk} hc_write_norm streams (clear {clear})");
-            assert_eq!(bits(down(gpu, &xa)), bits(down(gpu, &xb)), "{bk} hc_write_norm norm (clear {clear})");
-            assert_eq!(bits(down(gpu, &oa)), bits(down(gpu, &ob)), "{bk} hc_write_norm out (clear {clear})");
-            assert!(down::<u32>(gpu, &cnt).iter().all(|&c| c == 0), "{bk} hc_write_norm leaves cnt at 0");
+            let (rb, ob, xb) = (up(gpu, &r0), up(gpu, &o), gpu.zeros::<f32>(nt * hc * n).unwrap());
+            let cnt = with_cnt.then(|| gpu.zeros::<u32>(nt).unwrap());
+            let cnt_addr = cnt.as_ref().map_or(0, |b| b.addr());
+            gpu.hc_write_norm(rb.addr(), ob.addr(), injb.addr(), wb.addr(), xb.addr(), n, hc, nt, clear, 1e-6, cnt_addr, qb.addr()).unwrap();
+            let tag = format!("{bk} hc_write_norm (nt={nt}, clear={clear}, cnt={})", if with_cnt { "nonzero" } else { "0" });
+            assert_eq!(down::<u8>(gpu, &q0), down::<u8>(gpu, &qa), "{tag} rms_norm_streams xq");
+            assert_eq!(down::<u8>(gpu, &q0), down::<u8>(gpu, &qb), "{tag} xq");
+            assert_eq!(bits(down(gpu, &ra)), bits(down(gpu, &rb)), "{tag} streams");
+            assert_eq!(bits(down(gpu, &xa)), bits(down(gpu, &xb)), "{tag} norm");
+            assert_eq!(bits(down(gpu, &oa)), bits(down(gpu, &ob)), "{tag} out");
+            if let Some(cnt) = &cnt {
+                assert!(down::<u32>(gpu, cnt).iter().all(|&c| c == 0), "{tag} leaves cnt at 0");
+            }
         }
-        let (xn, g) = (xs(nt * hc * n + 7)[7..].to_vec(), xs(nt * hc * n + 3)[3..].iter().map(|v| 120.0 * v).collect::<Vec<f32>>());
+        let (nt, xn, g) = (3, xs(3 * hc * n + 7)[7..].to_vec(), xs(3 * hc * n + 3)[3..].iter().map(|v| 120.0 * v).collect::<Vec<f32>>());
         let (xnb, gb) = (up(gpu, &xn), up(gpu, &g));
         let q = n + n / 8;
         let (oa, qa) = (gpu.zeros::<f32>(nt * n).unwrap(), gpu.zeros::<u8>(nt * q).unwrap());

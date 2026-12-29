@@ -301,7 +301,8 @@ enum Ffn {
     Moe { router: GpuTensor, shared: Option<Shared>, bias: Option<GpuTensor> },
 }
 
-/// Most tokens a fused `hc_write_norm` takes (its ticket buffer); more run the two kernels.
+/// Ticket buffer size for fused `hc_write_norm`: `clear=true` needs one zeroed u32 per token, so more tokens run
+/// the two kernels; `clear=false` never touches the buffer and can fuse any `nt`.
 const HC_CNT: usize = 64;
 
 /// qwen4exp hyper-connection read weights (`{p}norm/down/up/inject.weight`, see `Model::hc_read`).
@@ -1735,7 +1736,7 @@ pub struct GpuModel<'a> {
     /// hc_read, which runs it fused with its norm (`hc_write_norm`): `hc_pend` holds that buffer's address, 0 none.
     hc_defer: std::cell::Cell<bool>,
     hc_pend: std::cell::Cell<u64>,
-    /// `hc_write_norm`'s per-token tickets (HC_CNT zeroed u32).
+    /// `hc_write_norm`'s per-token tickets (HC_CNT zeroed u32, used only by `clear=true`).
     hc_cnt: Option<Buf>,
     /// Time the CPU worker spent computing missed experts (overlaps GPU work).
     pub cpu_time: Duration,
@@ -8434,12 +8435,13 @@ impl<'a> GpuModel<'a> {
         // The norm also quantizes its output for the down + inject GEMV, where the backend does both in one launch.
         let xq = if !a.gemm && hr.inject.is_some() && g.hc_norm_xq(ne) { a.xnq } else { 0 };
         // Prefill GEMMs on HIP: the norm also leaves xn quantized for the int8 GEMMs (`down`, then `inj` with SAME_X).
+        // Keep the separate write + q8 norm for every chunk size: the fused kernel has no q8 output.
         let hip_gemm = a.gemm && g.name() == "hip";
         let mut xq_done = false;
         match pre {
             Some((out, clear)) => {
                 let cnt = self.hc_cnt.as_ref().filter(|_| nt <= HC_CNT).map_or(0, |b| b.addr());
-                if hip_gemm && cnt == 0 {
+                if hip_gemm {
                     g.hc_write(r, out, a.inj, ne, hc, nt, clear)?;
                     xq_done = g.rms_norm_streams_q8(r, hr.norm.ptr, a.xn, ne, hc, nt, c.eps)?;
                     if !xq_done { g.rms_norm_streams(r, hr.norm.ptr, a.xn, ne, hc, nt, c.eps, 0)?; }
