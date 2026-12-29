@@ -4027,39 +4027,89 @@ fn attn_prefill_q8_kv_is_repeatable() {
     }
 }
 
-/// A prefill chunk (16 rows or more) scores with `qsa_score_s`; one row a call (decode) takes `qsa_score`. Both must
-/// give the same bits: every score, and so every cell list the select makes from them. Rows below and past `top`
-/// blocks, and chunks that leave a partial last `qsa_score_s` CTA.
+/// Compare a chunk call and row-by-row calls of `qsa_select` on the same queries/keys: score bits and selected cells.
+fn check_qsa_chunk_vs_rows(g: &dyn Backend, bk: &str, q: &Buf, pool: &Buf, rows: usize, nbs: usize, p0: usize,
+                           top: usize, sst: usize) -> Vec<f32> {
+    let step = up(g, &[p0 as i32, 0]);
+    let (s_chunk, l_chunk) = (g.zeros::<f32>(rows * nbs).unwrap(), g.zeros::<i32>(rows * sst).unwrap());
+    g.qsa_select(q.addr(), pool.addr(), s_chunk.addr(), l_chunk.addr(), 0, step.addr(), 0, rows, nbs, top, sst, 0, 0, false).unwrap();
+    let (s_row, l_row) = (g.zeros::<f32>(rows * nbs).unwrap(), g.zeros::<i32>(rows * sst).unwrap());
+    for i in 0..rows {
+        g.qsa_select(q.addr() + (4 * 512 * i) as u64, pool.addr(), s_row.addr() + (4 * nbs * i) as u64,
+            l_row.addr() + (4 * sst * i) as u64, 0, step.addr(), i, 1, nbs, top, sst, 0, 0, false).unwrap();
+    }
+    let (a, b) = (down::<f32>(g, &s_chunk), down::<f32>(g, &s_row));
+    let diff = a.iter().zip(&b).filter(|(x, y)| x.to_bits() != y.to_bits()).count();
+    assert_eq!(diff, 0, "{bk}: {rows} rows from {p0} over {nbs} blocks: {diff} scores differ in their bits");
+    if (0..rows).any(|r| (p0 + r + 1) / 4 > top) {
+        assert!(a.iter().any(|&x| x > 0.0), "{bk}: {rows} rows from {p0} over {nbs} blocks: no score was written");
+    }
+    let (la, lb) = (down::<i32>(g, &l_chunk), down::<i32>(g, &l_row));
+    for r in 0..rows {
+        let (x, y) = (&la[r * sst..(r + 1) * sst], &lb[r * sst..(r + 1) * sst]);
+        assert_eq!(x[0].is_negative(), y[0].is_negative(), "{bk}: {rows} rows from {p0}: row {r} dense/sparse differs");
+        let n = if y[0] < 0 { 1 } else { 1 + y[0] as usize };
+        assert_eq!(&x[..n], &y[..n], "{bk}: {rows} rows from {p0} over {nbs} blocks: row {r} selects other cells");
+    }
+    a
+}
+
+/// A prefill chunk (16 rows or more) scores with the selected prefill scorer (`qsa_score_s` by default; run with
+/// `STRATA_QSA_SCORE=tile` to exercise `qsa_score_t`); one row a call (decode) takes `qsa_score`. Both must give the
+/// same bits: every score, and so every cell list the select makes from them. Covers every partial last row tile,
+/// rows below and past `top` blocks, `nbm <= top`, partial last blocks, the production 64-row / 250k-block shape,
+/// and the maximum block index.
 #[test]
 fn qsa_chunk_kernels_match_per_row_kernels() {
+    let (top, sst) = (512usize, 1 + 4 * 512 + 4);  // as the model sizes it: room for the partial last block of each row
+    let q_all = xs(64 * 512 + 11)[11..].to_vec();
+    // (rows, blocks, first position); all keep the last row's block count within `blocks`.
+    let cases: &[(usize, usize, usize)] = &[
+        (16, 4096, 4 * top - 24),      // nbm <= top: no row selects
+        (16, 4096, 4 * top - 8),       // rows below top, later ones cross it
+        (17, 4096, 4 * top - 8),       // partial CTA tail (1 row)
+        (20, 4096, 4 * top - 8),
+        (24, 4096, 4 * 4096 - 31),     // partial last block of the row
+        (40, 4096, 3 * 4096 + 5),
+        (63, 4096, 4 * 4096 - 64),     // partial CTA tail (15 rows), partial last block
+        (64, 4096, 4 * 4096 - 64),     // full tail, last block index nbs - 1
+        (64, 4096, 3 * 4096 + 5),
+        (17, 65536, 4 * 65536 - 17),
+        (64, 65536, 4 * 65536 - 64),
+        (64, 65536, 4 * top - 8),
+        (17, 250000, 4 * top - 8),
+        (64, 250000, 230000),          // production shape
+        (64, 250000, 4 * 250000 - 64), // maximum block index
+    ];
+    for (bk, gpu) in common::backends() {
+        let g = &*gpu;
+        for &nbs in &[4096usize, 65536, 250000] {
+            let keys = xs(nbs * 128 + 29)[29..].to_vec();
+            let pool = up(g, &keys);
+            for &(rows, cnbs, p0) in cases.iter().filter(|c| c.1 == nbs) {
+                assert_eq!(cnbs, nbs);
+                let q = up(g, &q_all[..rows * 512]);
+                check_qsa_chunk_vs_rows(g, bk, &q, &pool, rows, nbs, p0, top, sst);
+            }
+        }
+    }
+}
+
+/// All-equal blocks in groups (top ties, lower block wins): chunk and per-row scoring/selection must match bit for
+/// bit and cell for cell. Run with `STRATA_QSA_SCORE=tile` to cover `qsa_score_t` as well.
+#[test]
+fn qsa_chunk_tied_scores_match_per_row_kernels() {
     let (nbs, top) = (4096usize, 512usize);
-    let sst = 1 + 4 * top + 4;  // as the model sizes it: room for the partial last block of each row
-    let q_all = xs(40 * 512 + 11)[11..].to_vec();
-    let keys = xs(nbs * 128 + 29)[29..].to_vec();
+    let sst = 1 + 4 * top + 4;
+    let q_all = vec![1.0f32; 64 * 512];
+    let keys: Vec<f32> = (0..nbs).flat_map(|b| std::iter::repeat_n((b % 50) as f32, 128)).collect();
     for (bk, gpu) in common::backends() {
         let g = &*gpu;
         let pool = up(g, &keys);
-        // The first rows of the low start have `top` blocks or fewer (no selection), the later ones cross it.
-        for (rows, p0) in [(20usize, 4 * top - 8), (24, 4 * nbs - 31), (40, 3 * nbs + 5)] {
+        for rows in [16usize, 64] {
             let q = up(g, &q_all[..rows * 512]);
-            let step = up(g, &[p0 as i32, 0]);
-            let (s_chunk, l_chunk) = (g.zeros::<f32>(rows * nbs).unwrap(), g.zeros::<i32>(rows * sst).unwrap());
-            g.qsa_select(q.addr(), pool.addr(), s_chunk.addr(), l_chunk.addr(), 0, step.addr(), 0, rows, nbs, top, sst, 0, 0, false).unwrap();
-            let (s_row, l_row) = (g.zeros::<f32>(rows * nbs).unwrap(), g.zeros::<i32>(rows * sst).unwrap());
-            for i in 0..rows {
-                g.qsa_select(q.addr() + (4 * 512 * i) as u64, pool.addr(), s_row.addr() + (4 * nbs * i) as u64,
-                    l_row.addr() + (4 * sst * i) as u64, 0, step.addr(), i, 1, nbs, top, sst, 0, 0, false).unwrap();
-            }
-            let (a, b) = (down::<f32>(g, &s_chunk), down::<f32>(g, &s_row));
-            let diff = a.iter().zip(&b).filter(|(x, y)| x.to_bits() != y.to_bits()).count();
-            assert_eq!(diff, 0, "{bk}: {rows} rows from {p0}: {diff} scores differ in their bits");
-            assert!(a.iter().any(|&x| x > 0.0), "{bk}: {rows} rows from {p0}: no score was written");
-            let (la, lb) = (down::<i32>(g, &l_chunk), down::<i32>(g, &l_row));
-            for r in 0..rows {
-                let (x, y) = (&la[r * sst..(r + 1) * sst], &lb[r * sst..(r + 1) * sst]);
-                let n = if y[0] < 0 { 1 } else { 1 + y[0] as usize };
-                assert_eq!(&x[..n], &y[..n], "{bk}: {rows} rows from {p0}: row {r} selects other cells");
-            }
+            let a = check_qsa_chunk_vs_rows(g, bk, &q, &pool, rows, nbs, 4 * nbs - rows, top, sst);
+            assert!(a.iter().any(|&x| x > 0.0), "{bk}: {rows} tied rows: no score was written");
         }
     }
 }
