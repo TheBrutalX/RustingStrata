@@ -473,14 +473,16 @@ Environment variables for tests and tuning.
 
 ### CUDA QSA gather numerics
 
-The opt-in CUDA gather and the default masked/tile attention are not expected to be byte-identical. Gather retains Q
-and softmax weights in FP32 and sums in a different order; the masked tensor-core path rounds those operands to
-FP16 for its MMAs. This can change low-order values and eventually a greedy token choice. With
-`STRATA_CUDA_QSA_GATHER` unset or zero, dispatch stays on the masked route. The CUDA test
-`cuda_qsa_gather_matches_masked_attention_at_sparse_and_causal_boundaries` compares both routes at sparse-selection
-and causal/chunk boundaries and currently requires relative RMS error below 0.02 and maximum absolute error below
-0.01. `cuda_qsa_gather_turbo_pairs_match_masked_attention` does the same for TurboQuant K, V and K+V against the
-masked route. This is a numerical tolerance check, not a claim of bitwise parity.
+On Volta (sm_70) the opt-in CUDA gather runs the masked tile path's `mma884` QK and PV groups, its per-key-tile
+max/rescale order and its FMA-contracted running sums, so the two routes are byte-identical there; the CUDA test
+`cuda_qsa_gather_matches_masked_attention_at_sparse_and_causal_boundaries` requires exact equality on Volta at
+sparse-selection and causal/chunk boundaries. `cuda_qsa_gather_matches_masked_attention_on_qwen4_q4_shape` adds the
+Qwen4 production shape (head_dim 256, 16 query heads, 2 KV heads, group 8, q4 KV), a 4096-token chunk through
+`qsa_select` cell lists and masks (dense and sparse rows), and every query group the kernel switch names.
+`cuda_qsa_gather_turbo_pairs_match_masked_attention` does the same for TurboQuant K, V and K+V. Other CUDA
+architectures keep the scalar FP32 gather with the tile path's f16 Q/weight rounding and a numerical tolerance
+(relative RMS below 2e-4, maximum absolute error below 1e-3; turbo pairs 1e-3/1e-2). With
+`STRATA_CUDA_QSA_GATHER` unset or zero, dispatch stays on the masked route; gather remains opt-in off default.
 
 ## Credits
 

@@ -1367,8 +1367,9 @@ pub trait Backend: Send {
     }
     /// QSA gather prefill (head_dim 256): query row i attends only its `sel` row — the cell lists of `qsa_select`'s
     /// `mw` 0 mode, rows of `sst` ints (`[count, cells...]`; count -1: dense, keys 0 ..= step[0] + i). Same `q`, `qg`,
-    /// `out` and scale as `attn_prefill_m`; no sink and no window. fp32 dots in the cell order (the tile path rounds
-    /// q and the softmax weights to f16, so the two agree only to that rounding).
+    /// `out` and scale as `attn_prefill_m`; no sink and no window. CUDA on Volta (sm_70) runs the tile path's mma884
+    /// QK/PV groups and its tile-order softmax/FMA running sums, matching masked attention bit for bit; other CUDA
+    /// arches keep the scalar FP32 gather with the tile path's f16 Q/weight rounding, and HIP keeps its FP32 gather.
     fn attn_prefill_gather(&self, _q: u64, _kc: u64, _vc: u64, _qg: u64, _out: u64, _step: u64, _t: usize, _nh: usize, _nkv: usize,
                            _hd: usize, _scale: f32, _sel: u64, _sst: usize) -> anyhow::Result<()> {
         anyhow::bail!("{}: QSA gather prefill not implemented", self.name())

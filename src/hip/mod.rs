@@ -1325,7 +1325,7 @@ impl Gpu {
         anyhow::ensure!(crate::cuda::attn_prefill_gather_reads_kv(self.kv_k_mode, self.kv_v_mode), "attn_prefill_gather: a turbo K/V cache needs the rotated Q");
         anyhow::ensure!(crate::cuda::attn_prefill_gather_fits(nh, nkv, hd),
                         "attn_prefill_gather: head_dim {hd} with {nh} heads on {nkv} KV heads unsupported (256, group 1/2/4/8/12/16)");
-        let smem = crate::cuda::attn_prefill_gather_smem(nh / nkv, hd);
+        let smem = crate::cuda::attn_prefill_gather_smem_legacy(nh / nkv, hd);
         anyhow::ensure!(smem <= self.max_smem, "attn_prefill_gather: {smem} B of shared memory, {} allowed", self.max_smem);
         if wmma && self.kv_k_mode <= 1 && self.kv_v_mode <= 1 {
             launch!(self, "attn_prefill_gather_wmma", cfg((t as u32, nkv as u32), 128, 0),

@@ -9594,11 +9594,22 @@ DEF_FA(64) DEF_FA(128) DEF_FA(256)
 // geometry: each block is one KV head, all G = nh / nkv query heads of it. hd = 256 (PER = 8: 32 lanes x 8 dims).
 // K/V are dequantized by ldkv exactly as attn_decode_t does; turbo modes rotate Q once into shared memory before
 // the dot products and inverse-rotate the merged output once before the gate, as attn_decode_t's epilogue does.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && GEMM_TC && !STRATA_HIP && !LLAMA_Q8
+#define GATHER_MMA884 1
+#else
+#define GATHER_MMA884 0
+#endif
+#if !LLAMA_Q8 && !STRATA_HIP
+#define GATHER_F16 1
+#else
+#define GATHER_F16 0
+#endif
 template <int G>
 __device__ __forceinline__ void attn_prefill_gather_t(const float* q, const u16* kc, const u16* vc, const float* qg,
                                                       float* out, const int* step, int nh, int nkv, float scale,
                                                       const int* sel, int sst) {
     constexpr int hd = 256, PER = 8, C = 32, W = 4, J = C / W;  // cells per chunk, per warp
+    constexpr int KT = FA_BK_FOR(256);  // key tile of the masked path: its softmax max/rescale granularity
     extern __shared__ float ga_sm[];
     float* sq = ga_sm;                  // G * hd query values
     float* sacc = sq + G * hd;          // W * hd block partials of the epilogue
@@ -9628,6 +9639,12 @@ __device__ __forceinline__ void attn_prefill_gather_t(const float* q, const u16*
     }
     __syncthreads();
 #endif
+#if GATHER_F16
+    // The tile path scales Q by `scale` and rounds it to f16 before the dot products; keep the same operands here
+    // so the two routes agree up to accumulation order instead of differing by Q's f16 rounding.
+    for (int i = tid; i < G * hd; i += 128) sq[i] = h2f(f2h(sq[i] * scale));
+    __syncthreads();
+#endif
     float acc[G][PER];
     for (int i = 0; i < G; i++)
         for (int d = 0; d < PER; d++) acc[i][d] = 0.0f;
@@ -9653,9 +9670,44 @@ __device__ __forceinline__ void attn_prefill_gather_t(const float* q, const u16*
                 for (int d = 0; d < PER; d++) s += sq[i * hd + lane * PER + d] * kf[j][d];
                 s = warp_sum(s);
                 int t = c0 + w * J + j;
+#if GATHER_F16
+                if (lane == 0) ss[i * C + w * J + j] = t < n ? s : -INFINITY;
+#else
                 if (lane == 0) ss[i * C + w * J + j] = t < n ? s * scale : -INFINITY;
+#endif
             }
         __syncthreads();
+#if GATHER_F16
+        // The tile path updates the row max (and rescales the accumulator and l) once per key tile of KT keys, and
+        // rounds the softmax weights to f16 at that tile's max. Cells are ascending, so each tile is a contiguous
+        // lane group; grouping the chunk's max updates the same way makes the f16 rounding scale match the tile
+        // path instead of differing by where the chunk boundary fell.
+        int t_l = c0 + lane;
+        int tile_l = t_l < n ? cell(t_l) / KT : -1;
+        int prev_tile = __shfl_up_sync(0xffffffff, tile_l, 1);
+        unsigned tile_start = __ballot_sync(0xffffffff, lane == 0 || tile_l != prev_tile);
+        unsigned after = tile_start & (~0u << lane) & ~(1u << lane);
+        int group_end = after ? __ffs(after) - 2 : 31;
+        // Online softmax: warp w owns heads w, w + W, ...; it reads all C cells the four warps wrote.
+        for (int i = w; i < G; i += W) {
+            float pref = ss[i * C + lane];
+#pragma unroll
+            for (int o = 1; o < 32; o <<= 1) {
+                float v = __shfl_up_sync(0xffffffff, pref, o);
+                if (lane >= o) pref = fmaxf(pref, v);
+            }
+            float mn = fmaxf(sm[i], __shfl_sync(0xffffffff, pref, 31));
+            float cs = sm[i] == -INFINITY ? 0.0f : expf(sm[i] - mn);
+            float mt = fmaxf(sm[i], __shfl_sync(0xffffffff, pref, group_end));
+            float s = ss[i * C + lane];
+            float p = s == -INFINITY ? 0.0f : expf(s - mt);
+            float scale_mt = mt == -INFINITY ? 0.0f : expf(mt - mn);
+            float e = h2f(f2h(p)) * scale_mt;
+            float l = sl[i] * cs + warp_sum(p * scale_mt);
+            ss[i * C + lane] = e;
+            if (lane == 0) { sm[i] = mn; sl[i] = l; sc[i] = cs; }
+        }
+#else
         // Online softmax: warp w owns heads w, w + W, ...; it reads all C cells the four warps wrote.
         for (int i = w; i < G; i += W) {
             float mn = fmaxf(sm[i], warp_max(ss[i * C + lane]));
@@ -9665,6 +9717,7 @@ __device__ __forceinline__ void attn_prefill_gather_t(const float* q, const u16*
             float l = sl[i] * cs + warp_sum(e);
             if (lane == 0) { sm[i] = mn; sl[i] = l; sc[i] = cs; }
         }
+#endif
         __syncthreads();
 #pragma unroll
         for (int i = 0; i < G; i++)
@@ -9718,21 +9771,318 @@ __device__ __forceinline__ void attn_prefill_gather_t(const float* q, const u16*
         __syncthreads();
     }
 }
+#if GATHER_MMA884
+// Volta gather: the same QK and PV arithmetic as the masked tile path's m8n8k4 code, at the cell list's flat depth.
+// The tile path's tensor-core f32 accumulation is not IEEE f32 (it drifts by ~1e-6 relative); the softmax weights are
+// then rounded to f16, so a slightly different score can flip a weight by a full f16 ulp and move the output by
+// ~1e-4. Running the same mma884 groups, with the same per-key-tile max/rescale order, keeps the two bit-close.
+template <int G>
+__device__ __forceinline__ void attn_prefill_gather_mma_t(const float* q, const u16* kc, const u16* vc, const float* qg,
+                                                          float* out, const int* step, int nh, int nkv, float scale,
+                                                          const int* sel, int sst) {
+    constexpr int hd = 256, C = 32, W = 4, KT = FA_BK_FOR(256);
+    constexpr int PQ = hd + 8, QROWS = ((G + 7) / 8) * 8, PHS = C + 8, JN = QROWS / 8;
+    constexpr int NGRP = hd / 32;
+    static_assert(NGRP == 2 * W, "two 32-dim groups per warp");
+    extern __shared__ __align__(16) u16 ga_u16[];
+    u16* qh = ga_u16;                       // QROWS * PQ f16 query rows (rows >= G zero)
+    u16* kh = qh + QROWS * PQ;              // C * PQ f16 K rows, then V rows of the chunk
+    u16* ph = kh + C * PQ;                  // QROWS * (C + 8) f16 softmax weights of the chunk
+    float* ss = (float*)(ph + QROWS * PHS); // G * C scores of the chunk
+    float* skeep = ss + G * C;              // 8 * G per-segment rescale factors
+    float* sm = skeep + 8 * G;              // G running maxima
+    float* sl = sm + G;                     // G final running sums
+    float* lpart = sl + G;                  // 8 * G masked-path lane partial sums
+    int* rel_col = (int*)(lpart + 8 * G);   // W * 32 key-relative -> chunk column maps
+    int* seg_start = rel_col + W * 32;      // 8 segment starts (cells) within the chunk
+    int* seg_len = seg_start + 8;           // 8 segment lengths (cells)
+    int* meta = seg_len + 8;                // [chunk end c1, segment count]
+    const int qi = blockIdx.x, kvh = blockIdx.y, tid = threadIdx.x, w = tid >> 5, lane = tid & 31;
+    const int g4 = lane >> 2, t4 = lane & 3, hi = g4 >> 2, c = g4 & 3;
+    const int* s = sel + (size_t)qi * sst;
+    int n = s[0], dense = n < 0;
+    if (dense) n = step[0] + qi + 1;
+    auto cell = [&](int i) { return dense ? i : s[1 + i]; };
+    // Q f32 staging reuses kh before the chunk loop; then Q becomes f16 rows in qh.
+    float* qtmp = (float*)kh;
+    for (int i = tid; i < G * hd; i += 128) qtmp[i] = q[(size_t)qi * nh * hd + kvh * G * hd + i];
+    if (tid < G) { sm[tid] = -INFINITY; sl[tid] = 0.0f; }
+    for (int i = tid; i < QROWS * PQ; i += 128) qh[i] = 0;
+    __syncthreads();
+#if TURBO(K_MODE)
+    if (w == 0) {
+        for (int i = 0; i < G; i++) {
+            for (int gg = 0; gg < hd / 128; gg++) {
+                int base = i * hd + gg * 128 + 4 * lane;
+                float4 v = make_float4(qtmp[base], qtmp[base+1], qtmp[base+2], qtmp[base+3]);
+                tq_wht4(v, lane, false);
+                qtmp[base]=v.x; qtmp[base+1]=v.y; qtmp[base+2]=v.z; qtmp[base+3]=v.w;
+            }
+        }
+    }
+    __syncthreads();
+#endif
+    for (int i = tid; i < G * hd; i += 128) {
+        int h = i / hd, d = i % hd;
+        qh[h * PQ + d] = f2h(qtmp[i] * scale);
+    }
+    for (int i = tid; i < G * 8; i += 128) lpart[i] = 0.0f;
+    __syncthreads();
+    float oacc[2][JN][8];
+#pragma unroll
+    for (int gi = 0; gi < 2; gi++)
+#pragma unroll
+        for (int j = 0; j < JN; j++)
+#pragma unroll
+            for (int k = 0; k < 8; k++) oacc[gi][j][k] = 0.0f;
+    for (int c0 = 0; c0 < n; ) {
+        if (tid == 0) {
+            int c1 = c0, ns = 0;
+            while (c1 < n && c1 - c0 < C) {
+                int tile = cell(c1) / KT;
+                int s0 = c1, e = c1;
+                while (e < n && e - c0 < C && cell(e) / KT == tile) e++;
+                if (s0 > c0 && e == c0 + C && e < n && cell(e) / KT == tile) break;  // keep a tile in one chunk
+                seg_start[ns] = s0 - c0;
+                seg_len[ns] = e - s0;
+                ns++;
+                c1 = e;
+            }
+            meta[0] = c1;
+            meta[1] = ns;
+        }
+        for (int i = tid; i < QROWS * PHS; i += 128) ph[i] = 0;
+        __syncthreads();
+        int c1 = meta[0], nseg = meta[1], m = c1 - c0;
+        // Stage K for this chunk's cells as f16 into kh; rows past the chunk's cells are zero.
+        for (int i = tid; i < C * hd / 8; i += 128) {
+            int ci = i / (hd / 8), d = (i % (hd / 8)) * 8;
+            unsigned kr[4] = {0, 0, 0, 0};
+            if (ci < m) {
+                size_t r = ((size_t)cell(c0 + ci) * nkv + kvh) * hd + d;
+                ldkv<K_MODE, 8, TQ_KBITS>(kc, r, hd, kr);
+            }
+            *(uint4*)(kh + ci * PQ + d) = make_uint4(kr[0], kr[1], kr[2], kr[3]);
+        }
+        __syncthreads();
+        if (w == 0) {
+#pragma unroll
+            for (int j = 0; j < JN; j++) {
+                float d8[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+                const u16* pa = qh + (8 * j + t4 + 4 * hi) * PQ;
+                const u16* pb = kh + (8 * c + t4 + 4 * hi) * PQ;
+#pragma unroll
+                for (int kk = 0; kk < hd; kk += 16)
+#pragma unroll
+                    for (int ks4 = 0; ks4 < 4; ks4++)
+                        mma884(d8, ld_s32(pa + kk + 4 * ks4), ld_s32(pa + kk + 4 * ks4 + 2),
+                                   ld_s32(pb + kk + 4 * ks4), ld_s32(pb + kk + 4 * ks4 + 2));
+#pragma unroll
+                for (int p4 = 0; p4 < 2; p4++)
+#pragma unroll
+                    for (int p2 = 0; p2 < 2; p2++)
+#pragma unroll
+                        for (int e = 0; e < 2; e++) {
+                            int row = 8 * j + (t4 & 1) + 2 * p2 + 4 * hi;
+                            int col = 8 * c + (t4 & 2) + 4 * p4 + e;
+                            if (row < G) ss[row * C + col] = (col < m) ? d8[4 * p4 + 2 * p2 + e] : -INFINITY;
+                        }
+            }
+        }
+        __syncthreads();
+        // Per-key-tile softmax in tile order: the running max rescales the PV accumulators and the 8 masked-lane
+        // partial sums of l once per tile, exactly where attn_prefill_t's tile loop does. Each partial adds the p's
+        // of its 4 keys (rel offsets 0,1,4,5) in the tile path's p4/e order, and the final l uses its xor 2/4/8 tree.
+        for (int si = 0; si < nseg; si++) {
+            int st = seg_start[si], len = seg_len[si], en = st + len;
+            int tile_start = cell(c0 + st) / KT * KT;
+            int* rc = rel_col + w * 32;
+            rc[lane] = -1;
+            __syncwarp();
+            if (lane < len) {
+                int rel = cell(c0 + st + lane) - tile_start;
+                rc[rel] = st + lane;
+            }
+            __syncwarp();
+            for (int i = w; i < G; i += W) {
+                float m_prev = sm[i];
+                bool act = lane >= st && lane < en;
+                float v = act ? ss[i * C + lane] : -INFINITY;
+                float smax = warp_max(v);
+                float mn = fmaxf(m_prev, smax);
+                float keep = m_prev == -INFINITY ? 0.0f : expf(m_prev - mn);
+                float p = act ? expf(ss[i * C + lane] - mn) : 0.0f;
+                if (act) { ph[i * PHS + lane] = f2h(p); ss[i * C + lane] = p; }
+                __syncwarp();
+                if (lane < 8) {
+                    int cg = lane >> 1, tbit = lane & 1;
+                    float lp = lpart[i * 8 + lane];
+#pragma unroll
+                    for (int p4 = 0; p4 < 2; p4++)
+#pragma unroll
+                        for (int e = 0; e < 2; e++) {
+                            int col = rc[8 * cg + 2 * tbit + 4 * p4 + e];
+                            float p = col >= 0 ? ss[i * C + col] : 0.0f;
+                            // The tile path's compiler contracts `lT *= keep` with the first p addition into one
+                            // FMA; do the same explicitly so the running sums (and the output scaling) match bitwise.
+                            if (p4 == 0 && e == 0) lp = fmaf(lp, keep, p);
+                            else lp += p;
+                        }
+                    lpart[i * 8 + lane] = lp;
+                }
+                if (lane == 0) { sm[i] = mn; skeep[si * G + i] = keep; }
+                __syncwarp();
+            }
+        }
+        // Stage V for this chunk's cells into kh (K is no longer needed).
+        for (int i = tid; i < C * hd / 8; i += 128) {
+            int ci = i / (hd / 8), d = (i % (hd / 8)) * 8;
+            unsigned vr[4] = {0, 0, 0, 0};
+            if (ci < m) {
+                size_t r = ((size_t)cell(c0 + ci) * nkv + kvh) * hd + d;
+                ldkv<V_MODE, 8, TQ_VBITS>(vc, r, hd, vr);
+            }
+            *(uint4*)(kh + ci * PQ + d) = make_uint4(vr[0], vr[1], vr[2], vr[3]);
+        }
+        __syncthreads();
+        // PV on the mma884, tile by tile and 4-key block by 4-key block: empty blocks add zero and are skipped.
+        for (int si = 0; si < nseg; si++) {
+#pragma unroll
+            for (int gi = 0; gi < 2; gi++) {
+                int grp = w + gi * W;
+                (void)grp;
+#pragma unroll
+                for (int j = 0; j < JN; j++) {
+                    int row0 = 8 * j + (t4 & 1) + 4 * hi;
+                    int row1 = row0 + 2;
+                    float k0 = row0 < G ? skeep[si * G + row0] : 1.0f;
+                    float k1 = row1 < G ? skeep[si * G + row1] : 1.0f;
+#pragma unroll
+                    for (int p4 = 0; p4 < 2; p4++)
+#pragma unroll
+                        for (int e = 0; e < 2; e++) {
+                            oacc[gi][j][4 * p4 + e] *= k0;
+                            oacc[gi][j][4 * p4 + 2 + e] *= k1;
+                        }
+                }
+            }
+            int b0 = seg_start[si] / 4, nb = (seg_len[si] + 3) / 4;
+            for (int bi = 0; bi < nb; bi++) {
+                int b = b0 + bi;
+#pragma unroll
+                for (int j = 0; j < JN; j++) {
+                    const u16* pa = ph + (8 * j + t4 + 4 * hi) * PHS + 4 * b;
+                    u32 a0 = ld_s32(pa), a1 = ld_s32(pa + 2);
+#pragma unroll
+                    for (int gi = 0; gi < 2; gi++) {
+                        int grp = w + gi * W;
+                        const u16* pb = kh + (4 * b) * PQ + 8 * (4 * grp + c) + t4 + 4 * hi;
+                        u32 bv0 = (u32)pb[0] | ((u32)pb[PQ] << 16);
+                        u32 bv1 = (u32)pb[2 * PQ] | ((u32)pb[3 * PQ] << 16);
+                        mma884(oacc[gi][j], a0, a1, bv0, bv1);
+                    }
+                }
+            }
+        }
+        __syncthreads();
+        c0 = c1;
+    }
+    // Final l from the 8 masked-lane partials: its xor 2/4/8 reduction order.
+    for (int i = w; i < G; i += W) {
+        if (lane == 0) {
+            const float* lp = lpart + i * 8;
+            float d0 = (lp[0] + lp[1]) + (lp[2] + lp[3]);
+            float d4 = (lp[4] + lp[5]) + (lp[6] + lp[7]);
+            sl[i] = d0 + d4;
+        }
+    }
+    __syncthreads();
+    // Epilogue: normalize each head's output (masked order: (o * inv) * gate), inverse-rotating turbo V first.
+#if TURBO(V_MODE)
+    float* vt = (float*)kh;  // G * hd f32 values fit in kh's bytes
+#pragma unroll
+    for (int gi = 0; gi < 2; gi++) {
+        int grp = w + gi * W;
+#pragma unroll
+        for (int j = 0; j < JN; j++)
+#pragma unroll
+            for (int p2 = 0; p2 < 2; p2++)
+#pragma unroll
+                for (int p4 = 0; p4 < 2; p4++)
+#pragma unroll
+                    for (int e = 0; e < 2; e++) {
+                        int row = 8 * j + (t4 & 1) + 2 * p2 + 4 * hi;
+                        int col = 8 * (4 * grp + c) + (t4 & 2) + 4 * p4 + e;
+                        if (row < G) {
+                            float inv = sl[row] > 0.0f ? 1.0f / sl[row] : 0.0f;
+                            vt[row * hd + col] = oacc[gi][j][4 * p4 + 2 * p2 + e] * inv;
+                        }
+                    }
+    }
+    __syncthreads();
+    if (w == 0) {
+        for (int i = 0; i < G; i++)
+            for (int gg = 0; gg < hd / 128; gg++) {
+                int base = gg * 128 + 4 * lane;
+                float4 v = make_float4(vt[i * hd + base], vt[i * hd + base + 1], vt[i * hd + base + 2], vt[i * hd + base + 3]);
+                tq_wht4(v, lane, true);
+                vt[i * hd + base]=v.x; vt[i * hd + base + 1]=v.y; vt[i * hd + base + 2]=v.z; vt[i * hd + base + 3]=v.w;
+            }
+    }
+    __syncthreads();
+    for (int x = tid; x < G * hd; x += 128) {
+        int row = x / hd, d = x % hd;
+        float gate = qg ? sigmoid(qg[(size_t)qi * nh * 2 * hd + (kvh * G + row) * 2 * hd + hd + d]) : 1.0f;
+        out[(size_t)qi * nh * hd + (kvh * G + row) * hd + d] = vt[x] * gate;
+    }
+#else
+#pragma unroll
+    for (int gi = 0; gi < 2; gi++) {
+        int grp = w + gi * W;
+#pragma unroll
+        for (int j = 0; j < JN; j++)
+#pragma unroll
+            for (int p2 = 0; p2 < 2; p2++)
+#pragma unroll
+                for (int p4 = 0; p4 < 2; p4++)
+#pragma unroll
+                    for (int e = 0; e < 2; e++) {
+                        int row = 8 * j + (t4 & 1) + 2 * p2 + 4 * hi;
+                        int col = 8 * (4 * grp + c) + (t4 & 2) + 4 * p4 + e;
+                        if (row < G) {
+                            float inv = sl[row] > 0.0f ? 1.0f / sl[row] : 0.0f;
+                            float gate = qg ? sigmoid(qg[(size_t)qi * nh * 2 * hd + (kvh * G + row) * 2 * hd + hd + col]) : 1.0f;
+                            out[(size_t)qi * nh * hd + (kvh * G + row) * hd + col] =
+                                (oacc[gi][j][4 * p4 + 2 * p2 + e] * inv) * gate;
+                        }
+                    }
+    }
+#endif
+}
+#endif
 // QSA cell lists only exist for hd = 256; the launcher bails on anything else. G is the query group of a KV head
 // (nh / nkv): a switch rather than a runtime loop, so the per-thread accumulator stays in registers.
 extern "C" __global__ void __launch_bounds__(128) attn_prefill_gather(const float* q, const u16* kc, const u16* vc,
                                                                      const float* qg, float* out, const int* step, int T,
                                                                      int nh, int nkv, float scale, const int* sel, int sst) {
+#if GATHER_MMA884
+#define GATHER_CALL(G) attn_prefill_gather_mma_t<G>(q, kc, vc, qg, out, step, nh, nkv, scale, sel, sst)
+#else
+#define GATHER_CALL(G) attn_prefill_gather_t<G>(q, kc, vc, qg, out, step, nh, nkv, scale, sel, sst)
+#endif
     switch (nh / nkv) {
-        case 1: attn_prefill_gather_t<1>(q, kc, vc, qg, out, step, nh, nkv, scale, sel, sst); break;
-        case 2: attn_prefill_gather_t<2>(q, kc, vc, qg, out, step, nh, nkv, scale, sel, sst); break;
-        case 4: attn_prefill_gather_t<4>(q, kc, vc, qg, out, step, nh, nkv, scale, sel, sst); break;
-        case 8: attn_prefill_gather_t<8>(q, kc, vc, qg, out, step, nh, nkv, scale, sel, sst); break;
-        case 12: attn_prefill_gather_t<12>(q, kc, vc, qg, out, step, nh, nkv, scale, sel, sst); break;
-        case 16: attn_prefill_gather_t<16>(q, kc, vc, qg, out, step, nh, nkv, scale, sel, sst); break;
+        case 1: GATHER_CALL(1); break;
+        case 2: GATHER_CALL(2); break;
+        case 4: GATHER_CALL(4); break;
+        case 8: GATHER_CALL(8); break;
+        case 12: GATHER_CALL(12); break;
+        case 16: GATHER_CALL(16); break;
         default: __trap();
     }
+#undef GATHER_CALL
 }
+#undef GATHER_MMA884
+#undef GATHER_F16
 
 #if STRATA_HIP
 #if STRATA_HIP
