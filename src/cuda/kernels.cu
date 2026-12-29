@@ -10504,8 +10504,8 @@ extern "C" __global__ void qsa_pool(const float* ik, float* ring, float* pool, c
         for (int p = max(p0, p0 + t - 32); p < p0 + t; p++) ring[(p & 31) * QSA_D + d] = ik[(size_t)(p - p0) * QSA_D + d];
 }
 
-// Lane `lane`'s share of a QSA dot product: dims 4 * lane .. + 3, in this order and with this contraction. qsa_score and
-// qsa_score_s both call it, so both compile it to the same instructions and their scores agree bit for bit.
+// Lane `lane`'s share of a QSA dot product: dims 4 * lane .. + 3, in this order and with this contraction. qsa_score,
+// qsa_score_s and qsa_score_t all call it, so all compile it to the same instructions and their scores agree bit for bit.
 __device__ __forceinline__ float qsa_dot4(float4 a, float4 b) { return a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w; }
 
 // grid = (64, ceil(rows / 8)), block = 256: warp w of CTA (x, y) scores blocks x * 8 + w, + 512, ... for query rows
@@ -10572,6 +10572,85 @@ extern "C" __global__ void __launch_bounds__(256) qsa_score_s(const float* q, co
             int j = g + jo, nb = (p0 + j + 1) / 4;
             if (lane == h0 && j < n && nb > top && b < nb) score[(size_t)(r1 + j) * nbs + b] = s / sqrtf((float)QSA_D);
         }
+    }
+}
+
+// qsa_score for prefill chunks, register-tiled: every score is bit-identical to qsa_score's and qsa_score_s's. grid =
+// (x, ceil(rows / 16)), block = 256, static shared memory only (4 KiB). Arithmetic and data movement:
+// - Each warp owns 2 rows (8 warps -> 16 rows a CTA) and keeps their QSA_H heads of QSA_D in registers for the whole
+//   launch: Q is read once a CTA instead of once a block.
+// - The CTA stages T = 8 pooled blocks a tile in shared memory (256 threads load one float4 each, coalesced) and then
+//   each warp scores its 2 rows against all 8 blocks in two groups of P = 4 blocks.
+// - A group's 4 blocks x 2 rows x QSA_H heads = 32 partial sums per lane are reduced by one warp_sum_scatter<32>:
+//   31 shuffles for 32 sums, the same xor tree (16, 8, 4, 2, 1) and add order as warp_sum, and the same qsa_dot4
+//   (Q first, K second). The relu, the head sum (heads 0 .. QSA_H - 1 in order, from 0.0f), the final division by
+//   sqrtf(QSA_D) and the write predicate are qsa_score_s's. Output lanes o = 0..7 gather the 4 head sums for
+//   (tslot = o / 2, row = o % 2) from lanes 4 * o + 0..3.
+// x is sized from the device SM count by `qsa_score_tile_grid` in mod.rs.
+extern "C" __global__ void __launch_bounds__(256) qsa_score_t(const float* q, const float* pool, float* score, const int* step, int r0,
+                                                              int rows, int nbs, int top) {
+    constexpr int W = 2;  // rows a warp
+    constexpr int T = 8;  // pooled blocks a shared tile
+    constexpr int P = 4;  // blocks a scatter group
+    __shared__ float4 sk[T * 32];
+    int w = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    int r1 = blockIdx.y * (8 * W), n = min(8 * W, rows - r1), p0 = step[0] + r0 + r1;
+    int nbm = (p0 + n) / 4;  // blocks of the tile's last row
+    if (nbm <= top) return;
+    int j0 = W * w;
+    int nl = (p0 + min(j0 + W, n)) / 4;  // the warp's last row's block count (nb grows with the row)
+    float4 qv[W][QSA_H];
+#pragma unroll
+    for (int r = 0; r < W; r++) {
+        int j = j0 + r;
+        if (j < n) {
+            const float4* qr = (const float4*)(q + (size_t)(r1 + j) * QSA_H * QSA_D);
+#pragma unroll
+            for (int h = 0; h < QSA_H; h++) qv[r][h] = qr[h * (QSA_D / 4) + lane];
+        } else {
+#pragma unroll
+            for (int h = 0; h < QSA_H; h++) qv[r][h] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        }
+    }
+    for (int tb = blockIdx.x * T; tb < nbm; tb += gridDim.x * T) {
+        int lb = tb + w;  // this thread's pooled block of the tile
+        sk[w * 32 + lane] = lb < nbm ? *(const float4*)(pool + (size_t)lb * QSA_D + 4 * lane)
+                                     : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        __syncthreads();
+        if (j0 < n && nl > top) {
+#pragma unroll
+            for (int gi = 0; gi < T / P; gi++) {
+                int b0 = tb + gi * P;
+                if (b0 >= nl) continue;
+                float p[32];
+#pragma unroll
+                for (int ts = 0; ts < P; ts++) {
+                    int b = b0 + ts;
+                    float4 k = sk[(gi * P + ts) * 32 + lane];
+#pragma unroll
+                    for (int r = 0; r < W; r++) {
+                        int j = j0 + r;
+#pragma unroll
+                        for (int h = 0; h < QSA_H; h++) {
+                            int i = ts * (W * QSA_H) + r * QSA_H + h;
+                            p[i] = (j < n && b < nl) ? qsa_dot4(qv[r][h], k) : 0.0f;
+                        }
+                    }
+                }
+                float red = fmaxf(warp_sum_scatter<32>(p), 0.0f);
+                int o = lane & 7;  // output lanes 0..7: tslot = o / 2, row = o % 2, source lanes 4 * o + h
+                int base = 4 * o;
+                float s = 0.0f;
+#pragma unroll
+                for (int h = 0; h < QSA_H; h++) s += __shfl_sync(0xffffffff, red, base + h);
+                if (lane < 8) {
+                    int r = o & 1, j = j0 + r, b = tb + gi * P + (o >> 1);
+                    int nb = (p0 + j + 1) / 4;
+                    if (j < n && nb > top && b < nb) score[(size_t)(r1 + j) * nbs + b] = s / sqrtf((float)QSA_D);
+                }
+            }
+        }
+        __syncthreads();
     }
 }
 

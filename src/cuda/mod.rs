@@ -23,9 +23,9 @@ pub(crate) const QTYPES: [GgmlType; 31] = {
     [F32, BF16, F8E4M3, Q8_0, Q2K, Q3K, Q4K, Q5K, Q6K, IQ1S, IQ1M, IQ2XXS, IQ2XS, IQ2S, IQ3XXS, IQ3S, IQ4XS, IQ4NL, Q2_0, TQ1_0, PTQ1_0, TQ2_0, TQ2T, TQK6, TQK7, Q4_1, Q5_1, Q4_0, Q5_0, NVFP4, MXFP4]
 };
 // Upstream's kernels (incl. qsa_score_s, dflash_capture, hy4_attn, ink_attn_128_q5, geglu, gather_mul, wsum, add_scale)
-// plus the fork's 3 cuBLASLt dequant helpers, deltanet_seq_lb2, deltanet_seq_lb2_pf, conv_seq_l2 and gemm_hmma_iq4_xs in KERNELS.
-pub(crate) const KERNELS: [&str; 112] = [
-    "lora_a", "lora_b", "ds_rope", "rope_freq", "rope_cs", "qsa_pool", "qsa_score", "qsa_score_s", "qsa_select", "rms_norm", "quant_xq", "argmax_part", "argmax_rows", "topk_part", "topk_rows", "l2_norm", "rope_neox", "rms_norm_rope", "add", "swiglu", "geglu", "gather_mul", "wsum", "add_scale", "hy4_attn", "swiglu_clamp", "situ", "situ_q", "softcap", "swiglu_q", "ssm_gates", "conv_silu", "deltanet_seq", "deltanet_seq_lb2", "deltanet_seq_lb2_pf", "norm_gate",
+// plus the fork's qsa_score_t, 3 cuBLASLt dequant helpers, deltanet_seq_lb2, deltanet_seq_lb2_pf, conv_seq_l2 and gemm_hmma_iq4_xs in KERNELS.
+pub(crate) const KERNELS: [&str; 113] = [
+    "lora_a", "lora_b", "ds_rope", "rope_freq", "rope_cs", "qsa_pool", "qsa_score", "qsa_score_s", "qsa_score_t", "qsa_select", "rms_norm", "quant_xq", "argmax_part", "argmax_rows", "topk_part", "topk_rows", "l2_norm", "rope_neox", "rms_norm_rope", "add", "swiglu", "geglu", "gather_mul", "wsum", "add_scale", "hy4_attn", "swiglu_clamp", "situ", "situ_q", "softcap", "swiglu_q", "ssm_gates", "conv_silu", "deltanet_seq", "deltanet_seq_lb2", "deltanet_seq_lb2_pf", "norm_gate",
     "hc_mix_q", "hc_write_norm", "kv_store", "kv_store_turbo", "attn_merge", "ha_post", "ha_wait", "router_topk", "moe_combine", "moe_route", "conv_seq", "conv_seq_l2", "conv_state",
     "moe_combine_seq", "moe_prefetch", "attn_prefill_64", "attn_prefill_128", "attn_prefill_256", "attn_prefill_gather", "quant_q8", "gemm_hmma_iq4_xs", "gemm_splitk_sum", "x_to_f16",
     "cublas_dequant_h_iq4_xs", "cublas_dequant_h_q5_k", "gemm_swiglu_apply",
@@ -682,12 +682,29 @@ enum QsaGatherPolicy {
     Auto { factor: usize },
 }
 
-/// Default starting factor for `auto`; a heuristic suggested by Ampere/Qwen4 measurements, not a cross-GPU law.
+/// Default starting factor for `auto` on non-Volta CUDA; a heuristic suggested by Ampere/Qwen4 measurements, not a
+/// cross-GPU law.
 const QSA_GATHER_AUTO_FACTOR_DEFAULT: usize = 50;
+/// Default starting factor for `auto` on Volta mma884 CUDA, where gather is bit-exact with masked attention and its
+/// flat per-chunk cost crosses the masked sweep near 12k positions (factor 8 x `idx_top_k` 2048 = 16,384).
+const QSA_GATHER_AUTO_FACTOR_VOLTA: usize = 8;
+
+/// The `auto` default factor for the device: 8 on the Volta mma884 gather path, 50 on other CUDA architectures.
+fn qsa_gather_auto_factor(volta_mma: bool) -> usize {
+    if volta_mma { QSA_GATHER_AUTO_FACTOR_VOLTA } else { QSA_GATHER_AUTO_FACTOR_DEFAULT }
+}
+
+/// Whether `attn_prefill_gather` runs the Volta mma884 layout: Volta without `STRATA_GEMM_FMA` and without
+/// `--llama-numerics` (see GATHER_MMA884 in kernels.cu). Every other CUDA arch uses the legacy layout. Shared by
+/// the launcher and the `auto` factor choice so the threshold and compiled kernel cannot drift.
+fn volta_gather_mma(int8_mma: bool, turing: bool, pascal: bool, gemm_fma: bool, llama_numerics: bool) -> bool {
+    !int8_mma && !turing && !pascal && !gemm_fma && !llama_numerics
+}
 
 /// Pure parse of `STRATA_CUDA_QSA_GATHER` and `STRATA_CUDA_QSA_GATHER_FACTOR`. The second is read only in `auto`
-/// mode; a numeric threshold keeps precedence over any factor setting. Invalid input fails closed to disabled.
-fn parse_qsa_gather_policy(value: Option<&str>, factor: Option<&str>) -> (QsaGatherPolicy, Option<String>) {
+/// mode and falls back to `default_factor` when unset; a numeric threshold keeps precedence over any factor setting.
+/// Invalid input fails closed to disabled.
+fn parse_qsa_gather_policy(value: Option<&str>, factor: Option<&str>, default_factor: usize) -> (QsaGatherPolicy, Option<String>) {
     let value = value.map(str::trim);
     match value {
         None => (QsaGatherPolicy::Disabled, None),
@@ -696,7 +713,7 @@ fn parse_qsa_gather_policy(value: Option<&str>, factor: Option<&str>) -> (QsaGat
         Some("0") => (QsaGatherPolicy::Disabled, None),
         Some("auto") => {
             match factor.map(str::trim).filter(|v| !v.is_empty()) {
-                None => (QsaGatherPolicy::Auto { factor: QSA_GATHER_AUTO_FACTOR_DEFAULT }, None),
+                None => (QsaGatherPolicy::Auto { factor: default_factor }, None),
                 Some(f) => match f.parse::<usize>() {
                     Ok(n) if n > 0 => (QsaGatherPolicy::Auto { factor: n }, None),
                     Ok(_) => (QsaGatherPolicy::Disabled, Some(format!(
@@ -1148,16 +1165,41 @@ pub fn cfg(grid: (u32, u32), block: u32, smem: u32) -> LaunchConfig {
 /// Launch kernel `$name` with `cfg`; every argument is evaluated into a local so the builder can borrow it.
 /// `STRATA_CUDA_SYNC`: wait for every kernel right after its launch, so a device error (reported at the next sync
 /// otherwise) names the kernel that raised it. Debugging only: no graphs, and every launch pays a stream sync.
-/// `STRATA_QSA_SCORE=old`: prefill chunks score with the per-8-rows `qsa_score` instead of `qsa_score_s` (A/B; the
-/// scores are the same bits either way).
-static QSA_SCORE_OLD: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var("STRATA_QSA_SCORE").is_ok_and(|v| v == "old"));
+/// `STRATA_QSA_SCORE`: prefill chunks (rows >= 16) score with `qsa_score` (`old`), `qsa_score_s` (`s`, default) or
+/// the register-tiled `qsa_score_t` (`tile`); all three give the same bits. Decode/verify steps (rows < 16) keep
+/// `qsa_score`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum QsaScoreMode { Old, S, Tile }
+
+fn qsa_score_mode_from(v: Option<&str>) -> QsaScoreMode {
+    match v.map(str::trim) {
+        Some("old") => QsaScoreMode::Old,
+        Some("tile") => QsaScoreMode::Tile,
+        _ => QsaScoreMode::S,
+    }
+}
+
+fn qsa_score_mode_name(m: QsaScoreMode) -> &'static str {
+    match m { QsaScoreMode::Old => "qsa_score", QsaScoreMode::S => "qsa_score_s", QsaScoreMode::Tile => "qsa_score_t" }
+}
+
+/// Grid `(x, y)` of `qsa_score_t`: y = ceil(rows / 16) row tiles; x aims at four CTAs an SM across all tiles
+/// (V100, 80 SMs, 64 rows: 80 x 4 = 320 CTAs), never less than one column. Pure for the CPU tests.
+fn qsa_score_tile_grid(rows: usize, sms: usize) -> (u32, u32) {
+    let y = rows.div_ceil(16).max(1);
+    let x = (4usize.saturating_mul(sms) / y).max(1);
+    (x.min(u32::MAX as usize) as u32, y.min(u32::MAX as usize) as u32)
+}
+
+static QSA_SCORE_MODE: std::sync::LazyLock<QsaScoreMode> = std::sync::LazyLock::new(|| qsa_score_mode_from(std::env::var("STRATA_QSA_SCORE").ok().as_deref()));
 /// `STRATA_QSA_SCORE_ROWS`: query rows a `qsa_score_s` CTA scores per key read, a multiple of 8 from 8 to 24 (the rows'
 /// queries sit in the 48 KiB of shared memory every CUDA device gives a block without opt-in, 2 KiB a row). Default 16.
 static QSA_SCORE_ROWS: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
     std::env::var("STRATA_QSA_SCORE_ROWS").ok().and_then(|v| v.trim().parse::<usize>().ok()).map_or(16, |r| (r / 8 * 8).clamp(8, 24))
 });
-/// `STRATA_QSA_SCORE_CHECK=1` (prefill chunks): on the first 64 rows of each chunk, run `qsa_score` and `qsa_score_s`
-/// and print how many scores differ in any bit (expected 0) and how many rows pick a different top-k block set.
+/// `STRATA_QSA_SCORE_CHECK=1` (prefill chunks): on the first 64 rows of each chunk, run the selected prefill scorer
+/// (`qsa_score_s` when `old` is selected) and `qsa_score`, and print how many scores differ in any bit (expected 0)
+/// and how many rows pick a different top-k block set.
 static QSA_SCORE_CHECK: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var("STRATA_QSA_SCORE_CHECK").is_ok_and(|v| v == "1"));
 static SYNC_EACH: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("STRATA_CUDA_SYNC").is_some());
 
@@ -1250,11 +1292,6 @@ impl Gpu {
     }
 
     fn with_kv_modes(device: usize, kv_k_mode: u32, kv_v_mode: u32) -> anyhow::Result<Gpu> {
-        // `STRATA_CUDA_QSA_GATHER` and the auto factor, parsed once here; `Auto` resolves against the model's QSA top-k.
-        let (qsa_policy, qsa_diag) = parse_qsa_gather_policy(
-            std::env::var("STRATA_CUDA_QSA_GATHER").ok().as_deref(),
-            std::env::var("STRATA_CUDA_QSA_GATHER_FACTOR").ok().as_deref());
-        if let Some(diag) = qsa_diag { crate::say!("{diag}"); }
         anyhow::ensure!(!((kv_k_mode > 0 || kv_v_mode > 0) && llama_numerics()), "--llama-numerics requires --kv f16 for both keys and values");
         if !unsafe { sys::is_culib_present() } {
             return Err(anyhow::anyhow!(if cfg!(windows) { "no NVIDIA driver (nvcuda.dll)" } else { "no NVIDIA driver (libcuda.so)" })).context("CUDA init");
@@ -1305,6 +1342,14 @@ impl Gpu {
             crate::detail!("cuda device {device}: {} native __dp4a prefill GEMM + {attn} prefill attention enabled", if pascal { "Pascal" } else { "TU11x" });
         }
         let turing = !int8_mma && (maj, min) >= (7, 5);
+        // `STRATA_CUDA_QSA_GATHER` and the auto factor, parsed once the architecture is known; `Auto` resolves against
+        // the model's QSA top-k at first use. Volta's bit-exact mma884 gather uses factor 8; other arches keep 50.
+        let volta_mma = volta_gather_mma(int8_mma, turing, pascal, gemm_fma, llama_numerics());
+        let (qsa_policy, qsa_diag) = parse_qsa_gather_policy(
+            std::env::var("STRATA_CUDA_QSA_GATHER").ok().as_deref(),
+            std::env::var("STRATA_CUDA_QSA_GATHER_FACTOR").ok().as_deref(),
+            qsa_gather_auto_factor(volta_mma));
+        if let Some(diag) = qsa_diag { crate::say!("{diag}"); }
         // The per-block dynamic shared memory ceiling the driver reports: 96 KiB on Volta per the roadmap, but
         // possibly less (reserve), and shared with the function's static part. Never a constant.
         let optin = ctx.attribute(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN)? as usize;
@@ -2342,23 +2387,29 @@ impl Gpu {
         Ok(v)
     }
 
-    fn qsa_score_launch(&self, s: bool, q: u64, pool: u64, score: u64, step: u64, r0: usize, rows: usize, nbs: usize, top: usize) -> anyhow::Result<()> {
-        if s {
-            let r = *QSA_SCORE_ROWS;
-            launch!(self, "qsa_score_s", cfg((64, rows.div_ceil(r) as u32), 256, (r * 4 * 128 * 4) as u32), q, pool, score, step, r0 as i32, rows as i32, nbs as i32, top as i32, r as i32);
-        } else {
-            launch!(self, "qsa_score", cfg((64, rows.div_ceil(8) as u32), 256, 0), q, pool, score, step, r0 as i32, rows as i32, nbs as i32, top as i32);
+    fn qsa_score_launch(&self, mode: QsaScoreMode, q: u64, pool: u64, score: u64, step: u64, r0: usize, rows: usize, nbs: usize, top: usize) -> anyhow::Result<()> {
+        match mode {
+            QsaScoreMode::Old => launch!(self, "qsa_score", cfg((64, rows.div_ceil(8) as u32), 256, 0), q, pool, score, step, r0 as i32, rows as i32, nbs as i32, top as i32),
+            QsaScoreMode::S => {
+                let r = *QSA_SCORE_ROWS;
+                launch!(self, "qsa_score_s", cfg((64, rows.div_ceil(r) as u32), 256, (r * 4 * 128 * 4) as u32), q, pool, score, step, r0 as i32, rows as i32, nbs as i32, top as i32, r as i32);
+            }
+            QsaScoreMode::Tile => {
+                let (x, y) = qsa_score_tile_grid(rows, self.sms);
+                launch!(self, "qsa_score_t", cfg((x, y), 256, 0), q, pool, score, step, r0 as i32, rows as i32, nbs as i32, top as i32);
+            }
         }
         Ok(())
     }
 
     /// See `QSA_SCORE_CHECK`. Leaves `score` as `qsa_score` wrote it (the caller then writes the chosen kernel's).
-    fn qsa_score_check(&self, q: u64, pool: u64, score: u64, step: u64, rows: usize, nbs: usize, top: usize) -> anyhow::Result<()> {
+    fn qsa_score_check(&self, mode: QsaScoreMode, q: u64, pool: u64, score: u64, step: u64, rows: usize, nbs: usize, top: usize) -> anyhow::Result<()> {
         let p0 = self.raw_get::<i32>(step, 1)?[0] as usize;
         if (p0 + rows) / 4 <= top { return Ok(()); }
-        self.qsa_score_launch(true, q, pool, score, step, 0, rows, nbs, top)?;
+        let selected = if mode == QsaScoreMode::Old { QsaScoreMode::S } else { mode };
+        self.qsa_score_launch(selected, q, pool, score, step, 0, rows, nbs, top)?;
         let new = self.raw_get::<u32>(score, rows * nbs)?;
-        self.qsa_score_launch(false, q, pool, score, step, 0, rows, nbs, top)?;
+        self.qsa_score_launch(QsaScoreMode::Old, q, pool, score, step, 0, rows, nbs, top)?;
         let old = self.raw_get::<u32>(score, rows * nbs)?;
         let topk = |v: &[u32]| -> Vec<usize> {
             // Scores are >= +0, so their bits order as the values; larger first, ties to the lower block (as qsa_select).
@@ -2378,7 +2429,7 @@ impl Gpu {
             diff += a.iter().zip(b).filter(|(x, y)| x != y).count();
             if topk(a) != topk(b) { diff_rows += 1; }
         }
-        crate::say!("qsa_score_check pos {p0} rows {checked}: {diff} of {scores} scores differ from qsa_score, {diff_rows} rows pick a different top-k set");
+        crate::say!("qsa_score_check pos {p0} rows {checked} ({}): {diff} of {scores} scores differ from qsa_score, {diff_rows} rows pick a different top-k set", qsa_score_mode_name(selected));
         Ok(())
     }
 }
@@ -3540,7 +3591,7 @@ impl Backend for Gpu {
                         "attn_prefill_gather: head_dim {hd} with {nh} heads on {nkv} KV heads unsupported (256, group 1/2/4/8/12/16)");
         // Volta without STRATA_GEMM_FMA compiles the mma884 layout (see GATHER_MMA884 in kernels.cu); every other
         // CUDA arch uses the legacy layout. The launch only asks for the layout the compiled kernel reads.
-        let volta_mma = !self.int8_mma && !self.turing && !self.pascal && !gemm_fma() && !llama_numerics();
+        let volta_mma = volta_gather_mma(self.int8_mma, self.turing, self.pascal, gemm_fma(), llama_numerics());
         let smem = if volta_mma { attn_prefill_gather_smem_mma(nh / nkv, hd) } else { attn_prefill_gather_smem_legacy(nh / nkv, hd) };
         anyhow::ensure!(smem <= self.max_smem as usize,
                         "attn_prefill_gather: {smem} B of shared memory, {} allowed", self.max_smem);
@@ -3559,12 +3610,19 @@ impl Backend for Gpu {
     /// reason). Unset or `0` keeps gather disabled; the factor is a heuristic, not a cross-GPU law.
     fn qsa_gather_min(&self, idx_top_k: usize) -> Option<usize> {
         let resolved = resolve_qsa_gather(self.qsa_policy, idx_top_k, self.has_qsa_gather());
-        if let QsaGatherPolicy::Auto { .. } = self.qsa_policy {
+        if let QsaGatherPolicy::Auto { factor } = self.qsa_policy {
             let line = match resolved {
-                Some(t) => format!(
-                    "CUDA QSA gather auto: threshold {t} = idx_top_k {idx_top_k} x factor (heuristic, not a cross-GPU law)"),
+                Some(t) => {
+                    let arch = if volta_gather_mma(self.int8_mma, self.turing, self.pascal, gemm_fma(), llama_numerics()) {
+                        "Volta mma884"
+                    } else {
+                        "legacy layout"
+                    };
+                    format!(
+                        "CUDA QSA gather auto: threshold {t} = idx_top_k {idx_top_k} x factor {factor} ({arch}; heuristic, not a cross-GPU law)")
+                }
                 None if idx_top_k == 0 => "CUDA QSA gather auto: the model has no QSA idx_top_k; gather stays disabled".to_string(),
-                None => format!("CUDA QSA gather auto: idx_top_k {idx_top_k} x factor overflows; gather stays disabled"),
+                None => format!("CUDA QSA gather auto: idx_top_k {idx_top_k} x factor {factor} overflows; gather stays disabled"),
             };
             // Log only on the first successful `set`: `qsa_gather_min` runs per chunk, so a later re-resolve must
             // not repeat the stored line. OnceLock::set returns Err after the first call.
@@ -3663,9 +3721,10 @@ impl Backend for Gpu {
         let prof = crate::gpu_model::pf_prof::active();
         if prof { self.wait()?; }
         let t0 = std::time::Instant::now();
-        if *QSA_SCORE_CHECK && r0 == 0 && rows >= 64 { self.qsa_score_check(q, pool, score, step, rows, nbs, top)?; }
-        // Decode and verify steps (a few rows) keep qsa_score; both kernels give the same bits.
-        self.qsa_score_launch(!*QSA_SCORE_OLD && rows >= 16, q, pool, score, step, r0, rows, nbs, top)?;
+        if *QSA_SCORE_CHECK && r0 == 0 && rows >= 64 { self.qsa_score_check(*QSA_SCORE_MODE, q, pool, score, step, rows, nbs, top)?; }
+        // Decode and verify steps (a few rows) keep qsa_score; every prefill scorer gives the same bits.
+        let mode = if rows >= 16 { *QSA_SCORE_MODE } else { QsaScoreMode::Old };
+        self.qsa_score_launch(mode, q, pool, score, step, r0, rows, nbs, top)?;
         if prof { self.wait()?; crate::gpu_model::pf_prof::add_score(t0.elapsed().as_secs_f64()); }
         launch!(self, "qsa_select", cfg((rows as u32, 1), 1024, 0), score, sel, mask, step, r0 as i32, nbs as i32, top as i32, sst as i32, mw as i32, win as i32);
         Ok(())
@@ -3971,28 +4030,30 @@ mod tests {
 
     #[test]
     fn qsa_gather_policy_parsing() {
-        assert_eq!(super::parse_qsa_gather_policy(None, None).0, QsaGatherPolicy::Disabled);
-        let (_, d) = super::parse_qsa_gather_policy(None, None); assert!(d.is_none());
-        let (p, d) = super::parse_qsa_gather_policy(Some("0"), None);
+        assert_eq!(super::parse_qsa_gather_policy(None, None, 50).0, QsaGatherPolicy::Disabled);
+        let (_, d) = super::parse_qsa_gather_policy(None, None, 8); assert!(d.is_none());
+        let (p, d) = super::parse_qsa_gather_policy(Some("0"), None, 8);
         assert_eq!(p, QsaGatherPolicy::Disabled); assert!(d.is_none());
-        let (p, d) = super::parse_qsa_gather_policy(Some("65536"), None);
+        let (p, d) = super::parse_qsa_gather_policy(Some("65536"), None, 8);
         assert_eq!(p, QsaGatherPolicy::Threshold(65536)); assert!(d.is_none());
-        let (p, _) = super::parse_qsa_gather_policy(Some(" 4096 "), None);
+        let (p, _) = super::parse_qsa_gather_policy(Some(" 4096 "), None, 50);
         assert_eq!(p, QsaGatherPolicy::Threshold(4096));
-        let (p, d) = super::parse_qsa_gather_policy(Some("auto"), None);
+        let (p, d) = super::parse_qsa_gather_policy(Some("auto"), None, 50);
         assert_eq!(p, QsaGatherPolicy::Auto { factor: 50 }); assert!(d.is_none());
-        let (p, _) = super::parse_qsa_gather_policy(Some("auto"), Some("64"));
-        assert_eq!(p, QsaGatherPolicy::Auto { factor: 64 });
+        let (p, d) = super::parse_qsa_gather_policy(Some("auto"), None, 8);
+        assert_eq!(p, QsaGatherPolicy::Auto { factor: 8 }); assert!(d.is_none());
+        let (p, d) = super::parse_qsa_gather_policy(Some("auto"), Some("64"), 8);
+        assert_eq!(p, QsaGatherPolicy::Auto { factor: 64 }); assert!(d.is_none());
         // A numeric threshold keeps precedence over the factor setting.
-        let (p, d) = super::parse_qsa_gather_policy(Some("65536"), Some("garbage"));
+        let (p, d) = super::parse_qsa_gather_policy(Some("65536"), Some("garbage"), 8);
         assert_eq!(p, QsaGatherPolicy::Threshold(65536)); assert!(d.is_none());
         for bad in ["", "-1", "no", "1.5", "99999999999999999999999999"] {
-            let (p, d) = super::parse_qsa_gather_policy(Some(bad), None);
+            let (p, d) = super::parse_qsa_gather_policy(Some(bad), None, 8);
             assert_eq!(p, QsaGatherPolicy::Disabled, "{bad:?}");
             assert!(d.is_some(), "{bad:?} gets a diagnostic");
         }
         for bad in ["0", "-3", "abc", "99999999999999999999999999"] {
-            let (p, d) = super::parse_qsa_gather_policy(Some("auto"), Some(bad));
+            let (p, d) = super::parse_qsa_gather_policy(Some("auto"), Some(bad), 8);
             assert_eq!(p, QsaGatherPolicy::Disabled, "factor {bad:?}");
             assert!(d.is_some(), "factor {bad:?} gets a diagnostic");
         }
@@ -4006,10 +4067,44 @@ mod tests {
         assert_eq!(super::resolve_qsa_gather(QsaGatherPolicy::Threshold(65536), 2048, false), None);
         assert_eq!(super::resolve_qsa_gather(QsaGatherPolicy::Disabled, 2048, true), None);
         assert_eq!(super::resolve_qsa_gather(QsaGatherPolicy::Auto { factor: 50 }, 2048, true), Some(102_400));
+        assert_eq!(super::resolve_qsa_gather(QsaGatherPolicy::Auto { factor: 8 }, 2048, true), Some(16_384));
         assert_eq!(super::resolve_qsa_gather(QsaGatherPolicy::Auto { factor: 1 }, 1, true), Some(1));
         assert_eq!(super::resolve_qsa_gather(QsaGatherPolicy::Auto { factor: 50 }, 0, true), None);
         assert_eq!(super::resolve_qsa_gather(QsaGatherPolicy::Auto { factor: 50 }, usize::MAX, true), None);
         assert_eq!(super::resolve_qsa_gather(QsaGatherPolicy::Auto { factor: usize::MAX }, 2, true), None);
+    }
+
+    /// The `auto` default factor follows the same Volta mma884 predicate as the gather launcher: 8 on Volta
+    /// (`idx_top_k` 2048 -> 16,384), 50 on every other CUDA arch; explicit factor and numeric threshold still win.
+    #[test]
+    fn qsa_gather_auto_default_factor_follows_volta_mma() {
+        let volta = super::volta_gather_mma(false, false, false, false, false);
+        assert!(volta);
+        assert_eq!(super::qsa_gather_auto_factor(volta), 8);
+        let (p, d) = super::parse_qsa_gather_policy(Some("auto"), None, super::qsa_gather_auto_factor(volta));
+        assert!(d.is_none());
+        assert_eq!(p, QsaGatherPolicy::Auto { factor: 8 });
+        assert_eq!(super::resolve_qsa_gather(p, 2048, true), Some(16_384));
+
+        for (int8_mma, turing, pascal, gemm_fma, llama) in [
+            (true, false, false, false, false),
+            (false, true, false, false, false),
+            (false, false, true, false, false),
+            (false, false, false, true, false),
+            (false, false, false, false, true),
+        ] {
+            let volta = super::volta_gather_mma(int8_mma, turing, pascal, gemm_fma, llama);
+            assert!(!volta, "int8_mma={int8_mma} turing={turing} pascal={pascal} gemm_fma={gemm_fma} llama={llama}");
+            assert_eq!(super::qsa_gather_auto_factor(volta), 50);
+            let (p, _) = super::parse_qsa_gather_policy(Some("auto"), None, super::qsa_gather_auto_factor(volta));
+            assert_eq!(p, QsaGatherPolicy::Auto { factor: 50 });
+            assert_eq!(super::resolve_qsa_gather(p, 2048, true), Some(102_400));
+        }
+
+        // Explicit factor 50 still wins on Volta.
+        let (p, _) = super::parse_qsa_gather_policy(Some("auto"), Some("50"), super::qsa_gather_auto_factor(true));
+        assert_eq!(p, QsaGatherPolicy::Auto { factor: 50 });
+        assert_eq!(super::resolve_qsa_gather(p, 2048, true), Some(102_400));
     }
 
 
@@ -4107,7 +4202,7 @@ mod tests {
     /// masked tile path): on Volta the two routes are bit-identical, on other CUDA arches the scalar gather keeps
     /// its documented FP32/f16-rounding tolerance.
     fn gather_bit_exact(gpu: &Gpu) -> bool {
-        !gpu.int8_mma && !gpu.turing && !gpu.pascal && !super::gemm_fma() && !super::llama_numerics()
+        super::volta_gather_mma(gpu.int8_mma, gpu.turing, gpu.pascal, super::gemm_fma(), super::llama_numerics())
     }
 
     /// Qwen4 production shape (head_dim 256, 16 query heads, 2 KV heads, group 8, q4 KV): a 4096-token chunk through
@@ -4728,19 +4823,19 @@ mod tests {
     }
 
     /// M1-T5, CPU-only: the loaded name list drops `gemmi_*`/`gemmis_*` only on a device where kernels.cu compiles
-    /// them out. 627 names today (sm_80), 552 on sm_70.
+    /// them out. 628 names today (sm_80), 553 on sm_70.
     #[test]
     fn kernel_names() {
         let extra = usize::from(cfg!(feature = "cvec"));
         let (sm70, sm80) = (super::kernel_names_with(false, false), super::kernel_names_with(true, false));
-        // Upstream's 624/549 (incl. the later ops) plus the fork's 3 cuBLASLt helpers, deltanet_seq_lb2,
+        // Upstream's 624/549 (incl. the later ops) plus the fork's qsa_score_t, 3 cuBLASLt helpers, deltanet_seq_lb2,
         // deltanet_seq_lb2_pf, conv_seq_l2 and gemm_hmma_iq4_xs, plus the optional cvec kernel.
-        assert_eq!(sm80.len(), 627 + extra);
-        assert_eq!(sm70.len(), 552 + extra);
+        assert_eq!(sm80.len(), 628 + extra);
+        assert_eq!(sm70.len(), 553 + extra);
         assert!(sm70.contains(&"moe_gemv_mxfp4".to_string()));
         assert!(sm80.contains(&"gemmd_mxfp4".to_string()));
         assert!(sm70.iter().any(|n| n == "ink_attn_128_q5"));
-        for n in ["deltanet_seq", "deltanet_seq_lb2", "deltanet_seq_lb2_pf", "conv_seq_l2", "gemm_hmma_iq4_xs"] {
+        for n in ["deltanet_seq", "deltanet_seq_lb2", "deltanet_seq_lb2_pf", "conv_seq_l2", "gemm_hmma_iq4_xs", "qsa_score_t"] {
             assert!(sm70.contains(&n.to_string()), "sm_70 missing {n}");
             assert!(sm80.contains(&n.to_string()), "sm_80 missing {n}");
         }
@@ -4758,10 +4853,10 @@ mod tests {
     fn kernel_names_tu11x_dp4a() {
         let extra = usize::from(cfg!(feature = "cvec"));
         let tu11x = super::kernel_names_with(false, true);
-        assert_eq!(tu11x.len(), 602 + extra); // upstream 595 + 3 fork cuBLASLt dequant kernels + deltanet_seq_lb2 + deltanet_seq_lb2_pf + conv_seq_l2 + gemm_hmma_iq4_xs + optional cvec
+        assert_eq!(tu11x.len(), 603 + extra); // upstream 595 + fork qsa_score_t + 3 cuBLASLt dequant kernels + deltanet_seq_lb2 + deltanet_seq_lb2_pf + conv_seq_l2 + gemm_hmma_iq4_xs + optional cvec
         assert!(tu11x.contains(&"gemmi_q4_k".to_string()));
         assert!(tu11x.contains(&"gemmis_q8_0".to_string()));
-        for n in ["deltanet_seq", "deltanet_seq_lb2", "deltanet_seq_lb2_pf", "conv_seq_l2", "gemm_hmma_iq4_xs"] {
+        for n in ["deltanet_seq", "deltanet_seq_lb2", "deltanet_seq_lb2_pf", "conv_seq_l2", "gemm_hmma_iq4_xs", "qsa_score_t"] {
             assert!(tu11x.contains(&n.to_string()), "tu11x missing {n}");
         }
         assert!(tu11x.iter().all(|n| !n.starts_with("gemmd")),
@@ -4997,9 +5092,35 @@ mod tests {
         assert_eq!(super::MOE_HMMA_SMEM, 65_536);
         assert_eq!(super::dyn_shmem_need("gemm_hmma_iq4_xs"), Some(("gemm_hmma_iq4_xs", super::MOE_HMMA_SMEM)));
         // Every other kernel stays within the 48 KiB default (attn_decode_* maxes out at 16 KiB).
-        for n in ["attn_decode_256", "attn_merge", "gemv_q4_k", "gemm_q2_k", "gemms_q2_k", "quant_q8", "rope_freq"] {
+        for n in ["attn_decode_256", "attn_merge", "gemv_q4_k", "gemm_q2_k", "gemms_q2_k", "quant_q8", "rope_freq", "qsa_score_t"] {
             assert_eq!(super::dyn_shmem_need(n), None, "{n}");
         }
+    }
+
+    /// CPU-only: `STRATA_QSA_SCORE` parsing keeps `s` as the default and falls back to it on unknown values; `old`
+    /// and `tile` select the other prefill scorers. The tile grid aims at four CTAs an SM across row tiles and never
+    /// drops below one column, including partial last row tiles and cards with many SMs.
+    #[test]
+    fn qsa_score_mode_and_tile_grid() {
+        assert_eq!(super::qsa_score_mode_from(None), super::QsaScoreMode::S);
+        assert_eq!(super::qsa_score_mode_from(Some("s")), super::QsaScoreMode::S);
+        assert_eq!(super::qsa_score_mode_from(Some("old")), super::QsaScoreMode::Old);
+        assert_eq!(super::qsa_score_mode_from(Some(" tile ")), super::QsaScoreMode::Tile);
+        assert_eq!(super::qsa_score_mode_from(Some("bogus")), super::QsaScoreMode::S);
+        assert_eq!(super::qsa_score_mode_name(super::QsaScoreMode::Old), "qsa_score");
+        assert_eq!(super::qsa_score_mode_name(super::QsaScoreMode::S), "qsa_score_s");
+        assert_eq!(super::qsa_score_mode_name(super::QsaScoreMode::Tile), "qsa_score_t");
+        // V100: 80 SMs; 64 rows -> 4 row tiles -> 80 columns (320 CTAs = 4/SM).
+        assert_eq!(super::qsa_score_tile_grid(64, 80), (80, 4));
+        assert_eq!(super::qsa_score_tile_grid(16, 80), (320, 1));
+        assert_eq!(super::qsa_score_tile_grid(17, 80), (160, 2));
+        assert_eq!(super::qsa_score_tile_grid(63, 80), (80, 4));
+        assert_eq!(super::qsa_score_tile_grid(1, 80), (320, 1));
+        assert_eq!(super::qsa_score_tile_grid(0, 80), (320, 1));
+        // Non-80-SM cards keep four CTAs/SM across the grid, and a huge row count never divides by zero.
+        assert_eq!(super::qsa_score_tile_grid(64, 132), (132, 4));
+        assert_eq!(super::qsa_score_tile_grid(64, 1), (1, 4));
+        assert_eq!(super::qsa_score_tile_grid(4096, 80), (1, 256));
     }
 
     /// M1-T7, CPU-only: the opt-in value is clamped to the device ceiling minus the static shared memory, and the
