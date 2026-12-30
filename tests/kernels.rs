@@ -4228,6 +4228,98 @@ fn qsa_selection_orders_tied_blocks() {
     }
 }
 
+/// Independent CPU reference for `qsa_select`: top `top` blocks by unsigned score bits (ties to the lower block),
+/// dense rows, sliding-window `lo`, causal tail, cell-list and mask outputs.
+fn qsa_select_cpu_reference(score_bits: &[u32], rows: usize, nbs: usize, p0: usize, top: usize,
+                            sst: usize, mw: usize, win: usize) -> (Vec<i32>, Vec<u32>) {
+    let mut sel = vec![0i32; rows * sst];
+    let mut mask = vec![0u32; rows * mw];
+    for r in 0..rows {
+        let pos = p0 + r;
+        let nb = (pos + 1) / 4;
+        let lo = if win > 0 && pos + 1 > win { (pos + 1 - win + 3) / 4 } else { 0 };
+        let srow = &mut sel[r * sst..(r + 1) * sst];
+        let mrow = &mut mask[r * mw..(r + 1) * mw];
+        if nb - lo <= top {
+            srow[0] = -1;
+            mrow.fill(u32::MAX);
+            continue;
+        }
+        let u = &score_bits[r * nbs..(r + 1) * nbs];
+        let mut blocks = Vec::with_capacity(top);
+        if top > 0 {
+            let mut vals: Vec<u32> = (lo..nb).map(|i| u[i]).collect();
+            vals.select_nth_unstable_by(top - 1, |a, b| b.cmp(a));
+            let thr = vals[top - 1];
+            let mut eq = Vec::new();
+            for i in lo..nb {
+                if u[i] > thr { blocks.push(i); } else if u[i] == thr { eq.push(i); }
+            }
+            let need = top - blocks.len();
+            blocks.extend_from_slice(&eq[..need]);
+            blocks.sort_unstable();
+        }
+        for &b in &blocks { mrow[b >> 5] |= 1u32 << (b & 31); }
+        mrow[nb >> 5] |= 1u32 << (nb & 31);
+        let count = 4 * top + pos + 1 - 4 * nb;
+        srow[0] = count as i32;
+        let mut k = 1;
+        for &b in &blocks { for m in 0..4 { srow[k] = (4 * b + m) as i32; k += 1; } }
+        for p in 4 * nb..=pos { srow[k] = p as i32; k += 1; }
+        assert_eq!(k, 1 + count as usize);
+    }
+    (sel, mask)
+}
+
+/// `qsa_select` cell lists and masks against the CPU top-k reference, cell for cell and bit for bit: random, tied and
+/// zero-threshold scores, a sliding K/V window, dense and mixed rows, partial causal tails at the last block, mask
+/// word boundaries (blocks 31/32, 64 and 4096), and the Qwen4 production 64-row / 250k-block shape.
+#[test]
+fn qsa_select_cell_list_and_mask_match_cpu_topk() {
+    let top = 512usize;
+    let q_all = xs(64 * 512 + 7)[7..].to_vec();
+    let keys = xs(250000 * 128 + 11)[11..].to_vec();
+    let ones = vec![1.0f32; 3 * 512];
+    let tied: Vec<f32> = (0..4096).flat_map(|b| std::iter::repeat_n((b % 50) as f32, 128)).collect();
+    let zeros: Vec<f32> = (0..4096).flat_map(|b| std::iter::repeat_n(if b % 16 == 0 { 1.0f32 } else { -1.0 }, 128)).collect();
+    // (name, q, pool, rows, nbs, p0, top, win)
+    let cases: Vec<(&str, &[f32], Vec<f32>, usize, usize, usize, usize, usize)> = vec![
+        ("random", &q_all[..3 * 512], keys[..4096 * 128].to_vec(), 3, 4096, 4 * 4096 - 3, top, 0),
+        ("window", &q_all[..3 * 512], keys[..4096 * 128].to_vec(), 3, 4096, 4 * 4096 - 3, top, 4 * 3000 + 2),
+        ("dense and mixed", &q_all[..3 * 512], keys[..4096 * 128].to_vec(), 3, 4096, 4 * 512 + 1, top, 0),
+        ("tied", &ones, tied, 3, 4096, 4 * 4096 - 3, top, 0),
+        ("zero threshold", &ones, zeros, 3, 4096, 4 * 4096 - 3, top, 0),
+        ("partial tails", &q_all[..4 * 512], keys[..4096 * 128].to_vec(), 4, 4096, 4 * 4096 - 4, top, 0),
+        ("block boundary 32", &q_all[..4 * 512], keys[..128 * 128].to_vec(), 4, 128, 4 * 32 - 2, 8, 0),
+        ("block boundary 64", &q_all[..3 * 512], keys[..64 * 128].to_vec(), 3, 64, 4 * 64 - 3, 8, 0),
+        ("Qwen4 production shape", &q_all, keys, 64, 250000, 230000, top, 0),
+    ];
+    for (bk, gpu) in common::backends() {
+        let g = &*gpu;
+        for case in &cases {
+            let (name, q, pool, rows, nbs, p0, top, win) = case;
+            let (name, q, pool) = (*name, *q, pool.as_slice());
+            let (rows, nbs, p0, top, win) = (*rows, *nbs, *p0, *top, *win);
+            let sst = 1 + 4 * top + 4;
+            let mw = (nbs + 1).div_ceil(32);
+            let (dq, dp, step) = (up(g, &q[..rows * 512]), up(g, pool), up(g, &[p0 as i32, 0]));
+            let score = g.zeros::<f32>(rows * nbs).unwrap();
+            let sel = g.zeros::<i32>(rows * sst).unwrap();
+            let mask = g.zeros::<u32>(rows * mw).unwrap();
+            g.qsa_select(dq.addr(), dp.addr(), score.addr(), sel.addr(), 0, step.addr(), 0, rows, nbs, top, sst, 0, win, false).unwrap();
+            g.sync().unwrap();
+            let bits = down::<u32>(g, &score);
+            let got_sel = down::<i32>(g, &sel);
+            g.qsa_select(dq.addr(), dp.addr(), score.addr(), 0, mask.addr(), step.addr(), 0, rows, nbs, top, 0, mw, win, false).unwrap();
+            g.sync().unwrap();
+            let got_mask = down::<u32>(g, &mask);
+            let (want_sel, want_mask) = qsa_select_cpu_reference(&bits, rows, nbs, p0, top, sst, mw, win);
+            assert_eq!(got_sel, want_sel, "{bk}: {name}: cell lists differ from the CPU top-k reference");
+            assert_eq!(got_mask, want_mask, "{bk}: {name}: masks differ from the CPU top-k reference");
+        }
+    }
+}
+
 /// The QSA tile skip (CUDA): with a sparse mask the masked prefill loads and walks only the key tiles some row of the
 /// 64-query block can see. The warps skip every other tile anyway, so the output must be the full sweep's to the bit
 /// (`STRATA_QSA_TILE_SKIP=0`). Deep and shallow starts, a chunk that is not a multiple of 64 (padding rows), rows that

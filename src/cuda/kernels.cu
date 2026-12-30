@@ -10764,25 +10764,38 @@ extern "C" __global__ void __launch_bounds__(1024) qsa_select(const float* score
         else if (tid == 0) sel[0] = -1;
         return;
     }
-    // Radix select, 8 bits a pass from the top: thr = the top-th largest bits, kk = how many equal to thr to take.
-    __shared__ int hist[256];
+    // Radix select, 3 passes from the top: digits of 11, 11 and 10 bits (bits 31..21, 20..10, 9..0), covering all
+    // 32 score bits. thr = the top-th largest bits, kk = how many equal to thr to take. One histogram pass fewer
+    // than 4 x 8 bits saves a read of every competing score and a quarter of the histogram atomics.
+    __shared__ int hist[2048];
     __shared__ unsigned sthr;
     __shared__ int skk;
-    unsigned thr = 0, hi = 0;
-    int kk = top;
-    for (int sh = 24; sh >= 0; sh -= 8) {
-        for (int i = tid; i < 256; i += blockDim.x) hist[i] = 0;
-        __syncthreads();
-        for (int i = lo + tid; i < nb; i += blockDim.x) if ((u[i] & hi) == thr) atomicAdd(&hist[(u[i] >> sh) & 255], 1);
-        __syncthreads();
-        if (tid == 0) {
-            int bin = 255;
-            for (; bin > 0 && kk > hist[bin]; bin--) kk -= hist[bin];
-            sthr = thr | (unsigned)bin << sh; skk = kk;
+    unsigned thr = ~0u, hi = 0;  // top == 0 selects no block; ~0u matches the 4-pass walk's final threshold
+    int kk = 0;
+    if (top > 0) {
+        thr = 0; kk = top;
+        for (int pass = 0; pass < 3; pass++) {
+            int sh = pass == 0 ? 21 : pass == 1 ? 10 : 0;
+            int nbins = pass < 2 ? 2048 : 1024;
+            unsigned dmask = (unsigned)(nbins - 1);
+            for (int i = tid; i < nbins; i += blockDim.x) hist[i] = 0;
+            __syncthreads();
+            for (int i = lo + tid; i < nb; i += blockDim.x) if ((u[i] & hi) == thr) atomicAdd(&hist[(u[i] >> sh) & dmask], 1);
+            __syncthreads();
+            // Block scan of the histogram from the top, two bins a thread (1024 threads cover 2048 bins; the 1024-bin
+            // pass leaves the second half idle): the one thread whose bins contain kk finds the threshold bin.
+            int b0 = nbins - 1 - 2 * tid, tot;
+            int h0 = b0 >= 0 ? hist[b0] : 0, h1 = b0 > 0 ? hist[b0 - 1] : 0;
+            int e = block_scan(h0 + h1, &tot);
+            if (e < kk && e + h0 + h1 >= kk) {
+                int rem = kk - e;
+                bool first = rem <= h0;
+                sthr = thr | (unsigned)(first ? b0 : b0 - 1) << sh;
+                skk = first ? rem : rem - h0;
+            }
+            __syncthreads();
+            thr = sthr; kk = skk; hi |= dmask << sh;
         }
-        __syncthreads();
-        thr = sthr; kk = skk; hi |= 255u << sh;
-        __syncthreads();
     }
     if (mw) {
         for (int i = tid; i < mw; i += blockDim.x) mask[i] = 0;

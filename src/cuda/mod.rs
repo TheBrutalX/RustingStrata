@@ -5222,6 +5222,171 @@ mod tests {
         assert_eq!(super::qsa_score_tile_grid(4096, 80), (1, 256));
     }
 
+    /// CPU-only: the old 4 x 8-bit and the new 3-pass 11/11/10-bit radix select pick the same threshold bits and the
+    /// same number of threshold ties to take, over arbitrary 32-bit score patterns, ties and zeros.
+    #[test]
+    fn qsa_select_radix_3pass_matches_4pass() {
+        fn threshold(u: &[u32], top: usize, passes: &[(u32, usize)]) -> (u32, usize) {
+            let (mut thr, mut hi, mut kk) = (0u32, 0u32, top);
+            for &(sh, nbins) in passes {
+                let mut hist = vec![0i32; nbins];
+                for &v in u {
+                    if (v & hi) == thr { hist[((v >> sh) as usize) & (nbins - 1)] += 1; }
+                }
+                let mut bin = nbins - 1;
+                while bin > 0 && kk > hist[bin] as usize { kk -= hist[bin] as usize; bin -= 1; }
+                thr |= (bin as u32) << sh;
+                hi |= ((nbins - 1) as u32) << sh;
+            }
+            (thr, kk)
+        }
+        let old = [(24, 256), (16, 256), (8, 256), (0, 256)];
+        let new = [(21, 2048), (10, 2048), (0, 1024)];
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = || {
+            seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17;
+            (seed >> 16) as u32
+        };
+        let check = |u: &[u32], top: usize, what: &str| {
+            assert!(top > 0 && top <= u.len(), "{what}: top {top} of {}", u.len());
+            let (a, b) = (threshold(u, top, &old), threshold(u, top, &new));
+            assert_eq!(a, b, "{what}: top {top}: old {a:?} != new {b:?}");
+        };
+        for n in [1usize, 2, 31, 32, 33, 255, 256, 257, 1000, 4096] {
+            for kind in 0..4 {
+                let u: Vec<u32> = (0..n).map(|i| match kind {
+                    0 => next(),                                           // arbitrary 32-bit patterns
+                    1 => next() & 0x7fff_ffff,                             // non-negative float bit patterns
+                    2 => [0, 0x3f80_0000, 0x3f80_0000, 0x3fc0_0000, 0x7f7f_ffff][(next() as usize + i) % 5],
+                    _ => if i % 13 == 0 { next() } else { 0 },             // zero threshold with ties
+                }).collect();
+                for &top in &[1usize, 2, 3, 7, 31, 32, 33, 255, 256, 512, 1023, 2047] {
+                    if top <= n { check(&u, top, &format!("n={n} kind={kind}")); }
+                }
+                check(&u, n, &format!("n={n} kind={kind} top=n"));
+            }
+        }
+        let zeros = vec![0u32; 2048];
+        check(&zeros, 512, "all zero");
+        let same = vec![0x3f80_0000u32; 4096];
+        check(&same, 4095, "all equal");
+        let boundary: Vec<u32> = (0..4096u32).map(|i| (i << 21) ^ (i << 10) ^ i).collect();
+        check(&boundary, 512, "digit boundaries");
+        // top == 0: both digit layouts walk every pass to the top bin, leaving threshold ~0u and no ties taken.
+        assert_eq!(threshold(&boundary, 0, &old), threshold(&boundary, 0, &new));
+        assert_eq!(threshold(&boundary, 0, &new), (u32::MAX, 0));
+    }
+
+    /// CPU reference for `qsa_select`: top `top` blocks by unsigned score bits, ties to the lower block, cell-list
+    /// and mask modes, dense rows, sliding-window `lo` and the causal tail.
+    fn qsa_select_cpu(score: &[u32], rows: usize, nbs: usize, p0: usize, r0: usize, top: usize,
+                      sst: usize, mw: usize, win: usize) -> (Vec<i32>, Vec<u32>) {
+        let mut sel = vec![0i32; rows * sst];
+        let mut mask = vec![0u32; rows * mw];
+        for r in 0..rows {
+            let pos = p0 + r0 + r;
+            let nb = (pos + 1) / 4;
+            let lo = if win > 0 && pos + 1 > win { (pos + 1 - win + 3) / 4 } else { 0 };
+            let srow = &mut sel[r * sst..(r + 1) * sst];
+            let mrow = &mut mask[r * mw..(r + 1) * mw];
+            if nb - lo <= top {
+                srow[0] = -1;
+                mrow.fill(u32::MAX);
+                continue;
+            }
+            let u = &score[r * nbs..(r + 1) * nbs];
+            let mut blocks = Vec::with_capacity(top);
+            if top > 0 {
+                let mut vals: Vec<u32> = (lo..nb).map(|i| u[i]).collect();
+                vals.select_nth_unstable_by(top - 1, |a, b| b.cmp(a));
+                let thr = vals[top - 1];
+                let mut eq = Vec::new();
+                for i in lo..nb {
+                    if u[i] > thr { blocks.push(i); } else if u[i] == thr { eq.push(i); }
+                }
+                let need = top - blocks.len();
+                blocks.extend_from_slice(&eq[..need]);
+                blocks.sort_unstable();
+            }
+            for &b in &blocks { mrow[b >> 5] |= 1u32 << (b & 31); }
+            mrow[nb >> 5] |= 1u32 << (nb & 31);
+            let count = 4 * top + pos + 1 - 4 * nb;
+            srow[0] = count as i32;
+            let mut k = 1;
+            for &b in &blocks { for m in 0..4 { srow[k] = (4 * b + m) as i32; k += 1; } }
+            for p in 4 * nb..=pos { srow[k] = p as i32; k += 1; }
+            assert_eq!(k, 1 + count as usize);
+        }
+        (sel, mask)
+    }
+
+    fn qsa_select_raw(gpu: &Gpu, score: u64, sel: u64, mask: u64, step: u64, rows: usize, r0: usize,
+                      nbs: usize, top: usize, sst: usize, mw: usize, win: usize) -> anyhow::Result<()> {
+        launch!(gpu, "qsa_select", cfg((rows as u32, 1), 1024, 0), score, sel, mask, step,
+                r0 as i32, nbs as i32, top as i32, sst as i32, mw as i32, win as i32);
+        Ok(())
+    }
+
+    /// CUDA: `qsa_select`'s 3-pass radix select against an independent CPU top-k reference over arbitrary 32-bit
+    /// score patterns (including bit 31), ties, zeros, dense rows, `win > 0`, partial tails, block/mask word
+    /// boundaries, an `r0` offset and the Qwen4 64-row / 250k-block production shape; both cell lists and masks.
+    #[test]
+    fn cuda_qsa_select_3pass_matches_cpu_reference() {
+        let gpu = match Gpu::new(0) {
+            Ok(gpu) => gpu,
+            Err(e) => { eprintln!("skipping CUDA qsa_select parity test: {e:#}"); return; }
+        };
+        let g: &dyn Backend = &gpu;
+        // (name, rows, nbs, p0, r0, top, win, score kind)
+        let cases: &[(&str, usize, usize, usize, usize, usize, usize, u32)] = &[
+            ("random full bits", 4, 257, 4 * 200 - 5, 0, 32, 0, 0),
+            ("ties", 3, 128, 4 * 128 - 3, 0, 16, 0, 1),
+            ("zero threshold", 2, 96, 4 * 96 - 2, 0, 8, 0, 2),
+            ("partial tails", 8, 64, 4 * 64 - 8, 0, 1, 0, 0),
+            ("dense and mixed", 6, 64, 4 * 4 - 2, 0, 4, 0, 0),
+            ("block boundaries", 4, 128, 4 * 32 - 2, 0, 8, 0, 0),
+            ("last block 64", 3, 64, 4 * 64 - 3, 0, 8, 0, 0),
+            ("window sparse", 3, 128, 4 * 100 - 1, 0, 8, 64, 0),
+            ("window dense", 3, 128, 4 * 100 - 1, 0, 8, 16, 0),
+            ("r0 offset", 2, 64, 4 * 50 - 3, 5, 4, 0, 0),
+            ("top zero", 2, 64, 4 * 10, 0, 0, 0, 0),
+            ("top zero dense", 3, 8, 0, 0, 0, 0, 0),
+            ("Qwen4 production shape", 64, 250000, 230000, 0, 512, 0, 3),
+        ];
+        for &(name, rows, nbs, p0, r0, top, win, kind) in cases {
+            let sst = 1 + 4 * top + 4;
+            let mw = (nbs + 1).div_ceil(32);
+            let mut seed = 0x243f_6a88_85a3_08d3u64 ^ (kind as u64) ^ ((nbs as u64) << 32) ^ (rows as u64);
+            let mut next = || {
+                seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17;
+                (seed >> 16) as u32
+            };
+            let score_bits: Vec<u32> = (0..rows * nbs).map(|i| match kind {
+                0 => next(),
+                1 => [0u32, 0x3f80_0000, 0x3f80_0000, 0x4000_0000, 0x7f7f_ffff][(next() as usize + i) % 5],
+                2 => if i % 13 == 0 { next() & 0x3fff_ffff } else { 0 },
+                _ => if i % 13 == 0 { 0 } else if i % 5 == 0 { 0x3fc0_0000 } else { 0x3f80_0000 | ((next() >> 8) & 0x007f_ff00) },
+            }).collect();
+            let (want_sel, want_mask) = qsa_select_cpu(&score_bits, rows, nbs, p0, r0, top, sst, mw, win);
+            let score = g.alloc(4 * score_bits.len()).unwrap();
+            let step = g.alloc(4).unwrap();
+            g.put(&score_bits, &score, 0).unwrap();
+            g.put(&[p0 as i32], &step, 0).unwrap();
+            let sel = g.zeros::<i32>(rows * sst).unwrap();
+            qsa_select_raw(&gpu, score.addr(), sel.addr(), 0, step.addr(), rows, r0, nbs, top, sst, 0, win).unwrap();
+            g.sync().unwrap();
+            let got_sel = g.get::<i32>(&sel, 0, rows * sst).unwrap();
+            assert_eq!(got_sel, want_sel, "{name}: cell lists differ");
+            let poison = vec![0xa5a5_5a5au32; rows * mw];
+            let mask = g.alloc(4 * poison.len()).unwrap();
+            g.put(&poison, &mask, 0).unwrap();
+            qsa_select_raw(&gpu, score.addr(), 0, mask.addr(), step.addr(), rows, r0, nbs, top, 0, mw, win).unwrap();
+            g.sync().unwrap();
+            let got_mask = g.get::<u32>(&mask, 0, rows * mw).unwrap();
+            assert_eq!(got_mask, want_mask, "{name}: masks differ");
+        }
+    }
+
     /// M1-T7, CPU-only: the opt-in value is clamped to the device ceiling minus the static shared memory, and the
     /// attribute is only touched where the launch needs more than the 48 KiB default.
     #[test]
