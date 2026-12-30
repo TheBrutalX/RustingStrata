@@ -4312,9 +4312,10 @@ pub(super) mod tests {
         let cfg = WeightStreamConfig::async_double();
         let mock = MockHandle(MockGpu::new("cuda", 512 << 20, 512 << 20));
         let budget = compute_budget(&m, &mock, 64, 16, 1, 0, cfg).unwrap();
-        // The HC `hc_write_norm` ticket buffer is chunk-sized (at least HC_CNT): the budget helper tracks it.
+        // The HC `hc_write_norm` ticket buffer is chunk-sized (at least HC_CNT, clamped to ctx): the budget helper tracks it.
         assert_eq!(super::super::hc_cnt_len(&m.cfg, 64, 16), 64);
-        assert_eq!(super::super::hc_cnt_len(&m.cfg, 64, 256), 256);
+        assert_eq!(super::super::hc_cnt_len(&m.cfg, 64, 256), 64);
+        assert_eq!(super::super::hc_cnt_len(&m.cfg, 1024, 256), 256);
         let host_bytes = budget.total_host_bytes(m.ram_estimate(), "cuda").unwrap();
         // The row source governs PLE I/O. Its GGUF table stays outside the packed layer slab.
         for rows in [crate::gguf::PleRows::Ram, crate::gguf::PleRows::Disk] {
