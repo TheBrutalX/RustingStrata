@@ -955,6 +955,13 @@ fn carveout_min(need: usize, optin: usize) -> Option<i32> {
 /// The carveout to set on kernel `name`: `need` is its `dyn_shmem_need` (the launch's dynamic request, `None` for
 /// kernels that use only static shared memory).
 fn carveout_for(name: &str, need: Option<usize>, stat: usize, optin: usize, mode: CarveoutMode) -> Option<i32> {
+    // Volta mma884 gather: request four CTAs of the G=8 layout (23,944 B -> 98% of the 96 KiB V100) even when
+    // STRATA_SMEM_CARVEOUT is off, because the driver default would pick the minimal fitting config (1-2 CTAs/SM).
+    // __launch_bounds__(128, 4) in kernels.cu caps registers at 128 for the same four CTAs; other kernels keep the
+    // mode behavior below.
+    if name == "attn_prefill_gather" {
+        if let Some(p) = carveout(attn_prefill_gather_smem_mma(8, 256), stat, 4, optin) { return Some(p); }
+    }
     if mode == CarveoutMode::Off { return None; }
     let (dynamic, blocks) = match need {
         // hd 128 gains a second resident block at 96 KiB; hd 64 already fits two in the default; hd 256 cannot fit
@@ -4416,6 +4423,108 @@ mod tests {
         }
     }
 
+    /// G=8 q4 gather parity across every segmented-softmax boundary: hand-built cell lists producing segments of
+    /// length 1..8 (packed fast path), 9/12/16/32 and 28 (fallback), adjacent blocks, a tile that would cross a
+    /// 32-cell chunk boundary (meta cut), and zero/negative-zero Q ties. Exact on Volta.
+    #[test]
+    fn cuda_qsa_gather_matches_masked_attention_for_g8_segment_lengths() {
+        let gpu = match Gpu::with_kv_modes(0, 2, 2) {
+            Ok(gpu) => gpu,
+            Err(e) => { eprintln!("skipping CUDA G=8 segment-length gather test: {e:#}"); return; }
+        };
+        let g: &dyn Backend = &gpu;
+        let exact = gather_bit_exact(&gpu);
+        let (hd, nh, nkv, t, step0) = (256usize, 16usize, 2usize, 128usize, 4096usize);
+        let scale = 1.0 / (hd as f32).sqrt();
+        let rows = step0 + t;
+        let sst = 1 + 64 + 4;
+        let mw = (rows.div_ceil(4) + 1).div_ceil(32);
+        let mut sel = vec![0i32; t * sst];
+        let mut mask = vec![0u32; t * mw];
+        let mut seg_lens = Vec::new();
+        for r in 0..t {
+            let pos = step0 + r;
+            let mut blocks: Vec<usize> = Vec::new();
+            match r {
+                4..=7 => blocks.push(1024),
+                8 | 11 => blocks.extend([1024, 1025]),
+                15 => blocks.extend([1024, 1025, 1026]),
+                31 => blocks.extend(1024..1031),
+                111 => blocks.extend((1024..1031).chain(1032..1034)),
+                _ => {}
+            }
+            let mut cells = Vec::new();
+            for b in blocks {
+                for k in 0..4 { cells.push(b * 4 + k); }
+            }
+            let complete = pos / 4;
+            for key in complete * 4..=pos { cells.push(key); }
+            cells.sort_unstable(); cells.dedup();
+            assert!(cells.len() < sst && cells.iter().all(|&k| k <= pos));
+            sel[r * sst] = cells.len() as i32;
+            for (i, key) in cells.iter().copied().enumerate() {
+                sel[r * sst + 1 + i] = key as i32;
+                mask[r * mw + (key >> 7)] |= 1u32 << ((key >> 2) & 31);
+            }
+            if matches!(r, 0..=8 | 11 | 15 | 31 | 111) {
+                let mut lens = Vec::new();
+                let mut start = 0;
+                while start < cells.len() {
+                    let tile = cells[start] / 32;
+                    let mut end = start + 1;
+                    while end < cells.len() && cells[end] / 32 == tile { end += 1; }
+                    lens.push(end - start);
+                    start = end;
+                }
+                seg_lens.push((r, lens));
+            }
+        }
+        // Expected segment lengths: 1..8 on r=0..7, 9 on r=8, 12 on r=11, 16 on r=15, 32 on r=31, 28/8/4 on r=111.
+        assert_eq!(seg_lens.iter().find(|x| x.0 == 7).unwrap().1, vec![8]);
+        assert_eq!(seg_lens.iter().find(|x| x.0 == 8).unwrap().1, vec![9]);
+        assert_eq!(seg_lens.iter().find(|x| x.0 == 11).unwrap().1, vec![12]);
+        assert_eq!(seg_lens.iter().find(|x| x.0 == 15).unwrap().1, vec![16]);
+        assert_eq!(seg_lens.iter().find(|x| x.0 == 31).unwrap().1, vec![32]);
+        assert_eq!(seg_lens.iter().find(|x| x.0 == 111).unwrap().1, vec![28, 8, 4]);
+        let mut seed = 0x5eed_u32;
+        let mut random = || { seed = seed.wrapping_mul(1664525).wrapping_add(1013904223); (seed >> 8) as f32 / 16777216.0 - 0.5 };
+        let qg: Vec<f32> = (0..t * nh * 2 * hd).map(|_| 2.0 * random()).collect();
+        let total = rows * nkv * hd;
+        let kv_k: Vec<f32> = (0..total).map(|_| random() * 2.0).collect();
+        let kv_v: Vec<f32> = (0..total).map(|_| random() * 2.0).collect();
+        let kc = vec![0u16; super::kv_mode_words(2, total, hd)];
+        let vc = vec![0u16; super::kv_mode_words(2, total, hd)];
+        let (gk, gv, ck, cv, gz) = (g.alloc(4 * kv_k.len()).unwrap(), g.alloc(4 * kv_v.len()).unwrap(),
+            g.alloc(2 * kc.len()).unwrap(), g.alloc(2 * vc.len()).unwrap(), g.alloc(4).unwrap());
+        g.put(&kv_k, &gk, 0).unwrap(); g.put(&kv_v, &gv, 0).unwrap(); g.put(&[0i32], &gz, 0).unwrap();
+        g.kv_store(gk.addr(), gv.addr(), ck.addr(), cv.addr(), nkv * hd, rows, gz.addr(), hd).unwrap();
+        let (gqg, gsel, gm, gs) = (g.alloc(4 * qg.len()).unwrap(), g.alloc(4 * sel.len()).unwrap(),
+            g.alloc(4 * mask.len()).unwrap(), g.alloc(4).unwrap());
+        g.put(&qg, &gqg, 0).unwrap(); g.put(&sel, &gsel, 0).unwrap(); g.put(&mask, &gm, 0).unwrap();
+        g.put(&[step0 as i32], &gs, 0).unwrap();
+        let q_rand: Vec<f32> = (0..t * nh * hd).map(|_| random() * 4.0).collect();
+        let q_zero: Vec<f32> = (0..t * nh * hd).map(|i| if i % 2 == 0 { 0.0f32 } else { -0.0f32 }).collect();
+        for (label, q) in [("random", &q_rand), ("signed-zero", &q_zero)] {
+            let (gq, go1, go2) = (g.alloc(4 * q.len()).unwrap(), g.alloc(4 * q.len()).unwrap(), g.alloc(4 * q.len()).unwrap());
+            g.put(q, &gq, 0).unwrap();
+            g.attn_prefill_gather(gq.addr(), ck.addr(), cv.addr(), gqg.addr(), go1.addr(), gs.addr(), t, nh, nkv, hd, scale, gsel.addr(), sst).unwrap();
+            g.attn_prefill_m(gq.addr(), ck.addr(), cv.addr(), gqg.addr(), go2.addr(), gs.addr(), t, nh, nkv, hd, scale, gm.addr(), mw, 0, 0).unwrap();
+            g.sync().unwrap();
+            let gather: Vec<f32> = g.get(&go1, 0, q.len()).unwrap();
+            let masked: Vec<f32> = g.get(&go2, 0, q.len()).unwrap();
+            let (mut max_abs, mut diff_sq, mut ref_sq) = (0.0f64, 0.0f64, 0.0f64);
+            for (a, b) in gather.iter().zip(&masked) {
+                assert!(a.is_finite() && b.is_finite(), "non-finite QSA attention result ({label})");
+                let d = (*a as f64) - (*b as f64);
+                max_abs = max_abs.max(d.abs()); diff_sq += d * d; ref_sq += (*b as f64) * (*b as f64);
+            }
+            let rel_rms = (diff_sq / ref_sq.max(1e-30)).sqrt();
+            eprintln!("CUDA G=8 segment-length gather vs masked ({label}): max_abs={max_abs:.6e}, rel_rms={rel_rms:.6e}");
+            if exact { assert_eq!(max_abs, 0.0, "Volta gather must match masked attention bit for bit ({label})"); }
+            else { assert!(rel_rms < 2e-4 && max_abs < 1e-3, "CUDA G=8 segment gather diverges ({label}): max_abs={max_abs}, rel_rms={rel_rms}"); }
+        }
+    }
+
     /// Compare gathered and masked attention without changing the KV modes of concurrent tests.
     #[test]
     fn cuda_qsa_gather_turbo_pairs_match_masked_attention() {
@@ -4582,6 +4691,28 @@ mod tests {
         };
         let src = if matches!(arch.as_str(), "sm_61" | "sm_75") { super::device_source(kv, kv, false, true) } else { super::source(kv, kv, true) };
         super::ptx(&src, &arch, cc).unwrap_or_else(|e| panic!("{arch} kv {kv} must compile: {e:#}"));
+    }
+
+    /// Targeted full-source NVRTC compile check for issue #281's gather KV modes, one (arch, K, V) per run
+    /// (`STRATA_NVRTC_ARCH`, default sm_70; `STRATA_NVRTC_KV`/`STRATA_NVRTC_KV_V`, default 2 = q4). Ignored because
+    /// a full kernels.cu compile takes minutes; used to check all sm_70 KV modes and turbo pairs on CPU:
+    /// `STRATA_NVRTC_KV=4 STRATA_NVRTC_KV_V=1 cargo test --locked --lib nvrtc_compiles_gather_kv_source -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "slow: full kernels.cu NVRTC compile for one arch and K/V mode pair"]
+    fn nvrtc_compiles_gather_kv_source() {
+        if !super::nvrtc::present() {
+            crate::say!("skipping: NVRTC library not present");
+            return;
+        }
+        let arch = std::env::var("STRATA_NVRTC_ARCH").unwrap_or_else(|_| "sm_70".to_string());
+        let k: u32 = std::env::var("STRATA_NVRTC_KV").ok().and_then(|v| v.parse().ok()).unwrap_or(2);
+        let v: u32 = std::env::var("STRATA_NVRTC_KV_V").ok().and_then(|v| v.parse().ok()).unwrap_or(k);
+        let cc = match arch.as_str() {
+            "sm_61" => (6, 1), "sm_70" => (7, 0), "sm_75" => (7, 5), "sm_80" => (8, 0),
+            _ => panic!("STRATA_NVRTC_ARCH: unknown arch {arch}"),
+        };
+        let src = if matches!(arch.as_str(), "sm_61" | "sm_75") { super::device_source(k, v, false, true) } else { super::source(k, v, true) };
+        super::ptx(&src, &arch, cc).unwrap_or_else(|e| panic!("{arch} K/V {k}/{v} must compile: {e:#}"));
     }
 
     /// Compile-only check of the Turing (sm_75) source: m16n8k8 `mma16816`, 16-key head_dim 256 prefill tile, no m8n8k4.
@@ -5361,6 +5492,18 @@ mod tests {
         assert_eq!(super::carveout_for("attn_prefill_128", Some(hd128), 0, OPTIN, super::CarveoutMode::Policy), Some(82));
         let hd256 = super::attn_prefill_smem(256);
         assert_eq!(super::carveout_for("attn_prefill_256", Some(hd256), 0, OPTIN, super::CarveoutMode::Policy), None);
+        // Volta mma884 gather requests four CTAs of the G=8 layout (4 x 23,944 B <= 96 KiB -> 98%) in every mode,
+        // including the shipped default off, and falls back to the mode decision when the card cannot fit four.
+        let g8 = super::attn_prefill_gather_smem_mma(8, 256);
+        assert_eq!(g8, 23944);
+        assert!(4 * g8 <= 96 << 10);
+        for mode in [super::CarveoutMode::Off, super::CarveoutMode::Policy, super::CarveoutMode::Min] {
+            assert_eq!(super::carveout_for("attn_prefill_gather", Some(super::attn_prefill_gather_smem(16, 256)), 0, OPTIN, mode), Some(98), "{mode:?}");
+        }
+        // A smaller opt-in cannot hold four CTAs; off leaves the driver default and policy keeps the existing 2-CTA
+        // attn_prefill path (G=16 bound, 62% of 96 KiB, here 93% of a 64 KiB ceiling).
+        assert_eq!(super::carveout_for("attn_prefill_gather", Some(super::attn_prefill_gather_smem(16, 256)), 0, 64 << 10, super::CarveoutMode::Off), None);
+        assert_eq!(super::carveout_for("attn_prefill_gather", Some(super::attn_prefill_gather_smem(16, 256)), 0, 64 << 10, super::CarveoutMode::Policy), Some(93));
     }
 
     #[test]
