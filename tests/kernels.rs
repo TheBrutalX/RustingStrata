@@ -3991,8 +3991,13 @@ fn hc_fused_kernels_match_unfused_bits() {
         let gpu = &*gpu;
         let bits = |v: Vec<f32>| v.into_iter().map(f32::to_bits).collect::<Vec<_>>();
         // (nt, clear, with_cnt): `cnt=0` is the prefill `nt > HC_CNT` case; `clear=true, cnt=0` must stay on the
-        // two-kernel fallback because the ticket buffer is required there.
-        for (nt, clear, with_cnt) in [(3, false, true), (3, true, true), (3, false, false), (3, true, false), (65, false, false), (65, true, false)] {
+        // two-kernel fallback because the ticket buffer is required there. `nt=128` with a sized ticket buffer covers
+        // the chunk-sized `hc_cnt` path (`clear=true` fused above the old 64-token limit).
+        for (nt, clear, with_cnt) in [
+            (3, false, true), (3, true, true), (3, false, false), (3, true, false),
+            (65, false, false), (65, true, false), (128, false, true), (128, true, true),
+            (128, false, false), (128, true, false),
+        ] {
             let (r0, o, inj) = (xs(nt * hc * n + 1)[1..].to_vec(), xs(nt * n + 5)[5..].to_vec(), xs(nt * hc + 2)[2..].iter().map(|v| 4.0 * v).collect::<Vec<f32>>());
             let w: Vec<f32> = xs(hc * n + 9)[9..].iter().map(|v| 1.0 + v).collect();
             let (injb, wb) = (up(gpu, &inj), up(gpu, &w));
@@ -4026,6 +4031,109 @@ fn hc_fused_kernels_match_unfused_bits() {
         gpu.hc_mix_q(xnb.addr(), gb.addr(), ob.addr(), n, hc, nt, qb.addr()).unwrap();
         assert_eq!(bits(down(gpu, &oa)), bits(down(gpu, &ob)), "{bk} hc_mix_q out");
         assert_eq!(down::<u8>(gpu, &qa), down::<u8>(gpu, &qb), "{bk} hc_mix_q xq");
+        // xq = 0: hc_mix_q is the plain 8-wide kernel, the same bits as hc_mix.
+        let oc = gpu.zeros::<f32>(nt * n).unwrap();
+        gpu.hc_mix_q(xnb.addr(), gb.addr(), oc.addr(), n, hc, nt, 0).unwrap();
+        assert_eq!(bits(down(gpu, &oa)), bits(down(gpu, &oc)), "{bk} hc_mix_q xq=0 out");
+    }
+}
+
+/// CUDA-only: the HC norm kernels' optional f16 output (`rms_norm_streams_f16` / `hc_write_norm_f16`) matches the
+/// unfused norm plus `x_to_f16` bit for bit, primes the cuBLASLt x scratch with the key `SAME_X` GEMMs look for,
+/// clears the stale cached x keys, and falls back (false, nothing run) when cuBLASLt is off or over the scratch cap.
+#[test]
+fn hc_f16_prime_norm_matches_unfused_bits() {
+    let gpu_own = match Gpu::new(0) {
+        Ok(g) => g,
+        Err(e) => { eprintln!("SKIP: cuda: {e:#}"); return; }
+    };
+    let gpu: &dyn Backend = &gpu_own;
+    let bits = |v: Vec<f32>| v.into_iter().map(f32::to_bits).collect::<Vec<_>>();
+    let cublas_on = std::env::var("STRATA_PREFILL_CUBLAS").ok().is_some_and(|v| {
+        !matches!(v.as_str(), "0" | "off" | "false" | "no" | "auto")
+    }) && Gpu::test_cublaslt_present();
+    let (n, hc, nt, rows) = (64usize, 4usize, 64usize, 16usize);
+    let cols = hc * n;
+    let eps = 1e-6f32;
+    let x = xs(nt * hc * n + 3)[3..].to_vec();
+    let w: Vec<f32> = xs(hc * n + 7)[7..].iter().map(|v| 1.0 + v).collect();
+    let (xb, wb) = (up(gpu, &x), up(gpu, &w));
+    let (oref, onew) = (gpu.zeros::<f32>(nt * hc * n).unwrap(), gpu.zeros::<f32>(nt * hc * n).unwrap());
+    gpu.rms_norm_streams(xb.addr(), wb.addr(), oref.addr(), n, hc, nt, eps, 0).unwrap();
+    let want_h: Vec<u16> = down::<f32>(gpu, &oref).iter().map(|v| half::f16::from_f32(*v).to_bits()).collect();
+    // Stale caches of the same shape/address must be cleared when the norm primes the new x.
+    gpu_own.test_set_q8_key(Some([onew.addr(), cols as u64, nt as u64, cols as u64]));
+    let primed = gpu.rms_norm_streams_f16(xb.addr(), wb.addr(), onew.addr(), n, hc, nt, eps).unwrap();
+    assert_eq!(primed, cublas_on, "rms_norm_streams_f16 priming gate");
+    if !primed {
+        eprintln!("SKIP: cuBLASLt prefill disabled; HC f16 priming falls back to the plain norm");
+        return;
+    }
+    assert_eq!(bits(down(gpu, &onew)), bits(down(gpu, &oref)), "rms_norm_streams_f16 norm bits");
+    {
+        let keys = gpu_own.test_cache_keys();
+        assert_eq!(keys.0, None, "xk cleared by priming");
+        assert_eq!(keys.1, Some([onew.addr(), cols as u64, nt as u64, cols as u64]), "cb.x key primed");
+        assert_eq!(keys.2, None, "q8 key cleared by priming");
+        let xh = gpu_own.test_cublas_x_f16(nt * cols).expect("primed x scratch");
+        assert_eq!(xh, want_h, "xh bits equal x_to_f16(out)");
+
+        // A SAME_X GEMM on the primed rows uses the primed scratch, not the f32 rows: zero the f32 buffer first,
+        // then the output must still equal the GEMM of the norm (`oref`). A !same GEMM clears the primed key.
+        let data = random_tensor(GgmlType::Q8_0, rows, cols, 17);
+        let wt = gpu.upload(&Tensor { ty: GgmlType::Q8_0, rows, cols, data: &data, scale: 0.5 }).unwrap();
+        gpu.put(&vec![0f32; nt * hc * n], &onew, 0).unwrap();
+        let (yref, ynew) = (gpu.zeros::<f32>(nt * rows).unwrap(), gpu.zeros::<f32>(nt * rows).unwrap());
+        let d0 = gpu_own.test_cublas_dispatches();
+        gpu.gemm_dense(&wt, nt, onew.addr(), cols, ynew.addr(), rows, SAME_X).unwrap();
+        assert_eq!(gpu_own.test_cublas_dispatches() - d0, 1, "primed SAME_X GEMM dispatches to cuBLASLt");
+        assert_eq!(gpu_own.test_cache_keys().1, Some([onew.addr(), cols as u64, nt as u64, cols as u64]), "SAME_X keeps the key");
+        gpu.gemm_dense(&wt, nt, oref.addr(), cols, yref.addr(), rows, 0).unwrap();
+        assert_eq!(bits(down(gpu, &ynew)), bits(down(gpu, &yref)), "primed SAME_X GEMM bits");
+        assert_eq!(gpu_own.test_cache_keys().1, Some([oref.addr(), cols as u64, nt as u64, cols as u64]),
+            "a !same GEMM drops the stale primed key and re-primes for its own x");
+    }
+
+    // hc_write_norm_f16: fused write + norm + f16 output matches hc_write + rms_norm_streams, with tickets for
+    // clear=true; clear=true without tickets falls back to false.
+    for (clear, with_cnt) in [(false, false), (true, true), (true, false)] {
+        let (r0, o, inj) = (
+            xs(nt * hc * n + 1)[1..].to_vec(),
+            xs(nt * n + 5)[5..].to_vec(),
+            xs(nt * hc + 2)[2..].iter().map(|v| 4.0 * v).collect::<Vec<f32>>(),
+        );
+        let injb = up(gpu, &inj);
+        let (ra, oa, xa) = (up(gpu, &r0), up(gpu, &o), gpu.zeros::<f32>(nt * hc * n).unwrap());
+        gpu.hc_write(ra.addr(), oa.addr(), injb.addr(), n, hc, nt, clear).unwrap();
+        gpu.rms_norm_streams(ra.addr(), wb.addr(), xa.addr(), n, hc, nt, eps, 0).unwrap();
+        let want_norm = down::<f32>(gpu, &xa);
+        let want_h: Vec<u16> = want_norm.iter().map(|v| half::f16::from_f32(*v).to_bits()).collect();
+        let (rb, ob2, xb2) = (up(gpu, &r0), up(gpu, &o), gpu.zeros::<f32>(nt * hc * n).unwrap());
+        let cnt = with_cnt.then(|| gpu.zeros::<u32>(nt).unwrap());
+        let cnt_addr = cnt.as_ref().map_or(0, |b| b.addr());
+        gpu_own.test_set_q8_key(Some([xb2.addr(), cols as u64, nt as u64, cols as u64]));
+        let ok = gpu.hc_write_norm_f16(rb.addr(), ob2.addr(), injb.addr(), wb.addr(), xb2.addr(), n, hc, nt, clear, eps, cnt_addr, 0).unwrap();
+        let tag = format!("hc_write_norm_f16 clear={clear} cnt={}", with_cnt as u8);
+        let expect = cublas_on && !(clear && !with_cnt);
+        assert_eq!(ok, expect, "{tag}");
+        if ok {
+            assert_eq!(bits(down(gpu, &ra)), bits(down(gpu, &rb)), "{tag} streams");
+            assert_eq!(bits(down(gpu, &xa)), bits(down(gpu, &xb2)), "{tag} norm");
+            assert_eq!(bits(down(gpu, &oa)), bits(down(gpu, &ob2)), "{tag} out");
+            assert_eq!(gpu_own.test_cublas_x_f16(nt * cols).unwrap(), want_h, "{tag} xh");
+            let keys = gpu_own.test_cache_keys();
+            assert_eq!(keys.0, None, "{tag} xk cleared");
+            assert_eq!(keys.1, Some([xb2.addr(), cols as u64, nt as u64, cols as u64]), "{tag} cb.x key");
+            assert_eq!(keys.2, None, "{tag} q8 cleared");
+            if let Some(cnt) = &cnt { assert!(down::<u32>(gpu, cnt).iter().all(|&c| c == 0), "{tag} tickets reset"); }
+        }
+    }
+    // Scratch cap too small: priming declines before launching anything.
+    if cublas_on {
+        gpu_own.test_set_cublas_cap(1);
+        assert!(!gpu.rms_norm_streams_f16(xb.addr(), wb.addr(), onew.addr(), n, hc, nt, eps).unwrap(), "over-cap priming must decline");
+        assert!(!gpu.hc_write_norm_f16(xb.addr(), oref.addr(), wb.addr(), wb.addr(), onew.addr(), n, hc, nt, false, eps, 0, 0).unwrap());
+        gpu_own.test_set_cublas_cap(256 << 20);
     }
 }
 

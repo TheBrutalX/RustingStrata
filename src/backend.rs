@@ -919,6 +919,9 @@ pub trait Backend: Send {
     /// `rms_norm_streams` that also leaves `out` (rows of hc * n) quantized for the int8 GEMM, so the next GEMM with
     /// `SAME_X` on it need not. False (and nothing done, not even the norm) when the backend or the shape does not.
     fn rms_norm_streams_q8(&self, _x: u64, _w: u64, _out: u64, _n: usize, _hc: usize, _nt: usize, _eps: f32) -> anyhow::Result<bool> { Ok(false) }
+    /// `rms_norm_streams` that also leaves `out` (rows of hc * n) as f16 primed for a `SAME_X` GEMM on it (the
+    /// CUDA cuBLASLt path). False (and nothing done, not even the norm) when the backend or the shape does not.
+    fn rms_norm_streams_f16(&self, _x: u64, _w: u64, _out: u64, _n: usize, _hc: usize, _nt: usize, _eps: f32) -> anyhow::Result<bool> { Ok(false) }
     /// Per-stream RMSNorm of nt stacks of hc rows of n (contiguous) with the hc x n gamma `w`. `xq` not 0: the output
     /// also goes there as `quant_xq` writes nt rows of hc * n.
     fn rms_norm_streams(&self, x: u64, w: u64, out: u64, n: usize, hc: usize, nt: usize, eps: f32, xq: u64) -> anyhow::Result<()> {
@@ -1552,6 +1555,10 @@ pub trait Backend: Send {
         self.hc_write(r, out, inj, n, hc, nt, clear)?;
         self.rms_norm_streams(r, w, xn, n, hc, nt, eps, xq)
     }
+    /// `hc_write_norm` that also leaves the norm output (into `xn`) as f16 primed for a `SAME_X` GEMM on it (the
+    /// CUDA cuBLASLt path). False (and nothing done, not even the write/norm) when the backend or shape does not;
+    /// the caller then runs `hc_write_norm`.
+    fn hc_write_norm_f16(&self, _r: u64, _out: u64, _inj: u64, _w: u64, _xn: u64, _n: usize, _hc: usize, _nt: usize, _clear: bool, _eps: f32, _cnt: u64, _xq: u64) -> anyhow::Result<bool> { Ok(false) }
     /// Whether `rms_norm_streams` and `hc_write_norm` write `xq` inside their own launch and `gemvq2_silu` reads it:
     /// the hyper-connection read then asks the norm for it. `n`: the stream width (n_embd).
     fn hc_norm_xq(&self, _n: usize) -> bool { false }

@@ -301,9 +301,14 @@ enum Ffn {
     Moe { router: GpuTensor, shared: Option<Shared>, bias: Option<GpuTensor> },
 }
 
-/// Ticket buffer size for fused `hc_write_norm`: `clear=true` needs one zeroed u32 per token, so more tokens run
-/// the two kernels; `clear=false` never touches the buffer and can fuse any `nt`.
+/// Minimum ticket buffer size for fused `hc_write_norm`: `clear=true` needs one zeroed u32 per token, and the buffer
+/// is sized to the prefill chunk (`chunk.max(HC_CNT)`); chunks larger than the buffer run the two kernels.
 const HC_CNT: usize = 64;
+
+/// Tokens of `hc_write_norm`'s ticket buffer: one zeroed u32 per prefill chunk token, at least `HC_CNT` (0 without HC).
+fn hc_cnt_len(c: &crate::config::ModelConfig, ctx: usize, chunk: usize) -> usize {
+    if c.hc_n > 0 { chunk.min(ctx).max(HC_CNT) } else { 0 }
+}
 
 /// qwen4exp hyper-connection read weights (`{p}norm/down/up/inject.weight`, see `Model::hc_read`).
 struct HcRead { norm: GpuTensor, down: GpuTensor, up: GpuTensor, inject: Option<GpuTensor> }
@@ -1773,7 +1778,7 @@ pub struct GpuModel<'a> {
     /// hc_read, which runs it fused with its norm (`hc_write_norm`): `hc_pend` holds that buffer's address, 0 none.
     hc_defer: std::cell::Cell<bool>,
     hc_pend: std::cell::Cell<u64>,
-    /// `hc_write_norm`'s per-token tickets (HC_CNT zeroed u32, used only by `clear=true`).
+    /// `hc_write_norm`'s per-token tickets (`chunk.max(HC_CNT)` zeroed u32, used only by `clear=true`).
     hc_cnt: Option<Buf>,
     /// Time the CPU worker spent computing missed experts (overlaps GPU work).
     pub cpu_time: Duration,
@@ -3477,7 +3482,7 @@ impl<'a> GpuModel<'a> {
             }
         }
         let moe_layers: Vec<usize> = range.clone().filter(|&il| c.is_moe_layer(il)).collect();
-        let hc_cnt = if c.hc_n > 0 { Some(gpu.zeros::<u32>(HC_CNT)?) } else { None };
+        let hc_cnt = if c.hc_n > 0 { Some(gpu.zeros::<u32>(hc_cnt_len(c, ctx, chunk))?) } else { None };
         let host_exp = if cache.is_some() && !moe_layers.is_empty() { HostShare::new(m, &*gpu, &moe_layers)? } else { None };
         let worker = if !moe_layers.is_empty() { Some(CpuWorker::new(m, &*gpu, moe_layers)?) } else { None };
         // R3a: prefetch the next layer's experts predicted by the previous token's routing there. Disabled on gfx11xx/iGPU
@@ -8587,30 +8592,50 @@ impl<'a> GpuModel<'a> {
         let xq = if !a.gemm && hr.inject.is_some() && g.hc_norm_xq(ne) { a.xnq } else { 0 };
         // Prefill GEMMs on HIP: the norm also leaves xn quantized for the int8 GEMMs (`down`, then `inj` with SAME_X).
         // Keep the separate write + q8 norm for every chunk size: the fused kernel has no q8 output.
+        // Prefill GEMMs on CUDA: the norm can also leave xn as f16 primed for the cuBLASLt GEMMs (`down`, then `inj`
+        // with SAME_X); when it cannot (cuBLASLt off, capture, shape/cap, float weights), the plain norm runs.
         let hip_gemm = a.gemm && g.name() == "hip";
+        let f16_gemm = a.gemm && hr.inject.is_some() && !hr.down.ty.float_x();
         let mut xq_done = false;
+        let mut f16_done = false;
         match pre {
             Some((out, clear)) => {
-                let cnt = self.hc_cnt.as_ref().filter(|_| nt <= HC_CNT).map_or(0, |b| b.addr());
+                let cnt = self.hc_cnt.as_ref().filter(|b| nt <= b.len() / 4).map_or(0, |b| b.addr());
                 if hip_gemm {
                     g.hc_write(r, out, a.inj, ne, hc, nt, clear)?;
                     xq_done = g.rms_norm_streams_q8(r, hr.norm.ptr, a.xn, ne, hc, nt, c.eps)?;
                     if !xq_done { g.rms_norm_streams(r, hr.norm.ptr, a.xn, ne, hc, nt, c.eps, 0)?; }
                 } else {
-                    g.hc_write_norm(r, out, a.inj, hr.norm.ptr, a.xn, ne, hc, nt, clear, c.eps, cnt, xq)?
+                    if f16_gemm {
+                        f16_done = g.hc_write_norm_f16(r, out, a.inj, hr.norm.ptr, a.xn, ne, hc, nt, clear, c.eps, cnt, xq)?;
+                    }
+                    if !f16_done {
+                        g.hc_write_norm(r, out, a.inj, hr.norm.ptr, a.xn, ne, hc, nt, clear, c.eps, cnt, xq)?
+                    }
                 }
             }
             None => {
-                if hip_gemm { xq_done = g.rms_norm_streams_q8(r, hr.norm.ptr, a.xn, ne, hc, nt, c.eps)?; }
-                if !xq_done { g.rms_norm_streams(r, hr.norm.ptr, a.xn, ne, hc, nt, c.eps, xq)?; }
+                if hip_gemm {
+                    xq_done = g.rms_norm_streams_q8(r, hr.norm.ptr, a.xn, ne, hc, nt, c.eps)?;
+                    if !xq_done { g.rms_norm_streams(r, hr.norm.ptr, a.xn, ne, hc, nt, c.eps, 0)?; }
+                } else {
+                    if f16_gemm {
+                        f16_done = g.rms_norm_streams_f16(r, hr.norm.ptr, a.xn, ne, hc, nt, c.eps)?;
+                    }
+                    if !f16_done {
+                        g.rms_norm_streams(r, hr.norm.ptr, a.xn, ne, hc, nt, c.eps, xq)?;
+                    }
+                }
             }
         }
         let mut silu_done = false;
         match &hr.inject {
             Some(inj) if a.gemm => {
-                g.gemm_dense(&hr.down, nt, a.xn, d, a.lo, c.hc_rank, if xq_done { crate::backend::SAME_X } else { 0 })?;
-                // a.xn is still the rows `down` quantized: HIP and Vulkan int8 GEMMs keep them (CUDA's launches stay as they were).
-                g.gemm_dense(inj, nt, a.xn, d, a.inj, hc, if matches!(g.name(), "hip" | "vulkan") { crate::backend::SAME_X } else { 0 })?;
+                let down_act = if xq_done || f16_done { crate::backend::SAME_X } else { 0 };
+                g.gemm_dense(&hr.down, nt, a.xn, d, a.lo, c.hc_rank, down_act)?;
+                // a.xn still holds the rows `down` read: HIP/Vulkan int8 GEMMs keep them, and CUDA's `inj` reuses
+                // the primed f16 (or the conversion `down` made).
+                g.gemm_dense(inj, nt, a.xn, d, a.inj, hc, crate::backend::SAME_X)?;
             }
             Some(inj) if g.gemvq2_silu(&hr.down, inj, a.xn, xq, a.lo, a.inj, 1.0 / hc as f32, nt)? => silu_done = true,
             Some(inj) => {

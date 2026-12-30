@@ -1341,6 +1341,16 @@ impl GpuModel<'_> {
         let ple_rows = pf.ple_rows;
         let ha = HcAt { xn: at(l.xn), xnq: 0, lo: at(l.lo), hg: at(l.hg), inj: at(l.inj), h, hq: 0, emb: at(l.emb), pk: at(l.pk), pq: at(l.pq), pg: at(l.pg),
                         pn: at(l.pn), pv: at(l.pv), gemm: true };
+        // The end-of-FFN stream write (`out`, `clear`) is deferred into the next layer's pre-attention `hc_read`, which
+        // runs it fused with that layer's norm (`hc_write_norm`); every other reader of `x` flushes it first.
+        let mut hc_pending: Option<(u64, bool)> = None;
+        macro_rules! flush_hc {
+            () => {
+                if let Some((out, clear)) = hc_pending.take() {
+                    g.hc_write(x, out, ha.inj, ne, c.hc_n, t, clear)?;
+                }
+            };
+        }
         let (dk, nk, nv) = (c.ssm_d_state, c.ssm_n_group, c.ssm_dt_rank);
         let (dv, channels) = (c.ssm_dv(), c.ssm_d_inner + 2 * nk * dk);
         let (hd, nh, nkv) = (c.head_dim, c.n_head, c.n_head_kv);
@@ -1444,6 +1454,7 @@ impl GpuModel<'_> {
                 self.begin_stream_layer(il)?;
                 if let (Some(pff), Some(eg)) = (&pf.feat, self.mtp.as_ref().and_then(|mh| mh.eagle.as_ref()).filter(|_| fill)) {
                     if let Some(idx) = eg.cfg.extract_layers.iter().position(|&el| el == il) {
+                        flush_hc!();
                         for r in 0..t {
                             g.dtod(&pf.slab, 4 * r * ne, pff, 4 * (r * 3 + idx) * ne, 4 * ne)?;
                         }
@@ -1451,6 +1462,7 @@ impl GpuModel<'_> {
                 }
             }
             if let Some(mh) = mtp.filter(|_| il == c.n_layer && c.hc_n > 0) {
+                flush_hc!();
                 // Hyper-connections: every stream of the stack before each token is projected on its own from
                 // [enorm(embed), hnorm(stream)] (`mtp_forward`), in place: output row r is token skip + r, whose
                 // stack is row skip + r - 1 (row 0 of `x` before the chunk when skip = 0).
@@ -1486,6 +1498,7 @@ impl GpuModel<'_> {
                 step += 8;
                 rope += 8;
             } else if let Some(mh) = mtp.filter(|_| il == c.n_layer) {
+                flush_hc!();
                 // Its entry for token i pairs the token with the hidden state before it (`mtp_run`): h gets the last
                 // hidden state of the previous chunk, then rows 0..t - 1; the first token of the sequence has none.
                 let skip = (self.pos == 0) as usize;
@@ -1513,8 +1526,9 @@ impl GpuModel<'_> {
             // A batched step (`rows`) may take the decode GEMM; one request keeps the prefill GEMM's bits.
             let bf = if rows.is_some() { BATCHED } else { 0 };
             let (mx, mact) = if c.hc_n > 0 || ly.mhc.is_some() { (at(l.mix), 0) } else { (x, 2) };
-            if let Some(pl) = &ly.ple { self.ple(pl, x, step, t, &ha, ple_rows)?; }
+            if let Some(pl) = &ly.ple { flush_hc!(); self.ple(pl, x, step, t, &ha, ple_rows)?; }
             if let Some((mk, mhc_a, _)) = &ly.mhc {
+                flush_hc!();
                 let s = c.mhc_streams;
                 let md = s * ne;
                 let ones = self.mhc_ones.as_ref().unwrap().addr();
@@ -1531,8 +1545,8 @@ impl GpuModel<'_> {
                 g.rms_norm(h, ne, ly.attn_norm.as_ref().unwrap().ptr, h, ne, ne, t, eps)?;
             } else {
                 match (&ly.attn_norm, &ly.hc) {
-                    (Some(an), _) => g.rms_norm(x, ne, an.ptr, h, ne, ne, t, eps)?,
-                    (None, Some(hr)) => self.hc_read(&hr[0], x, t, &ha, None)?,
+                    (Some(an), _) => { flush_hc!(); g.rms_norm(x, ne, an.ptr, h, ne, ne, t, eps)?; }
+                    (None, Some(hr)) => self.hc_read(&hr[0], x, t, &ha, hc_pending.take())?,
                     _ => unreachable!(),
                 }
             }
@@ -1762,7 +1776,7 @@ impl GpuModel<'_> {
                         }
                     } else if ly.hc.is_some() {
                         g.gemm_dense(down, t, at(l.ge), c.n_ff, at(l.mo), ne, 0)?;
-                        g.hc_write(x, at(l.mo), at(l.inj), ne, c.hc_n, t, false)?;
+                        hc_pending = Some((at(l.mo), false));
                     } else {
                         g.gemm_dense(down, t, at(l.ge), c.n_ff, x, ne, 2 | bf)?;
                     }
@@ -2085,11 +2099,15 @@ impl GpuModel<'_> {
                         }
                     }
                     g.moe_combine_seq(fx, at(l.ye), at(l.wts), pf.ints.addr() + 4 * (2 * n * k) as u64, k, sh, sg, ne, t)?;
-                    if ly.hc.is_some() { g.hc_write(x, fx, at(l.inj), ne, c.hc_n, t, true)?; }
+                    if ly.hc.is_some() {
+                        if ly.mhc.is_none() { hc_pending = Some((fx, true)); }
+                        else { g.hc_write(x, fx, at(l.inj), ne, c.hc_n, t, true)?; }
+                    }
                 }
             }
             #[cfg(feature = "cvec")]
             if let Some(cv) = &self.cvec && cv.covers(il) {
+                flush_hc!();
                 let (on_addr, on_stride) = cv.active_on(rows.is_some());
                 let (target, hc_streams) = match &ly.mhc {
                     Some((mk, _, _)) if mk & 2 == 0 => (at(l.hg), c.mhc_streams),
@@ -2099,18 +2117,21 @@ impl GpuModel<'_> {
                 g.cvec_apply(target, cv.dir.addr(), cv.s.addr(), on_addr, cv.mode, il as i32, ne, hc_streams, t, on_stride)?;
             }
             pp.mark(&**g, pf_prof::MOE)?;
+            if trace { flush_hc!(); }
             probe(&mut tr, "| ffn", &pf.slab, x, d, t)?;
             if trace { crate::say!("nan-trace pos {} layer {il}:{tr}", self.pos); tr.clear(); }
             if il < c.n_layer {
                 self.finish_stream_layer(il)?;
                 if let (Some(dff), Some(df)) = (&pf.dflash_feat, self.dflash.as_ref()) {
                     if let Some(idx) = df.cfg.target_layer_ids.iter().position(|&tl| tl == il) {
+                        flush_hc!();
                         g.dflash_capture(&pf.slab, dff, &df.dfg, &df.dfm, ne, c.hc_n, t, idx, df.cfg.target_layer_ids.len())?;
                     }
                 }
             }
             g.kick()?;
         }
+        flush_hc!();
         if let Some((timer, cpu_time)) = pending_timing {
             self.cpu_frac = adjust_cpu_frac(self.cpu_frac, cpu_time, timer.elapsed()?);
         }
@@ -2434,6 +2455,10 @@ mod tests {
         ops: std::sync::Arc<AtomicUsize>,
         dtoh_count: std::sync::Arc<AtomicUsize>,
         quota: std::sync::Arc<KvQuota>,
+        /// Whether the stub's `*_f16` HC norm methods report a primed f16 x (the CUDA cuBLASLt path).
+        prime_f16: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        /// Ordered kernel names/arguments for HC ordering tests.
+        op_log: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
     }
     impl StubControl {
         fn live_bytes(&self) -> usize { self.live.load(Ordering::Relaxed) }
@@ -2486,6 +2511,10 @@ mod tests {
         fn kv_stats(&self) -> KvQuotaStats { self.quota.stats() }
         /// Device→host copies recorded by the stub (proves over-cap preflight avoids copying).
         fn dtoh_count(&self) -> usize { self.dtoh_count.load(Ordering::Relaxed) }
+        /// Make `rms_norm_streams_f16` / `hc_write_norm_f16` report a primed f16 x (the CUDA cuBLASLt path).
+        fn set_prime_f16(&self, on: bool) { self.prime_f16.store(on, Ordering::Relaxed); }
+        fn op_log(&self) -> Vec<String> { self.op_log.lock().unwrap().clone() }
+        fn clear_op_log(&self) { self.op_log.lock().unwrap().clear(); }
     }
 
     struct StubBackend {
@@ -2507,10 +2536,13 @@ mod tests {
         ops: std::sync::Arc<AtomicUsize>,
         dtoh_count: std::sync::Arc<AtomicUsize>,
         quota: std::sync::Arc<KvQuota>,
+        prime_f16: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        op_log: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
     }
 
     impl StubBackend {
         fn new() -> Box<dyn Backend> { Self::new_with_control().0 }
+        fn log(&self, s: impl Into<String>) { self.op_log.lock().unwrap().push(s.into()); }
         fn new_with_control() -> (Box<dyn Backend>, StubControl) {
             let live = std::sync::Arc::new(AtomicUsize::new(0));
             let ceiling = std::sync::Arc::new(AtomicUsize::new(0));
@@ -2529,6 +2561,8 @@ mod tests {
             let ops = std::sync::Arc::new(AtomicUsize::new(0));
             let dtoh_count = std::sync::Arc::new(AtomicUsize::new(0));
             let quota = std::sync::Arc::new(KvQuota::default());
+            let prime_f16 = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let op_log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
             let backend = Box::new(StubBackend {
                 next_addr: AtomicU64::new(0x1000),
                 live: std::sync::Arc::clone(&live),
@@ -2548,9 +2582,12 @@ mod tests {
                 ops: std::sync::Arc::clone(&ops),
                 dtoh_count: std::sync::Arc::clone(&dtoh_count),
                 quota: std::sync::Arc::clone(&quota),
+                prime_f16: std::sync::Arc::clone(&prime_f16),
+                op_log: std::sync::Arc::clone(&op_log),
             });
             (backend, StubControl { live, ceiling, fail_min, fail_once_min, mem_free, pool_cached, alloc_limit,
-                trim_fail, trim_log, driver_free_unknown, trim_capable, track_live, base_live, alloc_log, ops, dtoh_count, quota })
+                trim_fail, trim_log, driver_free_unknown, trim_capable, track_live, base_live, alloc_log, ops, dtoh_count, quota,
+                prime_f16, op_log })
         }
 
         /// Raw driver-free bytes: the reported `mem_free`, minus net allocations since tracking started. The
@@ -2670,6 +2707,7 @@ mod tests {
         fn int8_gemm(&self, _ty: GgmlType) -> bool { false }
         fn gemm_dense(&self, _w: &GpuTensor, n: usize, _x: u64, _xs: usize, _y: u64, _ys: usize, _act: i32) -> anyhow::Result<()> {
             self.ops.fetch_add(1, Ordering::Relaxed);
+            self.log(format!("gemm_dense rows={} cols={} n={n} act={_act}", _w.rows, _w.cols));
             anyhow::ensure!(n > 0, "launch gemm_dense: zero rows");
             Ok(())
         }
@@ -2689,6 +2727,15 @@ mod tests {
             anyhow::ensure!(r > 0, "launch rms_norm: zero rows");
             Ok(())
         }
+        fn rms_norm_streams(&self, _x: u64, _w: u64, _out: u64, n: usize, hc: usize, nt: usize, _eps: f32, xq: u64) -> anyhow::Result<()> {
+            self.ops.fetch_add(1, Ordering::Relaxed);
+            self.log(format!("rms_norm_streams n={n} hc={hc} nt={nt} xq={xq}"));
+            Ok(())
+        }
+        fn rms_norm_streams_f16(&self, _x: u64, _w: u64, _out: u64, n: usize, hc: usize, nt: usize, _eps: f32) -> anyhow::Result<bool> {
+            self.log(format!("rms_norm_streams_f16 n={n} hc={hc} nt={nt}"));
+            Ok(self.prime_f16.load(Ordering::Relaxed))
+        }
         fn hc_silu(&self, _x: u64, _sc: f32, n: usize) -> anyhow::Result<()> {
             anyhow::ensure!(n > 0, "launch hc_silu: zero elements");
             Ok(())
@@ -2697,9 +2744,19 @@ mod tests {
             anyhow::ensure!(nt > 0, "launch hc_mix: zero rows");
             Ok(())
         }
-        fn hc_write(&self, _r: u64, _out: u64, _inj: u64, _n: usize, _hc: usize, nt: usize, _clear: bool) -> anyhow::Result<()> {
+        fn hc_write(&self, _r: u64, _out: u64, _inj: u64, _n: usize, _hc: usize, nt: usize, clear: bool) -> anyhow::Result<()> {
+            self.log(format!("hc_write nt={nt} clear={clear}"));
             anyhow::ensure!(nt > 0, "launch hc_write: zero rows");
             Ok(())
+        }
+        fn hc_write_norm(&self, _r: u64, _out: u64, _inj: u64, _w: u64, _xn: u64, _n: usize, _hc: usize, nt: usize, clear: bool, _eps: f32, cnt: u64, _xq: u64) -> anyhow::Result<()> {
+            self.log(format!("hc_write_norm nt={nt} clear={clear} cnt={cnt}"));
+            anyhow::ensure!(nt > 0, "launch hc_write_norm: zero rows");
+            Ok(())
+        }
+        fn hc_write_norm_f16(&self, _r: u64, _out: u64, _inj: u64, _w: u64, _xn: u64, _n: usize, _hc: usize, nt: usize, clear: bool, _eps: f32, cnt: u64, _xq: u64) -> anyhow::Result<bool> {
+            self.log(format!("hc_write_norm_f16 nt={nt} clear={clear} cnt={cnt}"));
+            Ok(self.prime_f16.load(Ordering::Relaxed))
         }
         #[cfg(feature = "cvec")]
         fn cvec_apply(&self, _r: u64, _dir: u64, _s: u64, _on: u64, _mode: i32, _layer: i32, _n: usize, _hc: usize, _nt: usize, _on_stride: i32) -> anyhow::Result<()> { Ok(()) }
@@ -6695,6 +6752,10 @@ mod tests {
     }
 
     fn write_tiny_mtp_gguf(tag: &str, hc_n: usize) -> TempFile {
+        write_tiny_hc_gguf(tag, hc_n, 1, true, false)
+    }
+
+    fn write_tiny_hc_gguf(tag: &str, hc_n: usize, n_layer: usize, mtp: bool, dense_ffn: bool) -> TempFile {
         let mut kvs = Vec::new();
         let w_s = |b: &mut Vec<u8>, s: &str| { b.extend((s.len() as u64).to_le_bytes()); b.extend(s.as_bytes()); };
         let w_kv = |b: &mut Vec<u8>, k: &str, t: u32, p: &[u8]| { w_s(b, k); b.extend(t.to_le_bytes()); b.extend(p); };
@@ -6704,8 +6765,8 @@ mod tests {
         let mut kv_n = 0u64;
         let mut push_kv = |k: &str, t: u32, p: &[u8]| { w_kv(&mut kvs, k, t, p); kv_n += 1; };
         push_kv("general.architecture", 8, &arch_v);
-        push_kv(&format!("{arch}.block_count"), 4, &2u32.to_le_bytes());
-        push_kv(&format!("{arch}.nextn_predict_layers"), 4, &1u32.to_le_bytes());
+        push_kv(&format!("{arch}.block_count"), 4, &((n_layer + usize::from(mtp)) as u32).to_le_bytes());
+        if mtp { push_kv(&format!("{arch}.nextn_predict_layers"), 4, &1u32.to_le_bytes()); }
         push_kv(&format!("{arch}.embedding_length"), 4, &64u32.to_le_bytes());
         push_kv(&format!("{arch}.feed_forward_length"), 4, &64u32.to_le_bytes());
         push_kv(&format!("{arch}.attention.head_count"), 4, &1u32.to_le_bytes());
@@ -6713,9 +6774,11 @@ mod tests {
         push_kv(&format!("{arch}.attention.key_length"), 4, &64u32.to_le_bytes());
         push_kv(&format!("{arch}.attention.layer_norm_rms_epsilon"), 6, &1e-6f32.to_le_bytes());
         if hc_n > 0 {
-            push_kv(&format!("{arch}.expert_count"), 4, &2u32.to_le_bytes());
-            push_kv(&format!("{arch}.expert_used_count"), 4, &1u32.to_le_bytes());
-            push_kv(&format!("{arch}.expert_feed_forward_length"), 4, &64u32.to_le_bytes());
+            if !dense_ffn {
+                push_kv(&format!("{arch}.expert_count"), 4, &2u32.to_le_bytes());
+                push_kv(&format!("{arch}.expert_used_count"), 4, &1u32.to_le_bytes());
+                push_kv(&format!("{arch}.expert_feed_forward_length"), 4, &64u32.to_le_bytes());
+            }
             push_kv(&format!("{arch}.hyper_connection.count"), 4, &(hc_n as u32).to_le_bytes());
             push_kv(&format!("{arch}.hyper_connection.low_rank"), 4, &16u32.to_le_bytes());
         }
@@ -6723,59 +6786,71 @@ mod tests {
         let mut hdr = Vec::new();
         let mut body = Vec::new();
         let mut t_n = 0u64;
-        let mut add_t = |name: &str, dims: &[u64]| {
+        let mut add_raw = |name: &str, dims: &[u64], ty: u32| {
             w_s(&mut hdr, name);
             hdr.extend((dims.len() as u32).to_le_bytes());
             for &d in dims { hdr.extend(d.to_le_bytes()); }
-            hdr.extend(0u32.to_le_bytes()); // F32
+            hdr.extend(ty.to_le_bytes());
             hdr.extend((body.len() as u64).to_le_bytes());
             let n: usize = dims.iter().product::<u64>() as usize;
-            body.resize(body.len() + n * 4, 0);
+            let bytes = if ty == 8 { n / 32 * 34 } else { n * 4 };
+            body.resize(body.len() + bytes, 0);
             while body.len() % 32 != 0 { body.push(0); }
             t_n += 1;
         };
-        let add_hc = |add: &mut dyn FnMut(&str, &[u64]), p: &str| {
+        macro_rules! add_t { ($name:expr, $dims:expr) => { add_raw($name, $dims, 0) }; }
+        let add_hc = |add: &mut dyn FnMut(&str, &[u64], u32), p: &str| {
             let d = (hc_n * 64) as u64;
-            add(&format!("{p}norm.weight"), &[d]);
-            add(&format!("{p}down.weight"), &[d, 16]);
-            add(&format!("{p}up.weight"), &[16, d]);
+            add(&format!("{p}norm.weight"), &[d], 0);
+            add(&format!("{p}down.weight"), &[d, 16], 8);
+            add(&format!("{p}up.weight"), &[16, d], 0);
+            add(&format!("{p}inject.weight"), &[d, hc_n as u64], 8);
         };
 
-        add_t("token_embd.weight", &[64, 16]);
-        add_t("output.weight", &[64, 16]);
-        add_t("output_norm.weight", &[64]);
+        add_t!("token_embd.weight", &[64, 16]);
+        add_t!("output.weight", &[64, 16]);
+        add_t!("output_norm.weight", &[64]);
         if hc_n > 0 {
-            add_hc(&mut add_t, "output_hc_");
+            add_hc(&mut add_raw, "output_hc_");
         }
-        for il in 0..2 {
+        for il in 0..n_layer + usize::from(mtp) {
             if hc_n > 0 {
-                add_hc(&mut add_t, &format!("blk.{il}.hc_attn_"));
-                add_hc(&mut add_t, &format!("blk.{il}.hc_ffn_"));
-                add_t(&format!("blk.{il}.ffn_gate_inp.weight"), &[64, 2]);
-                add_t(&format!("blk.{il}.ffn_gate_exps.weight"), &[64, 64, 2]);
-                add_t(&format!("blk.{il}.ffn_up_exps.weight"), &[64, 64, 2]);
-                add_t(&format!("blk.{il}.ffn_down_exps.weight"), &[64, 64, 2]);
+                add_hc(&mut add_raw, &format!("blk.{il}.hc_attn_"));
+                add_hc(&mut add_raw, &format!("blk.{il}.hc_ffn_"));
+                if dense_ffn {
+                    add_t!(&format!("blk.{il}.ffn_gate.weight"), &[64, 64]);
+                    add_t!(&format!("blk.{il}.ffn_up.weight"), &[64, 64]);
+                    add_t!(&format!("blk.{il}.ffn_down.weight"), &[64, 64]);
+                } else {
+                    add_t!(&format!("blk.{il}.ffn_gate_inp.weight"), &[64, 2]);
+                    add_t!(&format!("blk.{il}.ffn_gate_exps.weight"), &[64, 64, 2]);
+                    add_t!(&format!("blk.{il}.ffn_up_exps.weight"), &[64, 64, 2]);
+                    add_t!(&format!("blk.{il}.ffn_down_exps.weight"), &[64, 64, 2]);
+                }
             } else {
-                add_t(&format!("blk.{il}.attn_norm.weight"), &[64]);
-                add_t(&format!("blk.{il}.ffn_norm.weight"), &[64]);
-                add_t(&format!("blk.{il}.ffn_gate.weight"), &[64, 64]);
-                add_t(&format!("blk.{il}.ffn_up.weight"), &[64, 64]);
-                add_t(&format!("blk.{il}.ffn_down.weight"), &[64, 64]);
+                add_t!(&format!("blk.{il}.attn_norm.weight"), &[64]);
+                add_t!(&format!("blk.{il}.ffn_norm.weight"), &[64]);
+                add_t!(&format!("blk.{il}.ffn_gate.weight"), &[64, 64]);
+                add_t!(&format!("blk.{il}.ffn_up.weight"), &[64, 64]);
+                add_t!(&format!("blk.{il}.ffn_down.weight"), &[64, 64]);
             }
-            add_t(&format!("blk.{il}.attn_q_norm.weight"), &[64]);
-            add_t(&format!("blk.{il}.attn_k_norm.weight"), &[64]);
-            add_t(&format!("blk.{il}.attn_q.weight"), &[64, 64]);
-            add_t(&format!("blk.{il}.attn_k.weight"), &[64, 64]);
-            add_t(&format!("blk.{il}.attn_v.weight"), &[64, 64]);
-            add_t(&format!("blk.{il}.attn_output.weight"), &[64, 64]);
+            add_t!(&format!("blk.{il}.attn_q_norm.weight"), &[64]);
+            add_t!(&format!("blk.{il}.attn_k_norm.weight"), &[64]);
+            add_t!(&format!("blk.{il}.attn_q.weight"), &[64, 64]);
+            add_t!(&format!("blk.{il}.attn_k.weight"), &[64, 64]);
+            add_t!(&format!("blk.{il}.attn_v.weight"), &[64, 64]);
+            add_t!(&format!("blk.{il}.attn_output.weight"), &[64, 64]);
         }
-        add_t("blk.1.nextn.enorm.weight", &[64]);
-        add_t("blk.1.nextn.hnorm.weight", &[(hc_n.max(1) * 64) as u64]);
-        add_t("blk.1.nextn.eh_proj.weight", &[128, 64]);
-        if hc_n > 0 {
-            add_hc(&mut add_t, "blk.1.nextn.hc_head_");
-        } else {
-            add_t("blk.1.nextn.shared_head_norm.weight", &[64]);
+        if mtp {
+            let nl = n_layer;
+            add_t!(&format!("blk.{nl}.nextn.enorm.weight"), &[64]);
+            add_t!(&format!("blk.{nl}.nextn.hnorm.weight"), &[(hc_n.max(1) * 64) as u64]);
+            add_t!(&format!("blk.{nl}.nextn.eh_proj.weight"), &[128, 64]);
+            if hc_n > 0 {
+                add_hc(&mut add_raw, &format!("blk.{nl}.nextn.hc_head_"));
+            } else {
+                add_t!(&format!("blk.{nl}.nextn.shared_head_norm.weight"), &[64]);
+            }
         }
 
         let mut gg = Vec::new();
@@ -6788,9 +6863,139 @@ mod tests {
         while gg.len() % 32 != 0 { gg.push(0); }
         gg.extend(body);
 
-        let path = std::env::temp_dir().join(format!("strata_prefill_mtp_{}_{}.gguf", tag, std::process::id()));
+        let path = std::env::temp_dir().join(format!("strata_prefill_{}_{}_{}.gguf", tag, n_layer, std::process::id()));
         std::fs::write(&path, &gg).unwrap();
         TempFile(path)
+    }
+
+    fn hc_count(log: &[String], prefix: &str) -> usize {
+        log.iter().filter(|l| l.starts_with(prefix)).count()
+    }
+
+    /// The end-of-FFN MoE write (clear=true) is deferred into the next layer's pre-attention `hc_read` as one fused
+    /// `hc_write_norm_f16`; a primed f16 norm makes `down` and `inject` both `SAME_X`, and only the tail flushes a
+    /// separate `hc_write`.
+    #[test]
+    fn prefill_hc_defers_write_and_primes_f16_for_next_read() {
+        let path = write_tiny_hc_gguf("hc_defer_moe", 2, 2, false, false);
+        let gg = Gguf::open(&path.0).unwrap();
+        let m = Model::load(&gg).unwrap();
+        assert!(m.cfg.hc_n == 2 && m.cfg.is_moe() && m.cfg.n_layer == 2);
+        let (backend, control) = StubBackend::new_with_control();
+        control.set_prime_f16(true);
+        let mut gm = GpuModel::load(&m, backend, 32, 4, 0, 0).unwrap();
+        assert_eq!(gm.hc_cnt.as_ref().unwrap().len(), 64 * 4, "ticket buffer has the HC_CNT minimum");
+        gm.short = 0;
+        control.clear_op_log();
+        gm.prefill(&[1, 2, 3, 4]).unwrap();
+        let log = control.op_log();
+        assert_eq!(hc_count(&log, "rms_norm_streams_f16"), 1, "{log:?}");
+        assert_eq!(hc_count(&log, "rms_norm_streams n=64 hc=2 nt=4"), 0, "{log:?}");
+        assert_eq!(log.iter().filter(|l| l.starts_with("hc_write_norm_f16") && l.contains("clear=true")).count(), 1, "{log:?}");
+        assert_eq!(log.iter().filter(|l| l.starts_with("hc_write_norm_f16") && l.contains("clear=false")).count(), 2, "{log:?}");
+        assert_eq!(hc_count(&log, "hc_write_norm "), 0, "priming must skip the plain fused path: {log:?}");
+        assert_eq!(hc_count(&log, "hc_write "), 1, "only the tail flush runs a separate write: {log:?}");
+        assert!(log.iter().filter(|l| l.starts_with("hc_write_norm_f16")).all(|l| !l.contains("cnt=0")), "{log:?}");
+        let tail = log.iter().rposition(|l| l.starts_with("hc_write ")).unwrap();
+        let last_norm = log.iter().rposition(|l| l.starts_with("hc_write_norm_f16")).unwrap();
+        assert!(tail > last_norm && log[tail].contains("clear=true"), "pending MoE write flushes after the loop: {log:?}");
+        // The deferred write fuses into layer 1's pre norm, before that read's down/inject GEMMs.
+        let fused = log.iter().position(|l| l.starts_with("hc_write_norm_f16") && l.contains("clear=true")).unwrap();
+        let downs: Vec<usize> = log.iter().enumerate()
+            .filter(|(_, l)| l.contains("gemm_dense rows=16 cols=128 n=4 act=4")).map(|(i, _)| i).collect();
+        assert_eq!(downs.len(), 4, "all four reads' down GEMMs reuse the primed f16 x: {log:?}");
+        assert!(downs[1] < fused && fused < downs[2], "layer 1 pre norm must sit before its down GEMM: {log:?}");
+        assert_eq!(log.iter().filter(|l| l.contains("gemm_dense rows=2 cols=128 n=4 act=4")).count(), 4,
+            "every inject GEMM keeps SAME_X on the unchanged xn: {log:?}");
+    }
+
+    /// With the f16 priming unavailable (cuBLASLt off/capture/shape), the plain norm runs and `down` is not marked
+    /// `SAME_X`; `inject` still promises the same x the preceding `down` read.
+    #[test]
+    fn prefill_hc_f16_prime_fallback_keeps_same_x_on_inject_only() {
+        let path = write_tiny_hc_gguf("hc_prime_fallback", 2, 2, false, false);
+        let gg = Gguf::open(&path.0).unwrap();
+        let m = Model::load(&gg).unwrap();
+        let (backend, control) = StubBackend::new_with_control();
+        control.set_prime_f16(false);
+        let mut gm = GpuModel::load(&m, backend, 32, 4, 0, 0).unwrap();
+        gm.short = 0;
+        control.clear_op_log();
+        gm.prefill(&[1, 2, 3, 4]).unwrap();
+        let log = control.op_log();
+        assert_eq!(hc_count(&log, "rms_norm_streams_f16"), 1, "{log:?}");
+        assert_eq!(hc_count(&log, "rms_norm_streams n=64 hc=2 nt=4 xq=0"), 1, "{log:?}");
+        assert_eq!(log.iter().filter(|l| l.starts_with("hc_write_norm_f16")).count(), 3, "{log:?}");
+        assert_eq!(log.iter().filter(|l| l.starts_with("hc_write_norm ") && l.contains("clear=true")).count(), 1, "{log:?}");
+        assert_eq!(log.iter().filter(|l| l.starts_with("hc_write_norm ") && l.contains("clear=false")).count(), 2, "{log:?}");
+        assert_eq!(hc_count(&log, "hc_write "), 1, "{log:?}");
+        assert_eq!(log.iter().filter(|l| l.contains("gemm_dense rows=16 cols=128 n=4 act=0")).count(), 4, "{log:?}");
+        assert_eq!(log.iter().filter(|l| l.contains("gemm_dense rows=2 cols=128 n=4 act=4")).count(), 4, "{log:?}");
+    }
+
+    /// Dense FFN writes defer with clear=false and fuse into the next layer's pre norm the same way; the tail flush
+    /// keeps clear=false (no ticket use).
+    #[test]
+    fn prefill_hc_dense_defers_write_with_clear_false() {
+        let path = write_tiny_hc_gguf("hc_defer_dense", 2, 2, false, true);
+        let gg = Gguf::open(&path.0).unwrap();
+        let m = Model::load(&gg).unwrap();
+        assert!(m.cfg.hc_n == 2 && !m.cfg.is_moe() && m.cfg.n_layer == 2);
+        let (backend, control) = StubBackend::new_with_control();
+        control.set_prime_f16(true);
+        let mut gm = GpuModel::load(&m, backend, 32, 4, 0, 0).unwrap();
+        gm.short = 0;
+        control.clear_op_log();
+        gm.prefill(&[1, 2, 3, 4]).unwrap();
+        let log = control.op_log();
+        assert_eq!(hc_count(&log, "rms_norm_streams_f16"), 1, "{log:?}");
+        assert_eq!(log.iter().filter(|l| l.starts_with("hc_write_norm_f16") && l.contains("clear=false")).count(), 3, "{log:?}");
+        assert_eq!(log.iter().filter(|l| l.starts_with("hc_write_norm_f16") && l.contains("clear=true")).count(), 0, "{log:?}");
+        assert_eq!(hc_count(&log, "hc_write "), 1, "{log:?}");
+        let tail = log.iter().rposition(|l| l.starts_with("hc_write ")).unwrap();
+        assert!(log[tail].contains("clear=false"), "{log:?}");
+        assert_eq!(log.iter().filter(|l| l.contains("gemm_dense rows=16 cols=128 n=4 act=4")).count(), 4, "{log:?}");
+        assert_eq!(log.iter().filter(|l| l.contains("gemm_dense rows=2 cols=128 n=4 act=4")).count(), 4, "{log:?}");
+    }
+
+    /// The MTP pre-block reads and rewrites `x` before the draft layer's `hc_read`, so the main layer's pending write
+    /// must flush first; the draft layer's own pending write flushes after the loop.
+    #[test]
+    fn prefill_hc_mtp_flushes_pending_before_draft_block() {
+        let path = write_tiny_mtp_gguf("hc_mtp_defer", 2);
+        let gg = Gguf::open(&path.0).unwrap();
+        let m = Model::load(&gg).unwrap();
+        let (backend, control) = StubBackend::new_with_control();
+        control.set_prime_f16(true);
+        let mut gm = GpuModel::load(&m, backend, 32, 4, 0, 2).unwrap();
+        gm.short = 0;
+        control.clear_op_log();
+        gm.prefill(&[1, 2, 3, 4]).unwrap();
+        let log = control.op_log();
+        assert_eq!(hc_count(&log, "rms_norm_streams_f16"), 2, "main and draft pre norms: {log:?}");
+        assert_eq!(log.iter().filter(|l| l.starts_with("hc_write_norm_f16") && l.contains("clear=false")).count(), 1, "{log:?}");
+        assert_eq!(hc_count(&log, "hc_write "), 1, "the main pending write flushes before the draft block: {log:?}");
+        let flush = log.iter().position(|l| l.starts_with("hc_write ")).unwrap();
+        let pre_norms: Vec<usize> = log.iter().enumerate().filter(|(_, l)| l.starts_with("rms_norm_streams_f16")).map(|(i, _)| i).collect();
+        assert!(flush < pre_norms[1], "main pending write must flush before the draft block reads x: {log:?}");
+        assert!(log[flush].contains("clear=true"), "{log:?}");
+    }
+
+    #[test]
+    fn hc_cnt_ticket_buffer_covers_prefill_chunk() {
+        let path = write_tiny_hc_gguf("hc_cnt", 2, 2, false, false);
+        let gg = Gguf::open(&path.0).unwrap();
+        let m = Model::load(&gg).unwrap();
+        assert_eq!(crate::gpu_model::hc_cnt_len(&m.cfg, 4096, 4), 64);
+        assert_eq!(crate::gpu_model::hc_cnt_len(&m.cfg, 1_000_000, 4096), 4096);
+        assert_eq!(crate::gpu_model::hc_cnt_len(&m.cfg, 32, 4096), 64, "HC_CNT minimum");
+        assert_eq!(crate::gpu_model::hc_cnt_len(&m.cfg, 1_000_000, 32), 64, "HC_CNT minimum");
+        let (backend, _control) = StubBackend::new_with_control();
+        let gm = GpuModel::load(&m, backend, 32, 4, 0, 0).unwrap();
+        assert_eq!(gm.hc_cnt.as_ref().unwrap().len(), 64 * 4);
+        let (backend, _control) = StubBackend::new_with_control();
+        let gm = GpuModel::load(&m, backend, 256, 256, 0, 0).unwrap();
+        assert_eq!(gm.hc_cnt.as_ref().unwrap().len(), 256 * 4);
     }
 
     #[test]
