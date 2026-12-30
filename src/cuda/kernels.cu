@@ -6403,11 +6403,42 @@ template <int M, int PER, int BITS = TQ_KBITS> __device__ __forceinline__ void l
     } else if constexpr (M == 2) {
         int w = off % hd;
         const unsigned char* r = (const unsigned char*)c + off / hd * (hd / 2 + hd / 16);
-        float d = h2f(*(const u16*)(r + hd / 2 + 2 * (w / 32)));
-        for (int i = 0; i < PER / 2; i++) {
-            unsigned b = r[w / 2 + i];
-            int q0 = (int)(b & 15u) - 8, q1 = (int)(b >> 4) - 8;
-            o[i] = (unsigned)f2h((float)q0 * d) | ((unsigned)f2h((float)q1 * d) << 16);
+        if constexpr (PER % 32 == 0) {
+            // 32 values = 16 packed nibble bytes plus one scale. hd 256 rows are 144 B (9 x 16 B), so a row and
+            // the 32-value block offset are 16 B aligned; keep a byte fallback for a misaligned caller base.
+            // Same per-nibble (float)q * d -> f2h bits and byte order as the scalar loop below.
+            for (int blk = 0; blk < PER / 32; blk++) {
+                const unsigned char* p = r + w / 2 + 16 * blk;
+                float d = h2f(*(const u16*)(r + hd / 2 + 2 * (w / 32 + blk)));
+                if ((((unsigned long long)p) & 15ull) == 0) {
+                    uint4 x = *(const uint4*)p;
+                    auto emit = [&](unsigned word, int base) {
+#pragma unroll
+                        for (int k = 0; k < 4; k++) {
+                            unsigned b = (word >> (8 * k)) & 0xffu;
+                            int q0 = (int)(b & 15u) - 8, q1 = (int)(b >> 4) - 8;
+                            o[base + k] = (unsigned)f2h((float)q0 * d) | ((unsigned)f2h((float)q1 * d) << 16);
+                        }
+                    };
+                    emit(x.x, 16 * blk);
+                    emit(x.y, 16 * blk + 4);
+                    emit(x.z, 16 * blk + 8);
+                    emit(x.w, 16 * blk + 12);
+                } else {
+                    for (int i = 0; i < 16; i++) {
+                        unsigned b = p[i];
+                        int q0 = (int)(b & 15u) - 8, q1 = (int)(b >> 4) - 8;
+                        o[16 * blk + i] = (unsigned)f2h((float)q0 * d) | ((unsigned)f2h((float)q1 * d) << 16);
+                    }
+                }
+            }
+        } else {
+            float d = h2f(*(const u16*)(r + hd / 2 + 2 * (w / 32)));
+            for (int i = 0; i < PER / 2; i++) {
+                unsigned b = r[w / 2 + i];
+                int q0 = (int)(b & 15u) - 8, q1 = (int)(b >> 4) - 8;
+                o[i] = (unsigned)f2h((float)q0 * d) | ((unsigned)f2h((float)q1 * d) << 16);
+            }
         }
     } else if constexpr (M == 1) {
         int w = off % hd;
@@ -10029,14 +10060,34 @@ __device__ __forceinline__ void attn_prefill_gather_mma_t(const float* q, const 
         __syncthreads();
         int c1 = meta[0], nseg = meta[1], m = c1 - c0;
         // Stage K for this chunk's cells as f16 into kh; rows past the chunk's cells are zero.
-        for (int i = tid; i < C * hd / 8; i += 128) {
-            int ci = i / (hd / 8), d = (i % (hd / 8)) * 8;
-            unsigned kr[4] = {0, 0, 0, 0};
-            if (ci < m) {
-                size_t r = ((size_t)cell(c0 + ci) * nkv + kvh) * hd + d;
-                ldkv<K_MODE, 8, TQ_KBITS>(kc, r, hd, kr);
+        if constexpr (K_MODE == 2) {
+            // q4: one 16 B nibble load + one scale per 32 values (256 tasks, 2 per thread).
+            for (int i = tid; i < C * (hd / 32); i += 128) {
+                int ci = i / (hd / 32), d = (i % (hd / 32)) * 32;
+                unsigned kr[16];
+                if (ci < m) {
+                    size_t r = ((size_t)cell(c0 + ci) * nkv + kvh) * hd + d;
+                    ldkv<K_MODE, 32, TQ_KBITS>(kc, r, hd, kr);
+                } else {
+#pragma unroll
+                    for (int k = 0; k < 16; k++) kr[k] = 0;
+                }
+                u16* dst = kh + ci * PQ + d;
+                *(uint4*)(dst + 0) = make_uint4(kr[0], kr[1], kr[2], kr[3]);
+                *(uint4*)(dst + 8) = make_uint4(kr[4], kr[5], kr[6], kr[7]);
+                *(uint4*)(dst + 16) = make_uint4(kr[8], kr[9], kr[10], kr[11]);
+                *(uint4*)(dst + 24) = make_uint4(kr[12], kr[13], kr[14], kr[15]);
             }
-            *(uint4*)(kh + ci * PQ + d) = make_uint4(kr[0], kr[1], kr[2], kr[3]);
+        } else {
+            for (int i = tid; i < C * hd / 8; i += 128) {
+                int ci = i / (hd / 8), d = (i % (hd / 8)) * 8;
+                unsigned kr[4] = {0, 0, 0, 0};
+                if (ci < m) {
+                    size_t r = ((size_t)cell(c0 + ci) * nkv + kvh) * hd + d;
+                    ldkv<K_MODE, 8, TQ_KBITS>(kc, r, hd, kr);
+                }
+                *(uint4*)(kh + ci * PQ + d) = make_uint4(kr[0], kr[1], kr[2], kr[3]);
+            }
         }
         __syncthreads();
         if (w == 0) {
@@ -10071,6 +10122,56 @@ __device__ __forceinline__ void attn_prefill_gather_mma_t(const float* q, const 
             int st = seg_start[si], len = seg_len[si], en = st + len;
             int tile_start = cell(c0 + st) / KT * KT;
             int* rc = rel_col + w * 32;
+            if constexpr (G == 8) {
+                if (len <= 8) {
+                    // Packed G=8 fast path: lanes 0..7 own head w, lanes 8..15 head w+4 (8 cells each), and lanes
+                    // 16..31 duplicate them so every shuffle is warp-uniform. rc maps tile-relative key -> segment
+                    // cell index, and lpart reads p through shuffles instead of writing/reading ss back.
+                    rc[lane] = -1;
+                    __syncwarp();
+                    if (lane < len) {
+                        int rel = cell(c0 + st + lane) - tile_start;
+                        rc[rel] = lane;
+                    }
+                    __syncwarp();
+                    int hs = (lane >> 3) & 1, c8 = lane & 7;
+                    int h = hs ? w + W : w;
+                    bool act = c8 < len;
+                    int col = st + c8;
+                    float m_prev = sm[h];
+                    float s = act ? ss[h * C + col] : -INFINITY;
+                    float v = s;
+                    v = fmaxf(v, __shfl_xor_sync(0xffffffff, v, 1));
+                    v = fmaxf(v, __shfl_xor_sync(0xffffffff, v, 2));
+                    v = fmaxf(v, __shfl_xor_sync(0xffffffff, v, 4));
+                    float mn = fmaxf(m_prev, v);
+                    float keep = m_prev == -INFINITY ? 0.0f : (mn == m_prev ? 1.0f : expf(m_prev - mn));
+                    float p = act ? expf(s - mn) : 0.0f;
+                    if (act && lane < 16) ph[h * PHS + col] = f2h(p);
+                    int li = lane & 7, cg = li >> 1, tbit = li & 1;
+                    int j0 = rc[8 * cg + 2 * tbit];
+                    int j1 = rc[8 * cg + 2 * tbit + 1];
+                    int j2 = rc[8 * cg + 2 * tbit + 4];
+                    int j3 = rc[8 * cg + 2 * tbit + 5];
+                    int hb = hs * 8;
+                    float q0 = __shfl_sync(0xffffffff, p, hb + (j0 >= 0 ? j0 : 0));
+                    float q1 = __shfl_sync(0xffffffff, p, hb + (j1 >= 0 ? j1 : 0));
+                    float q2 = __shfl_sync(0xffffffff, p, hb + (j2 >= 0 ? j2 : 0));
+                    float q3 = __shfl_sync(0xffffffff, p, hb + (j3 >= 0 ? j3 : 0));
+                    if (j0 < 0) q0 = 0.0f;
+                    if (j1 < 0) q1 = 0.0f;
+                    if (j2 < 0) q2 = 0.0f;
+                    if (j3 < 0) q3 = 0.0f;
+                    if (lane < 16) {
+                        float lp = lpart[h * 8 + li];
+                        lp = fmaf(lp, keep, q0);
+                        lp += q1; lp += q2; lp += q3;
+                        lpart[h * 8 + li] = lp;
+                        if (c8 == 0) { sm[h] = mn; skeep[si * G + h] = keep; }
+                    }
+                    continue;
+                }
+            }
             rc[lane] = -1;
             __syncwarp();
             if (lane < len) {
@@ -10109,14 +10210,34 @@ __device__ __forceinline__ void attn_prefill_gather_mma_t(const float* q, const 
             }
         }
         // Stage V for this chunk's cells into kh (K is no longer needed).
-        for (int i = tid; i < C * hd / 8; i += 128) {
-            int ci = i / (hd / 8), d = (i % (hd / 8)) * 8;
-            unsigned vr[4] = {0, 0, 0, 0};
-            if (ci < m) {
-                size_t r = ((size_t)cell(c0 + ci) * nkv + kvh) * hd + d;
-                ldkv<V_MODE, 8, TQ_VBITS>(vc, r, hd, vr);
+        if constexpr (V_MODE == 2) {
+            // q4: one 16 B nibble load + one scale per 32 values (256 tasks, 2 per thread).
+            for (int i = tid; i < C * (hd / 32); i += 128) {
+                int ci = i / (hd / 32), d = (i % (hd / 32)) * 32;
+                unsigned vr[16];
+                if (ci < m) {
+                    size_t r = ((size_t)cell(c0 + ci) * nkv + kvh) * hd + d;
+                    ldkv<V_MODE, 32, TQ_VBITS>(vc, r, hd, vr);
+                } else {
+#pragma unroll
+                    for (int k = 0; k < 16; k++) vr[k] = 0;
+                }
+                u16* dst = kh + ci * PQ + d;
+                *(uint4*)(dst + 0) = make_uint4(vr[0], vr[1], vr[2], vr[3]);
+                *(uint4*)(dst + 8) = make_uint4(vr[4], vr[5], vr[6], vr[7]);
+                *(uint4*)(dst + 16) = make_uint4(vr[8], vr[9], vr[10], vr[11]);
+                *(uint4*)(dst + 24) = make_uint4(vr[12], vr[13], vr[14], vr[15]);
             }
-            *(uint4*)(kh + ci * PQ + d) = make_uint4(vr[0], vr[1], vr[2], vr[3]);
+        } else {
+            for (int i = tid; i < C * hd / 8; i += 128) {
+                int ci = i / (hd / 8), d = (i % (hd / 8)) * 8;
+                unsigned vr[4] = {0, 0, 0, 0};
+                if (ci < m) {
+                    size_t r = ((size_t)cell(c0 + ci) * nkv + kvh) * hd + d;
+                    ldkv<V_MODE, 8, TQ_VBITS>(vc, r, hd, vr);
+                }
+                *(uint4*)(kh + ci * PQ + d) = make_uint4(vr[0], vr[1], vr[2], vr[3]);
+            }
         }
         __syncthreads();
         // PV on the mma884, tile by tile and 4-key block by 4-key block: empty blocks add zero and are skipped.
@@ -10131,13 +10252,15 @@ __device__ __forceinline__ void attn_prefill_gather_mma_t(const float* q, const 
                     int row1 = row0 + 2;
                     float k0 = row0 < G ? skeep[si * G + row0] : 1.0f;
                     float k1 = row1 < G ? skeep[si * G + row1] : 1.0f;
+                    if (k0 != 1.0f || k1 != 1.0f) {
 #pragma unroll
-                    for (int p4 = 0; p4 < 2; p4++)
+                        for (int p4 = 0; p4 < 2; p4++)
 #pragma unroll
-                        for (int e = 0; e < 2; e++) {
-                            oacc[gi][j][4 * p4 + e] *= k0;
-                            oacc[gi][j][4 * p4 + 2 + e] *= k1;
-                        }
+                            for (int e = 0; e < 2; e++) {
+                                oacc[gi][j][4 * p4 + e] *= k0;
+                                oacc[gi][j][4 * p4 + 2 + e] *= k1;
+                            }
+                    }
                 }
             }
             int b0 = seg_start[si] / 4, nb = (seg_len[si] + 3) / 4;
@@ -10236,7 +10359,14 @@ __device__ __forceinline__ void attn_prefill_gather_mma_t(const float* q, const 
 #endif
 // QSA cell lists only exist for hd = 256; the launcher bails on anything else. G is the query group of a KV head
 // (nh / nkv): a switch rather than a runtime loop, so the per-thread accumulator stays in registers.
-extern "C" __global__ void __launch_bounds__(128) attn_prefill_gather(const float* q, const u16* kc, const u16* vc,
+#if GATHER_MMA884
+// Four 128-thread CTAs per SM (128 regs/thread, 96 KiB shared carveout) on Volta: removes the spills the full
+// G switch had at 80 regs and matches the launcher's carveout request (carveout_for in mod.rs).
+#define GATHER_LAUNCH_BOUNDS __launch_bounds__(128, 4)
+#else
+#define GATHER_LAUNCH_BOUNDS __launch_bounds__(128)
+#endif
+extern "C" __global__ void GATHER_LAUNCH_BOUNDS attn_prefill_gather(const float* q, const u16* kc, const u16* vc,
                                                                      const float* qg, float* out, const int* step, int T,
                                                                      int nh, int nkv, float scale, const int* sel, int sst) {
 #if GATHER_MMA884
@@ -10256,6 +10386,7 @@ extern "C" __global__ void __launch_bounds__(128) attn_prefill_gather(const floa
 #undef GATHER_CALL
 }
 #undef GATHER_MMA884
+#undef GATHER_LAUNCH_BOUNDS
 #undef GATHER_F16
 
 #if STRATA_HIP
