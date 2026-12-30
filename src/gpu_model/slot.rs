@@ -2209,7 +2209,7 @@ impl GpuModel<'_> {
             p.saved_pos = 0;
             p.saved_scope = Scope::default();
             p.live_scope = Scope::default();
-            p.sys_scope = Scope::default();
+            p.checkpoints.clear();
             p.saved_ple_prev = [-1, -1];
             q = p.next.as_deref_mut();
         }
