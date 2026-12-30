@@ -372,20 +372,12 @@ impl<'g, 'h> PromptYield<'g, 'h> {
         Ok(logits)
     }
 
-    /// Run the cached prompt's `keep` phase, saving a recurrent-only branch checkpoint at each completed chunk
-    /// boundary at least 4096 positions past the previous one (upstream 29d5097c), without copying the growing KV
-    /// cache. Prompt-scoped yields stay at the same chunk boundaries as `prefill`.
-    pub(super) fn prefill_branches(&mut self, g: &mut GpuModel<'g>, tokens: &[u32], all: &[u32], keep: usize)
+    /// Run a cached prompt phase, taking context checkpoints at its chunk boundaries as `prefill_with_ckpt` does
+    /// while preserving the prompt-scoped yields.
+    pub(super) fn prefill_ckpt(&mut self, g: &mut GpuModel<'g>, tokens: &[u32], all: &[u32])
         -> anyhow::Result<Vec<f32>> {
         self.boundary(g)?;
-        let mut last = g.pos;
-        let logits = g.prefill_with_inner(tokens, &mut |s| {
-            if s.pos >= last + 4096 && s.pos < keep {
-                s.save_branch(&all[..s.pos])?;
-                last = s.pos;
-            }
-            self.hook(s)
-        })?;
+        let logits = g.prefill_with_ckpt(tokens, Some(all), &mut |s| self.hook(s))?;
         self.after_work();
         Ok(logits)
     }
@@ -475,6 +467,13 @@ impl GpuModel<'_> {
     }
 
     fn prefill_with_inner(&mut self, tokens: &[u32], between: &mut dyn FnMut(&mut Self) -> anyhow::Result<()>) -> anyhow::Result<Vec<f32>> {
+        self.prefill_with_ckpt(tokens, None, between)
+    }
+
+    /// `prefill_with` on `tokens`, which are `prompt[from..]`. With `prompt` (the whole prompt the slot is prefilled
+    /// with, from its current position on), a context checkpoint is taken at each chunk boundary whose position
+    /// reaches `ck_next` (`checkpoint_due`), before the chunk runs.
+    fn prefill_with_ckpt(&mut self, tokens: &[u32], prompt: Option<&[u32]>, between: &mut dyn FnMut(&mut Self) -> anyhow::Result<()>) -> anyhow::Result<Vec<f32>> {
         let short = |s: &mut Self| { let r = s.step_all_inner(tokens); crate::term::prefilled(tokens.len()); r };
         if self.pf_missing() {
             if let Some((min, _)) = self.pf_chunk_bounds() {
@@ -516,7 +515,13 @@ impl GpuModel<'_> {
             self.prefill_pipelined(tokens, chunk)?;
         } else {
             for (i, ch) in tokens.chunks(chunk).enumerate() {
-                if i > 0 { let cur = self.cur; between(self)?; self.use_slot(cur); }
+                if i > 0 {
+                    // A chunk boundary, not the start of the call: the state there is the one the prompt resumed
+                    // from or the one the end of the history saves. Taken before `between`, which may end the
+                    // prefill early: the checkpoint of the last completed boundary stays for the next attempt.
+                    if let Some(prompt) = prompt { self.checkpoint_due(prompt)?; }
+                    let cur = self.cur; between(self)?; self.use_slot(cur);
+                }
                 self.kv_room(ch.len())?;
                 self.prefill_chunk(ch, None, None)?;
                 crate::term::prefilled(ch.len());
@@ -732,7 +737,10 @@ impl GpuModel<'_> {
     /// prompt, `sys <= keep`) is stashed in host memory: a call whose history does not extend the saved one but
     /// starts with the same system prompt starts from there. A saved state that a call replaces is parked in host
     /// memory (up to `cache_ram`), and a later call that continues it takes it back, so a side request with another
-    /// prompt does not cost the main conversation its cache. Returns the logits and the tokens reused.
+    /// prompt does not cost the main conversation its cache. With `--ctx-checkpoints`, the state is also checkpointed
+    /// in host memory every `--checkpoint-min-step` tokens while the prompt is prefilled (at most that many per
+    /// slot): a call that keeps only an earlier part of the prompt starts from the last checkpoint inside that part.
+    /// Returns the logits and the tokens reused.
     pub fn prefill_cached(&mut self, tokens: &[u32], sys: usize, keep: usize) -> anyhow::Result<(Vec<f32>, usize)> {
         self.prefill_cached_with(tokens, sys, keep, &mut |_| Ok(()))
     }
@@ -778,13 +786,16 @@ impl GpuModel<'_> {
         let reused = if self.kv_budget > 0 { self.cache_begin_unified(tokens, keep)? } else { self.cache_begin(tokens, keep)? };
         crate::term::reused(reused);
         let mut py = PromptYield::new(between, slot);
+        // A context checkpoint from the first multiple of the step past the position the prompt resumed from; the
+        // ones before it are the slot's already (`cache_begin` keeps those it does not go past).
+        self.ck_next = (reused / self.ck_step + 1) * self.ck_step;
         if sys > reused {
-            py.prefill(self, &tokens[reused..sys])?;
+            py.prefill_ckpt(self, &tokens[reused..sys], tokens)?;
             self.stash(&tokens[..sys])?;
         }
         let from = reused.max(sys);
         if keep > from {
-            py.prefill_branches(self, &tokens[from..keep], tokens, keep)?;
+            py.prefill_ckpt(self, &tokens[from..keep], tokens)?;
             self.save_state()?;
             let scope = self.request_scope();
             (self.saved_ids, self.saved_scope) = (tokens[..keep].to_vec(), scope.clone());
@@ -801,7 +812,7 @@ impl GpuModel<'_> {
                 crate::say!("warning: could not save prompt cache: {e:#}");
             }
         }
-        let logits = py.prefill(self, &tokens[keep..])?;
+        let logits = py.prefill_ckpt(self, &tokens[keep..], tokens)?;
         let scope = self.request_scope();
         self.set_live_scope_all(&scope);
         // The chunked prefill leaves the last token's hidden row in row 0 of `x`; keep it for the first draft pass
@@ -815,8 +826,9 @@ impl GpuModel<'_> {
         Ok((logits, reused))
     }
 
-    /// The start of `prefill_cached`: return to the longest state (saved, stashed or parked) that `tokens[..keep]`
-    /// continues, and return its length.
+    /// The start of `prefill_cached`: return to the longest state that `tokens[..keep]` continues — the saved one, the
+    /// `sys` stash, a context checkpoint or a parked state — and return its length. The checkpoints past it go: this
+    /// prompt rewrites their K/V rows.
     pub(super) fn cache_begin(&mut self, tokens: &[u32], keep: usize) -> anyhow::Result<usize> {
         self.poll_spill_completions();
         // The live sequence (the prompt plus the reply it generated) is the longest state the slot still holds.
@@ -832,46 +844,30 @@ impl GpuModel<'_> {
         let win = self.windowed(self.cur);
         if win { self.reset()?; }
         let (hit, scope) = (self.saved_ids.len(), self.request_scope());
-        let stashed = self.sys.as_ref().filter(|_| self.sys_scope == scope)
-            .map_or(0, |s| if tokens[..keep].starts_with(&s.3) { s.3.len() } else { 0 });
+        let stashed = self.sys().filter(|c| c.scope == scope)
+            .map_or(0, |c| if tokens[..keep].starts_with(&c.ids) { c.n() } else { 0 });
         let extends = hit > 0 && hit >= stashed && self.saved_scope == scope && tokens[..keep].starts_with(&self.saved_ids);
-        // The longest parked state this prompt continues, if it beats the saved one and the stash. Only a state whose
-        // buffers this prompt's shape still fits: an image prompt leaves the head aside, so a state parked with it is
-        // skipped, not dropped, and the text prompt that follows takes it back. Scope keeps a state within its owner
-        // and conversation.
+        let ckn = self.checkpoints.iter()
+            .filter(|c| !c.sys && c.scope == scope && tokens[..keep].starts_with(&c.ids))
+            .map(super::Checkpoint::n).max().unwrap_or(0);
+        let local = if extends { hit.max(stashed).max(ckn) } else { stashed.max(ckn) };
+        // The longest parked state this prompt continues, if it beats the saved one, the stash and the context
+        // checkpoints. Only a state whose buffers this prompt's shape still fits: an image prompt leaves the head
+        // aside, so a state parked with it is skipped, not dropped, and the text prompt that follows takes it back.
+        // Scope keeps a state within its owner and conversation.
         let best = self.parked.best_prefix(&scope, &tokens[..keep], |p| self.parked_fits(p))
-            .filter(|&(n, _)| n > stashed && !(extends && n <= hit));
-        // Upstream 29d5097c: recurrent-only branch checkpoints saved at keep-phase chunk boundaries. A branch is
-        // usable only while the saved prefix still continues it and its buffers fit this model's current shape.
-        let floor = best.map_or(if extends { hit } else { stashed }, |(n, _)| n);
-        let branch = self.branches.iter().rposition(|b| {
-            b.ids.len() > floor && b.scope == scope
-                && self.saved_scope == scope && self.saved_ids.starts_with(&b.ids)
-                && tokens[..keep].starts_with(&b.ids) && self.branch_fits(b)
-        });
-        let branch_len = branch.map_or(0, |i| self.branches[i].ids.len());
-        if live > 0 && live >= stashed && best.map_or(true, |(n, _)| n <= live) && branch_len <= live
+            .filter(|&(n, _)| n > local);
+        if live > 0 && live >= stashed && live >= ckn && best.map_or(true, |(n, _)| n <= live)
             && (live > hit || !extends) {
             let reason = self.parked_miss_reason(&scope, tokens, keep);
-            self.branches.retain(|b| b.ids.len() <= live && b.scope == scope);
+            // The live tail continues the prompt, but a diverging saved prefix is about to be overwritten: keep it
+            // in the bounded host-RAM pool for its own conversation (as the stash and divergence paths do).
+            if !extends && hit > 0 { self.park()?; }
+            self.checkpoints.retain(|c| c.n() <= live);
             self.note_parked_miss(reason);
             return Ok(live);
         }
-        let reused = if let Some(i) = branch {
-            // The outgoing saved state is replaced by the branch's continuation; park it first (as divergence does)
-            // without letting the insertion evict the branch before it is rewound.
-            if self.reply_on_stash() { self.unstash()?; }
-            let old_saved = if hit > 0 { self.snapshot_for_ram()? } else { None };
-            let n = self.rewind_branch(i)?;
-            if let Some(pk) = old_saved {
-                if self.insert_parked(pk) && self.prompt_cache_path.is_some() {
-                    if let Err(e) = self.save_prompt_cache() {
-                        crate::say!("warning: could not save prompt cache: {e:#}");
-                    }
-                }
-            }
-            n
-        } else if let Some((n, handle)) = best {
+        let reused = if let Some((n, handle)) = best {
             let copy = self.parked.get(handle).filter(|p| p.sys).map(|p| p.clone_entry());
             self.parked.touch(handle);
             self.unpark(handle)?;
@@ -879,11 +875,23 @@ impl GpuModel<'_> {
             self.parked.record_restore();
             if let Some(c) = copy { self.insert_parked(c); }
             n
-        } else if extends {
+        } else if extends && hit >= stashed && hit >= ckn {
             let reason = self.parked_miss_reason(&scope, tokens, keep);
             self.restore_state()?;
             self.note_parked_miss(reason);
             hit
+        } else if ckn > stashed {
+            // As the stash below: the state the slot holds (a history this prompt does not continue, unless it is a
+            // kept reply on the stash) is parked for its own conversation, then the checkpoint's state is taken back.
+            // Parking may drop the oldest checkpoints to fit `cache_ram`: the chosen one may have moved or gone, so
+            // it is found again by its position, owner and tokens; without it the prompt goes on from the stash, or
+            // starts over.
+            if !self.reply_on_stash() { self.park()?; }
+            match self.checkpoints.iter().position(|c| !c.sys && c.scope == scope && c.n() == ckn && tokens[..keep].starts_with(&c.ids)) {
+                Some(i) => { self.restore_checkpoint(i)?; ckn }
+                None if stashed > 0 => { self.unstash()?; stashed }
+                None => { self.reset()?; 0 }
+            }
         } else if stashed > 0 {
             // A shared prefix can also start a different conversation under the same owner. Keep the outgoing
             // state before overwriting its KV.
@@ -899,11 +907,11 @@ impl GpuModel<'_> {
             self.note_parked_miss(reason);
             0
         };
-        self.branches.retain(|b| b.ids.len() <= reused && b.scope == scope);
         self.reply_kept = false;
-        // The stash stays valid while its KV entries do: this prompt rewrites them only past `reused`. A parked state
-        // brings its own KV, which may have been computed in other chunks.
-        if best.is_some() || stashed == 0 && self.sys.as_ref().is_some_and(|s| reused < s.3.len()) { self.sys = None; }
+        // The checkpoints (the stash among them) stay valid while their K/V entries do: this prompt rewrites them
+        // only past `reused`. A parked state brings its own K/V, which may have been computed in other chunks
+        // (`unpark` dropped them).
+        self.checkpoints.retain(|c| c.n() <= reused);
         crate::detail!("cache_begin: reused {reused} of keep {keep}");
         Ok(reused)
     }
@@ -920,17 +928,20 @@ impl GpuModel<'_> {
         // usable (reset-then-unpark). A failure propagates with the slot still invalid and the candidate parked.
         self.recover_invalid_slot(self.cur)?;
         let shifted = self.rope_offset != 0;
+        let scope = self.request_scope();
         // Verbose-only divergence facts, captured before `reuse_live` can rewind the live sequence. Nothing is
         // computed when verbosity is off, so the hot path is unchanged.
         let trace = if crate::term::verbose() {
-            let scope = self.request_scope();
             let live_ids = self.slot_tokens(self.cur);
             let (live_common, live_diff) = trace_common(&tokens[..keep], live_ids);
             let (saved_common, saved_diff) = trace_common(&tokens[..keep], &self.saved_ids);
-            let stash = self.sys.as_ref().filter(|_| self.sys_scope == scope)
-                .map_or(0, |s| s.3.len());
+            let stash = self.sys().filter(|c| c.scope == scope)
+                .map_or(0, |c| if tokens[..keep].starts_with(&c.ids) { c.n() } else { 0 });
+            let ck = self.checkpoints.iter()
+                .filter(|c| !c.sys && c.scope == scope && tokens[..keep].starts_with(&c.ids))
+                .map(super::Checkpoint::n).max().unwrap_or(0);
             let fp = trace_fingerprint(&tokens[..keep], live_diff.min(keep));
-            Some((live_ids.len(), live_common, live_diff, self.saved_ids.len(), saved_common, saved_diff, stash, self.rope_offset, fp))
+            Some((live_ids.len(), live_common, live_diff, self.saved_ids.len(), saved_common, saved_diff, stash, ck, self.rope_offset, fp))
         } else { None };
         let live = self.reuse_live(tokens, keep)?;
         self.rope_offset = 0;
@@ -938,20 +949,23 @@ impl GpuModel<'_> {
         self.reply_base.clear();
         self.reply_mark = 0;
         let hit = self.saved_ids.len();
-        let scope = self.request_scope();
         let extends = !shifted && hit > 0 && hit <= keep && hit <= self.kv_rows() && self.saved_pos == hit
             && self.saved_scope == scope && tokens[..keep].starts_with(&self.saved_ids);
+        let stashed = self.sys().filter(|c| c.scope == scope)
+            .map_or(0, |c| if tokens[..keep].starts_with(&c.ids) { c.n() } else { 0 });
+        let ckn = self.checkpoints.iter()
+            .filter(|c| !c.sys && c.scope == scope && tokens[..keep].starts_with(&c.ids))
+            .map(super::Checkpoint::n).max().unwrap_or(0);
+        let local = if extends { hit.max(stashed).max(ckn) } else { stashed.max(ckn) };
         // The pool is global, not attached to a slot: score a parked hit here rather than adding the same score to
         // every slot. A parked state is a hit only for the same scope, an exact saved-token prefix, buffers that fit,
         // and a feasible exact growth plan (checked in `unpark_unified` before anything is removed or reclaimed).
-        let best = self.best_parked_prefix(scope.owner, scope.conversation.as_deref(), tokens, keep);
-        if let Some((live_len, live_common, live_diff, saved_len, saved_common, saved_diff, stash, rope, fp)) = trace {
-            crate::detail!("cache_begin_unified trace: keep={keep} live={live_len} live_common={live_common} live_diff={live_diff} saved={saved_len} saved_common={saved_common} saved_diff={saved_diff} stash={stash} best_parked={} shifted={shifted} rope={rope} fp={fp:x}", best.map_or(0, |(n, _)| n));
+        let best = self.best_parked_prefix(scope.owner, scope.conversation.as_deref(), tokens, keep)
+            .filter(|&(n, _)| n > live && n > local);
+        if let Some((live_len, live_common, live_diff, saved_len, saved_common, saved_diff, stash, ck, rope, fp)) = trace {
+            crate::detail!("cache_begin_unified trace: keep={keep} live={live_len} live_common={live_common} live_diff={live_diff} saved={saved_len} saved_common={saved_common} saved_diff={saved_diff} stash={stash} ck={ck} best_parked={} shifted={shifted} rope={rope} fp={fp:x}", best.map_or(0, |(n, _)| n));
         }
-        if let Some((n, handle)) = best
-            && n > live
-            && (!extends || n > hit)
-        {
+        if let Some((n, handle)) = best {
             crate::detail!("cache_begin_unified: unparking {n} tokens from the RAM prefix pool");
             let reused = self.unpark_unified(handle)?;
             self.parked.record_hit();
@@ -961,28 +975,51 @@ impl GpuModel<'_> {
         // The live sequence may be longer than the saved prefix (the reply decoded after the prompt boundary): keep
         // it when it continues the prompt, even if the saved prefix alone would be shorter. A prompt that does not
         // extend the saved prefix will overwrite it at the end of this prefill, so park it in RAM first.
-        if live > 0 && (live > hit || !extends) {
+        if live > 0 && live >= local && (live > hit || !extends) {
             let reason = self.parked_miss_reason(&scope, tokens, keep);
             if !extends && hit > 0 { let _ = self.park_ram()?; }
             self.note_parked_miss(reason);
+            self.checkpoints.retain(|c| c.n() <= live);
             return Ok(live);
         }
-        if extends {
+        if extends && hit >= stashed && hit >= ckn {
             let reason = self.parked_miss_reason(&scope, tokens, keep);
             self.restore_state()?;
             self.note_parked_miss(reason);
-            Ok(hit)
-        } else {
-            // Divergence: keep the outgoing prefix in the bounded RAM pool so the conversation can be restored
-            // later. The synchronous archive write on the admission path is skipped under a unified budget; explicit
-            // checkpoints and graceful-shutdown saves still write to disk.
-            let reason = self.parked_miss_reason(&scope, tokens, keep);
-            if self.reply_on_stash() { self.unstash()?; }
-            let _ = self.park_ram()?;
-            self.reset()?;
-            self.note_parked_miss(reason);
-            Ok(0)
+            self.checkpoints.retain(|c| c.n() <= hit);
+            return Ok(hit);
         }
+        if ckn > stashed {
+            // Restore the context checkpoint whose K/V rows are still in this slot; the outgoing state is parked
+            // into RAM first (never synchronously serialised to disk on the unified admission path).
+            let reason = self.parked_miss_reason(&scope, tokens, keep);
+            if !self.reply_on_stash() { let _ = self.park_ram()?; }
+            let found = self.checkpoints.iter().position(|c| !c.sys && c.scope == scope && c.n() == ckn
+                && tokens[..keep].starts_with(&c.ids));
+            if let Some(i) = found {
+                self.restore_checkpoint(i)?;
+                self.note_parked_miss(reason);
+                self.checkpoints.retain(|c| c.n() <= ckn);
+                return Ok(ckn);
+            }
+        }
+        if stashed > 0 {
+            let reason = self.parked_miss_reason(&scope, tokens, keep);
+            if !self.reply_on_stash() { let _ = self.park_ram()?; }
+            self.unstash()?;
+            self.note_parked_miss(reason);
+            self.checkpoints.retain(|c| c.n() <= stashed);
+            return Ok(stashed);
+        }
+        // Divergence: keep the outgoing prefix in the bounded RAM pool so the conversation can be restored
+        // later. The synchronous archive write on the admission path is skipped under a unified budget; explicit
+        // checkpoints and graceful-shutdown saves still write to disk.
+        let reason = self.parked_miss_reason(&scope, tokens, keep);
+        if self.reply_on_stash() { self.unstash()?; }
+        let _ = self.park_ram()?;
+        self.reset()?;
+        self.note_parked_miss(reason);
+        Ok(0)
     }
 
     /// The longest reusable prefix of the current slot's live sequence (see `GpuModel::slot_live_match`). When it is
@@ -1054,6 +1091,7 @@ impl GpuModel<'_> {
         // states of its prompts are stashed or saved. A job whose admission/resize setup fails gets its own error and
         // takes no part in the shared forwards, leaving the healthy co-batched jobs and their slots untouched.
         let (mut phases, mut reused) = ([vec![], vec![], vec![]], vec![]);
+        let mut next = vec![usize::MAX; jobs.len()];
         let mut results: Vec<Option<anyhow::Result<(Vec<f32>, usize)>>> = (0..jobs.len()).map(|_| None).collect();
         let mut admitted: Vec<usize> = Vec::with_capacity(jobs.len());
         for (ji, &(sl, owner, conversation, tokens, sys, keep)) in jobs.iter().enumerate() {
@@ -1074,6 +1112,8 @@ impl GpuModel<'_> {
                 self.owner = owner;
                 self.conversation = conversation.map(str::to_string);
                 let n = if self.kv_budget > 0 { self.cache_begin_unified(tokens, keep)? } else { self.cache_begin(tokens, keep)? };
+                // Its next context checkpoint: the first multiple of the step past the position it resumed from.
+                next[ji] = if self.ck_max > 0 { (n / self.ck_step + 1) * self.ck_step } else { usize::MAX };
                 let scope = self.request_scope();
                 if dense {
                     if sys > n { self.pos = sys; self.stash(&tokens[..sys])?; }
@@ -1125,6 +1165,23 @@ impl GpuModel<'_> {
                 // keep it for the slot's first MTP draft pass (`--parallel` interleaves the slots).
                 for (r, &(sl, _, last)) in ch.iter().enumerate() {
                     if last { self.stash_prefill_row(sl, r)?; }
+                }
+                if self.ck_max > 0 {
+                    // Each prompt whose position passed its next checkpoint in this forward gets it, on its own slot,
+                    // as `prefill_cached` does at a chunk boundary; not at `sys` or `keep`, where the phase's stash or
+                    // save follows.
+                    let cur = self.cur;
+                    for (j, &(sl, owner, conversation, tokens, sys, keep)) in jobs.iter().enumerate() {
+                        if !ch.iter().any(|r| r.0 == sl) { continue; }
+                        let pos = self.slot_position(sl);
+                        if pos < next[j] || pos == sys || pos == keep { continue; }
+                        next[j] = (pos / self.ck_step + 1) * self.ck_step;
+                        self.use_slot(sl);
+                        self.owner = owner;
+                        self.conversation = conversation.map(str::to_string);
+                        self.checkpoint(&tokens[..pos])?;
+                    }
+                    self.use_slot(cur);
                 }
             }
             if rows.is_empty() || p == 2 { continue; }
@@ -6497,13 +6554,181 @@ mod tests {
         gm.short = 1;
         gm.cache_ram = 8 << 20;
         gm.prefill(&[1, 2, 3]).unwrap();
-        gm.save_branch(&[1, 2, 3]).unwrap();
+        gm.checkpoint(&[1, 2, 3]).unwrap();
         for tail in [4, 5, 6] {
             assert_eq!(gm.prefill_cached(&[1, 2, 3, tail, 7], 0, 4).unwrap().1, 3);
         }
         gm.owner += 1;
         assert_eq!(gm.prefill_cached(&[1, 2, 3, 5, 7], 0, 4).unwrap().1, 0);
-        assert!(gm.branches.is_empty());
+        assert!(gm.checkpoints.iter().all(|c| c.sys));
+    }
+
+    /// A prompt that keeps only an earlier part of a conversation goes to the slot holding that conversation's
+    /// context checkpoints (`--ctx-checkpoints` on); with them off a slot counts its saved state only, and the
+    /// choice is exactly what it was.
+    #[test]
+    fn slot_match_counts_checkpoints_only_when_on() {
+        let path = write_tiny_qwen3_gguf("slot_match");
+        let gg = Gguf::open(&path.0).unwrap();
+        let m = Model::load(&gg).unwrap();
+        let mut gm = GpuModel::load_slots(&m, StubBackend::new(), 64, 4, 0, 5).unwrap();
+        let ids: Vec<u32> = (100..164).collect();
+        gm.ck_max = 0;
+        // Slot 1: a checkpoint after 40 of these tokens. Slot 2: a saved state after 60 that `ids` extend.
+        gm.use_slot(1);
+        gm.checkpoints.push(super::super::Checkpoint { ids: ids[..40].to_vec(), scope: super::super::Scope::new(7, None), sys: false, parts: vec![] });
+        gm.use_slot(2);
+        (gm.saved_ids, gm.saved_owner) = (ids[..60].to_vec(), 7);
+        gm.use_slot(0);
+        assert_eq!((gm.slot_match(1, &ids, 50, 7, false), gm.slot_match(0, &ids, 50, 7, false)), (0, 0), "off: a checkpoint must not count");
+        assert_eq!(gm.slot_match(2, &ids, 60, 7, false), 60, "off: the saved state counts, as before");
+        assert_eq!(gm.slot_match(2, &ids, 50, 7, false), 0, "off: a saved state the prompt does not extend counts for nothing");
+        gm.ck_max = 8;
+        assert_eq!(gm.slot_match(1, &ids, 50, 7, false), 40, "on: the checkpoint the prompt continues");
+        assert_eq!(gm.slot_match(1, &ids, 50, 8, false), 0, "another owner's checkpoint counts for nothing");
+        assert_eq!(gm.slot_match(1, &ids, 30, 7, false), 0, "a checkpoint past keep counts for nothing");
+        assert_eq!(gm.slot_match(2, &ids, 60, 7, false), 60, "the saved state still counts");
+        // The current slot's checkpoints count too.
+        gm.use_slot(1);
+        assert_eq!(gm.slot_match(1, &ids, 50, 7, false), 40);
+    }
+
+    /// A checkpoint as the tests below build them: `n` of `ids`, `data` bytes of state in one part.
+    fn fake_checkpoint(ids: &[u32], n: usize, data: usize) -> super::super::Checkpoint {
+        super::super::Checkpoint {
+            ids: ids[..n].to_vec(), scope: super::super::Scope::new(0, None), sys: false,
+            parts: vec![super::super::CheckpointPart { data: vec![vec![0u8; data]], pos: n, ple_prev: [-1, -1] }],
+        }
+    }
+
+    /// The parked conversations and the context checkpoints share `--cache-ram`: a parked state that needs room
+    /// drops the oldest checkpoint first (of any slot), a checkpoint never drops a parked state, a slot holds at
+    /// most `--ctx-checkpoints`, and off (0) takes none.
+    #[test]
+    fn checkpoints_and_parked_states_share_cache_ram() {
+        let path = write_tiny_qwen3_gguf("shares");
+        let gg = Gguf::open(&path.0).unwrap();
+        let m = Model::load(&gg).unwrap();
+        let mut gm = GpuModel::load_slots(&m, StubBackend::new(), 64, 4, 0, 1).unwrap();
+        let ids: Vec<u32> = (100..164).collect();
+        // One checkpoint of this model is its (empty) state plus 4 B per token of its list: 256 B at 64 tokens.
+        assert_eq!(gm.ck_bytes_at(64), 256);
+        assert_eq!((gm.ck_max, gm.ck_step), (8, 4096), "on by default: 8 per slot, 4096 tokens apart");
+        // Distinct id ranges: a parked state that continues another one replaces it (`insert_parked`).
+        let parked = |base: u32, n: usize, bytes: usize| super::super::Parked::new(
+            (base..base + n as u32).collect(), super::super::Scope::new(0, None),
+            vec![super::super::PartCopy { ple_prev: [-1, -1], rows: n, slot: vec![vec![0u8; bytes]], kv: vec![] }],
+            false,
+        );
+        // 4096 B for everything: two checkpoints (1040 and 1120 B) and a parked state of 1400 B fit (3660);
+        // a second parked state needs room and drops the oldest checkpoint, not a parked state.
+        gm.cache_ram = 4096;
+        gm.checkpoints = vec![fake_checkpoint(&ids, 10, 1000), fake_checkpoint(&ids, 30, 1000)];
+        gm.insert_parked(parked(1000, 10, 1400));
+        assert_eq!(gm.checkpoints.iter().filter(|c| !c.sys).count(), 2);
+        gm.insert_parked(parked(2000, 20, 1400));
+        let at: Vec<usize> = gm.checkpoints.iter().filter(|c| !c.sys).map(super::super::Checkpoint::n).collect();
+        assert_eq!(at, [30], "the oldest checkpoint went for the parked state");
+        assert_eq!(gm.parked.len(), 2, "both parked states stay");
+        // A new checkpoint of 40 B fits in what is left (3920 + 40); a parked state is never dropped for one.
+        gm.checkpoint(&ids[..10]).unwrap();
+        let at: Vec<usize> = gm.checkpoints.iter().filter(|c| !c.sys).map(super::super::Checkpoint::n).collect();
+        assert_eq!(at, [10, 30]);
+        assert_eq!(gm.parked.len(), 2);
+        // A slot holds at most `ck_max`: the oldest goes for a new one.
+        gm.ck_max = 2;
+        gm.cache_ram = 1 << 20;
+        gm.checkpoint(&ids[..50]).unwrap();
+        let at: Vec<usize> = gm.checkpoints.iter().filter(|c| !c.sys).map(super::super::Checkpoint::n).collect();
+        assert_eq!(at, [30, 50], "the oldest of three went for the third");
+        // Parked states filling the budget: a checkpoint that does not fit is not taken, the parked states stay.
+        gm.parked.clear();
+        gm.cache_ram = 1 << 20;
+        gm.insert_parked(parked(1000, 10, 2045));
+        gm.insert_parked(parked(2000, 20, 2045));
+        gm.checkpoints.clear();
+        gm.cache_ram = 4096;
+        gm.checkpoint(&ids[..10]).unwrap();
+        assert!(gm.checkpoints.iter().all(|c| c.sys), "40 B over a full budget: not taken");
+        assert_eq!(gm.parked.len(), 2);
+        // Off: nothing taken, the budget is the parked states' alone.
+        gm.set_ctx_checkpoints(0, 4096);
+        assert_eq!(gm.ck_max, 0);
+        gm.insert_parked(parked(3000, 30, 2045));
+        assert_eq!(gm.parked.len(), 2, "the parked states evict each other within cache_ram alone");
+    }
+
+    /// Taking a checkpoint back parks the state the slot holds first, and in the shared budget that may drop the
+    /// oldest checkpoints to fit `cache_ram` (`insert_parked`): the checkpoint the prompt continues is then found
+    /// again by its position, not restored through an index that has moved; without it the prompt starts over.
+    #[test]
+    fn checkpoint_is_found_again_after_parking() {
+        let path = write_tiny_qwen3_gguf("park_then_checkpoint");
+        let gg = Gguf::open(&path.0).unwrap();
+        let m = Model::load(&gg).unwrap();
+        let mut gm = GpuModel::load_slots(&m, StubBackend::new(), 64, 4, 0, 1).unwrap();
+        let ids: Vec<u32> = (100..164).collect();
+        gm.ck_max = 8;
+        let ck = |n: usize| fake_checkpoint(&ids, n, 0);
+        // Two checkpoints after 20 and 40 tokens (80 and 160 B), and a saved state of 60 tokens that a prompt of 50
+        // does not extend.
+        let parked = gm.kv_bufs().iter().map(|(b, r)| b.len() / r * 60).sum::<usize>() + gm.slot().iter().map(|b| b.len()).sum::<usize>();
+        let setup = |gm: &mut GpuModel<'_>| {
+            gm.checkpoints = vec![ck(20), ck(40)];
+            (gm.saved_ids, gm.saved_owner, gm.saved_pos) = (ids[..60].to_vec(), 0, 60);
+            gm.history.clear();
+            gm.pos = 0;
+            gm.live_scope = super::super::Scope::default();
+        };
+        // Room for the parked state and the checkpoint at 40, not for the one at 20: parking drops the latter, and
+        // the prompt still resumes from the checkpoint at 40.
+        setup(&mut gm);
+        gm.cache_ram = parked + 160;
+        assert_eq!(gm.cache_begin(&ids[..50], 50).unwrap(), 40, "the prompt resumes from the checkpoint at 40");
+        assert_eq!((gm.saved_ids.clone(), gm.pos), (ids[..40].to_vec(), 40));
+        let at: Vec<usize> = gm.checkpoints.iter().map(super::super::Checkpoint::n).collect();
+        assert_eq!(at, [40], "the oldest checkpoint went for the parked state");
+        assert_eq!(gm.parked.len(), 1);
+        // Room for the parked state only: both checkpoints go, and the prompt starts over.
+        setup(&mut gm);
+        gm.cache_ram = parked;
+        assert_eq!(gm.cache_begin(&ids[..50], 50).unwrap(), 0, "without its checkpoint the prompt starts over");
+        assert!(gm.checkpoints.is_empty() && gm.pos == 0);
+        assert_eq!(gm.parked.len(), 1);
+        // Room for everything: the state is parked and both checkpoints stay.
+        setup(&mut gm);
+        gm.parked.clear();
+        gm.cache_ram = parked + 1 << 10;
+        assert_eq!(gm.cache_begin(&ids[..50], 50).unwrap(), 40);
+        let at: Vec<usize> = gm.checkpoints.iter().map(super::super::Checkpoint::n).collect();
+        assert_eq!(at, [20, 40]);
+    }
+
+    /// A full `cache_ram` drops the oldest checkpoint of the current slot first, then that of the slot made
+    /// current least recently, never a parked state.
+    #[test]
+    fn a_full_cache_ram_drops_the_least_recently_used_slots_checkpoints_first() {
+        let path = write_tiny_qwen3_gguf("share_slots");
+        let gg = Gguf::open(&path.0).unwrap();
+        let m = Model::load(&gg).unwrap();
+        let mut gm = GpuModel::load_slots(&m, StubBackend::new(), 64, 4, 0, 3).unwrap();
+        let ids: Vec<u32> = (100..164).collect();
+        gm.ck_max = 8;
+        gm.cache_ram = 2048;
+        // Each slot holds one checkpoint of 1040 bytes (slot 2 is used after slot 1, slot 0 last): 3120 in all.
+        gm.use_slot(1);
+        gm.checkpoints = vec![fake_checkpoint(&ids, 10, 1000)];
+        gm.use_slot(2);
+        gm.checkpoints = vec![fake_checkpoint(&ids, 10, 1000)];
+        gm.use_slot(0);
+        gm.checkpoints = vec![fake_checkpoint(&ids, 10, 1000)];
+        // A new one of 40 bytes: the current slot's goes first, then slot 1's (used before slot 2); 1080 is left.
+        gm.checkpoint(&ids[..10]).unwrap();
+        let count = |gm: &GpuModel<'_>, s: usize| if s == gm.cur { gm.checkpoints.iter().filter(|c| !c.sys).count() }
+            else { gm.seqs[s].checkpoints.iter().filter(|c| !c.sys).count() };
+        assert_eq!((count(&gm, 0), count(&gm, 1), count(&gm, 2)), (1, 0, 1));
+        assert_eq!(gm.all_checkpoint_bytes(), 1000 + 4 * 10 + 4 * 10);
+        assert!(gm.parked.is_empty());
     }
 
     /// Fork integration: force the recurrent branch path (bypassing live/saved reuse) and verify it restores the
@@ -6518,12 +6743,12 @@ mod tests {
         gm.short = 1;
         gm.cache_ram = 8 << 20;
         gm.prefill(&[1, 2, 3]).unwrap();
-        gm.save_branch(&[1, 2, 3]).unwrap();
+        gm.checkpoint(&[1, 2, 3]).unwrap();
         assert_eq!(gm.prefill_cached(&[1, 2, 3, 4, 7], 0, 4).unwrap().1, 3);
         gm.live_scope = Scope::new(gm.owner.wrapping_add(1), None);
         assert_eq!(gm.prefill_cached(&[1, 2, 3, 5, 7], 0, 4).unwrap().1, 3);
         assert_eq!(gm.parked.len(), 1, "the replaced saved prefix is parked");
-        assert!(gm.branches.iter().any(|b| b.ids == [1, 2, 3]));
+        assert!(gm.checkpoints.iter().any(|c| !c.sys && c.ids == [1, 2, 3]));
     }
 
     fn write_tiny_mtp_gguf(tag: &str, hc_n: usize) -> TempFile {
@@ -7049,6 +7274,47 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Two histories with the same system prompt and owner alternate on one slot, one turn keeping a reply: the
+    /// alternating turns are served the same with checkpoints on and off (the system-prompt stash, the parked states
+    /// and the history before a kept reply decide; a checkpoint of one history never serves the other, whose tokens
+    /// differ past the system prompt). A turn that then keeps the first tokens of its own conversation's last turn
+    /// resumes from the live sequence's common prefix (the fork's live-tail reuse); checkpoints stay on throughout and
+    /// must not change any answer.
+    #[test]
+    fn alternating_histories_with_a_kept_reply_serve_the_same_with_checkpoints_on_and_off() {
+        let path = write_tiny_mtp_gguf("pc_alternating", 0);
+        let gg = Gguf::open(&path.0).unwrap();
+        let m = Model::load(&gg).unwrap();
+        let run = |on: bool| {
+            let mut gm = GpuModel::load(&m, StubBackend::new(), 64, 2, 0, 0).unwrap();
+            (gm.short, gm.cache_ram) = (1, 8 << 20);
+            if on { (gm.ck_max, gm.ck_step) = (8, 1); } else { gm.ck_max = 0; }
+            let (a, b, sys, keep) = ([1, 2, 3, 4, 5, 6, 7], [1, 2, 8, 9, 10, 11, 12], 2, 6);
+            let mut reused = vec![];
+            let (_, r) = gm.prefill_cached(&a, sys, keep).unwrap(); reused.push(r);   // A, fresh (a checkpoint at 4 when on)
+            let (_, r) = gm.prefill_cached(&b, sys, keep).unwrap(); reused.push(r);   // B: the system-prompt stash, A parked
+            let (_, r) = gm.prefill_cached(&a, sys, keep).unwrap(); reused.push(r);   // A again: its parked state
+            // A's reply is kept: the saved state becomes prompt + reply, the stash the history before it.
+            gm.prefill(&[13]).unwrap();
+            gm.save_reply_state(0).unwrap();
+            let mut kept = a.to_vec(); kept.push(13);
+            (gm.saved_ids, gm.saved_owner, gm.reply_kept) = (kept, gm.owner, true);
+            let (_, r) = gm.prefill_cached(&b, sys, keep).unwrap(); reused.push(r);   // B past the kept reply: its parked state
+            let (next, other) = ([1, 2, 3, 4, 5, 6, 7, 13, 14, 15], [1, 2, 3, 4, 5, 6, 7, 16, 17, 18]);
+            let (_, r) = gm.prefill_cached(&next, sys, 9).unwrap(); reused.push(r);  // A's next turn keeps the reply: the parked reply state (8)
+            let (_, r) = gm.prefill_cached(&other, sys, 9).unwrap(); reused.push(r);  // the reply rendered differently: the system prompt
+            let part = [1, 2, 3, 4, 19, 20];
+            let (_, r) = gm.prefill_cached(&part, sys, 5).unwrap(); reused.push(r);  // A keeps the first four tokens of that turn
+            (reused, gm.checkpoints.iter().filter(|c| !c.sys).map(super::super::Checkpoint::n).collect::<Vec<_>>())
+        };
+        let off = run(false).0;
+        assert_eq!(off, [0, 2, 6, 6, 8, 7, 4], "with checkpoints off: {off:?}");
+        let (on, left) = run(true);
+        assert_eq!(on[..6], off[..6], "the alternating turns are served the same with checkpoints on: {on:?}");
+        assert_eq!(on[6], 4, "the last turn resumes from the common live prefix of its conversation");
+        assert!(left.is_empty(), "live reuse serves the shortened turn; no checkpoint is left behind: {left:?}");
+    }
+
     #[test]
     fn prompt_cache_keeps_the_reply_when_cache_ram_holds_one_state() {
         // `--cache-ram` room for the kept reply's state but not for it and the history before it as well: the reply
@@ -7144,6 +7410,12 @@ mod tests {
             gm_b.prefill_cached(&[7, 8, 9, 10], 0, 3).unwrap();
             gm_b.sync_saved_to_prompt_cache().unwrap();
             assert_eq!(std::fs::read(&shared).unwrap(), saved_a, "rejected cache file must remain intact");
+        }
+        // 4. Nor by Model A without drafts or with another context, and the error names them.
+        for (ctx, drafts, named) in [(32, 0, "drafts on/off"), (64, 2, "--ctx")] {
+            let mut gm_a = GpuModel::load(&m_a, StubBackend::new(), ctx, 4, 0, drafts).unwrap();
+            let e = gm_a.load_prompt_cache(&shared).unwrap_err().to_string();
+            assert!(e.contains(named), "{e}");
         }
         // Model A can still reload its intact cache after Model B refused it.
         {
