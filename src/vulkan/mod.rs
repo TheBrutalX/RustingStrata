@@ -1094,29 +1094,34 @@ impl Vk {
 
     /// Whether the elements of 16 x 16 cooperative matrices are where `gemmi_r` expects them (the driver decides that).
     fn layout_test(&self) -> anyhow::Result<bool> {
-        let (b, p) = self.buf(4, HOST)?;
-        unsafe { p.cast::<u32>().write_volatile(0) };
+        let (b, _) = self.buf(4, HOST)?;
+        self.htod(&0u32.to_le_bytes(), &b, 0)?;
         self.run("coop_layout", &[], [1, 1, 1], &[&b.addr()])?;
         self.sync()?;
-        Ok(unsafe { p.cast::<u32>().read_volatile() } == 1)
+        let mut got = [0u8; 4];
+        self.dtoh(&b, 0, &mut got)?;
+        Ok(u32::from_le_bytes(got) == 1)
     }
 
     /// Whether conditional rendering skips dispatches after a nonzero error word and runs them after a zero one.
     fn cond_test(&self) -> anyhow::Result<bool> {
-        let (mk, p) = self.buf(16, HOST)?;
-        let p = p.cast::<f32>();
-        unsafe { p.write_volatile(1.0) };
+        let (mk, _) = self.buf(16, HOST)?;
+        self.htod(&1.0f32.to_le_bytes(), &mk, 0)?;
         let (one, err) = (mk.addr(), self.0.st().err.3);
         self.add(err, one, 1)?;  // err = bits of 1.0, nonzero
         self.0.skip_rest(&mut self.0.st())?;
         self.add(one + 4, one, 1)?;
         self.sync()?;
         let stalled = self.stalled();
-        let skipped = unsafe { p.add(1).read_volatile() } == 0.0 && stalled;
+        let mut got = [0u8; 12];
+        self.dtoh(&mk, 0, &mut got)?;
+        let skipped = f32::from_le_bytes(got[4..8].try_into().expect("four bytes")) == 0.0 && stalled;
+        if !skipped { return Ok(false); }
         self.0.skip_rest(&mut self.0.st())?;
         self.add(one + 8, one, 1)?;
         self.sync()?;
-        Ok(skipped && unsafe { p.add(2).read_volatile() } == 1.0 && !self.stalled())
+        self.dtoh(&mk, 0, &mut got)?;
+        Ok(f32::from_le_bytes(got[8..12].try_into().expect("four bytes")) == 1.0 && !self.stalled())
     }
 }
 
