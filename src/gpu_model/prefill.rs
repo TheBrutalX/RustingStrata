@@ -2532,7 +2532,8 @@ mod tests {
         fail_once_min: std::sync::Arc<std::sync::Mutex<Option<usize>>>,
         mem_free: std::sync::Arc<AtomicUsize>,
         /// Aggregate pool bytes `mem_info` adds to the raw driver-free figure; `growth_driver_free`
-        /// deliberately excludes them, like CUDA's opaque cached pool blocks.
+        /// deliberately excludes them like CUDA's raw free, while `growth_pool_reclaimable` reports them
+        /// so `kv_grow_unified_precheck` credits them only on a proven trim-capable backend.
         pool_cached: std::sync::Arc<AtomicUsize>,
         /// Maximum single allocation size the synthetic allocator can satisfy (`0` unlimited): models
         /// cached pool blocks too small for a larger replacement while raw driver free is insufficient.
@@ -2777,6 +2778,7 @@ mod tests {
             Ok(Some(self.raw_free()))
         }
         fn growth_can_trim(&self) -> bool { self.trim_capable.load(Ordering::Relaxed) }
+        fn growth_pool_reclaimable(&self) -> usize { self.pool_cached.load(Ordering::Relaxed) }
         fn sync(&self) -> anyhow::Result<()> { Ok(()) }
         fn trim_pool(&self) -> anyhow::Result<()> {
             self.trim_log.lock().unwrap().push(self.alloc_log.lock().unwrap().len());
@@ -4740,8 +4742,9 @@ mod tests {
 
     /// Issue #245: a non-trim backend still fails closed with only guaranteed driver-free bytes even when the plan
     /// names a victim; enabling `growth_can_trim` credits the target's old rows and the victim's reclaimable bytes,
-    /// trims the pool before the fresh allocation, and grows coherently with clean quota accounting. The opaque pool
-    /// bytes are not needed for the credit and are returned to the driver by the trim.
+    /// trims the pool before the fresh allocation, and grows coherently with clean quota accounting. This fixture
+    /// does not need the cached pool bytes for the credit (target/victim releases alone cover the replacement), and
+    /// the trim still returns the pool to the driver; issue #286 pool credit is covered by the regressions below.
     #[test]
     fn unified_kv_growth_trim_capability_credits_target_and_victim_releases() {
         let path = write_tiny_qwen3_gguf("kv245_trim_credit");
@@ -4773,8 +4776,8 @@ mod tests {
         assert!(gm.kv_request.iter().all(Option::is_none));
         assert_quota_clean(&gm, &control);
 
-        // Capability on: 100 MiB-equivalent free + 2,048 target rows + 1,023 victim rows >= 3,072 needed. Pool bytes
-        // are opaque and must be cleared by the trim rather than needed for the precheck.
+        // Capability on: 100 MiB-equivalent free + 2,048 target rows + 1,023 victim rows >= 3,072 needed, so this
+        // fixture proves the target/victim credit alone; the cached pool is also returned to the driver by the trim.
         control.set_trim_capable(true);
         control.set_pool_cached(500 * per_row);
         control.set_ceiling(control.live_bytes() + 2 * per_row + 1024);
@@ -4805,12 +4808,12 @@ mod tests {
         assert_quota_clean(&gm, &control);
     }
 
-    /// Issue #245: even on a trim-capable backend the opaque aggregate pool bytes are never credited: with tiny raw
-    /// driver-free, target rows and victim rows alone below the replacement, a large cached pool must still refuse
-    /// before any allocation, trim or mutation.
+    /// Issue #235 / #286: a non-trim backend never credits allocator-pool bytes: with tiny raw driver-free, target
+    /// rows and victim rows alone below the replacement, a large cached pool must still refuse before any
+    /// allocation, trim or mutation, leaving the pool and every slot untouched.
     #[test]
-    fn unified_kv_trim_capable_growth_still_refuses_opaque_pool_headroom() {
-        let path = write_tiny_qwen3_gguf("kv245_opaque_pool_refusal");
+    fn unified_kv_nontrim_growth_still_refuses_pool_headroom() {
+        let path = write_tiny_qwen3_gguf("kv286_nontrim_pool_refusal");
         let gg = Gguf::open(&path.0).unwrap();
         let m = Model::load(&gg).unwrap();
         let (backend, control) = StubBackend::new_with_control();
@@ -4819,7 +4822,6 @@ mod tests {
         gm.kv_resize(1, 2, false).unwrap();
         gm.set_active(&[true, false]);
         gm.use_slot(0);
-        control.set_trim_capable(true);
         control.set_mem_free(10 * per_row);
         control.set_pool_cached(2000 * per_row);
         let caps_before = gm.kv_caps().to_vec();
@@ -4837,10 +4839,309 @@ mod tests {
         assert_eq!(control.live_bytes(), live_before);
         assert_eq!(control.allocations_since(allocs_before), Vec::<usize>::new());
         assert_eq!(control.trim_count(), 0, "a refused precheck must not trim");
-        assert_eq!(control.pool_cached_bytes(), 2000 * per_row, "the opaque pool is neither credited nor touched");
+        assert_eq!(control.pool_cached_bytes(), 2000 * per_row, "non-trim pool bytes are neither credited nor touched");
         assert!(gm.kv_invalid.iter().all(|&v| !v));
         assert!(gm.kv_request.iter().all(Option::is_none));
         assert_quota_clean(&gm, &control);
+    }
+
+    /// Issue #286: on a proven trim-capable backend, unused allocator-pool bytes cover the gap between raw
+    /// driver-free + released target bytes and the replacement need. The read-only precheck credits
+    /// `growth_pool_reclaimable`; the staged growth trims the pool exactly once before the fresh K/V allocation,
+    /// releases the request claim and settles the quota ledger. On base b45a4206 the precheck ignores the pool and
+    /// refuses before any mutation.
+    #[test]
+    fn unified_kv_trim_capable_growth_credits_reclaimable_pool_before_allocation() {
+        let path = write_tiny_qwen3_gguf("kv286_pool_credit_success");
+        let gg = Gguf::open(&path.0).unwrap();
+        let m = Model::load(&gg).unwrap();
+        let (backend, control) = StubBackend::new_with_control();
+        let mut gm = GpuModel::load_slots_kv(&m, backend, 4096, 4, 0, 2, true).unwrap();
+        let per_row = per_row_bytes(&gm);
+        gm.kv_resize(1, 2, false).unwrap();
+        gm.set_active(&[true, false]);
+        gm.use_slot(0);
+        // Raw driver-free (10 rows) + the target's old 2,048 rows are below the 3,072-row replacement; the
+        // 2,000-row cached pool covers the gap on a proven trim-capable backend.
+        control.set_trim_capable(true);
+        control.set_mem_free(10 * per_row);
+        control.set_pool_cached(2000 * per_row);
+        control.set_ceiling(control.live_bytes() + 1024 * per_row + 4 * per_row + 4096);
+        let installed_before = installed_kv_bytes(&gm);
+        let live_before = control.live_bytes();
+        let allocs_before = control.alloc_count();
+        let trims_before = control.trim_count();
+        let plan = gm.kv_admit_request(0, 3000).unwrap();
+        assert_eq!(plan.target, 3072);
+        assert!(plan.victims.is_empty(), "the aggregate pool lets the planner skip victims: {plan:?}");
+        assert_eq!(control.alloc_count(), allocs_before, "admission must not allocate");
+        assert_eq!(control.trim_count(), trims_before, "admission must not trim");
+        gm.kv_apply_request(0, false).unwrap_or_else(|e| panic!("pool-credited growth failed: {e:#}"));
+        assert_eq!(gm.kv_caps(), &[3072, 2]);
+        assert_coherent_slot(&gm, 0, 3072);
+        assert_coherent_slot(&gm, 1, 2);
+        assert_eq!(control.trim_count(), trims_before + 1, "exactly one staged-growth trim");
+        let log = control.allocations_since(allocs_before);
+        let fresh_buf = per_row / 2 * 3072;
+        let fresh_positions: Vec<usize> = log.iter().enumerate()
+            .filter_map(|(i, &b)| (b == fresh_buf).then_some(i)).collect();
+        assert_eq!(fresh_positions.len(), 2, "two fresh K/V buffers at the 3,072-row target: {log:?}");
+        let mark = control.trim_marks()[trims_before] - allocs_before;
+        assert_eq!(mark, fresh_positions[0], "the trim must precede the fresh allocation set with nothing between: {log:?}");
+        assert_eq!(control.pool_cached_bytes(), 0, "the trim returns the credited pool bytes to the driver");
+        assert_eq!(control.live_bytes(), live_before + 1024 * per_row, "the slot grew by exactly 1,024 rows net");
+        assert_eq!(installed_kv_bytes(&gm), installed_before + 1024 * per_row);
+        assert!(gm.kv_invalid.iter().all(|&v| !v));
+        assert!(gm.kv_request[0].as_ref().is_some_and(|r| r.claim == 0),
+            "a successful apply keeps the reservation with no pending quota claim");
+        gm.kv_clear_request(0);
+        assert!(gm.kv_request.iter().all(Option::is_none));
+        assert_quota_clean(&gm, &control);
+    }
+
+    /// Issue #286: even on a trim-capable backend the credit is bounded by the unused pool bytes actually reported.
+    /// Admitting while the pool covers the gap, then lowering the pool before apply, makes the revalidated precheck
+    /// refuse before any mutation, trim or allocation, leaving the pool, capacities, buffers, slots and quota
+    /// accounting unchanged and clearing the request claim.
+    #[test]
+    fn unified_kv_trim_capable_growth_still_refuses_when_pool_is_insufficient() {
+        let path = write_tiny_qwen3_gguf("kv286_pool_insufficient");
+        let gg = Gguf::open(&path.0).unwrap();
+        let m = Model::load(&gg).unwrap();
+        let (backend, control) = StubBackend::new_with_control();
+        let mut gm = GpuModel::load_slots_kv(&m, backend, 4096, 4, 0, 2, true).unwrap();
+        let per_row = per_row_bytes(&gm);
+        gm.kv_resize(1, 2, false).unwrap();
+        gm.set_active(&[true, false]);
+        gm.use_slot(0);
+        control.set_trim_capable(true);
+        control.set_mem_free(10 * per_row);
+        control.set_pool_cached(2000 * per_row);
+        let plan = gm.kv_admit_request(0, 3000).unwrap();
+        assert_eq!(plan.target, 3072);
+        assert!(plan.victims.is_empty());
+        // Shrink the cached pool after admission: 10 driver-free + 2,048 target + 500 pool rows < 3,072.
+        control.set_pool_cached(500 * per_row);
+        let caps_before = gm.kv_caps().to_vec();
+        let installed_before = installed_kv_bytes(&gm);
+        let live_before = control.live_bytes();
+        let allocs_before = control.alloc_count();
+        let trims_before = control.trim_count();
+        let err = gm.kv_apply_request(0, false).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("headroom") && msg.contains("guaranteed driver-free") && msg.contains("reclaimable pool"),
+            "{msg}");
+        assert_eq!(gm.kv_caps(), &caps_before[..]);
+        assert_eq!(installed_kv_bytes(&gm), installed_before);
+        assert_eq!(control.live_bytes(), live_before);
+        assert_eq!(control.allocations_since(allocs_before), Vec::<usize>::new(), "no allocation may be attempted");
+        assert_eq!(control.trim_count(), trims_before, "a refused precheck must not trim");
+        assert_eq!(control.pool_cached_bytes(), 500 * per_row, "the pool must stay untouched on refusal");
+        assert!(gm.kv_invalid.iter().all(|&v| !v));
+        assert!(gm.kv_request.iter().all(Option::is_none), "the refused apply must clear the request claim");
+        assert_quota_clean(&gm, &control);
+    }
+
+    /// Issue #286: a pool-credited admission whose staged trim fails propagates the error through the existing
+    /// rollback path: previous caches/capacity restored coherently, request claim cleared, quota ledger settled, and
+    /// the cached pool stays intact on the failed trim. A later retry trims successfully and grows coherently.
+    #[test]
+    fn unified_kv_growth_pool_credited_trim_failure_rolls_back_and_clears_claim() {
+        let path = write_tiny_qwen3_gguf("kv286_pool_trim_failure");
+        let gg = Gguf::open(&path.0).unwrap();
+        let m = Model::load(&gg).unwrap();
+        let (backend, control) = StubBackend::new_with_control();
+        let mut gm = GpuModel::load_slots_kv(&m, backend, 4096, 4, 0, 2, true).unwrap();
+        let per_row = per_row_bytes(&gm);
+        gm.kv_resize(1, 2, false).unwrap();
+        gm.set_active(&[true, false]);
+        gm.use_slot(0);
+        control.set_trim_capable(true);
+        control.set_mem_free(10 * per_row);
+        control.set_pool_cached(2000 * per_row);
+        control.set_ceiling(control.live_bytes() + 1024 * per_row + 4 * per_row + 4096);
+        let caps_before = gm.kv_caps().to_vec();
+        let installed_before = installed_kv_bytes(&gm);
+        let plan = gm.kv_admit_request(0, 3000).unwrap();
+        assert_eq!(plan.target, 3072);
+        assert!(plan.victims.is_empty());
+        control.arm_trim_failure(1);
+        let err = gm.kv_apply_request(0, false).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("injected pool trim failure") && msg.contains("kept the previous 2048-token caches"), "{msg}");
+        assert_eq!(gm.kv_caps(), &caps_before[..]);
+        assert_eq!(installed_kv_bytes(&gm), installed_before);
+        assert_coherent_slot(&gm, 0, 2048);
+        assert_coherent_slot(&gm, 1, 2);
+        assert!(gm.kv_invalid.iter().all(|&v| !v));
+        assert!(gm.kv_request.iter().all(Option::is_none), "the failed apply must clear the request claim");
+        assert_eq!(control.trim_count(), 1, "only the failed trim ran");
+        assert_eq!(control.pool_cached_bytes(), 2000 * per_row, "the failed trim left the pool untouched");
+        assert_quota_clean(&gm, &control);
+        // Retry: the replenished reservation passes, the trim clears the pool before the fresh allocation, and the
+        // slot grows coherently.
+        let plan = gm.kv_admit_request(0, 3000).unwrap();
+        assert_eq!(plan.target, 3072);
+        let allocs_before = control.alloc_count();
+        let trims_before = control.trim_count();
+        gm.kv_apply_request(0, false).unwrap_or_else(|e| panic!("retry after pool-credited trim failure failed: {e:#}"));
+        assert_eq!(gm.kv_caps(), &[3072, 2]);
+        assert_coherent_slot(&gm, 0, 3072);
+        assert_coherent_slot(&gm, 1, 2);
+        assert_eq!(control.trim_count(), trims_before + 1);
+        assert_eq!(control.pool_cached_bytes(), 0);
+        let log = control.allocations_since(allocs_before);
+        let fresh_buf = per_row / 2 * 3072;
+        let first_fresh = log.iter().position(|&b| b == fresh_buf).expect("fresh K/V allocation logged");
+        assert_eq!(control.trim_marks()[trims_before] - allocs_before, first_fresh,
+            "the retry trim precedes the fresh allocation set: {log:?}");
+        assert!(gm.kv_invalid.iter().all(|&v| !v));
+        gm.kv_clear_request(0);
+        assert_quota_clean(&gm, &control);
+    }
+
+    /// Issue #286: the automatic archive-restore seam shares `kv_grow_unified_precheck`; an empty target growing
+    /// under low raw driver-free with cached pool covering the gap gets the same pool credit and trims once before
+    /// the fresh allocation.
+    #[test]
+    fn unified_kv_archive_restore_growth_credits_reclaimable_pool() {
+        use crate::gpu_model::KvPlan;
+        let path = write_tiny_qwen3_gguf("kv286_archive_pool_credit");
+        let gg = Gguf::open(&path.0).unwrap();
+        let m = Model::load(&gg).unwrap();
+        let (backend, control) = StubBackend::new_with_control();
+        let mut gm = GpuModel::load_slots_kv(&m, backend, 4096, 4, 0, 2, true).unwrap();
+        let per_row = per_row_bytes(&gm);
+        gm.kv_resize(1, 1, false).unwrap();
+        gm.set_active(&[true, false]);
+        gm.use_slot(0);
+        control.set_trim_capable(true);
+        control.set_mem_free(10 * per_row);
+        control.set_pool_cached(2000 * per_row);
+        control.set_ceiling(control.live_bytes() + 1024 * per_row + 4 * per_row + 4096);
+        let installed_before = installed_kv_bytes(&gm);
+        let live_before = control.live_bytes();
+        let allocs_before = control.alloc_count();
+        let trims_before = control.trim_count();
+        let plan = KvPlan { target: 3072, victims: Vec::new() };
+        assert!(gm.kv_slot_empty_for_reclaim(0), "restore target must be empty");
+        gm.kv_apply_archive_restore_plan(0, &plan, &[])
+            .unwrap_or_else(|e| panic!("pool-credited archive restore growth failed: {e:#}"));
+        assert_eq!(gm.kv_caps(), &[3072, 1]);
+        assert_coherent_slot(&gm, 0, 3072);
+        assert_coherent_slot(&gm, 1, 1);
+        assert_eq!(control.trim_count(), trims_before + 1, "exactly one restore-growth trim");
+        let log = control.allocations_since(allocs_before);
+        let fresh_buf = per_row / 2 * 3072;
+        let first_fresh = log.iter().position(|&b| b == fresh_buf).expect("fresh K/V allocation logged");
+        assert_eq!(control.trim_marks()[trims_before] - allocs_before, first_fresh,
+            "the restore trim precedes the fresh allocation set: {log:?}");
+        assert_eq!(control.pool_cached_bytes(), 0, "the trim returns the credited pool bytes to the driver");
+        assert_eq!(control.live_bytes(), live_before + 1024 * per_row);
+        assert_eq!(installed_kv_bytes(&gm), installed_before + 1024 * per_row);
+        assert!(gm.kv_invalid.iter().all(|&v| !v));
+        assert!(gm.kv_request.iter().all(Option::is_none));
+        assert_quota_clean(&gm, &control);
+    }
+
+    /// Rule 15 / issue #286: deterministic same-owner, unscoped (`conversation_id` absent) two-context A→B→A
+    /// interleaving under synthetic unified slot/pool pressure on a proven trim-capable backend. A grows slot 0 past
+    /// the base share and reclaims slot 1; B diverges, parks A in the bounded L2 pool and resets slot 0 back to base,
+    /// releasing rows into the cached pool; returning A needs a 2,048→3,072 replacement while raw driver-free is
+    /// tiny and the cached pool covers the gap together with the target's released rows. Before the fix (base
+    /// b45a4206) the precheck ignores the pool and refuses with `unified KV headroom insufficient`; after the fix
+    /// the growth trims once before the fresh allocation, restores A's parked prefix and matches a fresh oracle
+    /// exactly with no stale B rows and clean quota/request state.
+    #[test]
+    fn two_context_unscoped_aba_credits_reclaimable_pool_headroom() {
+        let path = write_tiny_qwen3_gguf("kv286_aba_pool_credit");
+        let gg = Gguf::open(&path.0).unwrap();
+        let m = Model::load(&gg).unwrap();
+        let (backend, control) = StubBackend::new_with_control();
+        let mut gm = GpuModel::load_slots_kv(&m, backend, 4096, 4, 0, 2, true).unwrap();
+        assert!(gm.kv_unified());
+        gm.cache_ram = 8 << 20;
+        gm.owner = 7;
+        gm.conversation = None;
+        let a: Vec<u32> = (0..3000).map(|i| 1 + (i % 15) as u32).collect();
+        let b: Vec<u32> = (0..1000).map(|i| 1 + ((i * 7 + 3) % 15) as u32).collect();
+        assert_ne!(a[0], b[0]);
+        let (ka, kb) = (a.len() - 1, b.len() - 1);
+        let per_row = per_row_bytes(&gm);
+
+        // A (slot 0) grows past the base share and reclaims the empty slot 1 to its one-row floor.
+        gm.use_slot(0);
+        let (_, ra0) = gm.prefill_cached(&a, 0, ka).unwrap();
+        assert_eq!(ra0, 0);
+        assert_eq!(gm.kv_caps(), &[3072, 1], "A must grow slot 0 and reclaim slot 1");
+        assert_eq!(gm.slot_saved(0).0, &a[..ka]);
+        assert!(!gm.kv_invalid[0]);
+
+        // B diverges on the same slot: A's saved prefix is parked in the bounded RAM pool, slot 0 shrinks to base
+        // and releases rows that remain cached in the allocator pool.
+        let (_, rb0) = gm.prefill_cached(&b, 0, kb).unwrap();
+        assert_eq!(rb0, 0, "B must not reuse A's prefix");
+        assert_eq!(gm.kv_caps(), &[2048, 1], "the divergence reset returns slot 0 to its base capacity");
+        assert_eq!(gm.slot_saved(0).0, &b[..kb]);
+        assert_eq!(gm.slot_tokens(0), &b[..]);
+        let parked_hit = gm.best_parked_prefix(7, None, &a, ka);
+        assert!(parked_hit.is_some_and(|(n, _)| n == ka), "A's saved prefix must be in the RAM pool");
+        let parked_before = gm.parked_cache_snapshot();
+
+        // Synthetic slot/pool pressure: raw driver-free is tiny, while the cached pool holds the rows released by
+        // the reset above. The target's old 2,048 rows + 10 driver-free rows + 1,024 pooled rows cover 3,072.
+        control.set_trim_capable(true);
+        control.set_mem_free(10 * per_row);
+        control.set_pool_cached(1024 * per_row);
+        control.set_ceiling(control.live_bytes() + 1024 * per_row + 4 * per_row + 4096);
+        let installed_before = installed_kv_bytes(&gm);
+        let allocs_before = control.alloc_count();
+        let trims_before = control.trim_count();
+        gm.use_slot(0);
+        gm.owner = 7;
+        gm.conversation = None;
+        let (logits, ra1) = gm.prefill_cached(&a, 0, ka).unwrap_or_else(|e| {
+            panic!("returning A must credit the reclaimable pool and restore its parked prefix: {e:#}")
+        });
+        assert_eq!(ra1, ka, "returning A must reuse its parked prefix");
+        assert_eq!(gm.kv_caps(), &[3072, 1], "A must regrow slot 0 without extra victims");
+        assert_eq!(gm.slot_tokens(0), &a[..], "the final A history must not contain stale B rows");
+        assert_eq!(gm.slot_saved(0).0, &a[..ka]);
+        assert_eq!(control.trim_count(), trims_before + 1, "exactly one staged-growth trim before the fresh set");
+        let log = control.allocations_since(allocs_before);
+        let fresh_buf = per_row / 2 * 3072;
+        let fresh_positions: Vec<usize> = log.iter().enumerate()
+            .filter_map(|(i, &b)| (b == fresh_buf).then_some(i)).collect();
+        assert_eq!(fresh_positions.len(), 2, "two fresh K/V buffers at the 3,072-row target: {log:?}");
+        assert_eq!(control.trim_marks()[trims_before] - allocs_before, fresh_positions[0],
+            "the trim must precede the fresh allocation set: {log:?}");
+        assert_eq!(control.pool_cached_bytes(), 0, "the trim returns the credited pool bytes to the driver");
+        assert_eq!(installed_kv_bytes(&gm), installed_before + 1024 * per_row);
+        assert!(gm.kv_invalid.iter().all(|&v| !v));
+        assert_coherent_slot(&gm, 0, 3072);
+        assert_coherent_slot(&gm, 1, 1);
+        assert!(gm.kv_request.iter().all(Option::is_none), "no request claim may leak");
+        let parked_after = gm.parked_cache_snapshot();
+        assert_eq!((parked_after.hits - parked_before.hits, parked_after.restores - parked_before.restores), (1, 1));
+        assert_quota_clean(&gm, &control);
+
+        // Fresh oracle of A on a clean model with the same owner and no conversation_id.
+        let oracle_path = write_tiny_qwen3_gguf("kv286_aba_pool_credit_oracle");
+        let oracle_gg = Gguf::open(&oracle_path.0).unwrap();
+        let oracle_m = Model::load(&oracle_gg).unwrap();
+        let mut oracle = GpuModel::load_slots_kv(&oracle_m, StubBackend::new(), 4096, 4, 0, 2, true).unwrap();
+        oracle.cache_ram = 8 << 20;
+        oracle.owner = 7;
+        oracle.conversation = None;
+        oracle.use_slot(0);
+        let (fresh_logits, fresh_reused) = oracle.prefill_cached(&a, 0, ka).unwrap();
+        assert_eq!(fresh_reused, 0);
+        assert_eq!(logits, fresh_logits, "restored A logits must match a fresh prefill");
+        assert_eq!(gm.slot_tokens(0), oracle.slot_tokens(0));
+        assert_eq!(gm.slot_saved(0), oracle.slot_saved(0));
+        assert_eq!(gm.slot_pos(0), oracle.slot_pos(0));
+        assert_eq!(gm.history, oracle.history);
+        assert_eq!(gm.saved_ids, oracle.saved_ids);
     }
 
     /// Issue #245: a trim failure in the staged growth path propagates through the existing rollback/cleanup path:
