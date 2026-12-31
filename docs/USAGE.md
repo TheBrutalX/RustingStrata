@@ -213,7 +213,7 @@ settings: ctx 32768, kv q8, chunk 2048 (calibration), mtp 1 (preset), short 32 (
 | `--ram-margin MB`, `--max-ram MB` | 512, 0 | Host RAM left free, or an absolute cap. See [LORA.md](LORA.md). |
 | `--cache-ram MB` | 4096 | Host memory for parked conversations. See [Prompt caching](#prompt-caching). |
 | `--ctx-checkpoints N`, `--checkpoint-min-step N` | 8, 4096 | Saves the state every N tokens while a prompt is prefilled, at most `--ctx-checkpoints` per slot (GPU, models with recurrent layers), so a request that keeps only an earlier part of the prompt starts from there. See [Prompt caching](#prompt-caching). |
-| `--arena` | off | Reads the model into RAM at load instead of mapping it, if it fits with 6 GB to spare. On a discrete Vulkan card the experts of a main-engine MoE that is not all in VRAM (Qwen4, Qwen3.6 and the like, not the [models outside it](#models-outside-the-main-engine)) then move to host memory the GPU copies from directly. That memory stays taken while the model is loaded; on RADV the GTT size limits it, half of the RAM by default (`ttm.pages_limit`), and experts without room stay where they were. NemoChonk on Vulkan: [the experts alone](MODELS.md#vulkan-execution). On HIP, main-engine MoE models [hold expert pages in the mapped file](HIP.md#experts-outside-vram). |
+| `--arena` | off | Reads the model into RAM at load instead of mapping it, if it fits with 6 GB to spare. On a discrete Vulkan card the experts of a main-engine MoE that is not all in VRAM (Qwen4, Qwen3.6 and the like, not the [models outside it](#models-outside-the-main-engine)) then move to host memory the GPU copies from directly. That memory stays taken while the model is loaded; on RADV the GTT size limits it, half of the RAM by default (`ttm.pages_limit`), and experts without room stay where they were. NemoChonk on Vulkan and HIP: [the experts alone](MODELS.md#vulkan-execution). On HIP, main-engine MoE models [hold expert pages in the mapped file](HIP.md#experts-outside-vram). |
 | `--tail-skip R` | 0 (off) | Skips low-ranked experts outside VRAM. Faster decode, other answers. |
 | `--kv-unified` (`serve`) | off | With `--parallel N`, `--ctx` is the total KV budget shared by the slots. See below. |
 
@@ -412,8 +412,8 @@ The defaults are the GGUF's own `general.sampling.*` values (llama.cpp's keys: `
 overrides both. Decoding is greedy when the GGUF sets no `general.sampling.temp` and no `--temp` is given (with
 `STRATA_VERBOSE=1` a line says so), and with `--temp 0`. A bare `serve` on a model whose GGUF sets `temp` (Qwen4's sets
 1.0, `top_k` 20 and `top_p` 0.95) samples at that temperature instead of greedily, and so skips the GPU's greedy decode
-step. The models with their own decoder (`gemma4`, `glm5-next`, `deepseek41`, `hy_v4_flash`, `kolibri1`,
-`gigachat4`, `raon1`) stay greedy and ignore these settings; Inkling 2 and NemoChonk Nano use them. The
+step. The models with their own decoder (`glm5-next`, `deepseek41`, `hy_v4_flash`, `kolibri1`,
+`gigachat4`, `raon1`) stay greedy and ignore these settings; Inkling 2, NemoChonk Nano and Gemma 4 use them. The
 penalties and DRY also need a temperature above 0. They count only the tokens of the reply, and not inside a tool
 call.
 
@@ -544,6 +544,8 @@ naming the flag, regardless of which name was used.
   either. A safetensors DFlash checkpoint is converted once, to `model-dflash-q4_0.gguf` next to the source.
 - `--spec-type` takes a comma-separated list of `suffix`, `ngram-simple`, `ngram-map-k`, `ngram-map-k4v`, `ngram-mod`
   and `ngram-cache`. It pays on output that repeats the prompt: code edits, quoting, structured data.
+  With `--mtp` on a model with DeltaNet layers, such as Qwen4, n-grams of up to 3 tokens take over once the head guessed
+  8 tokens in a row right, until one is wrong.
 - `--spec-type` works with `--parallel > 1` (one drafter per slot, verified one slot at a time); `--mtp` also works
   there and combines with the lookup in the hybrid path. Inkling 2 drafts with `--draft-model` (a DSpark file) and
   `--spec-type`, on the GPU only, and ignores `--mtp`/`--mtp-model` with a warning.
@@ -844,6 +846,16 @@ The server answers one request at a time. `serve --parallel N` (GPU) decodes up 
 - From 4 requests decoding at once (16 for a model with experts), one batched forward runs them. Greedy output under
   load can then differ at near-ties from the same request run alone.
 - An image request (`--mmproj`) takes a slot too. See [VISION.md](VISION.md).
+- `STRATA_PIPE_DECODE=1` (off by default, experimental): on a `--device` split the cards decode for different requests at
+  the same time, each request's step passing from card to card. Every request then runs the forward it would run alone,
+  not the batched one.
+  - It needs CUDA, a different card for each part of the split, `--parallel` above 1, and every expert in VRAM. It is not
+    used with `--rpc`, dense streaming, a LoRA that stays on the host, a control vector, paged K/V, `STRATA_KV_HOST` or
+    host-mapped experts. If the model cannot do it at load, a line says so and decode runs as without it.
+  - It helps when two or more requests decode at once. While only one does, or an image request holds a slot, the steps
+    run one after another.
+  - If a card fails, the requests that were decoding get an error and their slots are cleared. If the cards cannot be
+    brought back to a known state, the server ends with status 1.
 
 ### Models outside the main engine
 
@@ -1215,7 +1227,9 @@ folder. Under `--parallel` the slot ids are 0 to N-1, and a slot that is answeri
 what every program holds. It needs the admin key and the main engine. `null` or `{}` goes back to the `--vram-margin`
 the model loaded with.
 
-- Experts that lose their slot run on the CPU, so answers go on, slower.
+- Experts that lose their slot run on the CPU, so answers go on, slower. When the cache grows again,
+  the server drops reusable in-memory prefixes and checkpoints across all slots because CPU and GPU
+  experts can round differently. Active replies continue. The next request recomputes its prefix.
 - The answer has `status`, `reserve_mib`, `mapped`, `expert_slots`, `expert_slots_full`, `expert_cache_mib`,
   `expert_cache_full_mib`, `vram_free_mib` and a `devices` list, or 400 with the reason. Under `--kv-unified` each
   device entry also carries a `kv_quota` object (quota, live, reserved, protected, inflight, free, margin and known
@@ -1273,8 +1287,10 @@ Experts that do not fit in VRAM are read from the GGUF through the page cache.
   model does not fit in RAM, the rows of that table are read with `O_DIRECT`.
 - `--ple-rows` sets where the rows of an n-gram table come from (Qwen4's last shard, Qwen3.8 Flash-Next's table).
   `auto` is the rule above. `ram` reads the table into the page cache in the background at load, when the model and the
-  table fit with 4 GiB to spare; if not, the log says so and rows are read as they are needed. `disk` reads each row
-  from the drive with `O_DIRECT` (Linux), bypassing the page cache. By default the engine keeps no rows in RAM.
+  table fit with 4 GiB to spare. Otherwise rows load on demand. On Windows, `serve` starts warming the mapped
+  table after GPU upload and warm-up. It checks available RAM every 16 MiB and stops if the remaining table
+  would leave less than 4 GiB available. The table stays file-backed even with `--arena`. On Windows, both
+  `auto` and `disk` use the file cache on demand. On Linux, `disk` uses `O_DIRECT` to bypass the page cache.
   To cache recently read rows, set `STRATA_PLE_CACHE_MB` to a budget in MiB per direct-read table, for example
   `STRATA_PLE_CACHE_MB=32`. The cache includes its metadata in the budget. Zero disables it.
   Qwen4-35B-A3B UD-IQ2_XXS (11.5 GB table) on a GTX 1660 SUPER with a Ryzen 7 5700X, 32 GB of RAM and a PCIe 4.0 NVMe
@@ -1326,6 +1342,7 @@ The model-specific name wins if both names are set. Existing scripts can keep us
 | `STRATA_DFLASH_Q8=1` | Writes and reads `model-dflash-q8_0.gguf` for a converted DFlash draft. |
 | `STRATA_DFLASH_RECONVERT=1`, `STRATA_DFLASH_BLOCK=N` | Converts the DFlash checkpoint again. Fixes the DFlash block size. |
 | `STRATA_BATCH_MIN` | Requests decoding at once from which `--parallel` uses the batched forward. |
+| `STRATA_PIPE_DECODE=1` | `--parallel` on a CUDA `--device` split: the cards decode for different requests at the same time. See [Parallel requests](#parallel-requests). |
 | `STRATA_VISION_CPU=1` | Keeps the image encoder on the CPU with `--gpu`. See [VISION.md](VISION.md). |
 | `STRATA_IMAGE_MIN_TOKENS=N`, `STRATA_IMAGE_MAX_TOKENS=N` | Image token budget. A smaller image is scaled up to at least N tokens, a bigger one down to at most N. See [VISION.md](VISION.md). |
 | `STRATA_VERBOSE=1` | Prints the developer lines: what the driver offers, memory details, worker counters. Add them to a bug report. |
@@ -1347,7 +1364,7 @@ The model-specific name wins if both names are set. Existing scripts can keep us
 | `STRATA_HA_PROF=1` | Prints the CPU attention's time per call every 320 calls. |
 | `STRATA_COLD_KEEP=1` | Marks bytes copied to VRAM reclaimable instead of dropping them from the page cache. |
 | `STRATA_CUBIN_CACHE_DIR` | unset: `XDG_CACHE_HOME`/`LOCALAPPDATA`/`~/.cache` + `rusting_strata` | Directory for CUDA NVRTC cubins only; an empty value is unset. It does not move calibration, routing profiles or HIP paths. The key and the NVRTC version/architecture guards are unchanged. See [Calibration](#calibration). |
-| `STRATA_ADAPT_EVERY`, `STRATA_ADAPT_SWAPS` | How `serve` learns the expert placement from the reply. Default: 16 swaps every 16 tokens. |
+| `STRATA_ADAPT_EVERY`, `STRATA_ADAPT_SWAPS` | How `serve` learns the expert placement from the reply. Default: 16 swaps every 16 tokens, or 64 every 8 when `STRATA_MLOCK_EXPERTS=1` locked the experts' pages (the log says `expert pages: locked`). |
 | `STRATA_PREFILL_PROTECT=0` | Lets a prompt place experts freely. By default a prompt in `serve` moves at most 10% of the expert slots. |
 | `STRATA_RESET_COUNTS=1` | Turns that `serve` behaviour on for other commands. |
 | `STRATA_INKLING2_MODEL` | Path to the GGUF for `tests/inkling2_forward.rs` only. |

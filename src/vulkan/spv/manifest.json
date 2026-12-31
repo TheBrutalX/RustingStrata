@@ -1,6 +1,6 @@
 {
   "generator": "tools/gen_spirv.sh",
-  "generator_sha256": "8f29f13cd9c0cd1bda6078621ed7a486c5646c219d530c88ecca153ffb9bf354",
+  "generator_sha256": "f669892c1a51c4bb0d96800bcfe5be711a901cd37305234629e160f4ae9825e1",
   "modules": {
     "add": {
       "root": "add.comp",
@@ -219,6 +219,15 @@
         "tq.glsl": "92ed4e7ea41c8007c9fa93f743c81de57848c5e65765e5decd3d3bc0ad8091f0"
       },
       "spv_sha256": "36def7dac37ac6f079fa3873fe1bf3160f66edef75da70aef2719d9b79e06379"
+    },
+    "attn_prefill_xmx": {
+      "root": "attn_prefill_xmx.comp",
+      "sources": {
+        "attn_prefill_xmx.comp": "c129a9eb6789fc3dad09aff14bd33b51d85743764874b5786b968f360a8d308d",
+        "common.glsl": "7d3ed49b936de1c273df802cf2139842f96d55173b4f074f05ac75dbec8f06fb",
+        "tq.glsl": "92ed4e7ea41c8007c9fa93f743c81de57848c5e65765e5decd3d3bc0ad8091f0"
+      },
+      "spv_sha256": "924e5630b4598fa8418e66510e4b0d12913d04b33437340f45fea26fd91eb4f7"
     },
     "attn_sel": {
       "root": "attn_sel.comp",
@@ -522,6 +531,17 @@
       },
       "spv_sha256": "2a7f238417358f07e98990f1f6563e6ec3d5b157c48a3c7b18f6cd484a411f9f"
     },
+    "gemm_f_xmx": {
+      "root": "gemm_f_xmx.comp",
+      "sources": {
+        "common.glsl": "7d3ed49b936de1c273df802cf2139842f96d55173b4f074f05ac75dbec8f06fb",
+        "deq.glsl": "d5a1d1334b49d73408363bee0739b63f4cd24ba101b6693f038cadabecca2173",
+        "gemm_f_xmx.comp": "c5f8f06e96599f5f92306b6942e64c9075d7e18d2970bd904d4082993813e9e1",
+        "tables.glsl": "311ef6e8b1a929449a6122f7574c7d8f56bd4ced4ab502271f0a2a81ee900c96",
+        "tq.glsl": "92ed4e7ea41c8007c9fa93f743c81de57848c5e65765e5decd3d3bc0ad8091f0"
+      },
+      "spv_sha256": "c473992360ba80da6f460a11812b0ffb0617ad5d938a23e7b8f8cf86caf3f40c"
+    },
     "gemm_fs": {
       "root": "gemm_fs.comp",
       "sources": {
@@ -738,6 +758,17 @@
         "tq.glsl": "92ed4e7ea41c8007c9fa93f743c81de57848c5e65765e5decd3d3bc0ad8091f0"
       },
       "spv_sha256": "8fa6b7df19e91877399c2ec0a6f0bf99a4805158274f76101c9ec573f473e45e"
+    },
+    "gemmi_xmx": {
+      "root": "gemmi_xmx.comp",
+      "sources": {
+        "common.glsl": "7d3ed49b936de1c273df802cf2139842f96d55173b4f074f05ac75dbec8f06fb",
+        "deq.glsl": "d5a1d1334b49d73408363bee0739b63f4cd24ba101b6693f038cadabecca2173",
+        "gemmi_xmx.comp": "316e78d678614717d951b5fca0e63434ae5f35aa31b3daa0cd1db12100c7e0b7",
+        "tables.glsl": "311ef6e8b1a929449a6122f7574c7d8f56bd4ced4ab502271f0a2a81ee900c96",
+        "tq.glsl": "92ed4e7ea41c8007c9fa93f743c81de57848c5e65765e5decd3d3bc0ad8091f0"
+      },
+      "spv_sha256": "9e223c086427f3fd62ad43a0fb276050f994f536a8bbcc997656e9782085f72e"
     },
     "gemv_f": {
       "root": "gemv_f.comp",
@@ -1329,6 +1360,15 @@
       },
       "spv_sha256": "277eec1622b99e7d388234f3f02c737dc83f84acb9a12aba7832837dfbd9c353"
     },
+    "lora_add": {
+      "root": "lora_add.comp",
+      "sources": {
+        "common.glsl": "7d3ed49b936de1c273df802cf2139842f96d55173b4f074f05ac75dbec8f06fb",
+        "lora_add.comp": "9d08ce9892c40a231b104f567126c47dc961363348b25f97b466712199ecd826",
+        "tq.glsl": "92ed4e7ea41c8007c9fa93f743c81de57848c5e65765e5decd3d3bc0ad8091f0"
+      },
+      "spv_sha256": "7f55573a2521b59673b9599e28da24af64fb25a661044562cc81a9f7339c88fc"
+    },
     "moe_combine": {
       "root": "moe_combine.comp",
       "sources": {
@@ -1801,20 +1841,20 @@
       "root": "quant_xq.comp",
       "sources": {
         "common.glsl": "7d3ed49b936de1c273df802cf2139842f96d55173b4f074f05ac75dbec8f06fb",
-        "quant_xq.comp": "4f4b48ef439d3b3393463b73bf160e9d3c71fd965d4b70ba7b7fda4e566319e2",
+        "quant_xq.comp": "cdbc4701a7699b82bf64c365072d8d9a9add0cea725939b48925a6213dcb877b",
         "tq.glsl": "92ed4e7ea41c8007c9fa93f743c81de57848c5e65765e5decd3d3bc0ad8091f0"
       },
-      "spv_sha256": "482c3ecc01543fe0629ce0329ac6f23c59bdce2b1d8e8f494c5cb78d6058942b"
+      "spv_sha256": "d3d0ff21a5c77134674dba4044e1e84ca8b72b4de62b1fd80682841f2e227082"
     },
     "quant_xq_nofp64": {
       "define": "NO_FP64",
       "root": "quant_xq.comp",
       "sources": {
         "common.glsl": "7d3ed49b936de1c273df802cf2139842f96d55173b4f074f05ac75dbec8f06fb",
-        "quant_xq.comp": "4f4b48ef439d3b3393463b73bf160e9d3c71fd965d4b70ba7b7fda4e566319e2",
+        "quant_xq.comp": "cdbc4701a7699b82bf64c365072d8d9a9add0cea725939b48925a6213dcb877b",
         "tq.glsl": "92ed4e7ea41c8007c9fa93f743c81de57848c5e65765e5decd3d3bc0ad8091f0"
       },
-      "spv_sha256": "bb0e33cf4986115b49854002ea583d3326211cbfae156eeefe8353f2ec392acd"
+      "spv_sha256": "5c802790cc50b46df1adc7ca654ed37074f7d93eb6d10bab6e652aa894ee1009"
     },
     "relu_sqr": {
       "root": "relu_sqr.comp",
@@ -1854,6 +1894,25 @@
       },
       "spv_sha256": "09b4215c83badfe91ab9af218638d47b38c72922a805ef4ddcbd8d56d2d32d07"
     },
+    "rms_norm_rope_pairs": {
+      "root": "rms_norm_rope_pairs.comp",
+      "sources": {
+        "common.glsl": "7d3ed49b936de1c273df802cf2139842f96d55173b4f074f05ac75dbec8f06fb",
+        "rms_norm_rope_pairs.comp": "62ed3d72242dc427c6fbe2290af1aedabff67b8380979bf013c6a1fb34780846",
+        "tq.glsl": "92ed4e7ea41c8007c9fa93f743c81de57848c5e65765e5decd3d3bc0ad8091f0"
+      },
+      "spv_sha256": "1e05971dfbbb28885dd7049743d9b878b8bf38ec6f3e8fe93bb625094c9dfba0"
+    },
+    "rms_norm_rope_pairs_nofp64": {
+      "define": "NO_FP64",
+      "root": "rms_norm_rope_pairs.comp",
+      "sources": {
+        "common.glsl": "7d3ed49b936de1c273df802cf2139842f96d55173b4f074f05ac75dbec8f06fb",
+        "rms_norm_rope_pairs.comp": "62ed3d72242dc427c6fbe2290af1aedabff67b8380979bf013c6a1fb34780846",
+        "tq.glsl": "92ed4e7ea41c8007c9fa93f743c81de57848c5e65765e5decd3d3bc0ad8091f0"
+      },
+      "spv_sha256": "7318057f3d40b11b3c6784b83ab6f913656d1706cdb3cee5f0450de97f1b1b93"
+    },
     "rope_neox": {
       "root": "rope_neox.comp",
       "sources": {
@@ -1882,6 +1941,15 @@
         "tq.glsl": "92ed4e7ea41c8007c9fa93f743c81de57848c5e65765e5decd3d3bc0ad8091f0"
       },
       "spv_sha256": "06e112668c2ce7fda5cfbdfaa486763ca34efac1f093ad7c6315b9f47e896306"
+    },
+    "sigmoid_mul": {
+      "root": "sigmoid_mul.comp",
+      "sources": {
+        "common.glsl": "7d3ed49b936de1c273df802cf2139842f96d55173b4f074f05ac75dbec8f06fb",
+        "sigmoid_mul.comp": "5a1ca30b7dc4aeb611d288b8c7eff2d91be6792e04f615ebf048b8b0857d1801",
+        "tq.glsl": "92ed4e7ea41c8007c9fa93f743c81de57848c5e65765e5decd3d3bc0ad8091f0"
+      },
+      "spv_sha256": "32900e1948b19cce8e3f50b25f25bfead9dcd993a8311e886b26b0feaf5fea5d"
     },
     "situ": {
       "root": "situ.comp",

@@ -1008,6 +1008,7 @@ impl GpuModel<'_> {
     /// (`STRATASLOT` v1), not only its cached prompt, and returns `(tokens in the slot, bytes written)`.
     /// Upstream returns the cached-prompt token count; here it is the full live history.
     pub fn save_slot(&mut self, slot: usize, path: &Path) -> Result<(usize, u64)> {
+        self.check_reload()?;
         let bytes = self.save_slot_file(slot, path)?;
         Ok((self.slot_tokens(slot).len(), bytes))
     }
@@ -1016,6 +1017,7 @@ impl GpuModel<'_> {
     /// argument is **ignored**: a `STRATASLOT` file carries its owner in the header (written by
     /// `save_slot_file_as`), and the fork never re-labels a state on restore. Returns the tokens restored.
     pub fn restore_slot(&mut self, slot: usize, path: &Path, owner: u64) -> Result<usize> {
+        self.check_reload()?;
         let _ = owner;
         self.restore_slot_file(slot, path, true)?;
         Ok(self.slot_tokens(slot).len())
@@ -2199,6 +2201,7 @@ impl GpuModel<'_> {
 
     /// Clear `slot` and return how many tokens it held.
     pub fn erase_slot(&mut self, slot: usize) -> Result<usize> {
+        self.check_reload()?;
         ensure!(slot < self.slots(), "slot {slot} of {}", self.slots());
         let n = self.slot_tokens(slot).len();
         self.use_slot(slot);

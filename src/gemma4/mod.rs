@@ -131,15 +131,16 @@ pub fn gpu_defaults() {
 /// The MTP drafter file and the drafts to take from it a step (`--mtp-model`, `--mtp`).
 pub type Mtp<'a> = Option<(&'a Gguf, usize)>;
 
-/// `rustingstrata generate` for gemma4: raw prompt (BOS prepended, no template), greedy.
+/// `rustingstrata generate` for gemma4: raw prompt (BOS prepended, no template), sampled with `sampler`, drafting
+/// with the MTP file when one is loaded.
 /// STRATA_G4_FORCE=<file of comma-separated ids> teacher-forces those tokens, STRATA_G4_TOP5 prints top-5 log-probs per step.
-pub fn generate(g: &Gguf, prompt: &str, n: usize, mtp: Mtp) -> anyhow::Result<()> {
+pub fn generate(g: &Gguf, prompt: &str, n: usize, sampler: crate::ops::Sampler, mtp: Mtp) -> anyhow::Result<()> {
     gpu_defaults();
     let tok = crate::tokenizer::Tokenizer::from_gguf(g)?;
     let seq = prompt_seq(&tok, prompt, None)?;
     let mut m = forward::Gemma4Model::with_mtp(g, mtp)?;
     let logits = feed(&mut m, &seq)?;
-    decode(&tok, &mut m, logits, n)
+    decode(&tok, &mut m, logits, n, &mut sampler.clone())
 }
 
 /// Image prompt: each `<image>` becomes `<|image>` (BOI) + one soft token per projector output row +
@@ -151,6 +152,7 @@ pub fn generate_image(
     grids: &[(usize, usize)],
     embeddings: &[Vec<Vec<f32>>],
     n: usize,
+    sampler: crate::ops::Sampler,
     mtp: Mtp,
 ) -> anyhow::Result<()> {
     gpu_defaults();
@@ -159,7 +161,7 @@ pub fn generate_image(
     if std::env::var_os("STRATA_G4_TRACE").is_some() { crate::say!("prompt ids {} tokens", seq.len()); }
     let mut m = forward::Gemma4Model::with_mtp(g, mtp)?;
     let logits = feed(&mut m, &seq)?;
-    decode(&tok, &mut m, logits, n)
+    decode(&tok, &mut m, logits, n, &mut sampler.clone())
 }
 
 /// What one `<image>` mark of a prompt stands for: an image, or a video as llama.cpp lays out one for Gemma 4, the
@@ -268,19 +270,41 @@ fn visual_snapshot(seq: &[(u32, Option<&[f32]>)]) -> Option<VisualRows> {
     Some(visual_rows(seq).map(|(i, row)| (i, row.to_vec())).collect())
 }
 
-fn reusable_prefix(cached: &[u32], visual: Option<&VisualRows>, ids: &[u32], seq: &[(u32, Option<&[f32]>)], cvec_ok: bool) -> bool {
-    if !cvec_ok || cached.len() >= ids.len() || !ids.starts_with(cached) { return false; }
-    let Some(old) = visual else { return false };
-    // Different images can have identical soft token IDs.
-    let mut rows = visual_rows(&seq[..cached.len()]);
-    for (pos, saved) in old {
-        let Some((i, row)) = rows.next() else { return false };
-        if *pos != i || !saved.iter().map(|v| v.to_bits()).eq(row.iter().map(|v| v.to_bits())) { return false; }
+/// Tokens whose KV can be reused: the longest common prefix of the cached sequence and `ids`, when
+/// the cvec state matches. `starts_with` on the whole cached sequence never held across turns: the
+/// cache ends with the generation header and the raw reply, while the next prompt re-renders the
+/// reply as a closed turn under a fresh header. Images stay strict: any visual row within the
+/// reused span that differs, appears or disappears reuses nothing.
+fn reusable_prefix(cached: &[u32], visual: Option<&VisualRows>, ids: &[u32], seq: &[(u32, Option<&[f32]>)], cvec_ok: bool) -> usize {
+    if !cvec_ok { return 0; }
+    let keep = cached.iter().zip(ids).position(|(a, b)| a != b).unwrap_or(cached.len().min(ids.len()));
+    // Too few tokens to be meaningful: any two chats share the first few template tokens, and reusing
+    // only those would make a repeated request depend on the one before it.
+    if keep < 16 { return 0; }
+    match visual {
+        // No snapshot means either images over the byte budget (can't verify) or no images at all.
+        // Distinguish by checking whether the new sequence has visual tokens inside the prefix.
+        Some(old) => {
+            // Different images can have identical soft token IDs.
+            let mut rows = visual_rows(&seq[..keep]);
+            for (pos, saved) in old.iter().take_while(|(pos, _)| *pos < keep) {
+                let Some((i, row)) = rows.next() else { return 0 };
+                if *pos != i || !saved.iter().map(|v| v.to_bits()).eq(row.iter().map(|v| v.to_bits())) { return 0; }
+            }
+            if rows.next().is_some() { return 0; }
+            keep
+        }
+        None => {
+            // If the new sequence has visual rows in the reused span, we can't verify them (snapshot was
+            // dropped over budget or absent), so reuse nothing to avoid leaking cached K/V across different images.
+            if seq[..keep].iter().any(|(_, emb)| emb.is_some()) { return 0; }
+            keep
+        }
     }
-    rows.next().is_none()
 }
 
-/// `rustingstrata chat` for gemma4: greedy, KV kept across turns while the history extends it.
+/// `rustingstrata chat` for gemma4: samples with `sampler` (greedy when it is the greedy default), KV kept across
+/// turns while the history extends it.
 /// `images` are encoded once by the caller and placed at the first `<image>` marker (or before the first user
 /// turn when the marker is absent).
 pub fn chat(
@@ -289,6 +313,7 @@ pub fn chat(
     n: usize,
     think: bool,
     images: Option<(&[(usize, usize)], &[Vec<Vec<f32>>])>,
+    sampler: crate::ops::Sampler,
     mtp: Mtp,
 ) -> anyhow::Result<()> {
     use std::io::{BufRead, Write};
@@ -320,11 +345,17 @@ pub fn chat(
             crate::say!("context full ({} tokens)", ids.len());
             break;
         }
-        let mut keep = if m.toks.len() < ids.len() && ids.starts_with(&m.toks) { m.toks.len() } else { m.reset(); 0 };
-        if keep >= seq.len() { m.reset(); keep = 0; }
+        // Reuse the longest common prefix; the last token is always re-fed so an identical prompt
+        // still produces logits. The resident cache drops the rows a sliding window has moved past,
+        // so a prefix it can no longer serve falls back to the full prompt.
+        let mut keep = reusable_prefix(&m.toks, None, &ids, &seq, true).min(seq.len().saturating_sub(1));
+        if keep < m.kv_floor() { keep = 0; }
+        m.truncate_to(keep);
         let logits = feed(&mut m, &seq[keep..])?;
         let room = n.min(ctx - ids.len());
-        let (out, _) = decode_greedy(&tok, &mut m, &stop, &mut None, logits, room, &mut |t| {
+        // A fresh sampler per reply: the penalties and DRY look back over one reply's tokens.
+        let mut smp = sampler.clone();
+        let (out, _) = decode_turn(&tok, &mut m, &stop, &mut smp, logits, room, &mut |t| {
             print!("{t}");
             let _ = std::io::stdout().flush();
             true
@@ -336,10 +367,10 @@ pub fn chat(
 }
 
 /// The chat of `rustingstrata serve` for gemma4 (see `serve::Own`): one request at a time, JSON or SSE.
-/// Greedy only (sampling is not applied); prompt + reply limited
+/// `sampler` is the server's default, each request's own fields override it; prompt + reply limited
 /// to the trained context; KV reused when the prompt extends it. Images in messages are encoded with
 /// `mmproj` when given. With `mtp` a reply drafts, except under a grammar.
-pub fn serve<'a>(g: &'a Gguf, tok: &'a crate::tokenizer::Tokenizer, name: &'a str, mmproj: Option<&std::path::Path>, mtp: Mtp) -> anyhow::Result<crate::serve::Own<'a>> {
+pub fn serve<'a>(g: &'a Gguf, tok: &'a crate::tokenizer::Tokenizer, name: &'a str, mmproj: Option<&std::path::Path>, mtp: Mtp, sampler: crate::ops::Sampler, seed: Option<u64>) -> anyhow::Result<crate::serve::Own<'a>> {
     use serde_json::json;
     use std::io::Write;
     gpu_defaults();
@@ -353,9 +384,25 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a crate::tokenizer::Tokenizer, name: &'a st
     let video_fps = std::env::var("STRATA_VIDEO_FPS").ok().and_then(|v| v.parse().ok()).unwrap_or(crate::vision::video::DEFAULT_FPS);
     let video_tokens = std::env::var("STRATA_VIDEO_MAX_TOKENS").ok().and_then(|v| v.parse().ok()).unwrap_or(ctx / 2);
     let mut visual = Some(vec![]);
+    let mut owner = 0;
     Ok(Box::new(move |c: &mut std::net::TcpStream, q: &crate::serve::ChatRequest| {
         let mut lim = crate::grammar::Constraint::new(q, tok)?;
         if let Some(l) = &mut lim { l.eos.extend(&stop); }
+        // The request's sampling fields override the server's defaults, as elsewhere; the seed restarts the RNG.
+        let mut smp = sampler.clone();
+        if let Some(t) = q.temperature { smp.temp = t; }
+        if let Some(k) = q.top_k { smp.top_k = k; }
+        if let Some(p) = q.top_p { smp.top_p = p; }
+        if let Some(p) = q.min_p { smp.min_p = p; }
+        if let Some(p) = q.presence_penalty { smp.presence = p; }
+        if let Some(f) = q.frequency_penalty { smp.frequency = f; }
+        if let Some(rp) = q.repeat_penalty { smp.repeat = rp; }
+        if let Some(ln) = q.penalty_last_n { smp.last_n = ln; }
+        if let Some(dm) = q.dry_multiplier { smp.dry_mult = dm; }
+        if let Some(db) = q.dry_base { smp.dry_base = db; }
+        if let Some(da) = q.dry_allowed_length { smp.dry_allowed = da; }
+        smp.rng = crate::ops::seed(q.seed.or(seed));
+        smp.limit = lim;
         anyhow::ensure!(q.tools.is_empty() && !q.messages.iter().any(|m| m.role == "tool"), "tools are not supported for gemma4");
         let mut grids = vec![];
         let mut embs = vec![];
@@ -396,13 +443,15 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a crate::tokenizer::Tokenizer, name: &'a st
         };
         #[cfg(not(feature = "cvec"))]
         let cvec_ok = true;
-        let keep = if reusable_prefix(&m.toks, visual.as_ref(), &ids, &seq, cvec_ok) {
-            m.toks.len()
-        } else {
-            m.reset();
-            visual = None;
-            0
-        };
+        // Another key's conversation is not reused, and `cached_tokens` must not tell how much of it a prompt matches.
+        if q.owner != std::mem::replace(&mut owner, q.owner) { m.reset(); }
+        // Reuse the longest common prefix of the cached state and this prompt; the last token is
+        // always re-fed so an identical prompt still produces logits. A rewritten history now costs
+        // only the tokens after its first difference. The resident cache drops the rows a sliding
+        // window has moved past, so a prefix it can no longer serve falls back to the full prompt.
+        let mut keep = reusable_prefix(&m.toks, visual.as_ref(), &ids, &seq, cvec_ok).min(seq.len().saturating_sub(1));
+        if keep < m.kv_floor() { keep = 0; }
+        m.truncate_to(keep);
         // A failed feed leaves part of the prompt in the cache, so the next request starts over.
         if q.stream && !q.head_sent { let _ = write!(c, "{}", crate::serve::sse_head(c)); }
         let logits = match crate::serve::alive_prompt(c, q, name, ids.len(), || { crate::term::reused(keep); feed(&mut m, &seq[keep..]) }) {
@@ -424,8 +473,8 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a crate::tokenizer::Tokenizer, name: &'a st
         let chunk = |d: serde_json::Value, fin: Option<&str>| json!({"object": "chat.completion.chunk", "model": name, "choices": [{"index": 0, "delta": d, "finish_reason": fin}]});
         let mut hold = crate::chat::Hold::new(false, q.stop.clone());
         let d0 = m.drafts();
-        // `decode_greedy` finishes with "stop" when the callback ends the reply.
-        let (out, done) = decode_greedy(&tok, &mut m, &stop, &mut lim, logits, n, &mut |t| {
+        // `decode_turn` finishes with "stop" when the callback ends the reply.
+        let (out, done) = decode_turn(&tok, &mut m, &stop, &mut smp, logits, n, &mut |t| {
             let t = hold.push(t);
             (!stream || t.is_empty() || write!(c, "data: {}\n\n", chunk(json!({"content": t}), None)).is_ok()) && !hold.stopped
         });
@@ -468,11 +517,7 @@ fn decode_greedy(
     let done = greedy_run(m, lim, logits, stop, n, &mut |next| {
         out.push(next);
         crate::term::decoded(1);
-        let s = tok.decode(&out).unwrap_or_default();
-        if s.ends_with('\u{FFFD}') || s.len() <= shown || !s.is_char_boundary(shown) { return true; }
-        let ok = emit(&s[shown..]);
-        shown = s.len();
-        ok
+        tok.next_piece(&out, &mut shown).unwrap_or_default().is_none_or(|s| emit(&s))
     });
     (out, done)
 }
@@ -496,7 +541,58 @@ pub fn greedy_run(m: &mut forward::Gemma4Model, lim: &mut Option<crate::grammar:
     }
 }
 
-fn decode(tok: &crate::tokenizer::Tokenizer, m: &mut forward::Gemma4Model, mut logits: Vec<f32>, n: usize) -> anyhow::Result<()> {
+/// One reply: `smp` picks each token (its grammar `limit`, when any, masks the logits and gets no drafts). The
+/// raw-argmax fast path keeps a greedy run identical to before sampling existed, drafting in batches like `greedy_run`.
+/// A sampled run drafts one token a step and feeds it beside the next one: when the sampler picks the draft the step
+/// is saved, and when it does not the draft is rewound and the picked token takes its place. A draft still being
+/// checked when the reply ends is not part of it. `pub` for the resident decode tests, as `greedy_run` is.
+pub fn decode_turn(
+    tok: &crate::tokenizer::Tokenizer,
+    m: &mut forward::Gemma4Model,
+    stop: &[u32],
+    smp: &mut crate::ops::Sampler,
+    mut logits: Vec<f32>,
+    n: usize,
+    emit: &mut dyn FnMut(&str) -> bool,
+) -> (Vec<u32>, &'static str) {
+    if smp.is_raw_greedy() {
+        return decode_greedy(tok, m, stop, &mut smp.limit, logits, n, emit);
+    }
+    let mut carry: Option<(u32, Vec<f32>)> = None;
+    let (mut out, mut shown, mut done) = (vec![], 0, "length");
+    for i in 0..n {
+        let next = smp.pick(&logits).unwrap_or_else(|_| crate::ops::argmax(&logits)) as u32;
+        if stop.contains(&next) { done = "stop"; break; }
+        out.push(next);
+        crate::term::decoded(1);
+        if let Some(s) = tok.next_piece(&out, &mut shown).unwrap_or_default() && !emit(&s) { done = "stop"; break; }
+        if i + 1 < n {
+            match carry.take() {
+                // The sampler took the draft: its logits are the next ones, and the model has already fed it.
+                Some((d, after)) if d == next => { m.note_draft(true); logits = after; }
+                // The reply takes another token: the draft goes back and `next` is fed in its place.
+                Some(_) => { m.note_draft(false); m.rewind(1); logits = m.step(next); }
+                None => {
+                    let mut row = vec![next];
+                    // A grammar sees every token's logits, so it gets no drafts, as in `greedy_run`.
+                    if smp.limit.is_none() && let Some(d) = m.draft_one(next) { row.push(d); }
+                    if row.len() > 1 {
+                        let mut rows = m.step_rows(&row);
+                        let after = rows.pop().unwrap_or_default();
+                        logits = rows.swap_remove(0);
+                        carry = Some((row[1], after));
+                    } else {
+                        logits = m.step(next);
+                    }
+                }
+            }
+        }
+    }
+    if carry.is_some() { m.rewind(1); }
+    (out, done)
+}
+
+fn decode(tok: &crate::tokenizer::Tokenizer, m: &mut forward::Gemma4Model, logits: Vec<f32>, n: usize, smp: &mut crate::ops::Sampler) -> anyhow::Result<()> {
     use std::io::Write;
     let eos = tok.eos_ids();
     forward::PROF.iter().for_each(|a| a.store(0, std::sync::atomic::Ordering::Relaxed));
@@ -504,37 +600,31 @@ fn decode(tok: &crate::tokenizer::Tokenizer, m: &mut forward::Gemma4Model, mut l
     let (mut out, mut shown) = (vec![], 0);
     let top5 = std::env::var_os("STRATA_G4_TOP5").or_else(|| std::env::var_os("STRATA_TOP5")).is_some();
     let forced: Vec<u32> = std::env::var("STRATA_G4_FORCE").or_else(|_| std::env::var("STRATA_FORCE")).ok().and_then(|p| std::fs::read_to_string(p).ok()).map(|t| t.split(',').filter_map(|x| x.trim().parse().ok()).collect()).unwrap_or_default();
-    let mut show = |next: u32| -> anyhow::Result<()> {
-        out.push(next);
-        let s = tok.decode(&out)?;
-        if !s.ends_with('\u{FFFD}') && s.len() > shown && s.is_char_boundary(shown) {
-            print!("{}", &s[shown..]);
-            std::io::stdout().flush()?;
-            shown = s.len();
-        }
-        Ok(())
-    };
     // The test aids look at or replace the token of every step, so they take no drafts.
-    let plain = !top5 && forced.is_empty();
-    if plain {
-        let mut r = Ok(());
-        greedy_run(m, &mut None, std::mem::take(&mut logits), &eos, n, &mut |t| { r = show(t); r.is_ok() });
-        r?;
-    }
-    for i in 0..if plain { 0 } else { n } {
-        let mut next = logits.iter().enumerate().max_by(|a, b| a.1.partial_cmp(b.1).unwrap()).unwrap().0 as u32;
-        if top5 {
-            let mx = logits.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
-            let lz = mx as f64 + logits.iter().map(|&l| ((l - mx) as f64).exp()).sum::<f64>().ln();
-            let mut idx: Vec<usize> = (0..logits.len()).collect();
-            idx.sort_by(|&a, &b| logits[b].partial_cmp(&logits[a]).unwrap());
-            let t: Vec<String> = idx[..5].iter().map(|&k| format!("{k}:{:.4}", logits[k] as f64 - lz)).collect();
-            crate::say!("TOP5 {i} {}", t.join(" "));
+    if !top5 && forced.is_empty() {
+        decode_turn(tok, m, &eos, smp, logits, n, &mut |s| { print!("{s}"); std::io::stdout().flush().is_ok() });
+    } else {
+        let mut logits = logits;
+        for i in 0..n {
+            let mut next = if smp.is_raw_greedy() {
+                logits.iter().enumerate().max_by(|a, b| a.1.partial_cmp(b.1).unwrap()).unwrap().0 as u32
+            } else {
+                smp.pick(&logits).unwrap_or_else(|_| crate::ops::argmax(&logits)) as u32
+            };
+            if top5 {
+                let mx = logits.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+                let lz = mx as f64 + logits.iter().map(|&l| ((l - mx) as f64).exp()).sum::<f64>().ln();
+                let mut idx: Vec<usize> = (0..logits.len()).collect();
+                idx.sort_by(|&a, &b| logits[b].partial_cmp(&logits[a]).unwrap());
+                let t: Vec<String> = idx[..5].iter().map(|&k| format!("{k}:{:.4}", logits[k] as f64 - lz)).collect();
+                crate::say!("TOP5 {i} {}", t.join(" "));
+            }
+            if let Some(&f) = forced.get(i) { next = f; }
+            if eos.contains(&next) { break; }
+            out.push(next);
+            if let Some(s) = tok.next_piece(&out, &mut shown)? { print!("{s}"); std::io::stdout().flush()?; }
+            if i + 1 < n { logits = m.step(next); }
         }
-        if let Some(&f) = forced.get(i) { next = f; }
-        if eos.contains(&next) { break; }
-        show(next)?;
-        if i + 1 < n { logits = m.step(next); }
     }
     println!();
     if m.drafts().0 > 0 { crate::say!("MTP drafts accepted {}/{}", m.drafts().1, m.drafts().0); }
@@ -554,48 +644,92 @@ mod chat_tests {
     fn prefix_reuse_checks_image_rows() {
         let red = [1.0, 0.0];
         let blue = [0.0, 1.0];
-        let cached = [2, 3, 3, 4];
-        let ids = [2, 3, 3, 4, 5];
-        let seq = [(2, None), (3, Some(&red[..])), (3, Some(&red[..])), (4, None), (5, None)];
-        let visual = visual_snapshot(&seq[..cached.len()]);
-        assert!(reusable_prefix(&cached, visual.as_ref(), &ids, &seq, true));
+        // Build a 16-token prefix with an image at position 2,3.
+        // IDs 100..116, with positions 2 and 3 having image embeddings.
+        let ids_full: Vec<u32> = (100..117).collect(); // 17 tokens total (16 prefix + 1 new)
+        let cached: Vec<u32> = ids_full[..16].to_vec();
+        let seq_full: Vec<(u32, Option<&[f32]>)> = (100..117u32).map(|id| {
+            if id == 102 || id == 103 { (id, Some(&red[..])) } else { (id, None) }
+        }).collect();
+        let visual = visual_snapshot(&seq_full[..16]);
+        // Same images → reuse 16
+        assert_eq!(reusable_prefix(&cached, visual.as_ref(), &ids_full, &seq_full, true), 16);
 
-        let mut changed = seq;
+        // Changed image at position 2 → no reuse
+        let mut changed = seq_full.clone();
         changed[2].1 = Some(&blue);
-        assert!(!reusable_prefix(&cached, visual.as_ref(), &ids, &changed, true));
+        assert_eq!(reusable_prefix(&cached, visual.as_ref(), &ids_full, &changed, true), 0);
 
-        let mut missing = seq;
+        // Missing image at position 2 → no reuse
+        let mut missing = seq_full.clone();
         missing[2].1 = None;
-        assert!(!reusable_prefix(&cached, visual.as_ref(), &ids, &missing, true));
+        assert_eq!(reusable_prefix(&cached, visual.as_ref(), &ids_full, &missing, true), 0);
 
-        let mut extra = seq;
-        extra[3].1 = Some(&blue);
-        assert!(!reusable_prefix(&cached, visual.as_ref(), &ids, &extra, true));
+        // Extra image where there was none → no reuse
+        let mut extra = seq_full.clone();
+        extra[4].1 = Some(&blue);
+        assert_eq!(reusable_prefix(&cached, visual.as_ref(), &ids_full, &extra, true), 0);
 
-        let shifted = [(2, None), (3, None), (3, Some(&red[..])), (4, Some(&red[..])), (5, None)];
-        assert!(!reusable_prefix(&cached, visual.as_ref(), &ids, &shifted, true));
+        // No visual snapshot but sequence has images in prefix → no reuse (over budget or unknown)
+        assert_eq!(reusable_prefix(&cached, None, &ids_full, &seq_full, true), 0);
 
-        assert!(!reusable_prefix(&cached, None, &ids, &seq, true));
-
-        let mut appended = seq;
-        appended[4] = (3, Some(&blue));
-        assert!(reusable_prefix(&cached, visual.as_ref(), &[2, 3, 3, 4, 3], &appended, true));
+        // No visual snapshot and no images in sequence → reuse
+        let text_only: Vec<(u32, Option<&[f32]>)> = (100..117u32).map(|id| (id, None)).collect();
+        assert_eq!(reusable_prefix(&cached, None, &ids_full, &text_only, true), 16);
     }
 
     #[test]
     fn prefix_reuse_invalidates_on_cvec_change() {
         let red = [1.0, 0.0];
-        let cached = [2, 3, 4];
-        let ids = [2, 3, 4, 5];
-        let img_seq = [(2, None), (3, Some(&red[..])), (4, None), (5, None)];
-        let img_visual = visual_snapshot(&img_seq[..cached.len()]);
-        assert!(reusable_prefix(&cached, img_visual.as_ref(), &ids, &img_seq, true));
-        assert!(!reusable_prefix(&cached, img_visual.as_ref(), &ids, &img_seq, false));
+        let ids_full: Vec<u32> = (100..117).collect();
+        let cached: Vec<u32> = ids_full[..16].to_vec();
+        let img_seq: Vec<(u32, Option<&[f32]>)> = (100..117u32).map(|id| {
+            if id == 102 { (id, Some(&red[..])) } else { (id, None) }
+        }).collect();
+        let img_visual = visual_snapshot(&img_seq[..16]);
+        assert_eq!(reusable_prefix(&cached, img_visual.as_ref(), &ids_full, &img_seq, true), 16);
+        assert_eq!(reusable_prefix(&cached, img_visual.as_ref(), &ids_full, &img_seq, false), 0);
+    }
 
-        let text_seq = [(2, None), (3, None), (4, None), (5, None)];
-        let text_visual = visual_snapshot(&text_seq[..cached.len()]);
-        assert!(reusable_prefix(&cached, text_visual.as_ref(), &ids, &text_seq, true));
-        assert!(!reusable_prefix(&cached, text_visual.as_ref(), &ids, &text_seq, false));
+    #[test]
+    fn prefix_reuse_minimum_threshold() {
+        // Fewer than 16 matching tokens → no reuse regardless of content.
+        let short_cached = [2, 3, 4, 5];
+        let short_ids = [2, 3, 4, 5, 6];
+        let short_seq: Vec<(u32, Option<&[f32]>)> = short_ids.iter().map(|&id| (id, None)).collect();
+        assert_eq!(reusable_prefix(&short_cached, None, &short_ids, &short_seq, true), 0);
+    }
+
+    #[test]
+    fn prefix_reuse_same_image_reuses() {
+        // Verifies that when the exact same image is sent again, the prefix IS reused.
+        let img_feat = [0.5, 0.3, 0.7, 0.1];
+        let ids_full: Vec<u32> = (200..220).collect();
+        let cached: Vec<u32> = ids_full[..16].to_vec();
+        let seq: Vec<(u32, Option<&[f32]>)> = (200..220u32).map(|id| {
+            if id == 200 || id == 201 { (id, Some(&img_feat[..])) } else { (id, None) }
+        }).collect();
+        let visual = visual_snapshot(&seq[..16]);
+        assert!(visual.is_some());
+        assert_eq!(reusable_prefix(&cached, visual.as_ref(), &ids_full, &seq, true), 16);
+    }
+
+    #[test]
+    fn prefix_reuse_different_image_no_reuse() {
+        // Verifies that replacing an image with a different one of the same size forces a fresh prefill.
+        let img_a = [0.5, 0.3, 0.7, 0.1];
+        let img_b = [0.9, 0.8, 0.2, 0.4];
+        let ids_full: Vec<u32> = (200..220).collect();
+        let cached: Vec<u32> = ids_full[..16].to_vec();
+        let seq_a: Vec<(u32, Option<&[f32]>)> = (200..220u32).map(|id| {
+            if id == 200 || id == 201 { (id, Some(&img_a[..])) } else { (id, None) }
+        }).collect();
+        let visual = visual_snapshot(&seq_a[..16]);
+        // Now the new request has different image features at the same positions.
+        let seq_b: Vec<(u32, Option<&[f32]>)> = (200..220u32).map(|id| {
+            if id == 200 || id == 201 { (id, Some(&img_b[..])) } else { (id, None) }
+        }).collect();
+        assert_eq!(reusable_prefix(&cached, visual.as_ref(), &ids_full, &seq_b, true), 0);
     }
 
     #[test]
@@ -608,9 +742,12 @@ mod chat_tests {
 
     #[test]
     fn text_prefix_reuse() {
-        let seq = [(2, None), (3, None), (4, None)];
-        let visual = visual_snapshot(&seq[..2]);
-        assert!(reusable_prefix(&[2, 3], visual.as_ref(), &[2, 3, 4], &seq, true));
+        // 16+ tokens of plain text
+        let ids: Vec<u32> = (100..120).collect();
+        let cached: Vec<u32> = ids[..16].to_vec();
+        let seq: Vec<(u32, Option<&[f32]>)> = ids.iter().map(|&id| (id, None)).collect();
+        let visual = visual_snapshot(&seq[..16]);
+        assert_eq!(reusable_prefix(&cached, visual.as_ref(), &ids, &seq, true), 16);
     }
 
     #[test]

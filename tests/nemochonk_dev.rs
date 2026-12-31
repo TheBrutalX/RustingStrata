@@ -294,29 +294,30 @@ fn idx_score_matches_f64() {
     }
 }
 
-/// `nemo_select` for one query with weights scaled already (a decode token: Vulkan scores it with `idx_score_dec`) picks
+/// `nemo_select` for one query with weights scaled already (a decode token: Vulkan scores it with `idx_score_dec`, HIP with `nemo_score_dec`) picks
 /// the keys the host picks, with scores of both signs and past one workgroup's keys.
 #[test]
 fn one_query_picks_match_host() {
-    let Ok(vk) = common::vk_new() else { return eprintln!("SKIP: no Vulkan device") };
-    let g: &dyn Backend = &vk;
-    let mut s = 61;
-    for nk in [2049usize, 2101, 5000, 70001] {
-        let (q, w) = (rand(4 * 128, &mut s, 1.0), rand(4, &mut s, 0.1));
-        assert!(w.iter().any(|&x| x < 0.0) && w.iter().any(|&x| x > 0.0), "weights of one sign");
-        let k: Vec<f32> = rand(nk * 128, &mut s, 1.0).into_iter().map(r16).collect();
-        let (qb, wb, kb) = (common::up(g, &q), common::up(g, &w), common::up(g, &k));
-        let (sb, ib) = (g.zeros::<u32>(nk).unwrap(), g.zeros::<u32>(2048).unwrap());
-        g.nemo_select(qb.addr(), wb.addr(), kb.addr(), sb.addr(), ib.addr(), 1, nk, 1.0).unwrap();
-        let got: Vec<u32> = common::down(g, &ib);
-        let score = |j: usize| (0..4).map(|h| (0..128).map(|i| q[h * 128 + i] as f64 * k[j * 128 + i] as f64).sum::<f64>().max(0.0) * w[h] as f64).sum::<f64>();
-        let mut want: Vec<(f64, u32)> = (0..nk).map(|j| (score(j), j as u32)).collect();
-        want.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
-        let edge = want[2047].0;
-        assert!(got.windows(2).all(|p| p[0] < p[1]), "{nk} keys: positions not ascending");
-        // Only keys at the border may differ from the f64 pick.
-        let set: std::collections::HashSet<u32> = want[..2048].iter().map(|x| x.1).collect();
-        for &j in got.iter().filter(|j| !set.contains(j)) { assert!((score(j as usize) - edge).abs() < 1e-5, "{nk} keys: key {j} is not among the best"); }
+    for (bk, gpu) in common::backends_except(&["cuda"]) {
+        let g: &dyn Backend = &*gpu;
+        let mut s = 61;
+        for nk in [2049usize, 2101, 5000, 70001] {
+            let (q, w) = (rand(4 * 128, &mut s, 1.0), rand(4, &mut s, 0.1));
+            assert!(w.iter().any(|&x| x < 0.0) && w.iter().any(|&x| x > 0.0), "weights of one sign");
+            let k: Vec<f32> = rand(nk * 128, &mut s, 1.0).into_iter().map(r16).collect();
+            let (qb, wb, kb) = (common::up(g, &q), common::up(g, &w), common::up(g, &k));
+            let (sb, ib) = (g.zeros::<u32>(nk).unwrap(), g.zeros::<u32>(2048).unwrap());
+            g.nemo_select(qb.addr(), wb.addr(), kb.addr(), sb.addr(), ib.addr(), 1, nk, 1.0).unwrap();
+            let got: Vec<u32> = common::down(g, &ib);
+            let score = |j: usize| (0..4).map(|h| (0..128).map(|i| q[h * 128 + i] as f64 * k[j * 128 + i] as f64).sum::<f64>().max(0.0) * w[h] as f64).sum::<f64>();
+            let mut want: Vec<(f64, u32)> = (0..nk).map(|j| (score(j), j as u32)).collect();
+            want.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+            let edge = want[2047].0;
+            assert!(got.windows(2).all(|p| p[0] < p[1]), "{bk}, {nk} keys: positions not ascending");
+            // Only keys at the border may differ from the f64 pick.
+            let set: std::collections::HashSet<u32> = want[..2048].iter().map(|x| x.1).collect();
+            for &j in got.iter().filter(|j| !set.contains(j)) { assert!((score(j as usize) - edge).abs() < 1e-5, "{bk}, {nk} keys: key {j} is not among the best"); }
+        }
     }
 }
 
@@ -394,6 +395,53 @@ fn attn_sel_one_kv_head_matches_host() {
             assert!(rel(o, &want) < 2e-3 && rel(o, w) < 2e-3, "attn_sel_split chunk {chunk} query {t}: rel err {:e} to the host, {:e} unsplit", rel(o, &want), rel(o, w));
         }
     }
+    }
+}
+
+/// `nemo_kv_rows` on 5 tokens against the host's rounding and layer norm (`kv_extend`): the f16 K and V rows bit for bit,
+/// the indexer keys too on HIP, whose kernel does the host's f32 operations in the host's order (Vulkan: a few in
+/// 100000 differ at a tie), the weights scaled; with and without the f32 copy for the host. Row 5 of every cache stays as it was.
+#[test]
+fn nemo_kv_rows_match_host() {
+    for (bk, gpu) in common::backends_except(&["cuda"]) { // CUDA has no NemoChonk kernels yet
+        let g: &dyn Backend = &*gpu;
+        let (hd, id, ih, nt, eps, ws) = (256usize, 128usize, 4usize, 5usize, 1e-5f32, 1.0 / 512f32.sqrt());
+        let mut s = 71;
+        let (mut idx_off, mut idx_all) = (0, 0);
+        for round in 0..40 {
+            let copy = round % 2 == 0;
+            // Values from subnormal halves to past the f16 range.
+            let range = [1.0f32, 3.0, 1e-5, 9e4][round / 2 % 4];
+            let (k, v, ik) = (rand(nt * hd, &mut s, range), rand(nt * hd, &mut s, 3.0), rand(nt * id, &mut s, 3.0));
+            let (nw, nb, wi) = (rand(id, &mut s, 1.0), rand(id, &mut s, 0.3), rand(nt * ih, &mut s, 2.0));
+            let (kb, vb, ib, nwb, nbb, wb) = (common::up(g, &k), common::up(g, &v), common::up(g, &ik), common::up(g, &nw), common::up(g, &nb), common::up(g, &wi));
+            let (kc, vc, ic, wo) = (common::up(g, &vec![7u16; (nt + 1) * hd]), common::up(g, &vec![7u16; (nt + 1) * hd]), common::up(g, &vec![7f32; (nt + 1) * id]), common::up(g, &vec![7f32; (nt + 1) * ih]));
+            let h: Vec<_> = [hd, hd, id].iter().map(|w| common::up(g, &vec![7f32; (nt + 1) * w])).collect();
+            let hk = if copy { [h[0].addr(), h[1].addr(), h[2].addr()] } else { [0; 3] };
+            g.nemo_kv_rows(kb.addr(), vb.addr(), ib.addr(), nwb.addr(), nbb.addr(), kc.addr(), vc.addr(), ic.addr(), wb.addr(), wo.addr(), hk, nt, hd, id, ih, eps, ws).unwrap();
+            let want_idx: Vec<f32> = ik.chunks_exact(id).flat_map(|x| {
+                let mean = x.iter().sum::<f32>() / id as f32;
+                let var = x.iter().map(|v| (v - mean) * (v - mean)).sum::<f32>() / id as f32;
+                let inv = 1.0 / (var + eps).sqrt();
+                x.iter().zip(&nw).zip(&nb).map(|((x, w), b)| r16((x - mean) * inv * w + b)).collect::<Vec<_>>()
+            }).collect();
+            for (src, dst, back) in [(&k, &kc, &h[0]), (&v, &vc, &h[1])] {
+                let (got, want): (Vec<u16>, Vec<u16>) = (common::down(g, dst), src.iter().map(|&x| f16::from_f32(x).to_bits()).collect());
+                assert!(got[..nt * hd] == want[..], "{bk}: rows are not the host's halves");
+                assert!(got[nt * hd..].iter().all(|&x| x == 7), "{bk}: wrote past the rows");
+                let back: Vec<f32> = common::down(g, back);
+                let same = if copy { src.iter().zip(&back).all(|(&x, y)| r16(x).to_bits() == y.to_bits()) } else { back.iter().all(|&x| x == 7.0) };
+                assert!(same && back[nt * hd..].iter().all(|&x| x == 7.0), "{bk}: the host's copy, asked for: {copy}");
+            }
+            let (got, back, w): (Vec<f32>, Vec<f32>, Vec<f32>) = (common::down(g, &ic), common::down(g, &h[2]), common::down(g, &wo));
+            idx_off += got.iter().zip(&want_idx).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+            idx_all += want_idx.len();
+            assert!(rel(&got[..nt * id], &want_idx) < 1e-4 && got[nt * id..].iter().all(|&x| x == 7.0), "{bk}: indexer keys");
+            assert!(if copy { back == got } else { back.iter().all(|&x| x == 7.0) }, "{bk}: the host's indexer keys, asked for: {copy}");
+            assert!(w[..nt * ih].iter().zip(&wi).all(|(a, b)| *a == b * ws) && w[nt * ih..].iter().all(|&x| x == 7.0), "{bk}: indexer weights");
+        }
+        eprintln!("{bk}: {idx_off} of {idx_all} indexer key values differ from the host's");
+        assert!(if bk == "hip" { idx_off == 0 } else { idx_off * 1000 < idx_all }, "{bk}: {idx_off} of {idx_all} indexer key values differ");
     }
 }
 
@@ -745,9 +793,11 @@ fn host_mapped_copy_is_there_once_its_signal_is_up() {
 /// Down experts stored by column give the bits of the same weights by row, for a decode token's picks and a prompt chunk's tiles.
 #[test]
 fn down_experts_by_column_match_rows() {
-    let Ok(vk) = common::vk_new() else { return eprintln!("SKIP: no Vulkan device") };
-    let g: &dyn Backend = &vk;
-    if !g.moe_f8_cols_ok() { return eprintln!("SKIP: no 8-bit float cooperative matrices"); }
+    for (bk, gpu) in common::backends_except(&["cuda"]) { down_columns_match_rows(bk, &*gpu); }
+}
+
+fn down_columns_match_rows(bk: &str, g: &dyn Backend) {
+    if !g.moe_f8_cols_ok() { return eprintln!("SKIP {bk}: no 8-bit float matrix cores"); }
     let (rows, cols, bank) = (768usize, 4096usize, 5usize);
     let (rb, groups) = (cols / 32 * 17, cols / 32);
     let mut s = 5u64;
@@ -773,7 +823,7 @@ fn down_experts_by_column_match_rows() {
     let (yr, yc) = (g.zeros::<f32>(2 * n * rows).unwrap(), g.zeros::<f32>(2 * n * rows).unwrap());
     let same = |len: usize, what: &str| {
         let (a, b): (Vec<f32>, Vec<f32>) = (g.get(&yr, 0, len).unwrap(), g.get(&yc, 0, len).unwrap());
-        assert!(a.iter().any(|v| *v != 0.0) && a.iter().zip(&b).all(|(a, b)| a.to_bits() == b.to_bits()), "{what}: the values differ");
+        assert!(a.iter().any(|v| *v != 0.0) && a.iter().zip(&b).all(|(a, b)| a.to_bits() == b.to_bits()), "{bk}, {what}: the values differ");
     };
     for k in [1usize, 4, 10, 20] {
         let ids = common::up(g, &(0..k).map(|j| (j * 3 % bank) as i32).collect::<Vec<_>>());

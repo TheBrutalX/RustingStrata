@@ -156,6 +156,7 @@ pub struct Gpu {
     copy_ev: std::sync::Mutex<Option<CudaEvent>>,
     /// Launches so far in the current `batch` (usize::MAX outside one).
     nb: AtomicUsize,
+    adapters: crate::backend::AdapterSteps,
     fns: HashMap<String, CudaFunction>,
     /// The int8 prefill GEMM (`gemmi_*`/`gemmis_*`) is compiled in and loaded: sm_80+ only (see `int8_gemm_arch`).
     i8_gemm: bool,
@@ -209,6 +210,9 @@ pub struct Gpu {
     graphs: std::sync::Mutex<HashMap<u64, Graph>>,
     /// A graph found no device memory: new shapes run uncaptured until a graph is dropped.
     graphs_full: AtomicBool,
+    /// `Backend::graph_counts`.
+    #[cfg(test)]
+    graph_n: [std::sync::atomic::AtomicU64; 2],
     /// Set while `graph` is recording `f` on the stream.
     capturing: AtomicBool,
     blas: std::sync::OnceLock<Option<blas::DenseBlas>>,
@@ -672,7 +676,7 @@ struct Tune {
 }
 
 /// Graphs kept by `Gpu::graph`.
-const GRAPHS_MAX: usize = 32;
+pub(crate) const GRAPHS_MAX: usize = 32;
 
 impl Tune {
     /// The shipped values: `GEMM_BK = 64`, no minimum-block hint, the byte-for-byte `QI` load widths.
@@ -1551,7 +1555,7 @@ impl Gpu {
         let carveout_mode = carveout_mode();
         for n in kernel_names_with(i8_gemm, dp4a_gemm).into_iter().chain(["nemo_kv_rows".to_string(), "nemo_attn_tc".to_string(), "nemo_read".to_string(), "nemo_write".to_string(), "nemo_kv".to_string(), "nemo_attn".to_string(), "nemo_attn_chunk".to_string(),
             "nemo_scores".to_string(), "nemo_select".to_string(), "nemo_attend".to_string(),
-            "nemo_l2".to_string(), "nemo_scan".to_string(), "nemo_norm".to_string(), "nemo_q8k".to_string(), "nemo_iq".to_string(), "nemo_relu_sqr".to_string(), "cascade_conv".to_string(), "cascade_scan".to_string(), "minicpm5_moe_route".to_string(), "minicpm5_router_topk".to_string(), "minicpm5_sigmoid_mul".to_string()]) {
+            "nemo_l2".to_string(), "nemo_scan".to_string(), "nemo_norm".to_string(), "nemo_q8k".to_string(), "nemo_iq".to_string(), "nemo_relu_sqr".to_string(), "cascade_conv".to_string(), "cascade_scan".to_string(), "minicpm5_moe_route".to_string(), "minicpm5_router_topk".to_string(), "minicpm5_sigmoid_mul".to_string(), "rms_norm_rope_pairs".to_string()]) {
             let f = module.load_function(&n).with_context(|| format!("kernel {n}"))?;
             let stat = f.shared_size_bytes().with_context(|| format!("static shared memory of {n}"))?.max(0) as usize;
             let need = dyn_shmem_need(&n);
@@ -1607,7 +1611,7 @@ impl Gpu {
         let wait_policy = WaitPolicy::from_env();
         let done = ctx.new_event(wait_policy.event_flags())?;
         let sms = ctx.attribute(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)? as usize;
-        let g = Gpu { ctx, side: stream.fork()?, copy: stream.fork()?, in_copy: Default::default(), copy_ev: Default::default(), stream, nb: AtomicUsize::new(usize::MAX), fns, i8_gemm, dp4a_gemm, q8, hmma_dispatches: Default::default(), prefill_input: Default::default(), moe_gate_q8: Default::default(), gd: Default::default(), sk: Default::default(), xh: Default::default(), xk: Default::default(), skc: Default::default(), sms, kv_mode: if kv_k_mode == kv_v_mode { kv_k_mode } else { 10 }, kv_k_mode, kv_v_mode, qsa_policy, qsa_auto_log: Default::default(), flags, int8_mma, turing, pascal, max_smem: max_optin, am, tk_part: Default::default(), tk_out: Default::default(), graphs: Default::default(), graphs_full: Default::default(), capturing: Default::default(), ring, marks: Default::default(), blas: Default::default(), host_events: Default::default(), timeline: Default::default(), done, wait_policy, lag: Default::default(), fr: Default::default(), cs: Default::default(), mla_part: Default::default(), pinned: Default::default(), cb, margin: AtomicUsize::new(0), kv_quota: device_kv_quota("cuda", device) };
+        let g = Gpu { #[cfg(test)] graph_n: Default::default(), ctx, side: stream.fork()?, copy: stream.fork()?, in_copy: Default::default(), copy_ev: Default::default(), stream, nb: AtomicUsize::new(usize::MAX), adapters: Default::default(), fns, i8_gemm, dp4a_gemm, q8, hmma_dispatches: Default::default(), prefill_input: Default::default(), moe_gate_q8: Default::default(), gd: Default::default(), sk: Default::default(), xh: Default::default(), xk: Default::default(), skc: Default::default(), sms, kv_mode: if kv_k_mode == kv_v_mode { kv_k_mode } else { 10 }, kv_k_mode, kv_v_mode, qsa_policy, qsa_auto_log: Default::default(), flags, int8_mma, turing, pascal, max_smem: max_optin, am, tk_part: Default::default(), tk_out: Default::default(), graphs: Default::default(), graphs_full: Default::default(), capturing: Default::default(), blas: Default::default(), ring, marks: Default::default(), host_events: Default::default(), timeline: Default::default(), done, wait_policy, lag: Default::default(), fr: Default::default(), cs: Default::default(), mla_part: Default::default(), cb, pinned: Default::default(), margin: AtomicUsize::new(0), kv_quota: device_kv_quota("cuda", device) };
         LIVE_GPUS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok(g)
     }
@@ -2751,6 +2755,7 @@ fn ds_hc_shape(rows: usize, n: usize) -> anyhow::Result<()> {
 }
 
 impl Backend for Gpu {
+    fn card_id(&self) -> Option<[u8; 16]> { device_uuids().get(self.ctx.ordinal()).copied().flatten() }
     fn name(&self) -> &'static str { "cuda" }
     fn device(&self) -> String { self.ctx.name().unwrap_or_default() }
     fn share(&self) -> anyhow::Result<Box<dyn Backend>> {
@@ -2769,6 +2774,7 @@ impl Backend for Gpu {
             copy_ev: Default::default(),
             stream: self.stream.clone(),
             nb: AtomicUsize::new(usize::MAX),
+            adapters: Default::default(),
             fns: self.fns.clone(),
             i8_gemm: self.i8_gemm,
             dp4a_gemm: self.dp4a_gemm,
@@ -2797,6 +2803,8 @@ impl Backend for Gpu {
             tk_out: Default::default(),
             graphs: Default::default(),
             graphs_full: Default::default(),
+            #[cfg(test)]
+            graph_n: Default::default(),
             capturing: Default::default(),
             blas: Default::default(),
             ring,
@@ -3038,12 +3046,14 @@ impl Backend for Gpu {
     // Every op batched on CUDA is one launch, so alternating launches never splits an op over the two streams. Copies
     // do not count: they all go to the side stream.
     fn batch(&self, f: &mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()> {
-        self.side.join(&self.stream)?;
-        self.nb.store(0, Relaxed);
-        let r = f();
-        self.nb.store(usize::MAX, Relaxed);
-        self.stream.join(&self.side)?;
-        r
+        self.adapters.held(self, &mut || {
+            self.side.join(&self.stream)?;
+            self.nb.store(0, Relaxed);
+            let r = f();
+            self.nb.store(usize::MAX, Relaxed);
+            self.stream.join(&self.side)?;
+            r
+        })
     }
 
     fn beside_overlaps(&self) -> bool { true }
@@ -3103,14 +3113,26 @@ impl Backend for Gpu {
         Ok(self.stream.join(&self.side)?)
     }
 
+    #[cfg(test)]
+    fn graph_counts(&self) -> [u64; 3] {
+        [self.graphs.lock().unwrap().len() as u64, self.graph_n[0].load(Relaxed), self.graph_n[1].load(Relaxed)]
+    }
     /// CUDA graph captured from the stream. `STRATA_NO_GRAPH` runs `f` every time instead.
     fn graph(&self, key: u64, f: &mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()> {
-        if let Some(g) = self.graphs.lock().unwrap().get(&key) { return Ok(g.0.launch()?); }
+        if let Some(g) = self.graphs.lock().unwrap().get(&key) {
+            #[cfg(test)]
+            self.graph_n[0].fetch_add(1, Relaxed);
+            return Ok(g.0.launch()?);
+        }
         // Each graph holds device memory, and `step_rows` keys one per combination of slots: past the cap a forward
         // runs uncaptured (16 slots otherwise ran the device out of memory).
         // ponytail: a fixed cap; key the graphs without slot numbers if many slots need the graphs' speed.
         if *SYNC_EACH || *KPROF || std::env::var_os("STRATA_NO_GRAPH").is_some() || self.graphs.lock().unwrap().len() >= GRAPHS_MAX
-            || self.graphs_full.load(Relaxed) { return f(); }
+            || self.graphs_full.load(Relaxed) {
+            #[cfg(test)]
+            if self.graphs.lock().unwrap().len() >= GRAPHS_MAX { self.graph_n[1].fetch_add(1, Relaxed); }
+            return f();
+        }
         // Retained graphs hold device memory (non-KV). Never capture one that would consume the unified KV reserve:
         // when free memory is not above it, run the forward uncaptured. The post-instantiate check below catches a
         // graph whose own memory dropped free below the reserve.
@@ -3308,7 +3330,9 @@ impl Backend for Gpu {
     }
 
     fn gemm_dense(&self, w: &GpuTensor, n: usize, x: u64, x_stride: usize, y: u64, y_stride: usize, act: i32) -> anyhow::Result<()> {
-        self.gemm_raw(w.ty, w.rows, w.cols, 0, n.div_ceil(GEMM_BM), w.ptr, n, x, x_stride, n, 0, y, y_stride, act, w.scale, None)
+        if act & 3 == 1 && w.adapter.is_some() { return self.adapters.swiglu(self, w, n, x, x_stride, y, y_stride, act); }
+        self.gemm_raw(w.ty, w.rows, w.cols, 0, n.div_ceil(GEMM_BM), w.ptr, n, x, x_stride, n, 0, y, y_stride, act, w.scale, None)?;
+        self.adapters.after(self, w, x, x_stride, y, y_stride, n)
     }
 
     fn int8_gemm(&self, ty: GgmlType) -> bool { (self.int8_mma || self.dp4a_gemm) && self.mmq_on(ty) }
@@ -3333,7 +3357,7 @@ impl Backend for Gpu {
         let (ncols, kn) = Self::gemv_cols("gemv", w.ty, w.cols)?;
         let (c, rpw) = Self::gemv_cfg_sk(w.ty, w.rows, w.cols).unwrap_or_else(|| Self::gemv_cfg(w.ty, w.rows, w.cols, 1));
         launch!(self, &kn, c, w.ptr, x, y, w.rows as i32, ncols, rpw, 0u64, 0i64, 0i64, 0i32, w.scale, 1.0f32);
-        Ok(())
+        self.adapters.after(self, w, x, w.cols, y, w.rows, 1)
     }
 
     fn gemvn(&self, w: &GpuTensor, x: u64, x_stride: usize, y: u64, y_stride: usize, nt: usize) -> anyhow::Result<()> {
@@ -3341,12 +3365,13 @@ impl Backend for Gpu {
     }
 
     fn gemvq(&self, w: &GpuTensor, x: u64, x_stride: usize, xq: u64, y: u64, y_stride: usize, nt: usize) -> anyhow::Result<()> {
-        self.gemvq_pair(w, x, x_stride, xq, y, y_stride, nt, (0, 0, 0, 1.0f32), 1)
+        self.gemvq_pair(w, x, x_stride, xq, y, y_stride, nt, (0, 0, 0, 1.0f32), 1)?;
+        self.adapters.after(self, w, x, x_stride, y, y_stride, nt)
     }
 
     fn gemvq2_silu(&self, a: &GpuTensor, b: &GpuTensor, x: u64, _xq: u64, ya: u64, yb: u64, sc: f32, nt: usize) -> anyhow::Result<bool> {
         // The fused silu keeps hc_silu's bits only for a matrix of scale 1 (y * 1 * sc == y * sc). One token only.
-        if nt != 1 || !Self::float_ty(a.ty) || a.ty != b.ty || a.cols != b.cols || a.rows < b.rows || a.scale != 1.0 { return Ok(false); }
+        if a.adapter.is_some() || b.adapter.is_some() || nt != 1 || !Self::float_ty(a.ty) || a.ty != b.ty || a.cols != b.cols || a.rows < b.rows || a.scale != 1.0 { return Ok(false); }
         let (ncols, k1) = Self::gemv_cols("gemv", a.ty, a.cols)?;
         let (mut c, rpw) = Self::gemv_cfg_sk(a.ty, a.rows, a.cols).unwrap_or_else(|| Self::gemv_cfg(a.ty, a.rows, a.cols, 1));
         c.grid_dim.2 = 2;
@@ -3362,7 +3387,9 @@ impl Backend for Gpu {
         }
         // The launch is sized for the larger matrix.
         let ((a, ya), (b, yb)) = if a.rows >= b.rows { ((a, ya), (b, yb)) } else { ((b, yb), (a, ya)) };
-        self.gemvq_pair(a, x, x_stride, xq, ya, a.rows, nt, (b.ptr as i64 - a.ptr as i64, yb as i64 - ya as i64, b.rows as i32, b.scale), 2)
+        self.gemvq_pair(a, x, x_stride, xq, ya, a.rows, nt, (b.ptr as i64 - a.ptr as i64, yb as i64 - ya as i64, b.rows as i32, b.scale), 2)?;
+        self.adapters.after(self, a, x, x_stride, ya, a.rows, nt)?;
+        self.adapters.after(self, b, x, x_stride, yb, b.rows, nt)
     }
 
     fn moe_gemv(&self, ty: GgmlType, rows: usize, cols: usize, w: u64, stride: usize, ids: u64, k: usize, x: u64, x_stride: usize, xg: usize, y: u64, pair: Option<(i64, i64)>, xq: u64) -> anyhow::Result<()> {
@@ -3401,7 +3428,7 @@ impl Backend for Gpu {
 
     /// `y[t * n_rows + i] = W[ids[i]] x[t]`: gemvn's launch over the rows named by `ids` (i32), four inputs a launch.
     fn gemv_rows_n(&self, w: &GpuTensor, x: u64, x_stride: usize, xq: u64, ids: u64, n_rows: usize, y: u64, nt: usize) -> anyhow::Result<()> {
-        if Self::float_ty(w.ty) { bail!("gemv_rows: float weights unsupported"); }
+        if Self::float_ty(w.ty) || w.adapter.is_some() { bail!("gemv_rows: float weights or an adapter unsupported"); }
         if nt == 0 { bail!("gemv_rows_n: no inputs"); }
         if n_rows == 0 { return Ok(()); }
         let (ncols, kn) = Self::gemv_cols("gemvr", w.ty, w.cols)?;
@@ -4457,6 +4484,15 @@ impl Backend for Gpu {
         Ok(())
     }
 
+    fn has_rope_pairs(&self) -> bool { true }
+
+    fn rms_norm_rope_pairs(&self, x: u64, w: u64, n: usize, rows: usize, per: usize, eps: f32, pos: usize, base: f32) -> anyhow::Result<()> {
+        anyhow::ensure!(n <= 512 && n % 2 == 0, "rms_norm_rope_pairs: head of {n}");
+        let fr = if base > 0.0 { self.rope_fr(&RopeParams::plain(base, n))? } else { 0 };
+        launch!(self, "rms_norm_rope_pairs", cfg((rows as u32, 1), 256, 0), x, w, n as i32, eps, per as i32, pos as i32, fr);
+        Ok(())
+    }
+
     fn sigmoid_mul(&self, x: u64, gate: u64, n: usize) -> anyhow::Result<()> {
         launch!(self, "minicpm5_sigmoid_mul", cfg((n.div_ceil(256) as u32, 1), 256, 0), x, gate, n as i32);
         Ok(())
@@ -4471,6 +4507,17 @@ impl Backend for Gpu {
     fn moe_indirect_supported(&self) -> bool { true }
     fn moe_mailbox_optional(&self) -> bool { true }
     fn moe_stream_partial_cache_supported(&self) -> bool { true }
+
+    fn adapter_steps(&self) -> Option<&crate::backend::AdapterSteps> { Some(&self.adapters) }
+    fn adapter_add(&self, b: &GpuTensor, _rank: usize, z: u64, live: u64, y: u64, ys: usize, nt: usize) -> anyhow::Result<()> {
+        // `lora_b` writes its rows of y without a gap: one launch, or one a row.
+        let (launches, rows) = if nt == 1 || ys == b.rows { (1, nt) } else { (nt, 1) };
+        for t in 0..launches {
+            launch!(self, "lora_b", cfg((rows as u32, b.rows.div_ceil(256) as u32), 256, 0), b.ptr, b.cols as i32, b.rows as i32, 1i32, 0u64, live, 0u64, b.scale,
+                z + 4 * (t * b.cols) as u64, 1i32, y + 4 * (t * ys) as u64);
+        }
+        Ok(())
+    }
 
     fn has_lora_rows(&self) -> bool { true }
     fn lora_rows(&self, a: u64, b: u64, rank: usize, n: usize, ne: usize, nexp: usize, x: u64, xq: u64, rows: usize,
@@ -4537,6 +4584,35 @@ impl Backend for Gpu {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Muse Glimmer's Q/K norm and rotation against `ops`, on every visible CUDA device (e.g. sm_75 and sm_86).
+    #[test]
+    fn rms_norm_rope_pairs_matches_cpu() {
+        let count = super::device_uuids().len();
+        if count == 0 { eprintln!("skipping: no CUDA device"); return; }
+        let (n, per, nt, pos) = (128usize, 32usize, 5usize, 1_000_003usize);
+        let x: Vec<f32> = (0..n * per * nt).map(|i| ((i * 7919 % 2003) as f32 - 1001.0) / 300.0).collect();
+        let w: Vec<f32> = (0..n).map(|i| 0.5 + i as f32 / 100.0).collect();
+        for dev in 0..count {
+            let gpu = Gpu::new(dev).unwrap_or_else(|e| panic!("open CUDA GPU {dev}: {e:#}"));
+            let g: &dyn Backend = &gpu;
+            assert!(g.has_rope_pairs());
+            for base in [500000.0f32, 0.0] {
+                let mut want = vec![0f32; x.len()];
+                for (r, (o, v)) in want.chunks_exact_mut(n).zip(x.chunks_exact(n)).enumerate() {
+                    crate::ops::rms_norm(v, &w, 1e-5, o);
+                    if base > 0.0 { crate::ops::rope_norm(o, n, pos + r / per, base); }
+                }
+                let (gx, gw) = (g.alloc(4 * x.len()).unwrap(), g.alloc(4 * n).unwrap());
+                g.put(&x, &gx, 0).unwrap();
+                g.put(&w, &gw, 0).unwrap();
+                g.rms_norm_rope_pairs(gx.addr(), gw.addr(), n, per * nt, per, 1e-5, pos, base).unwrap();
+                let got: Vec<f32> = g.get(&gx, 0, x.len()).unwrap();
+                let worst = got.iter().zip(&want).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+                assert!(worst < 1e-5, "GPU {dev} base {base}: max |diff| {worst}");
+            }
+        }
+    }
 
     /// `pin_host`'s GeForce fallback: the pages of a read-only file mapping become private anonymous pages at the
     /// same addresses with the same bytes, and writable (no device needed).

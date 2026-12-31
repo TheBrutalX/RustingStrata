@@ -249,12 +249,33 @@ fn prompt_chunk() -> usize {
 impl<'a> MuseModel<'a> {
     pub fn new(g: &'a Gguf) -> Result<Self> {
         let cfg = MuseConfig::from_gguf(g)?;
+        let scr_bytes = super::dev::scratch_bytes(&cfg, prompt_chunk());
+        let mat_names = [
+            "attn_q.weight", "attn_k.weight", "attn_v.weight", "attn_gate.weight",
+            "attn_output.weight", "ffn_gate.weight", "ffn_up.weight", "ffn_down.weight",
+        ];
+        let layer_sizes: Vec<usize> = (0..cfg.n_layer).map(|il| {
+            mat_names.iter().filter_map(|n| g.tensors.get(&format!("blk.{il}.{n}")).map(|t| g.bytes(t).len())).sum()
+        }).collect();
+        let out_bytes = g.tensors.get("output.weight").map_or(0, |t| g.bytes(t).len());
         if let Some(d) = crate::deepseek::mat::dev::get() {
-            d.lock().unwrap().reserve_scratch(super::dev::scratch_bytes(&cfg, prompt_chunk()));
+            let mut d = d.lock().unwrap();
+            for p in 0..d.part_count() { d.reserve_scratch_on(p, scr_bytes); }
+            let mut all_sizes = layer_sizes.clone();
+            all_sizes.push(out_bytes);
+            d.split_layers(&all_sizes);
         }
         let mut layers = Vec::with_capacity(cfg.n_layer);
-        for il in 0..cfg.n_layer {
-            let m = |n: &str| Mat::load(g, &format!("blk.{il}.{n}")).with_context(|| format!("blk.{il}.{n}"));
+        for (il, &layer_bytes) in layer_sizes.iter().enumerate() {
+            let part = crate::deepseek::mat::dev::get().map(|d| d.lock().unwrap().pick_group(layer_bytes));
+            let m = |n: &str| {
+                let name = format!("blk.{il}.{n}");
+                let res = match part {
+                    Some(p) => Mat::load_on(g, &name, p),
+                    None => Mat::load(g, &name),
+                };
+                res.with_context(|| name)
+            };
             let v = |n: &str| vec_f32(g, &format!("blk.{il}.{n}"));
             layers.push(Layer {
                 attn_norm: v("attn_norm.weight")?,
@@ -274,10 +295,16 @@ impl<'a> MuseModel<'a> {
             });
         }
         let n = cfg.n_layer;
+        let out_w = if let Some(d) = crate::deepseek::mat::dev::get() {
+            let p = d.lock().unwrap().pick_group(out_bytes);
+            Mat::load_on(g, "output.weight", p)?
+        } else {
+            Mat::load(g, "output.weight")?
+        };
         let mut m = Self {
             tok_embd: Mat::load_host(g, "token_embd.weight")?,
             out_norm: vec_f32(g, "output_norm.weight")?,
-            out_w: Mat::load(g, "output.weight")?,
+            out_w,
             layers,
             k_cache: (0..n).map(|_| Vec::new()).collect(),
             v_cache: (0..n).map(|_| Vec::new()).collect(),
@@ -289,8 +316,13 @@ impl<'a> MuseModel<'a> {
             cfg,
         };
         if let Some(d) = crate::deepseek::mat::dev::get() {
-            m.dev = MuseDev::new(&d.lock().unwrap(), &m.cfg, &layer_refs(&m.layers), &m.out_w, &m.out_norm, prompt_chunk());
-            if m.dev.is_none() { crate::say!("attention runs on the CPU: not every layer is in VRAM, or the backend has no kernels for it"); }
+            let d = d.lock().unwrap();
+            m.dev = MuseDev::new(&d, &m.cfg, &layer_refs(&m.layers), &m.out_w, &m.out_norm, prompt_chunk());
+            if let Some(md) = &m.dev {
+                crate::say!("Muse Glimmer GPU attention enabled: {}", md.summary());
+            } else {
+                crate::say!("attention runs on the CPU: not every layer is in VRAM, or the backend has no kernels for it");
+            }
         }
         Ok(m)
     }
@@ -317,6 +349,53 @@ impl<'a> MuseModel<'a> {
         self.toks.clear();
         self.pending_feats.clear();
         if let (Some(m), Some(d)) = (&mut self.dev, crate::deepseek::mat::dev::get()) { m.reset(&d.lock().unwrap(), &self.cfg); }
+    }
+
+    /// Whether the live KV cache holds every row needed to rewind cleanly to `keep` tokens.
+    pub fn can_rewind(&self, keep: usize) -> bool {
+        if keep == 0 || keep > self.toks.len() { return false; }
+        if let Some(dev) = &self.dev {
+            let base = dev.swa_base();
+            base == 0 || keep >= base.saturating_add(self.cfg.window)
+        } else {
+            self.cfg.swa.iter().zip(&self.cache_base).all(|(&swa, &b)| !swa || b == 0 || keep >= b.saturating_add(self.cfg.window))
+        }
+    }
+
+    /// Rewind the KV cache to `keep` tokens when SWA invariants hold; otherwise reset completely and return false.
+    pub fn rewind(&mut self, keep: usize) -> bool {
+        if !self.can_rewind(keep) {
+            self.reset();
+            return false;
+        }
+        self.toks.truncate(keep);
+        self.pending_feats.clear();
+        if self.dev.is_none() {
+            let kvw = self.cfg.n_head_kv * self.cfg.head_dim;
+            for il in 0..self.cfg.n_layer {
+                let rows = keep - self.cache_base[il];
+                self.k_cache[il].truncate(rows * kvw);
+                self.v_cache[il].truncate(rows * kvw);
+            }
+        }
+        true
+    }
+
+    /// Reuse as much of the cached token prefix as safely possible for `ids`, returning the number of cached tokens kept.
+    /// Always leaves at least 1 token in `ids[keep..]` so the caller can compute next-token logits.
+    pub fn reuse_prefix(&mut self, ids: &[u32], allow_rewind: bool) -> usize {
+        if !self.toks.is_empty() && self.toks.len() < ids.len() && ids.starts_with(&self.toks) {
+            return self.toks.len();
+        }
+        if allow_rewind {
+            let limit = ids.len().saturating_sub(1);
+            let lcp = self.toks.iter().zip(ids.iter().take(limit)).take_while(|(a, b)| a == b).count();
+            if lcp > 0 && self.rewind(lcp) {
+                return lcp;
+            }
+        }
+        self.reset();
+        0
     }
 
     fn attention(&self, il: usize, q: &[f32], p0: usize, nt: usize) -> Vec<f32> {
@@ -593,6 +672,25 @@ impl<'a> MuseModel<'a> {
         self.trim_cache();
         (accepted, logits.swap_remove(next_idx))
     }
+
+    #[cfg(test)]
+    pub(super) fn has_dev(&self) -> bool { self.dev.is_some() }
+
+    #[cfg(test)]
+    pub(super) fn debug_cpu_kv_state(&self) -> (&[usize], Vec<usize>, Vec<usize>) {
+        (&self.cache_base, self.k_cache.iter().map(Vec::len).collect(), self.v_cache.iter().map(Vec::len).collect())
+    }
+
+    #[cfg(test)]
+    pub(super) fn debug_perturb_v(&mut self, il: usize, row: usize, delta: f32) {
+        let kvw = self.cfg.n_head_kv * self.cfg.head_dim;
+        self.v_cache[il][row * kvw] += delta;
+    }
+
+    #[cfg(test)]
+    pub(super) fn debug_dev_cache_state(&self) -> Option<(usize, Vec<usize>)> {
+        self.dev.as_ref().map(MuseDev::debug_cache_state)
+    }
 }
 
 /// Matches `draft` against greedy argmax predictions in `logits[0..draft.len()]`, stopping at the first mismatch or EOS.
@@ -732,5 +830,60 @@ mod tests {
         assert_eq!((acc, idx), (vec![1], 1));
         let (acc, idx) = greedy_accepted_prefix(&draft, &mut [one_hot(1), one_hot(2), one_hot(3), one_hot(5)], &[7]);
         assert_eq!((acc, idx), (vec![1, 2, 3], 3));
+    }
+
+    #[test]
+    fn reuse_prefix_rewinds_when_swa_base_allows_and_resets_otherwise() {
+        // Case 1: base == 0 -> partial LCP rewind succeeds and truncates caches + toks.
+        let mut m = test_model(1, 8, 1, 8);
+        m.toks = vec![1, 2, 3, 4, 5, 6];
+        m.k_cache = vec![vec![1.0; 6 * 8]];
+        m.v_cache = vec![vec![2.0; 6 * 8]];
+        assert_eq!(m.reuse_prefix(&[1, 2, 3, 9, 10], true), 3);
+        assert_eq!(m.toks, vec![1, 2, 3]);
+        assert_eq!(m.k_cache[0].len(), 3 * 8);
+        assert_eq!(m.v_cache[0].len(), 3 * 8);
+
+        // Case 2: exact retry (same length) leaves at least 1 token to forward (limit = ids.len() - 1).
+        assert_eq!(m.reuse_prefix(&[1, 2, 3], true), 2);
+        assert_eq!(m.toks, vec![1, 2]);
+        assert_eq!(m.k_cache[0].len(), 2 * 8);
+
+        // Case 3: lcp == 0 or empty ids -> full reset (base cleared).
+        m.cache_base[0] = 4;
+        assert_eq!(m.reuse_prefix(&[9, 10], true), 0);
+        assert!(m.toks.is_empty());
+        assert_eq!(m.cache_base[0], 0);
+        assert_eq!(m.reuse_prefix(&[], true), 0);
+
+        // Case 4: shifted SWA (base > 0): accept when lcp >= base + window, reject & reset when lcp < base + window.
+        let mut m = test_model(1, 8, 1, 4);
+        m.toks = (0..12).collect();
+        m.cache_base[0] = 4; // rows 4..12 live in cache (8 rows); base + window == 8
+        m.k_cache = vec![vec![1.0; 8 * 8]];
+        m.v_cache = vec![vec![2.0; 8 * 8]];
+        // lcp == 9 >= 8 -> accepted, 9 - 4 = 5 rows kept.
+        let mut next: Vec<u32> = (0..9).collect();
+        next.extend([99, 100]);
+        assert_eq!(m.reuse_prefix(&next, true), 9);
+        assert_eq!(m.toks.len(), 9);
+        assert_eq!(m.cache_base[0], 4);
+        assert_eq!(m.k_cache[0].len(), 5 * 8);
+
+        // lcp == 7 < 8 (base + window) -> rejected, full reset.
+        let mut bad: Vec<u32> = (0..7).collect();
+        bad.extend([88, 89]);
+        assert_eq!(m.reuse_prefix(&bad, true), 0);
+        assert!(m.toks.is_empty());
+        assert_eq!(m.cache_base[0], 0);
+        assert!(m.k_cache[0].is_empty());
+
+        // Case 5: allow_rewind == false (e.g. drafter attached) rejects partial LCP and resets.
+        let mut m = test_model(1, 8, 1, 8);
+        m.toks = vec![1, 2, 3, 4];
+        m.k_cache = vec![vec![1.0; 4 * 8]];
+        m.v_cache = vec![vec![2.0; 4 * 8]];
+        assert_eq!(m.reuse_prefix(&[1, 2, 9, 10], false), 0);
+        assert!(m.toks.is_empty());
     }
 }
