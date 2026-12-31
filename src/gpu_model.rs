@@ -4051,6 +4051,9 @@ impl<'a> GpuModel<'a> {
             #[cfg(test)]
             kv_resize_fault: None,
         };
+        // Confirm the load's queued copies and refresh the CUDA pool's untrimmable residual baseline before any
+        // unified-KV growth precheck can credit pool bytes (issue #286).
+        model.gpu.sync_freed()?;
         if model.kv_quota_owned { model.kv_log_quota("load"); }
         Ok(model)
     }
@@ -5550,13 +5553,14 @@ impl<'a> GpuModel<'a> {
         // its prefix. The staged replacement allocates each larger K/V buffer afresh. The target's old buffers and
         // each reclaimed victim's bytes above its one-row floor are released before the fresh allocation runs, and a
         // backend whose `trim_pool` provably returns them to the driver (`growth_can_trim`) may have those releases
-        // plus the currently-unused allocator-pool bytes (`growth_pool_reclaimable`) credited: `trim_pool()` before
-        // the fresh allocation is the proof for the credit, and the precheck itself stays read-only (no trim,
-        // allocation, claim or pool mutation on refusal). Pool credit is tied to the staged path that actually trims
-        // (`cap > 0`; `kv_resize` selects the non-trimming `try_kv_resize` path when `cap == 0`). Per-block sizes
-        // remain opaque and are never relied on for allocation fit; non-trim backends count only guaranteed
-        // driver-free bytes and a backend reporting unknown refuses. A snapshot that no longer fits fails cleanly
-        // before any mutation instead of OOM-ing mid-resize (#235).
+        // plus the currently-unused allocator-pool bytes above its non-trimmable residual baseline
+        // (`growth_pool_reclaimable`) credited: `trim_pool()` before the fresh allocation is the proof for the
+        // credit, and the precheck itself stays read-only (no trim, allocation, claim or pool mutation on refusal).
+        // Pool credit is tied to the staged path that actually trims (`cap > 0`; `kv_resize` selects the
+        // non-trimming `try_kv_resize` path when `cap == 0`). Per-block sizes remain opaque and are never relied on
+        // for allocation fit; non-trim backends count only guaranteed driver-free bytes and a backend reporting
+        // unknown refuses. A snapshot that no longer fits fails cleanly before any mutation instead of OOM-ing
+        // mid-resize (#235).
         let h = self.kv_headroom(s)?;
         let need = h.bytes_at(s, new);
         if need > 0 {
@@ -6155,7 +6159,9 @@ impl<'a> GpuModel<'a> {
                     Ok(())
                 })();
                 if let Err(e) = copy { let _ = self.gpu.sync(); return Err(e); }
-                self.gpu.sync()?;
+                // Confirm the copies and refresh the pool's untrimmable residual baseline after the fresh set is
+                // allocated (issue #286); no pool bytes created by this growth are credited by a later precheck.
+                self.gpu.sync_freed()?;
                 Ok(fresh)
             })();
             let fresh = match install {
@@ -6230,7 +6236,9 @@ impl<'a> GpuModel<'a> {
                 for (t, (kb, vb)) in targets.iter().zip(&sizes) {
                     fresh.push((*t, self.gpu.alloc_kv(*kb)?, self.gpu.alloc_kv(*vb)?));
                 }
-                self.gpu.sync()?;
+                // Release fully unused pool chunks and refresh the untrimmable residual baseline after the smaller
+                // set is installed (issue #286): the reduction returns to the driver before any later precheck.
+                self.gpu.sync_freed()?;
                 Ok(fresh)
             })();
             let fresh = match install {

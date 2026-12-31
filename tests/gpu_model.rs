@@ -2486,9 +2486,10 @@ fn unified_headroom_guard_preserves_unscoped_aba_parity() {
     }
 }
 
-/// Rule 15 / issue #286 GPU parity (written, pending an authorised GPU window): on real CUDA a temporary
-/// allocation/drop/sync leaves unused bytes in the stream-ordered pool that `growth_pool_reclaimable` reports and
-/// `trim_pool` returns to the driver. Then the same-owner, unscoped two-context A→B→A sequence under unified
+/// Rule 15 / issue #286 GPU parity: on real CUDA the creation residual pool slack is not credited, while a temporary
+/// allocation dropped without syncing raises `growth_pool_reclaimable` by the probe size and `trim_pool` returns the
+/// credited bytes to the driver (driver-free rises by at least the credit) down to the residual baseline. Then the
+/// same-owner, unscoped two-context A→B→A sequence under unified
 /// 3-slot pressure (A 400 tokens grows slot 0 past the 256-token base share; short B 200 tokens diverges, parks A
 /// and shrinks slot 0 back to base; returning A grows 256→766 with a pre-allocation trim and restores A's parked
 /// prefix) must match the fresh A prefill's greedy continuation and logits, with coherent valid slots and clean
@@ -2515,24 +2516,36 @@ fn unified_headroom_pool_credit_preserves_unscoped_aba_parity() {
         }
         eprintln!("backend {bk}");
         assert!(gpu.growth_can_trim(), "CUDA must prove pool trimming");
-        // Real CUDA pool accounting: a temporary allocation dropped and synchronised stays cached in the
-        // stream-ordered pool, and trim_pool returns it to the driver.
+        // Real CUDA pool accounting (issue #286): the unused slack of the creation buffers is a non-trimmable
+        // residual baseline and must not be credited. A temporary allocation dropped WITHOUT syncing adds
+        // probe-sized unused pool bytes that trim_pool returns to the driver; credit, reserve and driver-free are
+        // measured relative to that baseline.
+        let baseline_credit = gpu.growth_pool_reclaimable();
+        let driver_start = gpu.growth_driver_free().unwrap().expect("CUDA must report guaranteed driver-free bytes");
+        let aggregate_start = gpu.mem_info().unwrap().0;
+        assert!(driver_start <= aggregate_start,
+            "CUDA driver-free {driver_start} must not exceed aggregate free {aggregate_start}");
+        assert_eq!(baseline_credit, 0, "creation residual pool slack must not be credited");
         let probe = gpu.alloc(64 << 20).unwrap();
         drop(probe);
-        gpu.sync_freed().unwrap();
-        let cached = gpu.growth_pool_reclaimable();
-        let driver_before = gpu.growth_driver_free().unwrap().expect("CUDA must report guaranteed driver-free bytes");
-        let aggregate_before = gpu.mem_info().unwrap().0;
-        assert!(driver_before <= aggregate_before,
-            "CUDA driver-free {driver_before} must not exceed aggregate free {aggregate_before}");
-        assert!(cached > 0, "a dropped 64 MiB temporary allocation must leave unused pool bytes, got {cached}");
+        // No sync_freed here: the async free stays in the stream-ordered pool until trim_pool drains it.
+        let credited = gpu.growth_pool_reclaimable();
+        let driver_pending = gpu.growth_driver_free().unwrap().expect("CUDA must report guaranteed driver-free bytes");
+        assert!(credited >= 64 << 20,
+            "a dropped 64 MiB temporary allocation without sync must be credited as reclaimable pool, got {credited}");
         gpu.trim_pool().unwrap();
-        let cached_after = gpu.growth_pool_reclaimable();
+        let credit_after = gpu.growth_pool_reclaimable();
         let driver_after = gpu.growth_driver_free().unwrap().expect("CUDA must report guaranteed driver-free bytes");
-        assert_eq!(cached_after, 0, "trim_pool must clear the unused pool");
-        assert!(driver_after > driver_before,
-            "trim_pool must return unused pool bytes to the driver: free {driver_before} -> {driver_after}");
-        eprintln!("{bk} pool probe: dropped 64 MiB -> cached {cached} B, driver-free {driver_before} -> {driver_after} B after trim");
+        assert!(credit_after < credited, "trim_pool must consume the pool credit: {credited} -> {credit_after}");
+        assert_eq!(credit_after, 0, "credit must return to the residual baseline after trim");
+        assert!(driver_after > driver_pending,
+            "trim_pool must return credited pool bytes to the driver: free {driver_pending} -> {driver_after}");
+        assert!(driver_after >= driver_start,
+            "trim_pool must restore driver-free to its pre-probe value: {driver_start} -> {driver_after}");
+        assert!(driver_after.saturating_sub(driver_pending) >= credited,
+            "trim_pool released {} B to the driver, less than credited {credited} B", driver_after - driver_pending);
+        eprintln!("{bk} pool probe: baseline credit {baseline_credit} B, dropped 64 MiB no-sync credited {credited} B, \
+                   trim -> credit {credit_after} B, driver-free {driver_start} -> {driver_pending} (pending) -> {driver_after} B after trim");
 
         // 3 slots at 768 unified tokens (base share 256): A (400 tokens) grows slot 0 to 766 and reclaims the other
         // slots to one row; short B (200 tokens) fits the base share, parks A, resets slot 0 to base (releasing rows

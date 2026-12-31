@@ -454,10 +454,11 @@ where that behavior is wanted; its preflight and eviction contract are unchanged
 - A restored slot may need to grow. `GpuModel::kv_plan_exact(slot, n)` (§9.3) reports which slots would be
   reclaimed, now requiring both the shared token budget and the physical VRAM headroom to fit; an infeasible plan
   is an error before anything is mutated. On a trim-capable backend (CUDA), the growth precheck may credit the
-  target's old buffers, the reclaimed victims' releases and the currently-unused allocator-pool bytes that the
-  staged growth's trim returns to the driver before its fresh allocation (`trim_pool()` there is the proof for the
-  credit; the precheck itself stays read-only and never trims or allocates). Per-block pool sizes remain opaque and
-  are never relied on for allocation fit; non-trim backends and non-trimming growth paths stay fail-closed.
+  target's old buffers, the reclaimed victims' releases and the currently-unused allocator-pool bytes above the
+  non-trimmable residual baseline (slack in backing allocations that still hold live buffers) that the staged
+  growth's trim returns to the driver before its fresh allocation (`trim_pool()` there is the proof for the credit;
+  the precheck itself stays read-only and never trims or allocates). Per-block pool sizes remain opaque and are
+  never relied on for allocation fit; non-trim backends and non-trimming growth paths stay fail-closed.
 - Separate from the point-in-time headroom check, the unified budget is a persistent per-device byte quota: the
   unallocated `quota - live` bytes are reserved from non-KV allocations, a pending whole-prompt reservation claims
   its net unallocated draw (and its victims) so another reservation cannot double-commit the same bytes, and a K/V

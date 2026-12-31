@@ -244,6 +244,10 @@ pub struct Gpu {
     margin: AtomicUsize,
     /// Shared per-device unified-KV quota/lease ledger (issue #202).
     kv_quota: Arc<KvQuota>,
+    /// Unused stream-ordered pool bytes that trimming cannot return (slack inside backing allocations that still
+    /// hold live buffers), as last measured at creation or after a synchronized release/trim. `usize::MAX` means the
+    /// pool counters could not be read and no pool bytes are credited (fail closed).
+    pool_residual: AtomicUsize,
 }
 
 /// Scratch and algorithm cache of the cuBLASLt prefill path (`STRATA_PREFILL_CUBLAS`). Allocated on first use and
@@ -1611,7 +1615,10 @@ impl Gpu {
         let wait_policy = WaitPolicy::from_env();
         let done = ctx.new_event(wait_policy.event_flags())?;
         let sms = ctx.attribute(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)? as usize;
-        let g = Gpu { #[cfg(test)] graph_n: Default::default(), ctx, side: stream.fork()?, copy: stream.fork()?, in_copy: Default::default(), copy_ev: Default::default(), stream, nb: AtomicUsize::new(usize::MAX), adapters: Default::default(), fns, i8_gemm, dp4a_gemm, q8, hmma_dispatches: Default::default(), prefill_input: Default::default(), moe_gate_q8: Default::default(), gd: Default::default(), sk: Default::default(), xh: Default::default(), xk: Default::default(), skc: Default::default(), sms, kv_mode: if kv_k_mode == kv_v_mode { kv_k_mode } else { 10 }, kv_k_mode, kv_v_mode, qsa_policy, qsa_auto_log: Default::default(), flags, int8_mma, turing, pascal, max_smem: max_optin, am, tk_part: Default::default(), tk_out: Default::default(), graphs: Default::default(), graphs_full: Default::default(), capturing: Default::default(), blas: Default::default(), ring, marks: Default::default(), host_events: Default::default(), timeline: Default::default(), done, wait_policy, lag: Default::default(), fr: Default::default(), cs: Default::default(), mla_part: Default::default(), cb, pinned: Default::default(), margin: AtomicUsize::new(0), kv_quota: device_kv_quota("cuda", device) };
+        let g = Gpu { #[cfg(test)] graph_n: Default::default(), ctx, side: stream.fork()?, copy: stream.fork()?, in_copy: Default::default(), copy_ev: Default::default(), stream, nb: AtomicUsize::new(usize::MAX), adapters: Default::default(), fns, i8_gemm, dp4a_gemm, q8, hmma_dispatches: Default::default(), prefill_input: Default::default(), moe_gate_q8: Default::default(), gd: Default::default(), sk: Default::default(), xh: Default::default(), xk: Default::default(), skc: Default::default(), sms, kv_mode: if kv_k_mode == kv_v_mode { kv_k_mode } else { 10 }, kv_k_mode, kv_v_mode, qsa_policy, qsa_auto_log: Default::default(), flags, int8_mma, turing, pascal, max_smem: max_optin, am, tk_part: Default::default(), tk_out: Default::default(), graphs: Default::default(), graphs_full: Default::default(), capturing: Default::default(), blas: Default::default(), ring, marks: Default::default(), host_events: Default::default(), timeline: Default::default(), done, wait_policy, lag: Default::default(), fr: Default::default(), cs: Default::default(), mla_part: Default::default(), cb, pinned: Default::default(), margin: AtomicUsize::new(0), kv_quota: device_kv_quota("cuda", device), pool_residual: AtomicUsize::new(usize::MAX) };
+        // The live buffers created above (q8, am) keep their backing allocation reserved; record its untrimmable
+        // unused slack as the baseline subtracted from pool credit (issue #286).
+        g.refresh_pool_residual();
         LIVE_GPUS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok(g)
     }
@@ -2554,23 +2561,51 @@ impl Gpu {
     }
 }
 
+/// Unused stream-ordered pool bytes from the raw counters (`used > reserved` is treated as 0).
+fn pool_unused(reserved: u64, used: u64) -> usize {
+    usize::try_from(reserved).unwrap_or(usize::MAX).saturating_sub(usize::try_from(used).unwrap_or(usize::MAX))
+}
+
+/// Pool bytes that trimming can return: unused bytes above the untrimmable residual floor. A failed lookup or
+/// attribute read (residual `usize::MAX`) credits 0, never the reserved figure.
+fn pool_credit(unused: usize, residual: usize) -> usize {
+    if residual == usize::MAX { 0 } else { unused.saturating_sub(residual) }
+}
+
 impl Gpu {
-    /// Bytes the stream-ordered allocator holds from the driver but no live allocation uses. Conservative without a
-    /// stream sync: blocks freed asynchronously but not yet returned to the pool may be missing. This is the
-    /// `growth_pool_reclaimable` source; `trim_pool` returns these bytes to the driver.
-    fn pool_cached(&self) -> usize {
-        if !self.ctx.has_async_alloc() || self.ctx.bind_to_thread().is_err() { return 0; }
+    /// `(reserved, used)` stream-ordered pool COUNTERS from the driver, or None when async allocation is unavailable,
+    /// context binding or the pool lookup fails, or *either* attribute read fails. Never maps a failed `USED` read to
+    /// 0 (which would turn the whole `RESERVED` figure into apparent cache); callers treat None as fail-closed 0.
+    fn pool_stats(&self) -> Option<(u64, u64)> {
+        if !self.ctx.has_async_alloc() || self.ctx.bind_to_thread().is_err() { return None; }
         use cudarc::driver::{result::{device, mem_pool}, sys::CUmemPool_attribute as A};
-        let get = |pool, a: A| -> usize {
-            let mut v = 0u64;
-            // SAFETY: `pool` came from the driver, and every attribute read here is a u64.
-            unsafe { mem_pool::get_attribute(pool, a, &mut v as *mut u64 as *mut std::ffi::c_void) }.map_or(0, |_| v as usize)
-        };
         // SAFETY: the ordinal is the one of this context.
-        let pool = unsafe { device::get(self.ctx.ordinal() as i32).and_then(|d| device::get_mem_pool(d)) };
-        let Ok(pool) = pool else { return 0 };
-        let (res, used) = (get(pool, A::CU_MEMPOOL_ATTR_RESERVED_MEM_CURRENT), get(pool, A::CU_MEMPOOL_ATTR_USED_MEM_CURRENT));
-        res.saturating_sub(used)
+        let pool = unsafe { device::get(self.ctx.ordinal() as i32).and_then(|d| device::get_mem_pool(d)) }.ok()?;
+        let mut reserved = 0u64;
+        // SAFETY: `pool` came from the driver and this attribute is a u64.
+        unsafe { mem_pool::get_attribute(pool, A::CU_MEMPOOL_ATTR_RESERVED_MEM_CURRENT, &mut reserved as *mut u64 as *mut std::ffi::c_void) }.ok()?;
+        let mut used = 0u64;
+        // SAFETY: as above; both reads must succeed before the difference is used. RESERVED is read before USED, so a
+        // concurrent allocation between the reads can only make `used > reserved` (saturating to 0, conservative),
+        // never inflate the unused figure.
+        unsafe { mem_pool::get_attribute(pool, A::CU_MEMPOOL_ATTR_USED_MEM_CURRENT, &mut used as *mut u64 as *mut std::ffi::c_void) }.ok()?;
+        Some((reserved, used))
+    }
+
+    /// Bytes the stream-ordered allocator holds from the driver but no live allocation uses, including the
+    /// non-trimmable residual slack of backing allocations that still hold live buffers. Conservative without a
+    /// stream sync: blocks freed asynchronously but not yet returned to the pool may be missing. 0 if unavailable or
+    /// either pool counter cannot be read (fail closed). Used by `mem_info`; pool credit uses the residual floor.
+    fn pool_cached(&self) -> usize {
+        self.pool_stats().map_or(0, |(reserved, used)| pool_unused(reserved, used))
+    }
+
+    /// Refresh the untrimmable residual floor from the current counters. Called at creation and after every
+    /// synchronized release/trim, where the driver has returned all fully unused backing allocations to the OS
+    /// (release threshold 0); `usize::MAX` means unreadable counters and fails pool credit closed.
+    fn refresh_pool_residual(&self) {
+        let residual = self.pool_stats().map_or(usize::MAX, |(reserved, used)| pool_unused(reserved, used));
+        self.pool_residual.store(residual, std::sync::atomic::Ordering::Relaxed);
     }
 }
 
@@ -2823,7 +2858,9 @@ impl Backend for Gpu {
             // loads the draft through this handle, calls `set_vram_margin` on it.
             margin: AtomicUsize::new(0),
             kv_quota: self.kv_quota.clone(),
+            pool_residual: AtomicUsize::new(usize::MAX),
         };
+        g.refresh_pool_residual();
         LIVE_GPUS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok(Box::new(g))
     }
@@ -2995,8 +3032,8 @@ impl Backend for Gpu {
 
     /// Raw `cuMemGetInfo` free: bytes the driver can satisfy for a fresh allocation of any size. Pool blocks are
     /// deliberately excluded because their per-block sizes are opaque and a smaller cached block cannot satisfy a
-    /// larger replacement buffer; unused pool bytes are reported separately by `growth_pool_reclaimable` and
-    /// credited only after the staged growth trims them back to the driver.
+    /// larger replacement buffer; unused pool bytes above the untrimmable residual floor are reported separately by
+    /// `growth_pool_reclaimable` and credited only after the staged growth trims them back to the driver.
     fn growth_driver_free(&self) -> anyhow::Result<Option<usize>> {
         let (free, _) = self.ctx.mem_get_info()?;
         Ok(Some(free))
@@ -3006,9 +3043,18 @@ impl Backend for Gpu {
     /// blocks to the driver (a backend without async allocations already frees dropped buffers through `sync_freed`).
     fn growth_can_trim(&self) -> bool { true }
 
-    /// Unused stream-ordered pool bytes that `trim_pool` returns to the driver; conservative without a stream sync
-    /// and 0 when async allocation is unavailable or the binding/attribute lookup fails.
-    fn growth_pool_reclaimable(&self) -> usize { self.pool_cached() }
+    /// Unused stream-ordered pool bytes above the untrimmable residual floor: syncing and `trim_pool` return the
+    /// pool's free blocks to the driver, while the floor excludes slack that stays bound to live backing allocations
+    /// and is never returned by trimming. Conservative without a stream sync, 0 when async allocation is unavailable
+    /// or the binding/pool lookup or *either* pool attribute read fails (fail closed), and 0 below the residual
+    /// baseline. The floor is measured at creation and refreshed after synchronized releases/trims and at model-load
+    /// and KV-resize completion so new allocation slack is not credited.
+    fn growth_pool_reclaimable(&self) -> usize {
+        let Some((reserved, used)) = self.pool_stats() else { return 0; };
+        let unused = pool_unused(reserved, used);
+        let residual = self.pool_residual.load(std::sync::atomic::Ordering::Relaxed);
+        pool_credit(unused, residual)
+    }
 
     fn sync(&self) -> anyhow::Result<()> { self.wait() }
     // Dropped buffers are freed into CUDA's memory pool, which gives them back at a stream sync, not at `wait`'s event.
@@ -3017,28 +3063,55 @@ impl Backend for Gpu {
         let side = self.side.synchronize();
         let copy = self.copy.synchronize();
         let main = self.stream.synchronize();
-        self.ring.lock().unwrap().state().check_sync(side, copy, main).map_err(|e| match e {
-            Some(err) => anyhow::Error::from(err),
-            None => anyhow::anyhow!("CUDA upload ring poisoned after unconfirmed async transfer"),
-        })
+        let checked = self.ring.lock().unwrap().state().check_sync(side, copy, main);
+        if let Err(e) = checked {
+            self.pool_residual.store(usize::MAX, std::sync::atomic::Ordering::Relaxed);
+            return Err(match e {
+                Some(err) => anyhow::Error::from(err),
+                None => anyhow::anyhow!("CUDA upload ring poisoned after unconfirmed async transfer"),
+            });
+        }
+        // Synchronizing the streams lets the driver return fully unused pool chunks (release threshold 0), so the
+        // remaining unused pool bytes are the non-trimmable residual baseline.
+        self.refresh_pool_residual();
+        Ok(())
     }
 
-    /// Synchronize queued frees, then return every unused stream-ordered pool block to the driver. Used by the
-    /// unified-KV staged growth path before allocating the fresh replacement set (after the old target buffers and
-    /// reclaimed victims have been dropped, so the precheck can credit those releases and the unused pool bytes
-    /// reported by `growth_pool_reclaimable`) and by the bounded baseline recovery. Errors propagate to the caller.
+    /// Synchronize queued frees, then return every unused stream-ordered pool block above the residual baseline to
+    /// the driver. Used by the unified-KV staged growth path before allocating the fresh replacement set (after the
+    /// old target buffers and reclaimed victims have been dropped, so the precheck can credit those releases and the
+    /// unused pool bytes reported by `growth_pool_reclaimable`) and by the bounded baseline recovery. Errors
+    /// propagate to the caller and fail later pool credit closed (`pool_residual = usize::MAX`).
     fn trim_pool(&self) -> anyhow::Result<()> {
-        self.sync_freed()?;
-        if !self.ctx.has_async_alloc() { return Ok(()); }
-        self.ctx.bind_to_thread()?;
-        use cudarc::driver::result::{device, mem_pool};
-        // SAFETY: the ordinal is the one of this context and the pool belongs to its device.
-        let pool = unsafe { device::get(self.ctx.ordinal() as i32).and_then(|d| device::get_mem_pool(d)) }
-            .map_err(|e| anyhow::anyhow!("CUDA memory pool lookup failed: {e}"))?;
-        // SAFETY: `pool` came from the driver; keeping zero bytes trims every unused block.
-        unsafe { mem_pool::trim_to(pool, 0) }
-            .map_err(|e| anyhow::anyhow!("cuMemPoolTrimTo failed: {e}"))?;
-        Ok(())
+        if let Err(e) = self.sync_freed() {
+            self.pool_residual.store(usize::MAX, std::sync::atomic::Ordering::Relaxed);
+            return Err(e);
+        }
+        if !self.ctx.has_async_alloc() {
+            self.refresh_pool_residual();
+            return Ok(());
+        }
+        let trimmed = (|| -> anyhow::Result<()> {
+            self.ctx.bind_to_thread()?;
+            use cudarc::driver::result::{device, mem_pool};
+            // SAFETY: the ordinal is the one of this context and the pool belongs to its device.
+            let pool = unsafe { device::get(self.ctx.ordinal() as i32).and_then(|d| device::get_mem_pool(d)) }
+                .map_err(|e| anyhow::anyhow!("CUDA memory pool lookup failed: {e}"))?;
+            // SAFETY: `pool` came from the driver; keeping zero bytes trims every unused block.
+            unsafe { mem_pool::trim_to(pool, 0) }
+                .map_err(|e| anyhow::anyhow!("cuMemPoolTrimTo failed: {e}"))?;
+            Ok(())
+        })();
+        match trimmed {
+            Ok(()) => {
+                self.refresh_pool_residual();
+                Ok(())
+            }
+            Err(e) => {
+                self.pool_residual.store(usize::MAX, std::sync::atomic::Ordering::Relaxed);
+                Err(e)
+            }
+        }
     }
 
     fn device_timer(&self) -> anyhow::Result<Option<Box<dyn DeviceTimer>>> {
@@ -4591,6 +4664,19 @@ impl Backend for Gpu {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Issue #286: pool-credit arithmetic excludes the untrimmable residual floor, saturates malformed counters, and
+    /// fails closed (0) when either counter lookup failed (`residual == usize::MAX`).
+    #[test]
+    fn pool_credit_excludes_residual_and_fails_closed() {
+        assert_eq!(pool_unused(100, 40), 60);
+        assert_eq!(pool_unused(40, 100), 0);
+        assert_eq!(pool_credit(60, 0), 60);
+        assert_eq!(pool_credit(60, 33), 27);
+        assert_eq!(pool_credit(33, 33), 0, "the residual baseline is never credited");
+        assert_eq!(pool_credit(33, 60), 0, "unused below the residual floor saturates to 0");
+        assert_eq!(pool_credit(60, usize::MAX), 0, "unreadable counters must fail closed");
+    }
 
     /// Muse Glimmer's Q/K norm and rotation against `ops`, on every visible CUDA device (e.g. sm_75 and sm_86).
     #[test]
