@@ -54,8 +54,9 @@ pub struct ResizeTelemetry {
     pub reused_logical_slots: usize,
 }
 
-/// Share of each count kept per `adapt` (every 8 tokens by default): `counts` and `long`.
-const KEEP: f32 = 0.95;
+/// Share of each count kept per `adapt` (every 8 tokens by default): `counts` and `long`. 0.9 halves a count in about
+/// 50 tokens; slower decay keeps the last topic's experts in the slots and costs decode speed at each change of topic.
+const KEEP: f32 = 0.9;
 const LONG_KEEP: f32 = 0.999;
 
 pub const MATS: [&str; 3] = ["ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"];
@@ -1129,6 +1130,8 @@ impl ExpertCache {
         }
     }
     pub fn mapped(&self) -> bool { self.mapped }
+    #[cfg(test)]
+    pub(crate) fn set_mapped(&mut self, on: bool) { self.mapped = on; }
     pub fn mapped_bytes(&self) -> usize {
         if self.mapped { self.layers.iter().flatten().map(|l| l.mats.iter().map(|m| m.bytes).sum::<usize>()).sum::<usize>() * self.n_expert } else { 0 }
     }

@@ -20,6 +20,8 @@ use std::{collections::BTreeMap, net::{TcpListener, TcpStream}, sync::atomic::Or
 use std::sync::Arc;
 
 mod stream_cli;
+#[cfg(test)]
+mod pipe_tests;
 
 #[derive(Parser)]
 #[command(name = "rustingstrata", version, about = "Rust inference engine for Qwen3.5/3.6-family GGUF models")]
@@ -103,7 +105,7 @@ struct Engine {
     /// Load model weights into anonymous RAM when they fit with 6 GiB to spare. Pin for CUDA transfers when possible.
     /// Qwen4 and the other MoE models of the main engine on a discrete Vulkan card: the experts, as many as fit, then
     /// move to RAM the GPU copies from directly.
-    /// NemoChonk on Vulkan and main-engine MoE models on HIP keep as many experts as fit in RAM.
+    /// NemoChonk on Vulkan and HIP and main-engine MoE models on HIP keep as many experts as fit in RAM.
     #[arg(long)]
     arena: bool,
     /// Pin CPU expert workers to physical cores and reserve the first core for the GPU driver thread (Linux).
@@ -879,6 +881,12 @@ impl Runner<'_> {
     fn with_vram_room<T>(&mut self, need: usize, f: impl FnOnce() -> anyhow::Result<T>) -> anyhow::Result<T> {
         match self {
             Runner::Gpu(g) => g.with_vram_room(need, f),
+            // The request's own thread uses the card here, not the model's.
+            Runner::Slot(c) => {
+                c.check()?;
+                anyhow::ensure!(!c.failing.load(Relaxed), "a card failed and is being cleared: send the request again");
+                f()
+            }
             _ => f(),
         }
     }
@@ -1085,6 +1093,8 @@ impl Engine {
 
     fn open_model_with_defer(&mut self, path: &Path, defer_preload: bool) -> anyhow::Result<Gguf> {
         self.validate_streaming_cli()?;
+        // Before the load: with `--arena` it runs on rayon's pool, which is sized once.
+        if Gguf::arch(path).as_deref() == Some(rusting_strata::nemochonk::ARCH) { self.ds_threads(); }
         let g = Gguf::open_with_moe_options(path, rusting_strata::gguf::MoeOptions {
             arena: self.arena, arena_moves: self.arena_moves(path), pin: self.pin, prefill_cpu: self.prefill_cpu,
             cpu_frac: self.cpu_frac, host_share: self.host_share, no_fused: self.no_fused,
@@ -1232,7 +1242,7 @@ impl Engine {
         Ok(())
     }
 
-    /// DeepSeek's rayon pool: `--threads`, else one thread a physical core. The CPU computes the experts VRAM
+    /// DeepSeek's and NemoChonk's rayon pool: `--threads`, else one thread a physical core. The CPU computes the experts VRAM
     /// misses, memory-bound work that SMT siblings only slow (as on the main engine). Before the first rayon use.
     fn ds_threads(&self) {
         if let Some(n) = self.threads.or_else(physical_cores) { global_pool(n); }
@@ -1271,7 +1281,8 @@ impl Engine {
         // 15 GB of reserve): `--ctx` when given, else at most 65536 tokens.
         let ctx_vk = if rusting_strata::CTX.load(std::sync::atomic::Ordering::Relaxed) == 0 { ctx.min(1 << 16) } else { ctx };
         if arch == rusting_strata::nemochonk::ARCH { rusting_strata::nemochonk::forward::set_chunk(nemo_chunk(self.chunk)); }
-        let reserve_vk = rusting_strata::deepseek::mat::reserve_vulkan_for(arch, ctx_vk, g.moe.arena);
+        let hip = self.backend.as_deref() == Some("hip");
+        let reserve_vk = rusting_strata::deepseek::mat::reserve_vulkan_for(arch, ctx_vk, rusting_strata::nemochonk::forward::lends(hip, g.moe.arena));
         if !self.margin_given() {
             // Inkling 2 and GigaChat 4 always sized their pool and budget with the 512 MB default; the others had none.
             if rusting_strata::inkling2::is_arch(arch) || arch == rusting_strata::gigachat4::ARCH {
@@ -1772,12 +1783,12 @@ impl Engine {
     }
     /// Take the sampling defaults of a loaded GGUF (`general.sampling.*`) for the samplers built from here on, and
     /// say so once. A GGUF that sets no temperature stays greedy unless a flag says otherwise (a note with
-    /// `STRATA_VERBOSE`). Models with their own decoder (`config::OWN_ARCHS`, except Inkling 2 and NemoChonk) decode greedily and
-    /// never read the sampler, so they print neither line.
+    /// `STRATA_VERBOSE`). Models with their own decoder (`config::OWN_ARCHS`, except Inkling 2, NemoChonk and Gemma 4) decode
+    /// greedily and never read the sampler, so they print neither line.
     fn take_sampling(&mut self, g: &Gguf) {
         self.sampling = rusting_strata::sampling::Sampling::from_meta(&g.meta);
         let arch = g.get("general.architecture").ok().and_then(|v| v.as_str()).unwrap_or("");
-        if rusting_strata::config::OWN_ARCHS.contains(&arch) && !rusting_strata::inkling2::is_arch(arch) && arch != rusting_strata::nemochonk::ARCH { return; }
+        if rusting_strata::config::OWN_ARCHS.contains(&arch) && !rusting_strata::inkling2::is_arch(arch) && arch != rusting_strata::nemochonk::ARCH && arch != "gemma4" { return; }
         if let Some(line) = self.sampling.describe() { say!("{line}"); }
         if let Some(line) = self.sampling_flags().resolve(&self.sampling).warning { rusting_strata::detail!("{line}"); }
     }
@@ -2782,7 +2793,11 @@ impl Engine {
         let cfg = ModelConfig::from_gguf(g)?;
         let rope = self.rope_params(&cfg)?;
         #[cfg_attr(not(feature = "cvec"), allow(unused_mut))]
-        let mut m = Model::load_with_matvec_rope(g, aux, &self.lora_specs(), self.fast_cpu && !self.gpu, rope)?;
+        let mut m = if self.gpu && backend::adds_adapters(self.backend.as_deref()) {
+            Model::load_for_gpu_rope(g, aux, &self.lora_specs(), rope)?
+        } else {
+            Model::load_with_matvec_rope(g, aux, &self.lora_specs(), self.fast_cpu && !self.gpu, rope)?
+        };
         #[cfg(feature = "cvec")]
         if let Some(spec) = self.cvec_spec()? {
             let host = rusting_strata::cvec::CvecHost::load(&spec, m.cfg.n_layer, m.cfg.n_embd, &m.cfg.arch)?;
@@ -3878,11 +3893,11 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 let aux_g = open_mtp_gguf(engine.g4_mtp_path())?;
                 let mtp = engine.g4_mtp(&aux_g);
                 let _live = term::Live::start();
-                if image.is_empty() { return rusting_strata::gemma4::generate(&g, &prompt, n, mtp); }
+                if image.is_empty() { return rusting_strata::gemma4::generate(&g, &prompt, n, engine.sampler(), mtp); }
                 let mmproj = engine.mmproj_for(&model);
                 let mmproj = mmproj.as_deref().context("--image needs --mmproj")?;
                 let input = load_images(mmproj, &image)?;
-                return rusting_strata::gemma4::generate_image(&g, &prompt, &input.grids, &input.embeddings, n, mtp);
+                return rusting_strata::gemma4::generate_image(&g, &prompt, &input.grids, &input.embeddings, n, engine.sampler(), mtp);
             }
             if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some(rusting_strata::muse_glimmer::ARCH) {
                 anyhow::ensure!(video.is_none(), "--video is not supported for muse-glimmer");
@@ -4468,8 +4483,8 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 let mtp = engine.g4_mtp(&aux_g);
                 let _live = term::Live::start();
                 return match &input {
-                    Some(i) => rusting_strata::gemma4::chat(&g, system, n, think, Some((&i.grids, &i.embeddings)), mtp),
-                    None => rusting_strata::gemma4::chat(&g, system, n, think, None, mtp),
+                    Some(i) => rusting_strata::gemma4::chat(&g, system, n, think, Some((&i.grids, &i.embeddings)), engine.sampler(), mtp),
+                    None => rusting_strata::gemma4::chat(&g, system, n, think, None, engine.sampler(), mtp),
                 };
             }
             if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some(rusting_strata::muse_glimmer::ARCH) {
@@ -6748,7 +6763,7 @@ fn decode(r: &mut Runner, tok: &Tokenizer, mtp: bool, smp: &mut Sampler, mut log
             g.mark_reply(fed.len(), row)?;
         }
         let toks = match r {
-            Runner::Gpu(g) if free && mtp && g.ngram.is_some() && n - out.len() > g.k + 1 => {
+            Runner::Gpu(g) if free && mtp && g.ngram.is_some() && n - out.len() > g.hybrid_drafts() + 1 => {
                 let (toks, nx, rw) = g.hybrid_spec_step(next, row, smp)?;
                 (ahead, row) = (Some(nx), rw);
                 toks
@@ -9055,6 +9070,8 @@ enum Job {
     Done(usize),
     /// Explicit slot save/restore/erase; answered with the JSON body of the HTTP route.
     SlotControl { action: SlotAction, back: std::sync::mpsc::Sender<anyhow::Result<Value>> },
+    /// A step of a session was answered (`Sched::pipe`). Sent before the answer, so before the slot's next job.
+    Landed(rusting_strata::gpu_model::pipe::PipeSeat),
     /// `POST /slots/{id}` (`slot_action`), refused while a request holds the slot.
     Slot { slot: usize, action: String, file: Option<(String, PathBuf)>, owner: u64, back: std::sync::mpsc::Sender<anyhow::Result<serde_json::Value>> },
     /// `POST /v1/vram` (`GpuModel::vram_reserve`), between two decode steps.
@@ -9094,10 +9111,13 @@ fn slot_action(g: &mut GpuModel, id: usize, action: &str, file: Option<(String, 
 /// A request's handle on the model under `--parallel`; dropping it frees the slot.
 /// `conn` is the request's connection, watched while the chat waits for a slot; `started` is when the model took
 /// the chat, after that wait. `spec` enables speculative decode for this request's slot (MTP, or K4v with an ngram
-/// `--spec-type`); `row` is the MTP hidden row the next `spec_step` continues from.
-struct Client { tx: std::sync::mpsc::Sender<Job>, slot: Option<usize>, owner: u64, conversation: Option<String>, #[cfg(feature = "cvec")] cvec: bool, conn: Option<TcpStream>, started: Option<Instant>, spec: bool, row: usize }
+/// `--spec-type`); `row` is the MTP hidden row the next `spec_step` continues from. `lost`: the model refuses all work
+/// (`GpuModel::reload_flag`). `failing`: a card failed and that is not cleared yet (`failing_flag`).
+struct Client { tx: std::sync::mpsc::Sender<Job>, lost: std::sync::Arc<std::sync::atomic::AtomicBool>, failing: std::sync::Arc<std::sync::atomic::AtomicBool>, slot: Option<usize>, owner: u64, conversation: Option<String>, #[cfg(feature = "cvec")] cvec: bool, conn: Option<TcpStream>, started: Option<Instant>, spec: bool, row: usize }
 
 impl Client {
+    /// An error once the model refuses all work.
+    fn check(&self) -> anyhow::Result<()> { anyhow::ensure!(!self.lost.load(Relaxed), rusting_strata::gpu_model::pipe::RELOAD); Ok(()) }
     fn chat(&mut self, ids: &[u32], sys: usize, keep: usize, effort: Option<&'static str>) -> anyhow::Result<(Vec<f32>, usize)> {
         let ids = ids.to_vec();
         let conversation = self.conversation.clone();
@@ -9131,6 +9151,7 @@ impl Client {
     /// Send a prompt job and wait for its slot.
     fn submit(&mut self, job: impl FnOnce(u64, std::sync::Arc<std::sync::atomic::AtomicBool>, std::sync::mpsc::Sender<anyhow::Result<(Vec<f32>, usize, usize, Instant)>>) -> Job)
         -> anyhow::Result<(Vec<f32>, usize)> {
+        self.check()?;
         if let Some(s) = self.slot.take() { let _ = self.tx.send(Job::Done(s)); }
         let (back, r) = std::sync::mpsc::channel();
         let gone = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -9153,6 +9174,7 @@ impl Client {
         Ok((logits, reused))
     }
     fn step(&mut self, token: u32, logits: bool) -> anyhow::Result<(u32, Vec<f32>)> {
+        self.check()?;
         let slot = self.slot.context("step before chat")?;
         // A plain step does not run the MTP head, so its draft row is stale: the next spec step starts over.
         self.row = 0;
@@ -9257,6 +9279,8 @@ struct Sched {
     scope_variant: std::collections::HashMap<(u64, Option<String>), &'static str>,
     /// `--slot-archive-dir`: shared with the serving loop (None: the archive is off).
     archive: Option<ArchiveHandle>,
+    /// See `wants_pipe`.
+    piped: bool,
 }
 
 enum Control { Action(SlotAction, std::sync::mpsc::Sender<anyhow::Result<Value>>) }
@@ -9319,14 +9343,21 @@ impl Sched {
         let mut got: Vec<Job> = jobs.recv_timeout(wait).into_iter().collect();
         got.extend(jobs.try_iter());
         if got.iter().any(|j| matches!(j, Job::Done(_))) { checkpoint_profiles(g); }
+        self.sort(got, &|s| idle_slot(g, s), stats);
+    }
+
+    /// File the jobs that came. `idle`: what a slot shows once it is free.
+    fn sort(&mut self, got: Vec<Job>, idle: &dyn Fn(usize) -> serve::SlotSnapshot, stats: &std::sync::Mutex<serve::Stats>) {
         for j in got {
             match j {
                 Job::Done(s) => {
                     let mut st = stats.lock().unwrap();
-                    if s < st.slot_list.len() { st.slot_list[s] = idle_slot(g, s); }
+                    if s < st.slot_list.len() { st.slot_list[s] = idle(s); }
                     drop(st);
                     self.held[s] = false; self.tick += 1; self.freed[s] = self.tick;
                 }
+                // Of a session that has ended.
+                Job::Landed(_) => {}
                 Job::Step { slot, token, logits, back } => { self.since.get_or_insert_with(Instant::now); self.steps.push((slot, token, logits, back)); }
                 j @ (Job::Verify { .. } | Job::Rollback { .. } | Job::SpecStep { .. }) => self.spec.push_back(j),
                 Job::SlotControl { action, back } => self.controls.push_back(Control::Action(action, back)),
@@ -9588,6 +9619,116 @@ impl Sched {
         Ok(())
     }
 
+    /// Whether steps go through `pipe`: `STRATA_PIPE_DECODE=1` and a model that can decode over its split at load.
+    fn wants_pipe(g: &GpuModel) -> bool {
+        if !std::env::var("STRATA_PIPE_DECODE").is_ok_and(|v| v == "1") { return false; }
+        if !g.pipe_fits() { say!("STRATA_PIPE_DECODE: this model, its split or its placement does not allow it, decoding as without it"); }
+        g.pipe_fits()
+    }
+
+    /// Run the steps that came: over the split at once if this server does that, else shared forwards (`run`).
+    fn dispatch(&mut self, g: &mut GpuModel, jobs: &std::sync::mpsc::Receiver<Job>, tx: &std::sync::mpsc::Sender<Job>, stats: &std::sync::Mutex<serve::Stats>,
+                end: Option<Instant>, poll: &mut dyn FnMut()) {
+        if !self.pipe(g, jobs, tx, stats, end, poll) && (self.ready() || self.spec_pending()) { self.run(g); }
+    }
+
+    /// The decoding slots' share between two forwards of a prompt, until `end`. An error once the model refuses all work:
+    /// the prompt ends there.
+    fn between(&mut self, g: &mut GpuModel, jobs: &std::sync::mpsc::Receiver<Job>, tx: &std::sync::mpsc::Sender<Job>, stats: &std::sync::Mutex<serve::Stats>, end: Instant) -> anyhow::Result<()> {
+        while !g.must_reload() && self.decoding() > 0 && Instant::now() < end {
+            self.take(jobs, self.wait().min(end.saturating_duration_since(Instant::now())), g, stats);
+            self.dispatch(g, jobs, tx, stats, Some(end), &mut || {});
+        }
+        anyhow::ensure!(!g.must_reload(), rusting_strata::gpu_model::pipe::RELOAD);
+        Ok(())
+    }
+
+    /// The model refuses all work: answer what waits, and what comes meanwhile, with that error, without the model.
+    fn refuse(&mut self, g: &GpuModel, jobs: &std::sync::mpsc::Receiver<Job>, stats: &std::sync::Mutex<serve::Stats>) {
+        self.take(jobs, Duration::from_millis(5), g, stats);
+        let err = || anyhow::anyhow!(rusting_strata::gpu_model::pipe::RELOAD);
+        for (.., back) in std::mem::take(&mut self.steps) { let _ = back.send(Err(err())); }
+        self.since = None;
+        for j in self.chats.drain(..).chain(std::mem::take(&mut self.slot_jobs)) {
+            match j {
+                Job::Chat { back, .. } | Job::Image { back, .. } => { let _ = back.send(Err(err())); }
+                Job::Slot { back, .. } | Job::Vram { back, .. } => { let _ = back.send(Err(err())); }
+                Job::Step { .. } | Job::SpecStep { .. } | Job::Verify { .. } | Job::Rollback { .. } | Job::Done(_)
+                | Job::Landed(_) | Job::SlotControl { .. } => unreachable!("sorted elsewhere"),
+            }
+        }
+        for c in self.controls.drain(..) {
+            match c { Control::Action(_, back) => { let _ = back.send(Err(err())); } }
+        }
+        while let Some(j) = self.spec.pop_front() {
+            match j {
+                Job::SpecStep { back, .. } => { let _ = back.send(Err(err())); }
+                Job::Verify { back, .. } => { let _ = back.send(Err(err())); }
+                Job::Rollback { back, .. } => { let _ = back.send(Err(err())); }
+                _ => unreachable!("only verify/rollback/spec-step jobs are queued here"),
+            }
+        }
+    }
+
+    /// Slots of a `--device` split decode at once, each on another card (`GpuModel::pipe_session`). False: this server
+    /// does not do that (`wants_pipe`), or no step waits.
+    /// Then every step is the forward of one row that `--parallel 1` runs for it, never `step_rows`, so a reply does not
+    /// depend on what else runs: in a session, or slot after slot while one slot decodes alone, an image slot is held,
+    /// or the model cannot hold a session for now (experts that lost their VRAM, a control vector).
+    /// A session goes on over the slots' next steps until work comes that needs the whole model, or `end`.
+    /// `end`: called between two forwards of a prompt, which take everything but decode steps after it.
+    /// `poll` takes in the requests that come meanwhile.
+    fn pipe(&mut self, g: &mut GpuModel, jobs: &std::sync::mpsc::Receiver<Job>, tx: &std::sync::mpsc::Sender<Job>, stats: &std::sync::Mutex<serve::Stats>,
+            end: Option<Instant>, poll: &mut dyn FnMut()) -> bool {
+        if !self.piped || self.steps.is_empty() { return false; }
+        // K/V grows here, on the whole model. A slot whose K/V cannot fails alone (as in `run`).
+        self.steps.retain(|b| match g.kv_step(b.0) { Ok(()) => true, Err(err) => { let _ = b.3.send(Err(err)); false } });
+        if self.decoding() < 2 || !g.pipe_fits() || (0..self.held.len()).any(|s| self.held[s] && g.slot_shifted(s)) || self.steps.iter().any(|b| g.slot_position(b.0) >= g.ctx()) {
+            for (sl, token, want, back) in std::mem::take(&mut self.steps) {
+                g.use_slot(sl);
+                let _ = back.send(if want { g.step(token).map(|l| (rusting_strata::ops::argmax(&l) as u32, l)) } else { g.step_greedy(token).map(|t| (t, vec![])) });
+            }
+            self.since = None;
+            return true;
+        }
+        // Saved states and owners do not change while slots only decode.
+        let idle: Vec<_> = (0..g.slots()).map(|i| idle_slot(g, i)).collect();
+        let mut ended = false;
+        let done = |back: std::sync::mpsc::Sender<anyhow::Result<(u32, Vec<f32>)>>, seat, answer| { let _ = tx.send(Job::Landed(seat)); let _ = back.send(answer); };
+        let mut first = true;
+        let r = g.pipe_session(&done, |line| loop {
+            // Before each round of steps but the first, so that every session gets on.
+            let over = end.is_some_and(|e| Instant::now() >= e);
+            // A prompt waits only for a free slot, and one with none does not end the session.
+            let whole = end.is_none() && (!self.slot_jobs.is_empty() || !self.chats.is_empty() && self.held.iter().any(|h| !h));
+            if line.failed() || !std::mem::take(&mut first) && (over || whole || self.decoding() < 2) { break; }
+            for (slot, token, want, back) in std::mem::take(&mut self.steps) {
+                // A push fails only when the first card's thread is gone: `back` goes, and the request ends.
+                if line.takes(slot) { let _ = line.push(slot, token, want, back); } else { self.steps.push((slot, token, want, back)); }
+            }
+            // K/V that has to grow.
+            if !self.steps.is_empty() { break; }
+            let wait = end.map_or(Duration::from_millis(5), |e| e.saturating_duration_since(Instant::now()).min(Duration::from_millis(5)));
+            let mut got: Vec<Job> = jobs.recv_timeout(wait).into_iter().collect();
+            got.extend(jobs.try_iter());
+            got.retain(|j| if let Job::Landed(seat) = j { line.landed(*seat); false } else { true });
+            ended |= got.iter().any(|j| matches!(j, Job::Done(_)));
+            self.sort(got, &|s| idle[s].clone(), stats);
+            // A card can fail during the wait: no request starts before that is cleared, or refused for good.
+            if line.failed() { break; }
+            poll();
+        });
+        self.since = if self.steps.is_empty() { None } else { Some(Instant::now() - Self::GATHER) };
+        if ended { checkpoint_profiles(g); }
+        // The requests have their errors already. A slot that was reset has nothing saved any more.
+        if let Err(e) = r {
+            say!("decode over the split: {e:#}");
+            let st = &mut stats.lock().unwrap().slot_list;
+            for i in (0..self.held.len()).filter(|&i| !self.held[i]) { st[i] = idle_slot(g, i); }
+        }
+        true
+    }
+
     /// One forward over the oldest steps (with more than `STEP_ROWS` slots decoding, each waits its turn), in slot order
     /// (fewer graphs to capture).
     fn run(&mut self, g: &mut GpuModel) {
@@ -9753,22 +9894,23 @@ impl Serving {
             // scope then joins them and the panic goes on).
             let (jobs, mut s) = (jobs, Sched { held: vec![false; n], prefill: vec![false; n], freed: vec![0; n], who: vec![0; n],
                 conversation: vec![None; n], pinned: vec![false; n], variant: vec![None; n], variant_parked: vec![None; n],
-                archive: self.archive.clone(), ..Default::default() });
+                archive: self.archive.clone(), piped: Sched::wants_pipe(g), ..Default::default() });
             let mut open = true;
-            loop {
-                g.poll_spill_completions();
-                while open && wake.is_none() && next.lock().unwrap().is_none() {
+            let (lost, failing) = (g.reload_flag(), g.failing_flag());
+            // Start the requests that came, each on its own thread.
+            let intake = |open: &mut bool, wake: &mut Option<_>| {
+                while *open && wake.is_none() && next.lock().unwrap().is_none() {
                     let parked = self.parked.lock().unwrap().take();
                     match parked.map_or_else(|| rx.try_recv(), Ok) {
                         // A chat request names another model: it waits while the replies in progress end.
-                        Ok(x) if let Some(p) = self.other(&x.1, Some(target)) => { *self.parked.lock().unwrap() = Some(x); wake = Some(p); }
+                        Ok(x) if let Some(p) = self.other(&x.1, Some(target)) => { *self.parked.lock().unwrap() = Some(x); *wake = Some(p); }
                         Ok((c, q, i, hold)) => {
                             live.fetch_add(1, Relaxed);
-                            let (tx, tok, tpl, jinja, jinja_template, jinja_source, name, target, next, live, last) =
-                                (tx.clone(), &**tok, *tpl, *jinja, jinja_template.clone(), jinja_source.clone(), name.clone(), target.clone(), &next, &live, &last);
+                            let (tx, lost, failing, tok, tpl, jinja, jinja_template, jinja_source, name, target, next, live, last) =
+                                (tx.clone(), lost.clone(), failing.clone(), &**tok, *tpl, *jinja, jinja_template.clone(), jinja_source.clone(), name.clone(), target.clone(), &next, &live, &last);
                             sc.spawn(move || {
                                 let chat = self.wants_model(&q);
-                                let mut l = Loaded { r: Runner::Slot(Client { tx, slot: None, owner: 0, conversation: None, #[cfg(feature = "cvec")] cvec: self.cvec_on.load(Relaxed), conn: None, started: None, spec, row: 0 }), tok, tpl, jinja, jinja_template, jinja_source, name, target };
+                                let mut l = Loaded { r: Runner::Slot(Client { tx, lost, failing, slot: None, owner: 0, conversation: None, #[cfg(feature = "cvec")] cvec: self.cvec_on.load(Relaxed), conn: None, started: None, spec, row: 0 }), tok, tpl, jinja, jinja_template, jinja_source, name, target };
                                 let mut nx = None;
                                 // A panic still gives back the counts below, so the model thread can switch models.
                                 let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handle(c, q, Some(&mut l), e, self, i, &mut nx)))
@@ -9782,9 +9924,25 @@ impl Serving {
                             });
                         }
                         Err(TryRecvError::Empty) => break,
-                        Err(TryRecvError::Disconnected) => open = false,
+                        Err(TryRecvError::Disconnected) => *open = false,
                     }
                 }
+            };
+            let mut failed: Option<Instant> = None;
+            loop {
+                g.poll_spill_completions();
+                // Nothing runs any more (`GpuModel::must_reload`): the requests get their errors, then the process ends, as
+                // for a lost device, and a service manager starts it again.
+                // No request starts any more: `intake` is not reached, and what waits in the queue ends with the process.
+                if g.must_reload() {
+                    if gave_up(*failed.get_or_insert_with(Instant::now), live.load(Relaxed)) {
+                        say!("a GPU failure left the model in an unknown state: exiting with status 1 (restart the server)");
+                        std::process::exit(1);
+                    }
+                    s.refuse(g, &jobs, &self.stats);
+                    continue;
+                }
+                intake(&mut open, &mut wake);
                 if open && self.stopped() { say!("stopped"); open = false; }
                 // Once a load or unload is requested, stop dispatching queued requests and drain every worker before
                 // returning the action to the model loop. This keeps the runner alive through active generations.
@@ -10205,10 +10363,7 @@ impl Serving {
                                 for (sl, _) in &adm { st.slot_list[*sl].advance(g.slot_position(*sl)); }
                             }
                             let end = Instant::now() + t0.elapsed();
-                            while s.decoding() > 0 && Instant::now() < end {
-                                s.take(&jobs, s.wait().min(end.saturating_duration_since(Instant::now())), g, &self.stats);
-                                if s.ready() || s.spec_pending() { s.run(g); }
-                            }
+                            s.between(g, &jobs, &tx, &self.stats, end)?;
                             t0 = Instant::now();
                             Ok(())
                         };
@@ -10288,7 +10443,7 @@ impl Serving {
                     st.slot_prefill = s.prefill.clone();
                     st.slot_pinned = s.pinned.clone();
                 }
-                if s.ready() || s.spec_pending() { s.run(g); }
+                s.dispatch(g, &jobs, &tx, &self.stats, None, &mut || intake(&mut open, &mut wake));
             }
             recency = s.freed.clone();
             conversations = s.conversation.clone();
@@ -10524,7 +10679,7 @@ fn serve_model(target: &ModelTarget, mut engine: Engine, s: &Serving, w: &mut Op
         };
         let mmproj = engine.mmproj_for(model);
         Runner::Own(match arch {
-            "gemma4" => rusting_strata::gemma4::serve(&g, &tok, &name, mmproj.as_deref(), engine.g4_mtp(&aux_g))?,
+            "gemma4" => rusting_strata::gemma4::serve(&g, &tok, &name, mmproj.as_deref(), engine.g4_mtp(&aux_g), engine.sampler(), engine.seed)?,
             "glm5-next" => rusting_strata::glm::serve(&g, &tok, &name)?,
             "deepseek41" => { engine.ds_threads(); rusting_strata::deepseek::chat::serve_images(&g, &tok, &name, mmproj)? }
             rusting_strata::hy4::ARCH => rusting_strata::hy4::chat::serve(&g, &tok, &name)?,
@@ -10734,8 +10889,8 @@ mod slot_action_status_tests {
 }
 
 fn gpu_model_stats(g: &GpuModel, s: &mut serve::Stats) {
-    // Over every device of a layer split (issue #205).
-    s.vram = g.parts().try_fold((0, 0), |a, p| p.gpu.mem_info().ok().map(|(f, t)| (a.0 + (t - f) as u64, a.1 + t as u64)));
+    // Over every device of a layer split (issue #205). Unknown once the cards must not be asked any more.
+    s.vram = if g.must_reload() { None } else { g.parts().try_fold((0, 0), |a, p| p.gpu.mem_info().ok().map(|(f, t)| (a.0 + (t - f) as u64, a.1 + t as u64))) };
     s.experts = g.parts().any(|p| p.cache.is_some()).then(|| g.parts().fold((0, 0), |a, p| (a.0 + p.hits as u64, a.1 + p.misses as u64)));
     s.drafts = (g.drafts.0 > 0).then_some((g.drafts.0 as u64, g.drafts.1 as u64));
     s.draft_kind = (g.drafts.0 > 0).then(|| gpu_draft_kind(g));
@@ -10790,6 +10945,9 @@ mod slots_field_tests {
         assert_eq!(rec["n_evaluated_tokens"], 0);
     }
 }
+
+/// Whether to end the process after a failure at `since`: once no request is live, or after 10 s.
+fn gave_up(since: Instant, live: usize) -> bool { live == 0 || since.elapsed() >= Duration::from_secs(10) }
 
 fn idle_slot(g: &GpuModel, i: usize) -> serve::SlotSnapshot {
     let (saved, owner) = g.slot_saved(i);
@@ -11687,6 +11845,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, mut l: Option<&mu
             // A model outside the main engine answers the request itself (it fails before it writes).
             if let Runner::Own(chat) = r {
                 req.head_sent = head_sent;
+                req.owner = who.id;
                 if s.max_tokens < usize::MAX { req.max_tokens = Some(req.max_tokens.unwrap_or(s.max_tokens).min(s.max_tokens)); }
                 say!("request {i}: {method} {p} key={key_name} model={name} messages={} stream={} tools={}", req.messages.len(), req.stream, req.tools.len());
                 s.stats.lock().unwrap().busy += 1;
@@ -12388,6 +12547,39 @@ mod preset_tests {
         assert!(format!("{err:#}").contains("CPU KV cache supports f16 and f32 only"), "{err:#}");
 
         let _ = std::fs::remove_file(&p);
+    }
+
+    /// Opening a NemoChonk model, as every command does first, sizes the pool: `--threads`, else one thread a physical core.
+    #[test]
+    fn nemochonk_runs_on_the_threads_of_the_flag() {
+        use super::{Cli, Cmd};
+        // Rayon's pool is built once a process.
+        const CHILD: &str = "STRATA_TEST_NEMO_THREADS";
+        let Ok(path) = std::env::var(CHILD) else {
+            // A header that names the architecture is enough: the pool is sized before the tensors are read.
+            let mut g = b"GGUF".to_vec();
+            g.extend(3u32.to_le_bytes());
+            g.extend([0u64, 1].iter().flat_map(|n| n.to_le_bytes()));
+            for (tag, v) in [(None, "general.architecture"), (Some(8u32), rusting_strata::nemochonk::ARCH)] {
+                g.extend(tag.iter().flat_map(|t| t.to_le_bytes()));
+                g.extend((v.len() as u64).to_le_bytes());
+                g.extend(v.as_bytes());
+            }
+            let path = std::env::temp_dir().join(format!("strata-nemo-threads-{}.gguf", std::process::id()));
+            std::fs::write(&path, g).unwrap();
+            let ok = ["3", ""].map(|n| std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "preset_tests::nemochonk_runs_on_the_threads_of_the_flag", "--test-threads=1"])
+                .env(CHILD, &path).env("STRATA_TEST_N", n).env_remove("RAYON_NUM_THREADS").status().unwrap().success());
+            let _ = std::fs::remove_file(&path);
+            assert_eq!(ok, [true, true], "with --threads 3, without");
+            return;
+        };
+        let n = std::env::var("STRATA_TEST_N").unwrap();
+        let mut argv = vec!["rustingstrata", "generate", "--model", &path, "--prompt", "hi"];
+        if !n.is_empty() { argv.extend(["--threads", &n]); }
+        let Some(Cmd::Generate { mut engine, .. }) = <Cli as clap::Parser>::try_parse_from(argv).unwrap().cmd else { unreachable!() };
+        let _ = engine.open_model(std::path::Path::new(&path));
+        if let Some(want) = n.parse().ok().or_else(super::physical_cores) { assert_eq!(rayon::current_num_threads(), want); }
     }
 
     #[test]

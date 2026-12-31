@@ -17,7 +17,7 @@ Which GGUF files RustingStrata runs, with which command, and what is limited per
 | <a name="recursive-flint"></a>Recursive Flint | `flint` | same | sampling | |
 | [SparkV1.1 50M Chat](#sparkv11-50m-chat) | `spark11` | CPU, CUDA | sampling | Chat, text only |
 | [SparkV1-10M-A7M](#sparkv1-10m-a7m) | `kazet` | CPU only | sampling | Chat, text only |
-| [Gemma 4](#gemma-4-26b-a4b-ud-q4_k_xl-17-gb) | `gemma4` | opens the GPU itself | greedy only | attention runs on the CPU |
+| [Gemma 4](#gemma-4-26b-a4b-ud-q4_k_xl-17-gb) | `gemma4` | opens the GPU itself | sampling | attention runs on the CPU |
 | [DeepSeek-V4.1-Flash](#deepseek-v41-flash-iq2_xxs-249-gb) | `deepseek41` | CUDA, Vulkan | greedy only | pass the first shard |
 | [GLM-5.3-Flash](#glm-53-flash-ud-q2_k_xl-119-gb) | `glm5-next` | CUDA | greedy only | pass the first shard |
 | [Hy4.1-flash](#hy41-flash) | `hy_v4_flash` | CUDA or Vulkan | greedy only | text, pass the first shard |
@@ -392,7 +392,8 @@ rustingstrata chat --model <file>.gguf
 ```
 
 - `--kv`, `--chunk`, `--parallel` and `--cache-ram` have no effect.
-- Decoding is greedy.
+- Decoding samples with `--temp`, top-k/top-p, penalties and `--seed` (greedy by default, or at the GGUF's own
+  `general.sampling.*` values when it sets them).
 - Image input needs `--mmproj`. See [VISION.md](VISION.md).
 
 Speed on the reference machine (RTX 3060 12 GB), a 595-token prompt and 64 reply tokens, warm page cache: prefill
@@ -762,11 +763,11 @@ Much of this path follows [Basalt](https://github.com/jesdga95/basalt)'s for the
   4.2 GiB at the defaults, 1.1 GiB less with `--chunk 4096`. With `--arena`, `dynamic` counts 1024 tokens here and a
   larger fixed chunk 8192.
 
-On HIP fast mode runs a prompt chunk on the card too: the streams, the recurrent layers and, past 2,048 keys, the scores
-(`idx_score`), the key choice (`idx_select`, with the CPU path's order and tie-break) and the attention over the chosen rows
-(`attn_sel_hip`). HIP has no host-mapped expert memory, no `nemo_kv_rows` and no 8-bit float expert GEMM yet. So the host
-chooses the experts and rounds the K/V rows, no prompt borrows the expert cache (`--arena` moves no experts there), and MXFP4
-experts run on the int8 GEMM. At pp 8192 on an RX 9070 XT prefill rose from 207 to 1373 tok/s (`--vram-margin 512`,
+On HIP fast mode runs a prompt chunk on the card too: the streams, the recurrent layers, the scores (`idx_score`), the key
+choice (`idx_select`, with the CPU path's order and tie-break), the attention over the chosen rows (`attn_sel_wmma`; within
+the first 2,048 keys a list of all of them) and the router. MXFP4 experts run on 8-bit float matrix cores on gfx1200 and gfx1201, elsewhere on the int8 GEMM. A prompt borrows the
+expert cache with `--arena`, and also with `STRATA_MLOCK_EXPERTS=1` and a model that fits in RAM: the copies then read the
+registered pages of the file. Decode tokens past 2,048 keys read the same rows (`nemo_score_dec`, `idx_select`, `attn_sel_split_wmma`). At pp 8192 on an RX 9070 XT prefill rose from 207 to 1373 tok/s (`--vram-margin 512`,
 `STRATA_MLOCK_EXPERTS=1`), measured on 2026-12-20, before this path and Vulkan's fast mode were merged. The weight budget
 keeps the reserve above, as on Vulkan; without it the chunk's scratch or the experts' three staging slots could miss their
 allocation, and the experts then ran on the CPU (about 70 tok/s).
@@ -779,11 +780,12 @@ says, pinned with `--pin`. An answer that takes long, as from a cold drive, dela
 
 - The expert cache then counts every lookup, forgets slowly, and gives the slot of the least used expert to one that was missed
   twice and is used more. The copies run beside the next token with `--arena` and a transfer queue
-  (`RADV_EXPERIMENTAL=transfer_queue`). The refill after a prompt (`STRATA_NEMO_RESEED`) is off.
+  (`RADV_EXPERIMENTAL=transfer_queue`), on HIP also with `STRATA_MLOCK_EXPERTS=1`. The refill after a prompt (`STRATA_NEMO_RESEED`) is off.
 - With `--arena` and every expert in that host memory, the second matrix of each expert is stored by column at load. Most of
-  its inputs are zero, and their columns are not read. The values are the same.
+  its inputs are zero, and their columns are not read. The values are the same. On HIP with `STRATA_MLOCK_EXPERTS=1` only these
+  matrices move there, and the file gives back their RAM.
 - It needs MXFP4 experts, the dense matrices in VRAM, and a card with 8-bit float cooperative matrices and conditional rendering
-  (RDNA4 on RADV). Elsewhere the host chooses the experts, and `--verbose` says at the start what is missing.
+  (RDNA4 on RADV), or HIP on gfx12, where a late answer holds the queued step instead of splitting it. Elsewhere the host chooses the experts, and `--verbose` says at the start what is missing.
 
 The results round differently from the default path's and can flip near ties.
 
@@ -803,7 +805,7 @@ The results round differently from the default path's and can flip near ties.
 | `STRATA_NEMO_NOFUSE` | unset | `1` reads the router, the latent projection and the shared expert back in separate trips |
 | `STRATA_NEMO_NOFP8` | unset | `1` keeps the BF16 matrices on an FP8 grid as BF16 instead of repacking them as MXFP8; goes before `STRATA_NEMO_FP8` |
 | `STRATA_NEMO_FP8` | unset | Round BF16 matrices off the FP8 grid to MXFP8 at load: `1` those the original checkpoint has FP8 scales for, `2` also the recurrent projections and the output head |
-| `STRATA_NEMO_CPUMIN` | `24` (`4` in fast mode) | A prompt chunk runs the staged experts that get at most this many tokens on the CPU; `0` streams them all. Unset, in Vulkan fast mode with `--arena`, the CPU takes those with at most 24 tokens, but no more than it gets through while the card copies the others, and none with `--fixed-experts` |
+| `STRATA_NEMO_CPUMIN` | `24` (`4` in fast mode) | A prompt chunk runs the staged experts that get at most this many tokens on the CPU; `0` streams them all. Unset, in fast mode with `--arena` (on HIP also with `STRATA_MLOCK_EXPERTS=1`), the CPU takes those with at most 24 tokens, but no more than it gets through while the card copies the others, and none with `--fixed-experts` |
 | `STRATA_NEMO_NOGDPCHUNK` | unset | `1` runs the recurrent layers of a prompt chunk on the CPU |
 | `STRATA_NEMO_NOGPUATT` | unset | `1` uses CPU attention for prompt chunks and sparse decode |
 
@@ -905,6 +907,9 @@ rustingstrata serve    --model $M --addr 127.0.0.1:8080 [--api-key K]
 - Use `--backend vulkan --device 0,1` for two AMD cards. CUDA uses all visible devices by default.
 - Set `STRATA_DS_PROF=1` to see each card's weight usage, attention layer count and expert cache hits and uploads.
   Token embeddings and the Engram lookup table stay in the memory-mapped GGUF.
+- For repeatable comparisons use the same devices, VRAM budget and expert placement. Changing
+  `STRATA_DS_GPU_FRACTION` or the number of GPUs can switch expert operations between batched
+  and fallback paths. Small rounding differences can change a greedy choice even with `STRATA_DS_CPU_SHARE=0`.
 - Decoding is greedy.
 - Prompt plus reply is limited by the model's trained context from the GGUF (1,048,576). `STRATA_DS_CTX` lowers it.
   It was checked against llama.cpp only up to a 1425-token prompt.

@@ -680,6 +680,7 @@ impl GpuModel<'_> {
     /// has no batched prefill for them, and never `ids`' last row (the caller takes that row's logits from
     /// `step_embed`).
     pub(super) fn prefill_image_rows(&mut self, embs: &[Vec<f32>], pos: &[[i32; 4]], ids: &[u32]) -> anyhow::Result<usize> {
+        self.check_reload()?;
         let c = &self.m.cfg;
         let Some(chunk) = self.pf.as_ref().map(|p| p.chunk) else { return Ok(0) };
         if c.mrope_sections.is_none() { return Ok(0); }
@@ -1037,7 +1038,7 @@ impl GpuModel<'_> {
         // The live history may only be reused by the scope that installed it (owner, conversation and control-vector
         // setting), even when the token prefix matches.
         let scope = self.request_scope();
-        if self.live_scope != scope { return Ok(0); }
+        if self.live_scope != scope || self.live_blocked { return Ok(0); }
         let common = self.slot_live_match(self.cur, tokens, keep);
         if common == 0 || common >= self.history.len() { return Ok(common); }
         if self.live_rewind_safe() {
@@ -2960,6 +2961,21 @@ mod tests {
         assert!(split_cpu_experts(&mut missed, &off, &[], 0.02, true, true).is_empty());
         assert_eq!(split_cpu_experts(&mut missed, &off, &[], 0.02, false, true), [0]);
         assert_eq!(missed, [1]);
+    }
+
+    /// An error from `between` (a card that failed for good while other slots decoded) ends a batched prompt at once.
+    #[test]
+    fn an_error_between_two_chunks_ends_a_batched_prefill() {
+        let path = write_tiny_qwen3_gguf("between_error");
+        let gg = Gguf::open(&path.0).unwrap();
+        let m = Model::load(&gg).unwrap();
+        let mut gm = GpuModel::load_slots(&m, StubBackend::new(), 64, 4, 0, 5).unwrap();
+        assert!(gm.batch_cap() > 0);
+        let ids: Vec<u32> = (0..30).map(|i| i % 16).collect();
+        let mut calls = 0;
+        let r = gm.prefill_slots(&[(0, 0, None, &ids, 0, 0), (1, 0, None, &ids, 0, 0)], &mut |_| { calls += 1; anyhow::bail!("lost") });
+        assert!(r.unwrap_err().to_string().contains("lost"));
+        assert_eq!(calls, 1);
     }
 
     /// Under `--parallel`, `between` runs `Sched::run`. When only a shifted image slot (`rope_offset != 0`) decodes

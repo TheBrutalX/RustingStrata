@@ -3,7 +3,7 @@
 //! command buffer, which a host copy or `sync` submits and waits for. Every op ends with a full compute and transfer
 //! barrier, which also orders it before the work of later submissions.
 
-use crate::backend::{BATCHED, ATT_SPLITS, ATT_SPLITS_1, Backend, Buf, GpuTensor, HostSignal, KvQuota, SAME_X, SignalWaiter, device_kv_quota};
+use crate::backend::{BATCHED, ATT_SPLITS, ATT_SPLITS_1, Backend, Buf, GemvInput, GpuTensor, HostSignal, KvQuota, SAME_X, SignalWaiter, device_kv_quota};
 use crate::quant::GgmlType;
 use crate::rope::RopeParams;
 
@@ -45,6 +45,7 @@ const SPV: &[(&str, &[u8])] = &[
     ("attn_prefill_llama", spv!("attn_prefill_llama.spv")),
     ("attn_prefill_tile", spv!("attn_prefill_tile.spv")),
     ("attn_prefill_tile_dot", spv!("attn_prefill_tile_dot.spv")),
+    ("attn_prefill_xmx", spv!("attn_prefill_xmx.spv")),
     ("attn_prefill_128", spv!("attn_prefill_128.spv")),
     ("attn_prefill_256", spv!("attn_prefill_256.spv")),
     ("attn_prefill_gather", spv!("attn_prefill_gather.spv")),
@@ -74,6 +75,8 @@ const SPV: &[(&str, &[u8])] = &[
     ("coop_layout", spv!("coop_layout.spv")),
     ("gemm_f_mm", spv!("gemm_f_mm.spv")),
     ("gemm_f_mm_f16", spv!("gemm_f_mm_f16.spv")),
+    ("gemm_f_xmx", spv!("gemm_f_xmx.spv")),
+    ("gemmi_xmx", spv!("gemmi_xmx.spv")),
     ("gemmi_s", spv!("gemmi_s.spv")),
     ("gemm_red", spv!("gemm_red.spv")),
     ("gemmi_s_16", spv!("gemmi_s_16.spv")),
@@ -144,8 +147,10 @@ const SPV: &[(&str, &[u8])] = &[
     ("qsa_score", spv!("qsa_score.spv")),
     ("qsa_select", spv!("qsa_select.spv")),
     ("rms_norm", spv!("rms_norm.spv")),
+    ("rms_norm_rope_pairs", spv!("rms_norm_rope_pairs.spv")),
     ("rope_neox", spv!("rope_neox.spv")),
     ("router_topk", spv!("router_topk.spv")),
+    ("sigmoid_mul", spv!("sigmoid_mul.spv")),
     ("ssm_gates", spv!("ssm_gates.spv")),
     ("situ", spv!("situ.spv")),
     ("situ_q", spv!("situ_q.spv")),
@@ -158,6 +163,7 @@ const SPV: &[(&str, &[u8])] = &[
     ("add_scale", spv!("add_scale.spv")),
     ("swiglu_clamp", spv!("swiglu_clamp.spv")),
     ("relu_sqr", spv!("relu_sqr.spv")),
+    ("lora_add", spv!("lora_add.spv")),
     ("nemo_gdp", spv!("nemo_gdp.spv")),
     ("nemo_conv_chunk", spv!("nemo_conv_chunk.spv")),
     ("nemo_gdp_scan", spv!("nemo_gdp_scan.spv")),
@@ -200,7 +206,7 @@ static ATTN_CM_REFUSED: std::sync::atomic::AtomicBool = std::sync::atomic::Atomi
 // These are optional half-precision paths. The encoder has a separate full-precision
 // path and the experimental accumulator is selected only on shaderFloat16 devices.
 fn requires_fp16(name: &str) -> bool {
-    matches!(name, "gemm_f_mm_f16" | "to_f16" | "swiglu_f16" | "add_norm_f16" | "vit_rope_tab" | "vit_v_tiles")
+    matches!(name, "gemm_f_xmx" | "gemmi_xmx" | "attn_prefill_xmx" | "gemm_f_mm_f16" | "to_f16" | "swiglu_f16" | "add_norm_f16" | "vit_rope_tab" | "vit_v_tiles")
 }
 
 /// Kernels using half/f16 helpers, built with `-DNO_FP16` by `tools/gen_spirv.sh` for devices without `shaderFloat16`.
@@ -264,6 +270,7 @@ const SPV_NOFP64: &[(&str, &[u8])] = &[
     ("quant_q8", spv!("quant_q8_nofp64.spv")),
     ("quant_xq", spv!("quant_xq_nofp64.spv")),
     ("rms_norm", spv!("rms_norm_nofp64.spv")),
+    ("rms_norm_rope_pairs", spv!("rms_norm_rope_pairs_nofp64.spv")),
     ("rope_neox", spv!("rope_neox_nofp64.spv")),
     ("situ_q", spv!("situ_q_nofp64.spv")),
     ("swiglu_q", spv!("quant_xq_nofp64.spv")),
@@ -272,8 +279,8 @@ const SPV_NOFP64: &[(&str, &[u8])] = &[
 
 /// The device, a scratch buffer of XQ bytes for x quantized by `quant_xq` when an op does that itself, the IQ lookup
 /// tables (`iq_tables`), the growable q8 rows for `gemmi` prefill, a fixed q8 buffer for `<= TMAX` graphed forwards,
-/// and the split-K slices of batched-decode GEMMs (`SPLIT_SCR` bytes, made at first use).
-pub struct Vk(Arc<Inner>, Buf, Buf, Mutex<(Buf, Option<[u64; 4]>)>, Mutex<(Buf, Option<[u64; 4]>)>, Mutex<Option<Buf>>);
+/// the split-K slices of batched-decode GEMMs (`SPLIT_SCR` bytes, made at first use), and the steps of the products with adapters.
+pub struct Vk(Arc<Inner>, Buf, Buf, Mutex<(Buf, Option<[u64; 4]>)>, Mutex<(Buf, Option<[u64; 4]>)>, Mutex<Option<Buf>>, crate::backend::AdapterSteps);
 
 /// Split-K scratch of a batched GEMM: ks * nd * rows floats, ks chosen so ks * workgroups <= SPLIT_WG (so it fits:
 /// rows <= 64 g0 and nd <= 64 g1). 224, 448 and 896 measured alike at 16 rows; 448 was best at 64.
@@ -412,6 +419,14 @@ struct Inner {
     rcp_d: bool,
     /// warp_sum uses the native subgroup add (spec constant FAST_SUM; on Intel).
     fast_sum: bool,
+    /// Intel XMX (8 x 8 x 16 f16 cooperative matrix, subgroup size 8): the f16 GEMM runs as `gemm_f_xmx`. Opt-in (STRATA_VK_XMX=1): its summation
+    /// order differs from `gemm_f_mm`, so it is never on with --llama-numerics.
+    xmx: bool,
+    /// Intel XMX int8 (8 x 8 x 32 s8 -> s32): the int8 GEMM runs as `gemmi_xmx`. Opt-in (STRATA_VK_XMX_I8=1), independent of STRATA_VK_XMX; the min-type results differ in the last bit.
+    xmx_i8: bool,
+    /// Compute workgroup limits (invocations, size x): `attn_prefill_xmx` needs 4 * head_dim of them.
+    wg_invocations: u32,
+    wg_x: u32,
     /// deltanet: 4-float chunks of a state row per lane (4; 2 on Intel: fewer registers per lane).
     delta_nc: u32,
     /// gemm_raw runs `gemmi_mm` / `gemm_f_mm` (small per-invocation tile, any subgroup size) instead of gemmi_dp / gemm_f_dp; STRATA_VK_MM overrides.
@@ -464,6 +479,9 @@ struct Inner {
     /// Without int8 cooperative matrices, GEMMs of quantized weights run as gemmi_dp (int8 dot products), else as
     /// gemm_f_dp (`gemm_raw`): false without hardware int8 dot products, except on RADV.
     dp4: bool,
+    /// Q8_0 GEMV can prepare private Q8_1 rows from floats when requested at device creation.
+    q8_0_mmvq: bool,
+    intel: bool,
     explicit_handoff: bool,
     host_mailbox: bool,
     /// VK_AMD_device_coherent_memory is enabled (the mailbox uses `BAR_AMD`).
@@ -848,13 +866,14 @@ fn compute_family(q: &[vk::QueueFamilyProperties], gfx: bool) -> Option<usize> {
 impl Vk {
     /// The usable GPU with index `device` (`backend::device_order`). Fails with "Vulkan init" (and the reasons) when there is none.
     pub fn new(device: usize) -> anyhow::Result<Vk> {
-        Self::new_with_kv(device, crate::cuda::kv_k_mode(), crate::cuda::kv_v_mode())
+        let q8_0_mmvq = std::env::var("STRATA_Q8_0_MMVQ").ok();
+        Self::new_with_kv(device, crate::cuda::kv_k_mode(), crate::cuda::kv_v_mode(), q8_0_mmvq)
     }
     #[cfg(test)]
     fn new_kv(device: usize, kv_k_mode: u32, kv_v_mode: u32) -> anyhow::Result<Vk> {
-        Self::new_with_kv(device, kv_k_mode, kv_v_mode)
+        Self::new_with_kv(device, kv_k_mode, kv_v_mode, Some("0".into()))
     }
-    fn new_with_kv(device: usize, kv_k_mode: u32, kv_v_mode: u32) -> anyhow::Result<Vk> {
+    fn new_with_kv(device: usize, kv_k_mode: u32, kv_v_mode: u32, q8_0_mmvq: Option<String>) -> anyhow::Result<Vk> {
         // TurboQuant K/V modes (4..=6) now fit in <=48 KiB LDS across attn_prefill and are wired in
         // attn_prefill_gather; keep them opt-in (`STRATA_VK_TURBO=1`) until the Qwen3-4B case is verified.
         let ready = |m: u32| m < 4 || m == 7;  // f16, q8, q4, q2 and q5
@@ -943,6 +962,18 @@ impl Vk {
             unsafe { instance.get_physical_device_features2(pd, &mut vk::PhysicalDeviceFeatures2::default().push_next(&mut f8f)) };
             f8f.shader_float8 == vk::TRUE && f8f.shader_float8_cooperative_matrix == vk::TRUE
         };
+        let shape = |m: u32, n: u32, k: u32, a: vk::ComponentTypeKHR, c: vk::ComponentTypeKHR| props.iter().any(|p| (p.m_size, p.n_size, p.k_size) == (m, n, k)
+            && p.scope == vk::ScopeKHR::SUBGROUP && p.a_type == a && p.b_type == a && p.c_type == c && p.result_type == c);
+        let (xmx, xmx_i8) = XmxProbe {
+            intel: unsafe { instance.get_physical_device_properties(pd) }.vendor_id == 0x8086, wave64, coop,
+            llama_numerics: crate::cuda::llama_numerics(),
+            request_sg, sg_min: sg.min_subgroup_size, sg_max: sg.max_subgroup_size,
+            shader_f16: fp16,
+            shape_f16: shape(8, 8, 16, vk::ComponentTypeKHR::FLOAT16, vk::ComponentTypeKHR::FLOAT32),
+            shape_i8: shape(8, 8, 32, vk::ComponentTypeKHR::SINT8, vk::ComponentTypeKHR::SINT32),
+            want_f16: std::env::var("STRATA_VK_XMX").as_deref() == Ok("1"),
+            want_i8: std::env::var("STRATA_VK_XMX_I8").as_deref() == Ok("1"),
+        }.gates();
         // Without int8 cooperative matrices the int8 GEMM (gemmi_dp) sums with dotPacked4x8EXT. A device without a
         // 4 x int8 dot instruction (Vega 10 / gfx900: it came with gfx906) has the driver emulate it. The AMD
         // proprietary driver does that so slowly that its float GEMM is 11x faster there (issue #133: prefill 30 vs
@@ -975,7 +1006,7 @@ impl Vk {
                 .iter().any(|k| name_up.contains(k)));
         // attn_sel_cm.
         let vote = sg_ops.contains(vk::SubgroupFeatureFlags::VOTE);
-        if coop { exts.push(ash::khr::cooperative_matrix::NAME.as_ptr()) }
+        if coop || xmx || xmx_i8 { exts.push(ash::khr::cooperative_matrix::NAME.as_ptr()) }
         if coop_f8 { exts.push(c"VK_EXT_shader_float8".as_ptr()) }
         let mut f8f = Float8Features { s_type: vk::StructureType::from_raw(F8_FEATURES), shader_float8: vk::TRUE, shader_float8_cooperative_matrix: vk::TRUE, ..Default::default() };
         let mut fdc = vk::PhysicalDeviceCoherentMemoryFeaturesAMD::default();
@@ -1017,7 +1048,7 @@ impl Vk {
         f.features.shader_int16 = vk::TRUE;
         f.features.shader_int64 = vk::TRUE;
         f.features.shader_float64 = if fp64 { vk::TRUE } else { vk::FALSE };
-        if coop { f = f.push_next(&mut fcoop) }
+        if coop || xmx || xmx_i8 { f = f.push_next(&mut fcoop) }
         if coop_f8 { f = f.push_next(&mut f8f) }
         if stats { f = f.push_next(&mut fstats) }
         if amd_coherent { f = f.push_next(&mut fdc) }
@@ -1107,6 +1138,7 @@ impl Vk {
         let ts_period = limits.timestamp_period;
         let rcp_d = dev_props.vendor_id == 0x1002;
         let intel = dev_props.vendor_id == 0x8086;
+        let q8_0_mmvq = q8_0_mmvq_policy(q8_0_mmvq.as_deref(), intel, dp4);
         let fuse_down = !intel;
         let fast_sum = intel && !crate::cuda::llama_numerics() && std::env::var("STRATA_VK_FAST_SUM").as_deref() == Ok("1");
         let gemv_wgs = if intel { 128 } else { 0 };
@@ -1124,7 +1156,7 @@ impl Vk {
         let drm = if cfg!(target_os = "linux") && dev_props.vendor_id == 0x1002 && dev_props.device_type == vk::PhysicalDeviceType::DISCRETE_GPU {
             drm_device(dev_props.vendor_id, dev_props.device_id, std::path::Path::new("/sys/class/drm"))
         } else { None };
-let inner = Inner { timeline: Arc::new(()), _entry: entry, instance, pd, dev, queue, tq, qfs: [qf, tf.unwrap_or(qf)], csem, tsem, mem, budget, drm, freed: Default::default(), sparse, margin: Default::default(), kv_quota: device_kv_quota("vulkan", device), overcommit: Mutex::new((None, 0)), igpu, rdna2, gfx11, fast_sum, fuse_down, wave64, request_sg, rcp_d, delta_nc, mm, mm_sg, delta_sg, gemv_wgs, moe_rpw_num, fp64, gqa1, coop, vote, dp_tile, attn_dotk, dotk_logged: Default::default(), attn_rates: Default::default(), coop_i8, coop_f8, dp4, amd_coherent, amd_plain, cr, llama: crate::cuda::llama_numerics() as u32, kv_k_mode, kv_v_mode, smem_limit, ts_period, stats, layout, fp16, f16_acc, explicit_handoff, host_mailbox, st: Mutex::new(st) };
+        let inner = Inner { timeline: Arc::new(()), _entry: entry, instance, pd, dev, queue, tq, qfs: [qf, tf.unwrap_or(qf)], csem, tsem, mem, budget, drm, freed: Default::default(), sparse, margin: Default::default(), kv_quota: device_kv_quota("vulkan", device), overcommit: Mutex::new((None, 0)), igpu, xmx, xmx_i8, wg_invocations: limits.max_compute_work_group_invocations, wg_x: limits.max_compute_work_group_size[0], intel, q8_0_mmvq, rdna2, gfx11, fast_sum, fuse_down, wave64, request_sg, rcp_d, delta_nc, mm, mm_sg, delta_sg, gemv_wgs, moe_rpw_num, fp64, fp16, f16_acc, gqa1, coop, vote, dp_tile, attn_dotk, dotk_logged: Default::default(), attn_rates: Default::default(), coop_i8, coop_f8, dp4, explicit_handoff, host_mailbox, amd_coherent, amd_plain, cr, llama: crate::cuda::llama_numerics() as u32, kv_k_mode, kv_v_mode, smem_limit, ts_period, stats, layout, st: Mutex::new(st) };
         let staging = inner.buffer(STAGING, HOST)?;
         let map = unsafe { inner.dev.map_memory(staging.1, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()) };
         let mut st = inner.st();
@@ -1144,6 +1176,7 @@ let inner = Inner { timeline: Arc::new(()), _entry: entry, instance, pd, dev, qu
             Buf::new(0, 0, ()),
             Mutex::new((Buf::new(0, 0, ()), None)),
             Mutex::new((Buf::new(0, 0, ()), None)),
+            Default::default(),
             Default::default(),
         );
         v.1 = v.buf(XQ, DEVICE)?.0;
@@ -1642,7 +1675,7 @@ impl Inner {
                     vk::SpecializationMapEntry::default().constant_id(17).offset(4 * n + 16).size(4)]).collect();
         let data: Vec<u8> = spec.iter().chain([&self.kv_k_mode, &self.kv_v_mode, &(self.wave64 as u32), &(self.rcp_d as u32), &(self.fast_sum as u32)]).flat_map(|v| v.to_le_bytes()).collect();
         let si = vk::SpecializationInfo::default().map_entries(&entries).data(&data);
-        let sgs = if name == "deltanet" && spec.len() > 3 { spec[3] } else if name == "gemmi_mm" || name == "gemm_f_mm" || name == "gemm_f_mm_f16" { self.mm_sg } else { 32 };
+        let sgs = if name == "deltanet" && spec.len() > 3 { spec[3] } else if name == "gemm_f_xmx" || name == "gemmi_xmx" { 8 } else if name == "gemmi_mm" || name == "gemm_f_mm" || name == "gemm_f_mm_f16" { self.mm_sg } else { 32 };
         let mut sub = vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default().required_subgroup_size(sgs);
         let stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(m).name(c"main").specialization_info(&si);
         let stage = if self.wave64 { stage } else {
@@ -1791,13 +1824,13 @@ impl Vk {
                     format!("gemv_q{ty} {}x{}", rd(52), rd(60))
                 }
                 "gemv_f" | "gemv_f8" => format!("{label} {}x{}", rd(36), rd(32)),
-                "gemm_f_mm" => {
+                "gemm_f_mm" | "gemm_f_xmx" => {
                     let ty = spec.get(1).and_then(|&i| GgmlType::from_u32(i).ok()).map_or(String::new(), |t| format!(":{}", t.name()));
-                    format!("gemm_f_mm{ty} nd{} rows{} k{}", rd(40), rd(52), rd(56) * 64)
+                    format!("{name}{ty} nd{} rows{} k{}", rd(40), rd(52), rd(56) * 64)
                 }
-                "gemmi_mm" => {
+                "gemmi_mm" | "gemmi_xmx" => {
                     let ty = spec.get(1).and_then(|&i| GgmlType::from_u32(i).ok()).map_or(String::new(), |t| format!(":{}", t.name()));
-                    format!("gemmi_mm{ty} nd{} rows{} k{}", rd(40), rd(48), rd(52) * 64)
+                    format!("{name}{ty} nd{} rows{} k{}", rd(40), rd(48), rd(52) * 64)
                 }
                 _ => label.to_string(),
             };
@@ -1908,6 +1941,33 @@ impl Vk {
         ensure!(dv % (sgs as usize / l) == 0 && dv % rows == 0, "deltanet: head dims {dk}/{dv} unsupported");
         Ok((nc, sgs, rows))
     }
+    fn uses_q8_1(&self, ty: GgmlType) -> bool {
+        self.0.q8_0_mmvq && ty == GgmlType::Q8_0
+    }
+
+    fn projection_cols(&self, ty: GgmlType, cols: usize) -> anyhow::Result<u32> {
+        gemv_cols(if self.uses_q8_1(ty) { 0 } else { self.0.llama }, ty, cols)
+    }
+
+    /// Use float kernels where the Q8_0 reference avoids integer GEMV. Indexed dense rows only have an integer kernel.
+    fn q8_0_float_gemv(&self, ty: GgmlType, cols: usize, tokens: usize) -> bool {
+        self.uses_q8_1(ty) && (!self.0.dp4 || (self.0.intel && tokens == 1 && cols < 2048))
+    }
+
+    fn gemv_xq(&self, ty: GgmlType, x: u64, x_stride: usize, cols: usize, nt: usize, xq: u64) -> anyhow::Result<u64> {
+        let q8_1 = self.uses_q8_1(ty);
+        if xq != 0 && !q8_1 { return Ok(xq); }
+        ensure!(nt * cols * 9 / 8 <= XQ, "GEMV: {nt} x {cols} inputs do not fit the quantized-x buffer");
+        let out = self.1.addr();
+        if q8_1 {
+            // Keep #701's shared-scratch hazard detection and post-pack barrier for this specialization.
+            self.run("quant_xq", &[0, 1], [cols.div_ceil(256), nt, 1], &[&x, &out, &0u64, &(x_stride as u32), &(cols as u32)])?;
+        } else {
+            self.quant_xq(x, x_stride, cols, nt, out)?;
+        }
+        Ok(out)
+    }
+
     fn wspec(&self, ty: GgmlType) -> [u32; 5] {
         let id = (0..256).find(|&i| GgmlType::from_u32(i).is_ok_and(|t| t == ty)).unwrap();
         let t = self.2.addr();
@@ -1992,6 +2052,10 @@ impl Vk {
         if f {
             if !same { q8.1 = None; }
             let args: [&dyn Arg; 12] = [&tiles, &wd, &x, &xrow, &y, &(nd as u32), &(x_stride as u32), &(y_stride as u32), tail[0], tail[1], tail[2], tail[3]];
+            if self.0.xmx && !self.0.coop {
+                // Position tiles of up to 128 split into 4 workgroups of 32 positions (gemm_f_xmx.comp).
+                return self.run("gemm_f_xmx", &spec, [grid[0], grid[1] * 4, 1], &args);
+            }
             if !self.0.coop && r2 {
                 if tiles == 0 {
                     let xm = if nd <= 16 { 16u32 } else if nd <= 32 || grid[0] * nd.div_ceil(64) < 80 { 32u32 } else { 64u32 };
@@ -2055,6 +2119,9 @@ impl Vk {
             if tiles != 0 { self.run("gemmi_s_16", &spec, grid, &args)?; }
             return Ok(());
         }
+        if self.0.xmx_i8 && self.0.coop_i8 == 0 {
+            return self.run("gemmi_xmx", &spec, grid, &args);
+        }
         if self.0.coop_i8 == 0 && r2 {
             if tiles == 0 {
                 let xm = if nd <= 16 { 16u32 } else if nd <= 32 || grid[0] * nd.div_ceil(64) < 80 { 32u32 } else { 64u32 };
@@ -2091,6 +2158,38 @@ impl Vk {
         if self.0.coop_i8 != 0 && tiles != 0 { self.run(gks, &spec, grid, &args)?; }
         Ok(())
     }
+}
+
+/// What a device offers the Intel XMX kernels (`gemm_f_xmx`, `gemmi_xmx`, `attn_prefill_xmx`) and what the user asked for.
+struct XmxProbe {
+    intel: bool, wave64: bool, coop: bool, llama_numerics: bool,
+    /// The compute stage can request a subgroup size (`subgroupSizeControl`) and 8 is inside the device's range: the
+    /// kernels are written for subgroup size 8, and the 8 x 8 matrix shape check alone does not say that.
+    request_sg: bool, sg_min: u32, sg_max: u32,
+    /// `shaderFloat16` enabled on the device (all three kernels use half types, and without it the `_nofp16` kernels run),
+    /// the 8 x 8 x 16 f16 -> f32 cooperative matrix shape, the 8 x 8 x 32 s8 -> s32 one.
+    shader_f16: bool, shape_f16: bool, shape_i8: bool,
+    /// STRATA_VK_XMX=1 and STRATA_VK_XMX_I8=1 (both opt-in).
+    want_f16: bool, want_i8: bool,
+}
+
+impl XmxProbe {
+    fn base(&self) -> bool {
+        self.intel && self.shader_f16 && !self.wave64 && !self.coop && !self.llama_numerics && self.request_sg && self.sg_min <= 8 && 8 <= self.sg_max
+    }
+    /// (the f16 GEMM and the prefill attention, the int8 GEMM)
+    fn gates(&self) -> (bool, bool) {
+        let b = self.base();
+        (b && self.want_f16 && self.shape_f16, b && self.want_i8 && self.shape_i8)
+    }
+}
+
+/// `attn_prefill_xmx` runs one workgroup of 4 * head_dim invocations (1024 for head_dim 256) with shared memory of
+/// `shared_bytes` (None: the size is not known). It is chosen only when the device's workgroup size and invocation
+/// limits and its shared memory allow that; otherwise the tile shader runs.
+fn xmx_attn_fits(hd: usize, max_invocations: u32, max_wg_x: u32, shared_bytes: Option<u32>, smem_limit: u32) -> bool {
+    let n = 4 * hd;
+    n <= max_invocations as usize && n <= max_wg_x as usize && shared_bytes.is_some_and(|b| b <= smem_limit)
 }
 
 /// Adaptive prefill-attention slice sizing: on only for STRATA_VK_ATTN_ADAPTIVE=1, else the fixed budgets.
@@ -2164,6 +2263,27 @@ fn flush_span(t: &[u64], n: usize) -> u64 {
     t[2 * n - 1].saturating_sub(t[0])
 }
 
+/// Select the private Q8_1 path once per device.
+fn q8_0_mmvq_policy(setting: Option<&str>, intel: bool, dp4: bool) -> bool {
+    dp4 && match setting {
+        Some("1") => true,
+        None => intel,
+        _ => false,
+    }
+}
+
+#[test]
+fn q8_0_mmvq_policy_respects_device_and_override() {
+    for intel in [false, true] {
+        for dp4 in [false, true] {
+            assert_eq!(q8_0_mmvq_policy(None, intel, dp4), intel && dp4);
+            assert!(!q8_0_mmvq_policy(Some("0"), intel, dp4));
+            assert_eq!(q8_0_mmvq_policy(Some("1"), intel, dp4), dp4);
+            assert!(!q8_0_mmvq_policy(Some("invalid"), intel, dp4));
+        }
+    }
+}
+
 /// GEMV column count: a multiple of 32 and of the type's block (a partial last super-block is read by the lanes
 /// inside it). llama numerics take one x scale per 256 values, so they need whole super-blocks.
 fn gemv_cols(llama: u32, ty: GgmlType, cols: usize) -> anyhow::Result<u32> {
@@ -2199,6 +2319,9 @@ fn drm_free(dev: &std::path::Path) -> Option<usize> {
 
 #[allow(unused_variables)]
 impl Backend for Vk {
+    fn gemv_input(&self, ty: GgmlType) -> GemvInput {
+        if ty.float_x() || self.uses_q8_1(ty) { GemvInput::F32 } else { GemvInput::Q8_32 }
+    }
     fn name(&self) -> &'static str { "vulkan" }
     // The int8 GEMM runs only with int8 cooperative matrices or dot products (`gemm_raw`); tests pick the reference by it.
     fn mmq(&self, ty: GgmlType) -> bool { (self.0.coop_i8 != 0 || self.0.dp4) && self.mmq_ty(ty) }
@@ -2213,6 +2336,7 @@ impl Backend for Vk {
             self.2.clone(),
             Mutex::new((Buf::new(0, 0, ()), None)),
             Mutex::new((Buf::new(0, 0, ()), None)),
+            Default::default(),
             Default::default(),
         );
         v.4.lock().unwrap().0 = v.alloc(1 << 20)?;
@@ -2490,31 +2614,33 @@ impl Backend for Vk {
 
     /// A reusable command buffer per key, submitted without waiting. `STRATA_NO_GRAPH` runs `f` every time instead.
     fn batch(&self, f: &mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()> {
-        struct BatchGuard<'a> { inner: &'a Inner, prev: bool, active: bool }
-        impl Drop for BatchGuard<'_> {
-            fn drop(&mut self) {
-                if self.active {
-                    let mut st = self.inner.st();
-                    st.batch = self.prev;
-                    if !self.prev { st.batch_xq_used = false; }
+        self.6.held(self, &mut || {
+            struct BatchGuard<'a> { inner: &'a Inner, prev: bool, active: bool }
+            impl Drop for BatchGuard<'_> {
+                fn drop(&mut self) {
+                    if self.active {
+                        let mut st = self.inner.st();
+                        st.batch = self.prev;
+                        if !self.prev { st.batch_xq_used = false; }
+                    }
                 }
             }
-        }
-        let prev = {
+            let prev = {
+                let mut st = self.0.st();
+                let prev = std::mem::replace(&mut st.batch, true);
+                if !prev { st.batch_xq_used = false; }
+                prev
+            };
+            let mut guard = BatchGuard { inner: &self.0, prev, active: true };
+            let r = f();
             let mut st = self.0.st();
-            let prev = std::mem::replace(&mut st.batch, true);
-            if !prev { st.batch_xq_used = false; }
-            prev
-        };
-        let mut guard = BatchGuard { inner: &self.0, prev, active: true };
-        let r = f();
-        let mut st = self.0.st();
-        st.batch = prev;
-        st.batch_xq_used = false;
-        guard.active = false;
-        let cb = self.0.cb(&mut st)?;
-        self.0.barrier(cb, false);
-        r
+            st.batch = prev;
+            st.batch_xq_used = false;
+            guard.active = false;
+            let cb = self.0.cb(&mut st)?;
+            self.0.barrier(cb, false);
+            r
+        })
     }
     fn beside_overlaps(&self) -> bool { self.0.tq.is_some() }
     fn stalled(&self) -> bool {
@@ -2735,6 +2861,11 @@ impl Backend for Vk {
         Ok(())
     }
 
+    fn adapter_steps(&self) -> Option<&crate::backend::AdapterSteps> { Some(&self.6) }
+    fn adapter_add(&self, b: &GpuTensor, rank: usize, z: u64, _live: u64, y: u64, ys: usize, nt: usize) -> anyhow::Result<()> {
+        self.run("lora_add", &[], [b.rows.div_ceil(256), nt, 1], &[&b.ptr, &z, &y, &(rank.div_ceil(4) as u32), &((b.cols / 4) as u32), &(ys as u32), &(b.rows as u32), &b.scale])
+    }
+
     fn moe_mailbox_optional(&self) -> bool { true }
     fn moe_explicit_handoff(&self) -> bool { self.0.explicit_handoff }
     fn verify_rows(&self) -> usize { crate::cpu_worker::TMAX }
@@ -2758,8 +2889,11 @@ impl Backend for Vk {
         self.gemm_raw(ty, rows, cols, tiles, n_tiles, 0, 0, x, x_stride, n_x, xrow, y, y_stride, act, 1.0f32)
     }
     fn gemm_dense(&self, w: &GpuTensor, n: usize, x: u64, x_stride: usize, y: u64, y_stride: usize, act: i32) -> anyhow::Result<()> {
-        if act == 0 && self.gemm_h(w, n, x, x_stride, y, y_stride)? { return Ok(()); }
-        self.gemm_raw(w.ty, w.rows, w.cols, 0, n.div_ceil(128), w.ptr, n, x, x_stride, n, 0, y, y_stride, act, w.scale)
+        if act & 3 == 1 && w.adapter.is_some() { return self.6.swiglu(self, w, n, x, x_stride, y, y_stride, act); }
+        if act != 0 || !self.gemm_h(w, n, x, x_stride, y, y_stride)? {
+            self.gemm_raw(w.ty, w.rows, w.cols, 0, n.div_ceil(128), w.ptr, n, x, x_stride, n, 0, y, y_stride, act, w.scale)?;
+        }
+        self.6.after(self, w, x, x_stride, y, y_stride, n)
     }
     fn int8_gemm(&self, ty: GgmlType) -> bool { Vk::mmq(self, ty) }
 
@@ -2780,60 +2914,56 @@ impl Backend for Vk {
     }
     fn gemvq(&self, w: &GpuTensor, x: u64, x_stride: usize, xq: u64, y: u64, y_stride: usize, nt: usize) -> anyhow::Result<()> {
         ensure!((1..=crate::cpu_worker::TMAX).contains(&nt), "gemvn: {nt} inputs (1 to {})", crate::cpu_worker::TMAX);
-        let (nc, mut spec) = (gemv_cols(self.0.llama, w.ty, w.cols)?, [&self.wspec(w.ty)[..], &[nt as u32]].concat());
+        let (nc, mut spec) = (self.projection_cols(w.ty, w.cols)?, [&self.wspec(w.ty)[..], &[nt as u32]].concat());
         if w.ty == GgmlType::MXFP8 && self.0.gfx11 && self.0.llama == 0 && crate::nemochonk::forward::fast() {
             // Keep the reordered sums on RDNA in fast mode. On NVIDIA they exceed the BF16 comparison tolerance.
             // Two rows a subgroup and 8 subgroups a workgroup; a few-row matrix (a latency-bound call) one row a
             // workgroup, to spread over more of the GPU.
             let (wpb, r) = if w.rows >= 2048 { (8, 2) } else { (1, 1) };
             let spec = [&spec[..], &[32 * wpb as u32, r as u32]].concat();
-            return self.run("gemv_f8", &spec, [w.rows.div_ceil(wpb * r), 1, 1], &[&w.ptr, &x, &y, &(x_stride as u32), &(y_stride as u32), &nc, &(w.rows as u32), &w.scale]);
+            self.run("gemv_f8", &spec, [w.rows.div_ceil(wpb * r), 1, 1], &[&w.ptr, &x, &y, &(x_stride as u32), &(y_stride as u32), &nc, &(w.rows as u32), &w.scale])?;
+            return self.6.after(self, w, x, x_stride, y, y_stride, nt);
         }
-        if w.ty.float_x() {
+        if w.ty.float_x() || self.q8_0_float_gemv(w.ty, w.cols, nt) {
             // Rows per workgroup as CUDA gemv_cfg: 8 for tall matrices, else 1 (hc_attn_up 10240 x 320).
             let wpb = if w.rows >= 4096 { 8 } else { 1 };
             spec.push(32 * wpb as u32);
             // Every activation row must start at a 16-byte boundary. The default specialization uses scalar loads.
             if x % 16 == 0 && x_stride % 4 == 0 { spec.push(1); }
-            return self.run("gemv_f", &spec, [w.rows.div_ceil(wpb), 1, 1], &[&w.ptr, &x, &y, &(x_stride as u32), &(y_stride as u32), &nc, &(w.rows as u32), &w.scale]);
+            self.run("gemv_f", &spec, [w.rows.div_ceil(wpb), 1, 1], &[&w.ptr, &x, &y, &(x_stride as u32), &(y_stride as u32), &nc, &(w.rows as u32), &w.scale])?;
+            return self.6.after(self, w, x, x_stride, y, y_stride, nt);
         }
-        let xq = if xq != 0 { xq } else {
-            ensure!(nt * w.cols * 9 / 8 <= XQ, "gemv: {nt} x {} inputs do not fit the quantized-x buffer", w.cols);
-            self.quant_xq(x, x_stride, w.cols, nt, self.1.addr())?;
-            self.1.addr()
-        };
+        let xq = self.gemv_xq(w.ty, x, x_stride, w.cols, nt, xq)?;
         let split = self.gemv_split(w.rows, w.cols);
         let spec = if split > 1 { [&spec[..], &[split]].concat() } else { spec };
-        self.run("gemv_q", &spec, [w.rows.div_ceil(8 / split as usize), 1, 1], &[&w.ptr, &xq, &y, &0u64, &0u64, &0u64, &(y_stride as u32), &(w.rows as u32), &0u32, &nc, &w.scale, &1.0f32, &0.0f32])
+        self.run("gemv_q", &spec, [w.rows.div_ceil(8 / split as usize), 1, 1], &[&w.ptr, &xq, &y, &0u64, &0u64, &0u64, &(y_stride as u32), &(w.rows as u32), &0u32, &nc, &w.scale, &1.0f32, &0.0f32])?;
+        self.6.after(self, w, x, x_stride, y, y_stride, nt)
     }
     fn gemvq2(&self, a: &GpuTensor, b: &GpuTensor, x: u64, x_stride: usize, xq: u64, ya: u64, yb: u64, nt: usize) -> anyhow::Result<()> {
-        if a.ty != b.ty || a.cols != b.cols || a.ty.float_x() {
+        if a.ty != b.ty || a.cols != b.cols || a.ty.float_x() || self.q8_0_float_gemv(a.ty, a.cols, nt) {
             self.gemvq(a, x, x_stride, xq, ya, a.rows, nt)?;
             return self.gemvq(b, x, x_stride, xq, yb, b.rows, nt);
         }
         ensure!((1..=crate::cpu_worker::TMAX).contains(&nt), "gemvq2: {nt} inputs (1 to {})", crate::cpu_worker::TMAX);
-        let (nc, spec) = (gemv_cols(self.0.llama, a.ty, a.cols)?, [&self.wspec(a.ty)[..], &[nt as u32]].concat());
-        let xq = if xq != 0 { xq } else {
-            ensure!(nt * a.cols * 9 / 8 <= XQ, "gemvq2: {nt} x {} inputs do not fit the quantized-x buffer", a.cols);
-            self.quant_xq(x, x_stride, a.cols, nt, self.1.addr())?;
-            self.1.addr()
-        };
+        let (nc, spec) = (self.projection_cols(a.ty, a.cols)?, [&self.wspec(a.ty)[..], &[nt as u32]].concat());
+        let xq = self.gemv_xq(a.ty, x, x_stride, a.cols, nt, xq)?;
         let split = self.gemv_split(a.rows + b.rows, a.cols);
         let spec = if split > 1 { [&spec[..], &[split]].concat() } else { spec };
         self.run("gemv_q", &spec, [(a.rows + b.rows).div_ceil(8 / split as usize), 1, 1],
-            &[&a.ptr, &xq, &ya, &b.ptr, &yb, &0u64, &(a.rows as u32), &(a.rows as u32), &(b.rows as u32), &nc, &a.scale, &b.scale, &0.0f32])
+            &[&a.ptr, &xq, &ya, &b.ptr, &yb, &0u64, &(a.rows as u32), &(a.rows as u32), &(b.rows as u32), &nc, &a.scale, &b.scale, &0.0f32])?;
+        self.6.after(self, a, x, x_stride, ya, a.rows, nt)?;
+        self.6.after(self, b, x, x_stride, yb, b.rows, nt)
     }
     fn gemvq2_silu(&self, a: &GpuTensor, b: &GpuTensor, x: u64, xq: u64, ya: u64, yb: u64, sc: f32, nt: usize) -> anyhow::Result<bool> {
-        if a.ty != b.ty || a.cols != b.cols || a.ty.float_x() || sc == 0.0 || !(1..=crate::cpu_worker::TMAX).contains(&nt) {
+        if a.adapter.is_some() || b.adapter.is_some() || a.ty != b.ty || a.cols != b.cols || a.ty.float_x() || sc == 0.0 || !(1..=crate::cpu_worker::TMAX).contains(&nt)
+            || self.q8_0_float_gemv(a.ty, a.cols, nt)
+        {
             return Ok(false);
         }
-        let Ok(nc) = gemv_cols(self.0.llama, a.ty, a.cols) else { return Ok(false); };
+        let Ok(nc) = self.projection_cols(a.ty, a.cols) else { return Ok(false); };
+        if (xq == 0 || self.uses_q8_1(a.ty)) && nt * a.cols * 9 / 8 > XQ { return Ok(false); }
         let spec = [&self.wspec(a.ty)[..], &[nt as u32]].concat();
-        let xq = if xq != 0 { xq } else {
-            if nt * a.cols * 9 / 8 > XQ { return Ok(false); }
-            self.quant_xq(x, a.cols, a.cols, nt, self.1.addr())?;
-            self.1.addr()
-        };
+        let xq = self.gemv_xq(a.ty, x, a.cols, a.cols, nt, xq)?;
         let split = self.gemv_split(a.rows + b.rows, a.cols);
         let spec = if split > 1 { [&spec[..], &[split]].concat() } else { spec };
         self.run("gemv_q", &spec, [(a.rows + b.rows).div_ceil(8 / split as usize), 1, 1],
@@ -2845,14 +2975,10 @@ impl Backend for Vk {
         self.gemv_rows_n(w, x, w.cols, 0, ids, n_rows, y, 1)
     }
     fn gemv_rows_n(&self, w: &GpuTensor, x: u64, x_stride: usize, xq: u64, ids: u64, n_rows: usize, y: u64, nt: usize) -> anyhow::Result<()> {
-        ensure!(!w.ty.float_x(), "gemv_rows: float weights unsupported");
+        ensure!(!w.ty.float_x() && w.adapter.is_none(), "gemv_rows: float weights or an adapter unsupported");
         ensure!((1..=crate::cpu_worker::TMAX).contains(&nt), "gemv_rows_n: {nt} inputs (1 to {})", crate::cpu_worker::TMAX);
-        let (nc, spec) = (gemv_cols(self.0.llama, w.ty, w.cols)?, [&self.wspec(w.ty)[..], &[nt as u32]].concat());
-        let xq = if xq != 0 { xq } else {
-            ensure!(nt * w.cols * 9 / 8 <= XQ, "gemv_rows: {nt} x {} do not fit quantized-x buffer", w.cols);
-            self.quant_xq(x, x_stride, w.cols, nt, self.1.addr())?;
-            self.1.addr()
-        };
+        let (nc, spec) = (self.projection_cols(w.ty, w.cols)?, [&self.wspec(w.ty)[..], &[nt as u32]].concat());
+        let xq = self.gemv_xq(w.ty, x, x_stride, w.cols, nt, xq)?;
         self.run("gemv_q", &spec, [n_rows.div_ceil(8), 1, 1], &[&w.ptr, &xq, &y, &0u64, &0u64, &ids, &(n_rows as u32), &(n_rows as u32), &0u32, &nc, &w.scale, &1.0f32, &0.0f32])
     }
     fn moe_gemv(&self, ty: GgmlType, rows: usize, cols: usize, w: u64, stride: usize, ids: u64, k: usize, x: u64, x_stride: usize, xg: usize, y: u64, pair: Option<(i64, i64)>, xq: u64) -> anyhow::Result<()> {
@@ -2964,6 +3090,37 @@ impl Backend for Vk {
         let ts = (rope.base as f64).powf(-2.0 / n_rot as f64);
         let (y0, y1) = rope_push(rope);
         self.run("rope_neox", &[], [heads / per, 1, 1], &[&x, &pos, &Ts(ts, self.0.fp64), &(stride as u32), &(per as u32), &(n_rot as u32), &0u32, &((n_rot / 2) as u32), &y0, &y1, &t, &y, &z, &period, &mask])
+    }
+    fn has_rope_pairs(&self) -> bool { true }
+    fn rms_norm_rope_pairs(&self, x: u64, w: u64, n: usize, rows: usize, per: usize, eps: f32, pos: usize, base: f32) -> anyhow::Result<()> {
+        ensure!(n <= 512 && n % 2 == 0, "rms_norm_rope_pairs: head of {n}");
+        ensure!(per > 0 && rows % per == 0, "rms_norm_rope_pairs: {rows} rows not divisible by per={per}");
+        if rows == 0 { return Ok(()); }
+        let roped = base > 0.0;
+        let ts = if roped { (base as f64).powf(-2.0 / n as f64) } else { 0.0 };
+        // Keep workgroup count within Vulkan's guaranteed 65535 limit in whole-token slices.
+        let tok_step = (65535 / per).max(1);
+        let row_step = tok_step * per;
+        let total_toks = rows / per;
+        for t0 in (0..total_toks).step_by(tok_step) {
+            let chunk_rows = (rows - t0 * per).min(row_step);
+            let xo = x + (4 * t0 * per * n) as u64;
+            self.run("rms_norm_rope_pairs", &[], [chunk_rows, 1, 1], &[
+                &xo, &w, &Ts(ts, self.0.fp64), &(n as u32), &eps, &(per as u32),
+                &((pos + t0) as u32), &(u32::from(roped)),
+            ])?;
+        }
+        Ok(())
+    }
+    fn sigmoid_mul(&self, x: u64, gate: u64, n: usize) -> anyhow::Result<()> {
+        const STEP: usize = 65535 * 256;
+        for at in (0..n).step_by(STEP) {
+            let len = (n - at).min(STEP);
+            self.run("sigmoid_mul", &[], [len.div_ceil(256), 1, 1], &[
+                &(x + 4 * at as u64), &(gate + 4 * at as u64), &(len as u32),
+            ])?;
+        }
+        Ok(())
     }
     fn add(&self, x: u64, y: u64, n: usize) -> anyhow::Result<()> { self.run("add", &[], [n.div_ceil(256), 1, 1], &[&x, &y, &(n as u32)]) }
     fn swiglu(&self, g: u64, u: u64, n: usize) -> anyhow::Result<()> { self.run("swiglu", &[], [n.div_ceil(256), 1, 1], &[&g, &u, &(n as u32)]) }
@@ -3622,7 +3779,7 @@ impl Backend for Vk {
         }
         self.ink_route(rlogits, bias, ids, wts, gu_sc, dn_sc, gsc_out, n_expert, k, exp_scale, nt)?;
         self.moe_gemv(gu_ty, gu_rows, gu_cols, gu_w, gu_stride, ids, np, hn, n, k, y, None, xh)?;
-        if dn_ty.float_x() || nf % 32 != 0 {
+        if self.gemv_input(dn_ty) == GemvInput::F32 || nf % 32 != 0 {
             self.situ(y, nf, np, gsc_out, beta, lin_beta)?;
             self.moe_gemv_dup(dn_ty, dn_rows, dn_cols, dn_w, dn_stride, ids, np, y, 2 * nf, 1, d, None, 0, nt)
         } else {
@@ -3702,7 +3859,11 @@ impl Backend for Vk {
         // is then STRATA_VK_ATTN_TARGET_MS (1 s by default) of that card's work — inside the
         // driver's job timeout at any depth. A shape with no rate yet runs the probe before its first slice.
         let pos = self.step_pos(step)?;
-        let default = if self.0.coop && self.0.llama == 0 { 1 << 28 } else { 1 << 25 };
+        let xmx_attn = self.0.xmx && !self.0.coop && self.0.llama == 0 && hd >= 128 && self.0.kv_k_mode == 0 && self.0.kv_v_mode == 0
+            && std::env::var_os("STRATA_VK_NO_XMX_ATTN").is_none()
+            && xmx_attn_fits(hd, self.0.wg_invocations, self.0.wg_x,
+                spv_smem::shared_bytes_split("attn_prefill_xmx", &[4 * hd as u32, hd as u32], self.0.kv_k_mode, self.0.kv_v_mode).ok(), self.0.smem_limit);
+        let default = if self.0.coop && self.0.llama == 0 { 1 << 28 } else if xmx_attn { 1 << 27 } else { 1 << 25 };
         let over = std::env::var("STRATA_VK_ATTN_BUDGET").ok().and_then(|v| v.parse::<usize>().ok());
         let adaptive = adaptive_on(std::env::var("STRATA_VK_ATTN_ADAPTIVE").ok());
         let target_ms = attn_target_ms(std::env::var("STRATA_VK_ATTN_TARGET_MS").ok());
@@ -3719,6 +3880,16 @@ impl Backend for Vk {
                 return self.run("attn_prefill_llama", &[0, hd as u32], [n, nh, 1], &[&q, &kc, &vc, &qg, &out, &step, &(n as u32), &(nh as u32), &(nkv as u32), &scale, &qm, &(mw as u32), &(q_off as u32), &sink, &(win as i32)]);
             }
             if !coop_fits {
+                if xmx_attn {
+                    // XMX flash attention: the same 32 (query, head) tasks per workgroup as attn_prefill_tile.
+                    let g = nh / nkv;
+                    let hper = g.min(32);
+                    let bq = 32 / hper;
+                    let hgroups = g.div_ceil(hper);
+                    return self.run("attn_prefill_xmx", &[4 * hd as u32, hd as u32], [n.div_ceil(bq), nkv * hgroups, 1],
+                        &[&q, &kc, &vc, &qg, &out, &step, &(n as u32), &(nh as u32), &(nkv as u32), &scale, &qm, &(mw as u32),
+                          &(bq as u32), &(hper as u32), &(hgroups as u32), &(q_off as u32), &sink, &(win as i32)]);
+                }
                 if self.0.dp_tile {
                     // One workgroup: 32 (query, head) tasks of one KV head, sharing a 32 KB K/V tile. hper query heads
                     // per KV head, bq queries each; h groups when there are more than 32 heads per KV head.
@@ -3749,7 +3920,7 @@ impl Backend for Vk {
         // that call keeps the fixed default (work that small is never sliced by it), and the shape's
         // next, bigger call probes.
         if over.is_none() && adaptive && rate == 0 {
-            let probe_default = if coop_fits && self.0.llama == 0 { 1 << 28 } else { 1 << 25 };
+            let probe_default = if coop_fits && self.0.llama == 0 { 1 << 28 } else if xmx_attn { 1 << 27 } else { 1 << 25 };
             let n = probe_queries(probe_default, pos, t);
             let pairs = (n as f64) * ((pos + n) as f64);
             if pairs >= (1 << 20) as f64 {
@@ -3909,7 +4080,7 @@ impl Backend for Vk {
         self.run("hc_mix_q", &[self.0.llama], [n.div_ceil(256), nt, 1], &[&xn, &g, &out, &xq, &(n as u32), &(hc as u32)])
     }
     fn hc_up_mix_q(&self, up: &GpuTensor, lo: u64, xn: u64, out: u64, n: usize, hc: usize, nt: usize, xq: u64) -> anyhow::Result<bool> {
-        if self.0.llama != 0 || up.ty != GgmlType::Q8_0 || up.rows != hc * n
+        if up.adapter.is_some() || self.0.llama != 0 || up.ty != GgmlType::Q8_0 || self.uses_q8_1(up.ty) || up.rows != hc * n
             || up.cols == 0 || up.cols > 1024 || up.cols % 256 != 0
             || n % 32 != 0 || hc == 0 || hc > 16 || nt == 0
         {
@@ -3999,7 +4170,8 @@ impl Backend for Vk {
     }
     fn moe_down_combine(&self, ty: GgmlType, rows: usize, cols: usize, w: u64, stride: usize, slots: u64, k: usize, h: u64, ye: u64, xq: u64,
                         x: u64, wh: u64, sh: u64, sg: u64, mb: u64, y_off: usize, step: u64, t: usize) -> anyhow::Result<()> {
-        if t > 1 || xq == 0 || cols % 256 != 0 || k > 32 || !self.0.fuse_down {  // t > 1 deduplicates shared experts across tokens in moe_gemv
+        // Use the regular projection for private Q8_1 even if a caller supplied legacy packed rows.
+        if t > 1 || xq == 0 || cols % 256 != 0 || k > 32 || !self.0.fuse_down || self.uses_q8_1(ty) {
             self.moe_gemv_nm(ty, rows, cols, w, stride, slots, t * k, h, cols, 1, ye, None, xq, t)?;
             return self.moe_combine(x, ye, wh, k, sh, sg, mb, y_off, step, slots, rows, t);
         }
@@ -4087,9 +4259,11 @@ impl Vk {
     }
     fn moe_gemv_nm(&self, ty: GgmlType, rows: usize, cols: usize, w: u64, stride: usize, ids: u64, k: usize, x: u64, x_stride: usize, xg: usize, y: u64, pair: Option<(i64, i64)>, xq: u64, max_dup: usize) -> anyhow::Result<()> {
         ensure!(xg > 0 && k % xg == 0, "moe_gemv: {k} slots in groups of {xg}");
-        let (nc, ws, ntok) = (gemv_cols(self.0.llama, ty, cols)?, self.wspec(ty), k / xg);
+        let (nc, ws, ntok) = (self.projection_cols(ty, cols)?, self.wspec(ty), k / xg);
         let (w2, y2) = pair.unwrap_or((0, 0));
-        if ty.float_x() {
+        // Down projections can have multiple routed rows per token.
+        let tokens = if xg == 1 { max_dup } else { ntok };
+        if ty.float_x() || self.q8_0_float_gemv(ty, cols, tokens) {
             let z = if pair.is_some() { 2 } else { 1 };
             let mut vec_spec = [1; 6];
             vec_spec[..ws.len()].copy_from_slice(&ws);
@@ -4098,11 +4272,7 @@ impl Vk {
             return self.run("moe_gemv_f", spec, [rows, k, z], &[&w, &ids, &x, &y, &(stride as u64), &(w2 as u64), &(y2 as u64),
                 &(x_stride as u32), &(rows as u32), &nc, &(xg as u32)]);
         }
-        let xq = if xq != 0 { xq } else {
-            ensure!(ntok * cols * 9 / 8 <= XQ, "moe_gemv: {ntok} x {cols} inputs do not fit the quantized-x buffer");
-            self.quant_xq(x, x_stride, cols, ntok, self.1.addr())?;
-            self.1.addr()
-        };
+        let xq = self.gemv_xq(ty, x, x_stride, cols, ntok, xq)?;
         // Two tokens (an MTP verify step) share an expert in about one MoE call of five: the one-slot kernel reads it twice (the
         // second read comes from the L2) and is faster than the deduplicating variant, which costs registers and two barriers.
         let max_nm = match max_dup.min(17) {
@@ -6686,6 +6856,99 @@ mod label_tests {
 }
 
 #[test]
+fn vulkan_batch_quant_xq_q8_0_mmvq() -> anyhow::Result<()> {
+    let vk = match Vk::new_with_kv(0, 0, 0, Some("1".into())) {
+        Ok(vk) => vk,
+        Err(e) if format!("{e}") == "Vulkan init" => {
+            eprintln!("SKIP: {e:#}");
+            return Ok(());
+        }
+        Err(e) => return Err(e),
+    };
+    eprintln!("Q8_0 MMVQ device: {}, dot={}, fp16={}, fp64={}", vk.device(), vk.0.dp4, vk.0.fp16, vk.0.fp64);
+    let gpu = &vk as &dyn Backend;
+    assert_eq!(gpu.gemv_input(GgmlType::Q8_0), GemvInput::F32);
+    assert_eq!(gpu.gemv_input(GgmlType::Q4_0), GemvInput::Q8_32);
+    assert_eq!(gpu.gemv_input(GgmlType::Q4K), GemvInput::Q8_32);
+    assert_eq!(gpu.share()?.gemv_input(GgmlType::Q8_0), GemvInput::F32);
+
+    const COLS: usize = 288;
+    const STRIDE: usize = COLS + 3;
+    const NT: usize = 2;
+    const ROWS: usize = 2;
+    const SCALE: f32 = 0.0625;
+    let mut data = vec![99.0f32; NT * STRIDE];
+    for (t, row) in data.chunks_exact_mut(STRIDE).enumerate() {
+        for (i, value) in row[..COLS].iter_mut().enumerate() {
+            *value = ((i * 13 + t * 5) % 51) as f32 / 64.0 - 0.375;
+        }
+        row[..32].fill(0.0);
+        row[32] = (115 - t) as f32 / 64.0;
+    }
+    let input = gpu.zeros::<f32>(data.len())?;
+    let legacy = gpu.zeros::<u8>(NT * COLS * 9 / 8)?;
+    gpu.put(&data, &input, 0)?;
+    vk.quant_xq(input.addr(), STRIDE, COLS, NT, legacy.addr())?;
+    assert_eq!(vk.gemv_xq(GgmlType::Q8_0, input.addr(), STRIDE, COLS, NT, legacy.addr())?, vk.1.addr());
+    let packed: Vec<u8> = gpu.get(&vk.1, 0, NT * COLS * 9 / 8)?;
+    let scales: Vec<f32> = gpu.get(&vk.1, NT * COLS / 4, NT * COLS / 32)?;
+    let legacy_scales: Vec<f32> = gpu.get(&legacy, NT * COLS / 4, NT * COLS / 32)?;
+    assert_ne!(scales[1].to_bits(), legacy_scales[1].to_bits());
+    let mut packed_sums = Vec::new();
+    for (t, row) in data.chunks_exact(STRIDE).enumerate() {
+        let mut sum = 0.0f32;
+        for (b, block) in row[..COLS].chunks_exact(32).enumerate() {
+            let d = block.iter().map(|x| x.abs()).fold(0.0, f32::max) / 127.0;
+            let scale = half::f16::from_f32(d).to_f32();
+            assert_eq!(scales[t * (COLS / 32) + b].to_bits(), scale.to_bits());
+            let inv = if d == 0.0 { 0.0 } else { 1.0 / d };
+            for (i, &value) in block.iter().enumerate() {
+                let code = (value * inv).round() as i8;
+                assert_eq!(packed[t * COLS + b * 32 + i] as i8, code);
+                sum += scale * code as f32;
+            }
+        }
+        packed_sums.push(sum);
+    }
+
+    let mut weights = Vec::new();
+    for row in 0..ROWS {
+        for _ in 0..COLS / 32 {
+            weights.extend_from_slice(&half::f16::from_f32(SCALE).to_bits().to_le_bytes());
+            weights.extend_from_slice(&[(row + 1) as u8; 32]);
+        }
+    }
+    let wbuf = gpu.zeros::<u8>(weights.len())?;
+    gpu.put(&weights, &wbuf, 0)?;
+    let w = GpuTensor::new(GgmlType::Q8_0, ROWS, COLS, wbuf);
+    let ids = gpu.zeros::<i32>(ROWS)?;
+    gpu.put(&[1i32, 0], &ids, 0)?;
+    let dense = gpu.zeros::<f32>(NT * ROWS)?;
+    let indexed = gpu.zeros::<f32>(NT * ROWS)?;
+    let old_barriers = vk.0.st().batch_xq_prebarriers;
+    gpu.batch(&mut || {
+        gpu.gemv_rows_n(&w, input.addr(), STRIDE, legacy.addr(), ids.addr(), ROWS, indexed.addr(), NT)?;
+        // Mix Generic and Q8_1 writes to the exact same scratch address.
+        vk.quant_xq(input.addr(), STRIDE, COLS, NT, vk.1.addr())?;
+        gpu.gemvq(&w, input.addr(), STRIDE, legacy.addr(), dense.addr(), ROWS, NT)
+    })?;
+    let float = vk.q8_0_float_gemv(w.ty, COLS, NT);
+    assert_eq!(vk.0.st().batch_xq_prebarriers - old_barriers, if float { 1 } else { 2 });
+    let yd: Vec<f32> = gpu.get(&dense, 0, NT * ROWS)?;
+    let yi: Vec<f32> = gpu.get(&indexed, 0, NT * ROWS)?;
+    for (t, packed_sum) in packed_sums.into_iter().enumerate() {
+        let dense_sum = if float { data[t * STRIDE..t * STRIDE + COLS].iter().sum() } else { packed_sum };
+        for r in 0..ROWS {
+            let expected_dense = dense_sum * SCALE * (r + 1) as f32;
+            let expected_indexed = packed_sum * SCALE * (ROWS - r) as f32;
+            assert!((expected_dense - yd[t * ROWS + r]).abs() < 1e-3);
+            assert!((expected_indexed - yi[t * ROWS + r]).abs() < 1e-3);
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn vulkan_batch_quant_xq_scratch_ordering() {
     let Ok(vk) = Vk::new(0) else { eprintln!("SKIP: no Vulkan device"); return; };
     const ROWS: usize = 256;
@@ -6915,5 +7178,158 @@ fn vulkan_batch_quant_xq_scratch_ordering() {
             assert_eq!(bits(&gpu.get::<f32>(&y3_got, 0, ROWS).unwrap()), ref3, "replay {replay}: y3 mismatch");
         }
         gpu.graph_clear().unwrap();
+    }
+}
+
+#[cfg(test)]
+mod xmx_tests {
+    use super::*;
+
+    fn probe() -> XmxProbe {
+        XmxProbe { intel: true, wave64: false, coop: false, llama_numerics: false, request_sg: true, sg_min: 8, sg_max: 32,
+            shader_f16: true, shape_f16: true, shape_i8: true, want_f16: true, want_i8: true }
+    }
+
+    #[test]
+    fn xmx_is_opt_in() {
+        assert_eq!(probe().gates(), (true, true));
+        assert_eq!(XmxProbe { want_f16: false, want_i8: false, ..probe() }.gates(), (false, false));
+        assert_eq!(XmxProbe { want_f16: false, ..probe() }.gates(), (false, true));
+        assert_eq!(XmxProbe { want_i8: false, ..probe() }.gates(), (true, false));
+    }
+
+    #[test]
+    fn xmx_needs_a_requestable_subgroup_size_of_8() {
+        // The matrix shape alone is not enough: the compute stage must be able to request a subgroup size ...
+        assert_eq!(XmxProbe { request_sg: false, ..probe() }.gates(), (false, false));
+        // ... and 8 must be inside the device's range.
+        assert_eq!(XmxProbe { sg_min: 16, sg_max: 32, ..probe() }.gates(), (false, false));
+        assert_eq!(XmxProbe { sg_min: 4, sg_max: 4, ..probe() }.gates(), (false, false));
+        assert_eq!(XmxProbe { sg_min: 8, sg_max: 8, ..probe() }.gates(), (true, true));
+    }
+
+    #[test]
+    fn xmx_falls_back_without_fp16_or_the_matrix_shapes() {
+        // No shaderFloat16 (all three kernels use half types) or no f16 matrix shape: gemm_f_mm / attn_prefill_tile stay.
+        assert_eq!(XmxProbe { shader_f16: false, ..probe() }.gates(), (false, false), "no shaderFloat16: the _nofp16 kernels run");
+        assert_eq!(XmxProbe { shape_f16: false, ..probe() }.gates(), (false, true));
+        // No s8 matrix shape: gemmi_mm stays.
+        assert_eq!(XmxProbe { shape_i8: false, ..probe() }.gates(), (true, false));
+    }
+
+    #[test]
+    fn xmx_is_never_used_with_llama_numerics_or_on_other_hardware() {
+        assert_eq!(XmxProbe { llama_numerics: true, ..probe() }.gates(), (false, false));
+        assert_eq!(XmxProbe { intel: false, ..probe() }.gates(), (false, false));
+        assert_eq!(XmxProbe { wave64: true, ..probe() }.gates(), (false, false));
+        assert_eq!(XmxProbe { coop: true, ..probe() }.gates(), (false, false));
+    }
+
+    #[test]
+    fn xmx_attention_needs_the_workgroup_and_shared_memory_to_fit() {
+        // head_dim 128 -> 512 invocations, 256 -> 1024.
+        assert!(xmx_attn_fits(128, 1024, 1024, Some(16 << 10), 32 << 10));
+        assert!(xmx_attn_fits(256, 1024, 1024, Some(16 << 10), 32 << 10));
+        assert!(!xmx_attn_fits(256, 512, 1024, Some(16 << 10), 32 << 10), "invocation limit 512 < 1024");
+        assert!(!xmx_attn_fits(256, 1024, 512, Some(16 << 10), 32 << 10), "workgroup size x 512 < 1024");
+        assert!(!xmx_attn_fits(128, 1024, 256, Some(16 << 10), 32 << 10), "workgroup size x 256 < 512");
+        assert!(!xmx_attn_fits(128, 1024, 1024, Some(40 << 10), 32 << 10), "shared memory");
+        assert!(!xmx_attn_fits(128, 1024, 1024, None, 32 << 10), "unknown shared memory size");
+        assert!(xmx_attn_fits(128, 1024, 1024, Some(32 << 10), 32 << 10), "exactly the limit fits");
+    }
+
+    // The two tests below run the XMX kernels on the device and compare them with the kernels they replace. They need
+    // an Intel Arc and STRATA_VK_XMX=1 / STRATA_VK_XMX_I8=1; without the flags (or on another device) they skip.
+    fn weights(ty: GgmlType, rows: usize, cols: usize, next: &mut dyn FnMut() -> u64) -> Vec<u8> {
+        let rb = (cols / ty.block_elems()) * ty.block_bytes();
+        let mut w = vec![0u8; rows * rb];
+        for blk in w.chunks_exact_mut(ty.block_bytes()) {
+            for b in blk.iter_mut() { *b = (next() >> 56) as u8; }
+            let d0 = half::f16::from_f32((((next() >> 40) as f32 / (1u64 << 24) as f32) * 0.04) + 0.005);
+            match ty {
+                GgmlType::Q6K => blk[208..210].copy_from_slice(&d0.to_le_bytes()),
+                GgmlType::Q4K | GgmlType::Q5K => {
+                    let dm = half::f16::from_f32((((next() >> 40) as f32 / (1u64 << 24) as f32) * 0.02) + 0.001);
+                    blk[0..2].copy_from_slice(&d0.to_le_bytes());
+                    blk[2..4].copy_from_slice(&dm.to_le_bytes());
+                }
+                _ => blk[0..2].copy_from_slice(&d0.to_le_bytes()),
+            }
+        }
+        w
+    }
+    fn read_f32(vk: &Vk, b: &Buf, n: usize) -> Vec<f32> {
+        let mut out = vec![0f32; n];
+        let dst = unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr().cast::<u8>(), n * 4) };
+        vk.dtoh(b, 0, dst).unwrap();
+        out
+    }
+    /// (largest |a - b|, largest |a|); NaN anywhere fails.
+    fn spread(a: &[f32], b: &[f32]) -> (f32, f32) {
+        assert!(a.iter().chain(b).all(|v| v.is_finite()), "non-finite output");
+        (a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0.0, f32::max), a.iter().map(|x| x.abs()).fold(0.0, f32::max))
+    }
+
+    #[test]
+    fn vulkan_gemm_f_xmx_matches_gemm_f_mm() {
+        let Ok(vk) = Vk::new(0) else { eprintln!("SKIP: no Vulkan device"); return; };
+        if !vk.0.xmx || !vk.0.mm { eprintln!("SKIP: gemm_f_xmx is off here (Intel Arc and STRATA_VK_XMX=1 needed)"); return; }
+        let mut s = 0x1234_5678_9abc_def1u64;
+        let mut next = || -> u64 { s ^= s << 13; s ^= s >> 7; s ^= s << 17; s };
+        let to_bytes = |v: &[f32]| unsafe { std::slice::from_raw_parts(v.as_ptr().cast::<u8>(), v.len() * 4) };
+        for &(ty, rows, cols) in &[(GgmlType::IQ2S, 192usize, 256usize), (GgmlType::IQ3XXS, 65, 256), (GgmlType::Q4K, 131, 512), (GgmlType::Q6K, 70, 256)] {
+            let w = weights(ty, rows, cols, &mut next);
+            let w_b = vk.alloc(w.len()).unwrap();
+            vk.htod(&w, &w_b, 0).unwrap();
+            let ws = vk.wspec(ty);
+            for &nd in &[1usize, 13, 40, 73, 200] {
+                let x: Vec<f32> = (0..nd * cols).map(|_| ((next() >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0).collect();
+                let x_b = vk.alloc(x.len() * 4).unwrap();
+                vk.htod(to_bytes(&x), &x_b, 0).unwrap();
+                let (y_ref, y_got) = (vk.alloc(nd * rows * 4).unwrap(), vk.alloc(nd * rows * 4).unwrap());
+                let nk = (cols / 64) as u32;
+                let grid = [rows.div_ceil(64), nd.div_ceil(128), 1];
+                let args = |y: &Buf| -> [Box<dyn Arg>; 12] { [Box::new(0u64), Box::new(w_b.addr()), Box::new(x_b.addr()), Box::new(0u64), Box::new(y.addr()),
+                    Box::new(nd as u32), Box::new(cols as u32), Box::new(rows as u32), Box::new(rows as u32), Box::new(nk), Box::new(0i32), Box::new(1.0f32)] };
+                let a = args(&y_ref); let a: Vec<&dyn Arg> = a.iter().map(|b| &**b).collect();
+                vk.run("gemm_f_mm", &ws[..], grid, &a).unwrap();
+                let a = args(&y_got); let a: Vec<&dyn Arg> = a.iter().map(|b| &**b).collect();
+                vk.run("gemm_f_xmx", &ws[..], [grid[0], grid[1] * 4, 1], &a).unwrap();
+                let (d, m) = spread(&read_f32(&vk, &y_ref, nd * rows), &read_f32(&vk, &y_got, nd * rows));
+                assert!(d <= 4e-3 * m, "gemm_f_xmx differs from gemm_f_mm: {ty:?} rows={rows} nd={nd}: max diff {d} of max {m}");
+            }
+        }
+    }
+
+    #[test]
+    fn vulkan_gemmi_xmx_matches_gemmi_mm() {
+        let Ok(vk) = Vk::new(0) else { eprintln!("SKIP: no Vulkan device"); return; };
+        if !vk.0.xmx_i8 || !vk.0.mm { eprintln!("SKIP: gemmi_xmx is off here (Intel Arc and STRATA_VK_XMX_I8=1 needed)"); return; }
+        let mut s = 0x0bad_cafe_1357_9bdfu64;
+        let mut next = || -> u64 { s ^= s << 13; s ^= s >> 7; s ^= s << 17; s };
+        let to_bytes = |v: &[f32]| unsafe { std::slice::from_raw_parts(v.as_ptr().cast::<u8>(), v.len() * 4) };
+        // (type, same bits as gemmi_mm expected): Q6_K and Q8_0 are bit-exact; the types with a min differ in the last bit.
+        for &(ty, rows, cols, exact) in &[(GgmlType::Q6K, 192usize, 256usize, true), (GgmlType::Q8_0, 130, 256, true), (GgmlType::Q4K, 131, 256, false), (GgmlType::Q5K, 67, 256, false)] {
+            let w = weights(ty, rows, cols, &mut next);
+            let w_b = vk.alloc(w.len()).unwrap();
+            vk.htod(&w, &w_b, 0).unwrap();
+            let ws = vk.wspec(ty);
+            for &nd in &[1usize, 13, 40, 73, 200] {
+                let x: Vec<f32> = (0..nd * cols).map(|_| ((next() >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0).collect();
+                let x_b = vk.alloc(x.len() * 4).unwrap();
+                vk.htod(to_bytes(&x), &x_b, 0).unwrap();
+                let xq_b = vk.alloc(nd * (cols + cols / 8 + cols / 4)).unwrap();
+                vk.run("quant_q8", &[vk.0.llama], [nd, 1, 1], &[&x_b.addr(), &xq_b.addr(), &(cols as u32), &(cols as u32)]).unwrap();
+                let (y_ref, y_got) = (vk.alloc(nd * rows * 4).unwrap(), vk.alloc(nd * rows * 4).unwrap());
+                let nk = (cols / 64) as u32;
+                let grid = [rows.div_ceil(64), nd.div_ceil(128), 1];
+                for (name, y) in [("gemmi_mm", &y_ref), ("gemmi_xmx", &y_got)] {
+                    vk.run(name, &ws[..], grid, &[&0u64, &w_b.addr(), &xq_b.addr(), &0u64, &y.addr(), &(nd as u32), &(rows as u32), &(rows as u32), &nk, &0i32, &1.0f32]).unwrap();
+                }
+                let (d, m) = spread(&read_f32(&vk, &y_ref, nd * rows), &read_f32(&vk, &y_got, nd * rows));
+                if exact { assert_eq!(d, 0.0, "gemmi_xmx is not bit-exact with gemmi_mm: {ty:?} rows={rows} nd={nd}"); }
+                else { assert!(d <= 1e-3 * m, "gemmi_xmx differs from gemmi_mm: {ty:?} rows={rows} nd={nd}: max diff {d} of max {m}"); }
+            }
+        }
     }
 }

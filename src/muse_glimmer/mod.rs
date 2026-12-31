@@ -5,6 +5,8 @@
 mod dev;
 pub mod dflash;
 pub mod forward;
+#[cfg(test)]
+mod tiny;
 
 use crate::chat::{Json, Msg, IMAGE_MARK};
 use crate::gguf::Gguf;
@@ -595,12 +597,7 @@ fn decode_tokens(
     if !has_drafter { m.take_pending_feats(); }
     let (mut out, mut shown) = (Vec::new(), 0usize);
     let mut emit = |out: &[u32], shown: &mut usize| -> bool {
-        let s = tok.decode(out).unwrap_or_default();
-        if !s.ends_with('\u{FFFD}') && s.len() > *shown && s.is_char_boundary(*shown) {
-            if !piece(&s[*shown..]) { return false; }
-            *shown = s.len();
-        }
-        true
+        tok.next_piece(out, shown).unwrap_or_default().is_none_or(|s| piece(&s))
     };
     while out.len() < n {
         let next = crate::grammar::greedy(lim, &mut logits);
@@ -715,7 +712,11 @@ pub fn chat(
             break;
         }
         let ids: Vec<u32> = seq.iter().map(|x| x.0).collect();
-        let keep = if m.toks.len() < ids.len() && ids.starts_with(&m.toks) {
+        let keep = if imgs.0.is_empty() {
+            let k = m.reuse_prefix(&ids, df.is_none());
+            if k == 0 && let Some(d) = df.as_mut() { d.reset(); }
+            k
+        } else if !m.toks.is_empty() && m.toks.len() < ids.len() && ids.starts_with(&m.toks) {
             m.toks.len()
         } else {
             m.reset();
@@ -757,7 +758,11 @@ pub fn serve<'a>(
     if let Some(p) = &projector { crate::vision::validate_projection(p.cfg(), m.cfg.n_embd)?; }
     let max_ctx = m.cfg.n_ctx;
     let mut state_has_images = false;
+    let mut req_n = 0u64;
     Ok(Box::new(move |c: &mut std::net::TcpStream, q: &crate::serve::ChatRequest| {
+        req_n += 1;
+        let id = format!("chatcmpl-{req_n}");
+        let created = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
         let (mut grids, mut embs) = (vec![], vec![]);
         for msg in &q.messages {
             for src in &msg.images {
@@ -777,8 +782,10 @@ pub fn serve<'a>(
         ensure!(ids.len() < max_ctx, "{}", crate::serve::too_long(ids.len(), max_ctx));
         let mut lim = crate::grammar::Constraint::new(q, tok)?;
         let t = std::time::Instant::now();
-        let keep = if !has_images && !state_has_images && m.toks.len() < ids.len() && ids.starts_with(&m.toks) {
-            m.toks.len()
+        let keep = if !has_images && !state_has_images {
+            let k = m.reuse_prefix(&ids, df.is_none());
+            if k == 0 && let Some(d) = df.as_mut() { d.reset(); }
+            k
         } else {
             m.reset();
             if let Some(d) = df.as_mut() { d.reset(); }
@@ -794,8 +801,11 @@ pub fn serve<'a>(
         let n = q.max_tokens.unwrap_or(usize::MAX).min(max_ctx - ids.len());
         let mut drafts = (0, 0);
         let mut alive = std::time::Instant::now();
-        let chunk = |delta: serde_json::Value, fin: Option<&str>| json!({"object": "chat.completion.chunk", "model": name, "choices": [{"index": 0, "delta": delta, "finish_reason": fin}]});
+        let chunk = |delta: serde_json::Value, fin: Option<&str>| json!({"id": id, "object": "chat.completion.chunk", "created": created, "model": name, "choices": [{"index": 0, "delta": delta, "finish_reason": fin}]});
         let tools_allowed = q.tool_calls && !q.tools.is_empty();
+        if q.stream {
+            let _ = write!(c, "data: {}\n\n", chunk(json!({"role": "assistant", "content": ""}), None));
+        }
         let mut stream = StreamReply::default();
         let (out, stopped) = decode_tokens(&mut m, df.as_mut(), tok, &mut lim, logits, n, &mut drafts, |piece| {
             if !q.stream { return true; }
@@ -814,12 +824,8 @@ pub fn serve<'a>(
             };
             if cut(&mut parsed.content) | cut(&mut parsed.reasoning) { stop_hit = true; }
         }
-        let calls: Vec<_> = parsed.calls.iter().enumerate().map(|(k, (f, a))| {
-            let mut c = json!({"id": crate::serve::call_id(), "type": "function", "function": {"name": f, "arguments": a.dump()}});
-            if q.stream { c["index"] = k.into(); }
-            c
-        }).collect();
-        let done = if !calls.is_empty() { "tool_calls" } else if stop_hit { "stop" } else { "length" };
+        let call_items: Vec<(String, &str, String)> = parsed.calls.iter().map(|(f, a)| (crate::serve::call_id(), f.as_str(), a.tool_args())).collect();
+        let done = if !call_items.is_empty() { "tool_calls" } else if stop_hit { "stop" } else { "length" };
         let draft_info = (drafts.0 > 0).then(|| ("DFlash", drafts.0, drafts.1));
         let d = crate::serve::Done { prompt: ids.len(), cached: keep_seq, completion: out.len(), prefill_s, finish: done, drafts: draft_info };
         let timings = d.timings(t);
@@ -831,18 +837,27 @@ pub fn serve<'a>(
             if let Some(rest) = parsed.content.get(stream.content..) && !rest.is_empty() {
                 let _ = write!(c, "data: {}\n\n", chunk(json!({"content": rest}), None));
             }
-            if !calls.is_empty() { let _ = write!(c, "data: {}\n\n", chunk(json!({"tool_calls": calls}), None)); }
+            // Match Qwen4's two-step OpenAI streaming tool_calls format: header with empty arguments, then arguments delta.
+            for (k, (cid, f, args)) in call_items.iter().enumerate() {
+                let head = json!({"index": k, "id": cid, "type": "function", "function": {"name": f, "arguments": ""}});
+                let _ = write!(c, "data: {}\n\n", chunk(json!({"tool_calls": [head]}), None));
+                if !args.is_empty() {
+                    let body = json!({"index": k, "function": {"arguments": args}});
+                    let _ = write!(c, "data: {}\n\n", chunk(json!({"tool_calls": [body]}), None));
+                }
+            }
             let mut last = chunk(json!({}), Some(done));
             last["usage"] = usage.clone();
             last["timings"] = timings;
-            let _ = write!(c, "data: {last}\n\n");
-            if q.include_usage { let _ = write!(c, "data: {}\n\n", json!({"object": "chat.completion.chunk", "model": name, "choices": [], "usage": usage})); }
-            let _ = write!(c, "data: [DONE]\n\n");
+            let _ = write!(c, "data: {last}\n\ndata: [DONE]\n\n");
         } else {
-            let mut message = json!({"role": "assistant", "content": parsed.content});
+            let mut message = json!({"role": "assistant", "content": if !call_items.is_empty() && parsed.content.is_empty() { serde_json::Value::Null } else { json!(parsed.content) }});
             if !parsed.reasoning.is_empty() { message["reasoning_content"] = parsed.reasoning.into(); }
-            if !calls.is_empty() { message["tool_calls"] = calls.into(); }
-            let b = json!({"object": "chat.completion", "model": name, "choices": [{"index": 0, "message": message, "finish_reason": done}], "usage": usage, "timings": timings});
+            if !call_items.is_empty() {
+                let calls: Vec<_> = call_items.iter().map(|(cid, f, args)| json!({"id": cid, "type": "function", "function": {"name": f, "arguments": args}})).collect();
+                message["tool_calls"] = calls.into();
+            }
+            let b = json!({"id": id, "object": "chat.completion", "created": created, "model": name, "choices": [{"index": 0, "message": message, "finish_reason": done}], "usage": usage, "timings": timings});
             crate::serve::send(c, "200 OK", "application/json", &b.to_string());
         }
         Ok(d)
