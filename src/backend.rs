@@ -733,9 +733,17 @@ pub trait Backend: Send {
     /// its placement semantics for other callers.
     fn growth_driver_free(&self) -> anyhow::Result<Option<usize>> { Ok(None) }
     /// Whether [`Self::trim_pool`] provably returns freed allocator-pool blocks to the driver. Only such a backend may
-    /// credit the target's old buffers and reclaimed victims (freed before the trim) in the unified-KV headroom
-    /// precheck; the opaque aggregate pool bytes are never credited. Default false keeps the precheck fail-closed.
+    /// credit the target's old buffers, reclaimed victims (freed before the trim) and the currently-unused pool bytes
+    /// reported by [`Self::growth_pool_reclaimable`] in the unified-KV headroom precheck; per-block sizes stay opaque
+    /// and are never relied on for allocation fit. Default false keeps the precheck fail-closed.
     fn growth_can_trim(&self) -> bool { false }
+    /// Bytes currently cached in the allocator's unused pool that [`Self::trim_pool`] provably returns to the driver.
+    /// Only a backend whose [`Self::growth_can_trim`] is true may have these bytes credited by the unified-KV growth
+    /// precheck, and the credit applies only when the staged replacement path will actually trim before allocating.
+    /// Must be read-only: no stream sync, allocation or pool mutation (it is called from the read-only precheck).
+    /// The default 0 keeps non-trim/unknown backends fail-closed; a conservative count (blocks freed asynchronously
+    /// but not yet recycled may be missing) can only under-credit, never over-credit.
+    fn growth_pool_reclaimable(&self) -> usize { 0 }
     /// This process's device memory in use, as the driver counts it; None when unknown.
     fn mem_used(&self) -> Option<usize> { None }
     /// Whether this device uses Unified Memory Architecture (host-backed allocations share physical
@@ -754,7 +762,9 @@ pub trait Backend: Send {
     fn sync_freed(&self) -> anyhow::Result<()> { self.sync() }
     /// Return unused allocator-pool blocks to the driver after queued frees complete. Backends without a reusable
     /// pool no-op. Called by the unified-KV staged growth path after the old target buffers and reclaimed victims are
-    /// dropped (before allocating the fresh replacement set) and by the failure-recovery path.
+    /// dropped (before allocating the fresh replacement set) and by the failure-recovery path; this call before the
+    /// fresh allocation is the proof for the target/victim and [`Self::growth_pool_reclaimable`] credit in the
+    /// unified-KV headroom precheck.
     fn trim_pool(&self) -> anyhow::Result<()> { Ok(()) }
     /// Time work queued on the main stream. Record a stop after joining any dependent streams.
     fn device_timer(&self) -> anyhow::Result<Option<Box<dyn DeviceTimer>>> { Ok(None) }

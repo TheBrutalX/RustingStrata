@@ -5534,7 +5534,8 @@ impl<'a> GpuModel<'a> {
         let budget = self.kv_budget;
         let new = plan.target;
         anyhow::ensure!(s < self.kv_cap.len(), "unified KV: slot {s} of {}", self.kv_cap.len());
-        anyhow::ensure!(new > self.kv_cap[s], "unified KV: slot {s} does not need growth");
+        let cap = self.kv_cap[s];
+        anyhow::ensure!(new > cap, "unified KV: slot {s} does not need growth");
         // Revalidate the exact plan and the model-side idle predicate before touching any buffer or the L2 pool.
         // The caller may only apply the plan it received: no duplicate/out-of-range/target victim, no active or
         // pending slot, coherent buffers, above the one-row floor, and not invalid.
@@ -5546,12 +5547,16 @@ impl<'a> GpuModel<'a> {
         }
         // Revalidate physical headroom for exactly this plan before touching a victim or any buffer. The snapshot
         // used to plan may have moved; never add a victim here, because a slot nominated after parking would lose
-        // its prefix. The staged replacement allocates each larger K/V buffer afresh; `mem_info` includes opaque pool
-        // blocks whose per-block size is unknown, so those aggregate bytes are never credited. The target's old
-        // buffers and each reclaimed victim's bytes above its one-row floor are released before the fresh allocation
-        // runs; only a backend whose `trim_pool` provably returns them to the driver (`growth_can_trim`) may have
-        // them credited -- otherwise only guaranteed driver-free bytes count and a backend reporting unknown refuses.
-        // A snapshot that no longer fits fails cleanly before any mutation instead of OOM-ing mid-resize (#235).
+        // its prefix. The staged replacement allocates each larger K/V buffer afresh. The target's old buffers and
+        // each reclaimed victim's bytes above its one-row floor are released before the fresh allocation runs, and a
+        // backend whose `trim_pool` provably returns them to the driver (`growth_can_trim`) may have those releases
+        // plus the currently-unused allocator-pool bytes (`growth_pool_reclaimable`) credited: `trim_pool()` before
+        // the fresh allocation is the proof for the credit, and the precheck itself stays read-only (no trim,
+        // allocation, claim or pool mutation on refusal). Pool credit is tied to the staged path that actually trims
+        // (`cap > 0`; `kv_resize` selects the non-trimming `try_kv_resize` path when `cap == 0`). Per-block sizes
+        // remain opaque and are never relied on for allocation fit; non-trim backends count only guaranteed
+        // driver-free bytes and a backend reporting unknown refuses. A snapshot that no longer fits fails cleanly
+        // before any mutation instead of OOM-ing mid-resize (#235).
         let h = self.kv_headroom(s)?;
         let need = h.bytes_at(s, new);
         if need > 0 {
@@ -5562,15 +5567,23 @@ impl<'a> GpuModel<'a> {
                      memory; slot {s} cannot prove its {new}-token replacement ({} MiB needed) can be allocated",
                     self.gpu.name(), need >> 20),
             };
-            let freed = if self.gpu.growth_can_trim() {
+            let (freed, pool) = if self.gpu.growth_can_trim() {
                 let victims = plan.victims.iter().map(|&v| h.reclaimable(v)).sum::<usize>();
-                h.installed(s).saturating_add(victims)
+                let freed = h.installed(s).saturating_add(victims);
+                let pool = if cap > 0 { self.gpu.growth_pool_reclaimable() } else { 0 };
+                (freed, pool)
             } else {
-                0
+                (0, 0)
             };
-            let available = driver_free.saturating_add(freed);
+            let available = driver_free.saturating_add(freed).saturating_add(pool);
             crate::backend::check_margin(need, available, h.margin).map_err(|e| {
-                if freed > 0 {
+                if pool > 0 {
+                    anyhow::anyhow!(
+                        "unified KV headroom insufficient: slot {s} cannot prove its {new}-token replacement \
+                         ({} MiB needed, {} MiB guaranteed driver-free + {} MiB provably freed by the target/victims \
+                         + {} MiB reclaimable pool trimmed before allocation) can be allocated: {e:#}",
+                        need >> 20, driver_free >> 20, freed >> 20, pool >> 20)
+                } else if freed > 0 {
                     anyhow::anyhow!(
                         "unified KV headroom insufficient: slot {s} cannot prove its {new}-token replacement \
                          ({} MiB needed, {} MiB guaranteed driver-free + {} MiB provably freed by the target/victims) \

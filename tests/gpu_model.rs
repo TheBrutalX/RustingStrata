@@ -2486,6 +2486,115 @@ fn unified_headroom_guard_preserves_unscoped_aba_parity() {
     }
 }
 
+/// Rule 15 / issue #286 GPU parity (written, pending an authorised GPU window): on real CUDA a temporary
+/// allocation/drop/sync leaves unused bytes in the stream-ordered pool that `growth_pool_reclaimable` reports and
+/// `trim_pool` returns to the driver. Then the same-owner, unscoped two-context A→B→A sequence under unified
+/// 3-slot pressure (A 400 tokens grows slot 0 past the 256-token base share; short B 200 tokens diverges, parks A
+/// and shrinks slot 0 back to base; returning A grows 256→766 with a pre-allocation trim and restores A's parked
+/// prefix) must match the fresh A prefill's greedy continuation and logits, with coherent valid slots and clean
+/// quota/request state. Prints measured reused/cached counts, decode throughput, turn latencies, and driver-free/pool
+/// bytes. Written and compile-checked only while the GPU is reserved; no performance claim before an authorised run.
+#[test]
+fn unified_headroom_pool_credit_preserves_unscoped_aba_parity() {
+    let _gpu = common::gpu_lock();
+    let Some(p) = common::model_path() else { return };
+    let g = Gguf::open(&p).unwrap();
+    let m = Model::load(&g).unwrap();
+    let tok = Tokenizer::from_gguf(&g).unwrap();
+    let a_ids = tok.encode(&"The quick brown fox jumps over the lazy dog. ".repeat(60)).unwrap();
+    let b_ids = tok.encode(&"Rivers and mountains shape the weather of a valley. ".repeat(30)).unwrap();
+    if a_ids.len() < 400 || b_ids.len() < 200 {
+        eprintln!("SKIP: {} / {} tokens", a_ids.len(), b_ids.len()); return
+    }
+    let (a, b) = (&a_ids[..400], &b_ids[..200]);
+    let (ka, kb, owner) = (300usize, 150usize, 7u64);
+    for (bk, gpu) in common::backends() {
+        if bk != "cuda" {
+            eprintln!("SKIP: {bk}: pool-credit parity is CUDA-only");
+            continue;
+        }
+        eprintln!("backend {bk}");
+        assert!(gpu.growth_can_trim(), "CUDA must prove pool trimming");
+        // Real CUDA pool accounting: a temporary allocation dropped and synchronised stays cached in the
+        // stream-ordered pool, and trim_pool returns it to the driver.
+        let probe = gpu.alloc(64 << 20).unwrap();
+        drop(probe);
+        gpu.sync_freed().unwrap();
+        let cached = gpu.growth_pool_reclaimable();
+        let driver_before = gpu.growth_driver_free().unwrap().expect("CUDA must report guaranteed driver-free bytes");
+        let aggregate_before = gpu.mem_info().unwrap().0;
+        assert!(driver_before <= aggregate_before,
+            "CUDA driver-free {driver_before} must not exceed aggregate free {aggregate_before}");
+        assert!(cached > 0, "a dropped 64 MiB temporary allocation must leave unused pool bytes, got {cached}");
+        gpu.trim_pool().unwrap();
+        let cached_after = gpu.growth_pool_reclaimable();
+        let driver_after = gpu.growth_driver_free().unwrap().expect("CUDA must report guaranteed driver-free bytes");
+        assert_eq!(cached_after, 0, "trim_pool must clear the unused pool");
+        assert!(driver_after > driver_before,
+            "trim_pool must return unused pool bytes to the driver: free {driver_before} -> {driver_after}");
+        eprintln!("{bk} pool probe: dropped 64 MiB -> cached {cached} B, driver-free {driver_before} -> {driver_after} B after trim");
+
+        // 3 slots at 768 unified tokens (base share 256): A (400 tokens) grows slot 0 to 766 and reclaims the other
+        // slots to one row; short B (200 tokens) fits the base share, parks A, resets slot 0 to base (releasing rows
+        // into the pool) and does not regrow it, so returning A must grow 256->766 through the trimming staged path.
+        let mut gm = GpuModel::load_slots_kv(&m, gpu, 768, 64, 512 << 20, 3, true).unwrap();
+        gm.adapt_every = 0;
+        gm.cache_ram = 4 << 30;
+        gm.owner = owner;
+        gm.conversation = None;
+        gm.use_slot(0);
+        let t_a0 = std::time::Instant::now();
+        let (l0, r0) = gm.prefill_cached(a, 0, ka).unwrap();
+        let a0_ms = t_a0.elapsed().as_secs_f64() * 1e3;
+        assert_eq!(r0, 0, "{bk}: A starts from scratch");
+        assert!(gm.kv_caps()[0] >= 400, "{bk}: A must grow past the base share: {:?}", gm.kv_caps());
+        let cap_a = gm.kv_caps()[0];
+        let t_dec = std::time::Instant::now();
+        let mut want = Vec::new();
+        let mut logits = l0.clone();
+        for _ in 0..8 { let t = ops::argmax(&logits) as u32; want.push(t); logits = gm.step(t).unwrap(); }
+        let decode_tok_s = 8.0 / t_dec.elapsed().as_secs_f64();
+
+        // Divergence to short B parks A's saved prefix in the bounded RAM pool; reset shrinks slot 0 to 256.
+        let t_b = std::time::Instant::now();
+        let (_, rb) = gm.prefill_cached(b, 0, kb).unwrap();
+        let b_ms = t_b.elapsed().as_secs_f64() * 1e3;
+        assert!(rb < ka, "{bk}: B must diverge from A");
+        assert_eq!(gm.kv_caps()[0], 256, "{bk}: B fits the base share without regrowing slot 0: {:?}", gm.kv_caps());
+        assert!(gm.best_parked_prefix(owner, None, a, ka).is_some_and(|(n, _)| n == ka),
+            "{bk}: A must be parked in RAM");
+
+        // Returning A grows slot 0 back to its old capacity (trims the pool before fresh alloc) and restores A.
+        let t_a1 = std::time::Instant::now();
+        let (l1, r1) = gm.prefill_cached(a, 0, ka).unwrap();
+        let a1_ms = t_a1.elapsed().as_secs_f64() * 1e3;
+        assert_eq!(r1, ka, "{bk}: the parked A prefix must be reused");
+        assert_eq!(gm.kv_caps()[0], cap_a, "{bk}: returning A must regrow slot 0: {:?}", gm.kv_caps());
+        let t_got = std::time::Instant::now();
+        let mut got = Vec::new();
+        let mut logits = l1.clone();
+        for _ in 0..8 { let t = ops::argmax(&logits) as u32; got.push(t); logits = gm.step(t).unwrap(); }
+        let got_tok_s = 8.0 / t_got.elapsed().as_secs_f64();
+        assert_eq!(got, want, "{bk}: restored state must produce the same greedy tokens");
+        let diff = max_diff(&l0, &l1);
+        let range = l0.iter().copied().fold(f32::MIN, f32::max) - l0.iter().copied().fold(f32::MAX, f32::min);
+        eprintln!("{bk} A/B/A pool-credit parity: caps {:?} reused {r1}/{ka} cached {r1} tokens, \
+                   max |dlogit| {diff} (range {range}), turns A0 {a0_ms:.1} ms B(park) {b_ms:.1} ms \
+                   A1(restore) {a1_ms:.1} ms, decode {decode_tok_s:.1}/{got_tok_s:.1} tok/s", gm.kv_caps());
+        assert!(diff <= 0.02 * range, "{bk}: restored logits differ from fresh A by {diff}");
+        for s in 0..3 {
+            assert!(gm.kv_slot_capacity_coherent(s), "{bk}: slot {s} buffers disagree with its capacity");
+            assert!(!gm.kv_slot_invalid_flag(s), "{bk}: slot {s} is poisoned");
+            assert!(!gm.kv_slot_has_pending_request(s), "{bk}: slot {s} leaked a request claim");
+        }
+        let diag = gm.kv_quota_diagnostics().expect("unified quota diagnostics");
+        assert_eq!(diag["reserved_bytes"], 0, "{bk}: {diag}");
+        assert_eq!(diag["inflight_bytes"], 0, "{bk}: {diag}");
+        assert!(diag["live_bytes"].as_u64().unwrap() <= diag["quota_bytes"].as_u64().unwrap(), "{bk}: {diag}");
+        gm.reset().unwrap();
+    }
+}
+
 /// Issue #229 GPU parity (written, pending an authorised GPU window): two same-owner unscoped contexts A/B
 /// alternate A→B→A under unified slot pressure with no L2 copy (`cache_ram=0`). Returning A must reclaim the
 /// non-empty idle B slot through an exact committed format-2 L3 lease, restore A's exact L3 prefix, and continue

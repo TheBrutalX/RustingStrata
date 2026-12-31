@@ -2555,7 +2555,9 @@ impl Gpu {
 }
 
 impl Gpu {
-    /// Bytes the stream-ordered allocator holds from the driver but no live allocation uses.
+    /// Bytes the stream-ordered allocator holds from the driver but no live allocation uses. Conservative without a
+    /// stream sync: blocks freed asynchronously but not yet returned to the pool may be missing. This is the
+    /// `growth_pool_reclaimable` source; `trim_pool` returns these bytes to the driver.
     fn pool_cached(&self) -> usize {
         if !self.ctx.has_async_alloc() || self.ctx.bind_to_thread().is_err() { return 0; }
         use cudarc::driver::{result::{device, mem_pool}, sys::CUmemPool_attribute as A};
@@ -2993,7 +2995,8 @@ impl Backend for Gpu {
 
     /// Raw `cuMemGetInfo` free: bytes the driver can satisfy for a fresh allocation of any size. Pool blocks are
     /// deliberately excluded because their per-block sizes are opaque and a smaller cached block cannot satisfy a
-    /// larger replacement buffer.
+    /// larger replacement buffer; unused pool bytes are reported separately by `growth_pool_reclaimable` and
+    /// credited only after the staged growth trims them back to the driver.
     fn growth_driver_free(&self) -> anyhow::Result<Option<usize>> {
         let (free, _) = self.ctx.mem_get_info()?;
         Ok(Some(free))
@@ -3002,6 +3005,10 @@ impl Backend for Gpu {
     /// `trim_pool` synchronizes the queued frees and trims the stream-ordered pool to zero, returning its unused
     /// blocks to the driver (a backend without async allocations already frees dropped buffers through `sync_freed`).
     fn growth_can_trim(&self) -> bool { true }
+
+    /// Unused stream-ordered pool bytes that `trim_pool` returns to the driver; conservative without a stream sync
+    /// and 0 when async allocation is unavailable or the binding/attribute lookup fails.
+    fn growth_pool_reclaimable(&self) -> usize { self.pool_cached() }
 
     fn sync(&self) -> anyhow::Result<()> { self.wait() }
     // Dropped buffers are freed into CUDA's memory pool, which gives them back at a stream sync, not at `wait`'s event.
@@ -3018,8 +3025,8 @@ impl Backend for Gpu {
 
     /// Synchronize queued frees, then return every unused stream-ordered pool block to the driver. Used by the
     /// unified-KV staged growth path before allocating the fresh replacement set (after the old target buffers and
-    /// reclaimed victims have been dropped, so the precheck can credit those releases) and by the bounded baseline
-    /// recovery. Errors propagate to the caller.
+    /// reclaimed victims have been dropped, so the precheck can credit those releases and the unused pool bytes
+    /// reported by `growth_pool_reclaimable`) and by the bounded baseline recovery. Errors propagate to the caller.
     fn trim_pool(&self) -> anyhow::Result<()> {
         self.sync_freed()?;
         if !self.ctx.has_async_alloc() { return Ok(()); }

@@ -255,8 +255,11 @@ settings: ctx 32768, kv q8, chunk 2048 (calibration), mtp 1 (preset), short 32 (
   free memory after counting the target's old rows released before the copy, the `--vram-margin` floor and the bytes
   each idle slot frees down to one row. Idle slots are reclaimed largest-first until both constraints hold. On a
   backend whose pool trim provably returns freed blocks to the driver (CUDA), the precheck credits those target and
-  victim releases after the staged growth trims the allocator pool before allocating the fresh set; opaque aggregate
-  pool bytes are never credited, and other backends require guaranteed driver-free bytes only. A required growth
+  victim releases plus the currently-unused allocator-pool bytes that the staged growth's `trim_pool()` returns to
+  the driver immediately before allocating the fresh set (`trim_pool()` there is the proof for the credit; the
+  precheck itself stays read-only). Per-block sizes remain opaque and are never relied on for allocation fit; other
+  backends, or a growth not on the trimming staged path, require guaranteed driver-free bytes only and never credit
+  pool bytes. A required growth
   (whole-prompt admission, explicit restore, or a position past the current capacity) whose token budget fits is not
   started when the bytes do not fit; with no eligible idle victim (for example, all other slots hold active
   conversations) it fails before any allocation or victim shrink with an error reporting the needed and allocatable

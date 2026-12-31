@@ -3531,6 +3531,126 @@ fn serve_parallel3_unified_headroom_guard_aba_pressure() {
     if let Err(e) = result { panic!("{e}") }
 }
 
+/// Issue #286 Rule 15 E2E (`--parallel 3 --kv-unified --kv q4 --vram-margin 512`): two same-owner, unscoped
+/// (`conversation_id` absent) contexts A and B alternate A→B→A under unified slot/pool pressure with bounded
+/// `--cache-ram` and archive enabled. A is above the 4096/3 base share so it grows and reclaims; short B fits the
+/// base share so a divergence parks A, shrinks the slot and leaves released rows in the CUDA pool; returning A must
+/// grow back through the trimming staged path and report cached tokens > 0 with valid replies. All three slots stay
+/// visible/healthy and the server log must have no headroom refusal, invalid-slot poison, CUDA OOM or
+/// `finish=error`. Reports prompt/cached/completion tokens, turn latencies and approximate decode throughput.
+/// Model- and GPU-gated like `serve_parallel3_unified_headroom_guard_aba_pressure`.
+#[test]
+fn serve_parallel3_unified_headroom_pool_credit_aba_pressure() {
+    let Some(model) = std::env::var_os("STRATA_MODEL").filter(|p| std::path::Path::new(p).exists()) else {
+        eprintln!("SKIP: no STRATA_MODEL"); return
+    };
+    if !std::env::var("STRATA_TEST_BACKENDS").is_ok_and(|v| v.split(',').any(|b| b.trim().eq_ignore_ascii_case("cuda"))) {
+        eprintln!("SKIP: STRATA_TEST_BACKENDS does not select cuda");
+        return
+    }
+    let _gpu = GPU.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = TempDir::new("kv286-pool-credit-e2e");
+    std::fs::write(dir.path().join("keys.txt"), "acme acme-0123456789abcdef\n").unwrap();
+    let (root, acme) = ("root-0123456789abcdef", "acme-0123456789abcdef");
+    let archive = dir.path().join("archive");
+    let _ = std::fs::remove_dir_all(&archive);
+    std::fs::create_dir_all(&archive).unwrap();
+    let server = TestServer::start("kv286-pool-credit-e2e", ready_healthy, Duration::from_secs(600), &dir, |addr| {
+        let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_rustingstrata"));
+        cmd.args(["serve", "--model"]).arg(&model)
+            .args(["--gpu", "--backend", "cuda", "--kv", "q4", "--ctx", "4096", "--parallel", "3",
+                   "--kv-unified", "--vram-margin", "512", "--cache-ram", "268435456", "--fixed-experts",
+                   "--addr", addr, "--api-key", root, "--api-keys"]).arg(dir.path().join("keys.txt"))
+            .arg("--slot-archive-dir").arg(&archive)
+            .args(["--slot-archive-gb", "8", "--slot-archive-min-tokens", "1", "--slot-archive-min-delta", "1"]);
+        cmd
+    });
+    let addr = server.addr();
+    let post = |path: &str, body: &str, key: &str| -> String {
+        server.request(&format!("POST {path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {key}\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len()))
+    };
+    let json = |r: &str| -> serde_json::Value { serde_json::from_str(r.split_once("\r\n\r\n").map_or("", |x| x.1)).unwrap_or_default() };
+    let get_json = |path: &str| -> serde_json::Value {
+        let r = server.request(&format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {root}\r\nConnection: close\r\n\r\n"));
+        json(&r)
+    };
+    let cached = |v: &serde_json::Value| v["usage"]["prompt_tokens_details"]["cached_tokens"].as_u64().unwrap_or(0);
+    let prompt_tokens = |v: &serde_json::Value| v["usage"]["prompt_tokens"].as_u64().unwrap_or(0);
+    let completion_tokens = |v: &serde_json::Value| v["usage"]["completion_tokens"].as_u64().unwrap_or(0);
+    let reply = |v: &serde_json::Value| -> String {
+        v["choices"][0]["message"]["content"].as_str().unwrap_or_default().trim().to_string()
+    };
+    // A is long enough to grow past the 4096/3 base share (and reclaim idle slots to one row); B stays inside the
+    // base share so returning to A needs a fresh staged growth while B's turn parks A and releases rows into the pool.
+    let a_text = format!("Agentic context A: {}. Reply with one short word.", "alpha beta ".repeat(900));
+    let b_text = format!("Agentic context B: {}. Reply with one short word.", "gamma delta ".repeat(250));
+    let chat = |body: &serde_json::Value| -> (serde_json::Value, Duration) {
+        let t = std::time::Instant::now();
+        let v = json(&post("/v1/chat/completions", &body.to_string(), acme));
+        (v, t.elapsed())
+    };
+    let result = (|| -> Result<(), String> {
+        let turn = |label: &str, v: &serde_json::Value, elapsed: Duration| {
+            let ct = completion_tokens(v);
+            let tok_s = if elapsed.as_secs_f64() > 0.0 { ct as f64 / elapsed.as_secs_f64() } else { 0.0 };
+            eprintln!("E2E #286 {label}: prompt={} cached={} completion={} elapsed_ms={:.1} decode_tok_s~{:.1}",
+                prompt_tokens(v), cached(v), ct, elapsed.as_secs_f64() * 1e3, tok_s);
+        };
+        let (first_a, t_a0) = chat(&serde_json::json!({"messages": [{"role": "user", "content": &a_text}],
+            "max_tokens": 4, "temperature": 0, "chat_template_kwargs": {"enable_thinking": false}}));
+        turn("A0", &first_a, t_a0);
+        let first_a_reply = reply(&first_a);
+        if first_a_reply.is_empty() { return Err(format!("context A got no reply: {first_a}")) }
+        let (first_b, t_b0) = chat(&serde_json::json!({"messages": [{"role": "user", "content": &b_text}],
+            "max_tokens": 4, "temperature": 0, "chat_template_kwargs": {"enable_thinking": false}}));
+        turn("B0(park)", &first_b, t_b0);
+        let first_b_reply = reply(&first_b);
+        if first_b_reply.is_empty() { return Err(format!("context B got no reply: {first_b}")) }
+        // Return to A with its prior turn as assistant history (same owner, no conversation_id).
+        let (second_a, t_a1) = chat(&serde_json::json!({"messages": [
+                {"role": "user", "content": &a_text},
+                {"role": "assistant", "content": &first_a_reply},
+                {"role": "user", "content": "Answer with one short word."}],
+            "max_tokens": 4, "temperature": 0, "chat_template_kwargs": {"enable_thinking": false}}));
+        turn("A1(restore)", &second_a, t_a1);
+        if reply(&second_a).is_empty() { return Err(format!("returning A got no reply: {second_a}")) }
+        if cached(&second_a) == 0 { return Err(format!("returning A reported no cached tokens: {second_a}")) }
+        let (second_b, t_b1) = chat(&serde_json::json!({"messages": [
+                {"role": "user", "content": &b_text},
+                {"role": "assistant", "content": &first_b_reply},
+                {"role": "user", "content": "Answer with one short word."}],
+            "max_tokens": 4, "temperature": 0, "chat_template_kwargs": {"enable_thinking": false}}));
+        turn("B1(restore)", &second_b, t_b1);
+        if reply(&second_b).is_empty() { return Err(format!("returning B got no reply: {second_b}")) }
+        if cached(&second_b) == 0 { return Err(format!("returning B reported no cached tokens: {second_b}")) }
+        let (third_a, t_a2) = chat(&serde_json::json!({"messages": [
+                {"role": "user", "content": &a_text},
+                {"role": "assistant", "content": &first_a_reply},
+                {"role": "user", "content": "Answer with one short word."},
+                {"role": "assistant", "content": reply(&second_a)},
+                {"role": "user", "content": "Answer with one short word."}],
+            "max_tokens": 4, "temperature": 0, "chat_template_kwargs": {"enable_thinking": false}}));
+        turn("A2", &third_a, t_a2);
+        if reply(&third_a).is_empty() { return Err(format!("third A turn got no reply: {third_a}")) }
+        if cached(&third_a) == 0 { return Err(format!("third A turn reported no cached tokens: {third_a}")) }
+        let slots = get_json("/slots");
+        if slots["n_slots"] != 3 { return Err(format!("/slots after A/B/A: {slots}")) }
+        let archive_entries = get_json("/slots/archive")["entries"].as_array().cloned().unwrap_or_default();
+        let owners: std::collections::BTreeSet<u64> = archive_entries.iter()
+            .filter_map(|e| e["owner"].as_u64()).collect();
+        if owners.len() > 1 { return Err(format!("mixed-owner archive entries: {archive_entries:?}")) }
+        let health = server.request(&format!("GET /health HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"));
+        if !health.starts_with("HTTP/1.1 200") { return Err(format!("/health is not 200 after A/B/A: {health}")) }
+        let log = std::fs::read_to_string(server.log()).unwrap_or_default();
+        for bad in ["unified KV headroom insufficient", "invalid until reset", "CUDA_ERROR_OUT_OF_MEMORY", "finish=error"] {
+            if log.contains(bad) { return Err(format!("server log contains {bad:?}: {}", server.stderr())) }
+        }
+        Ok(())
+    })();
+    server.stop();
+    if let Err(e) = result { panic!("{e}") }
+}
+
 // A one-layer CPU Qwen3 model that emits A on every step, with no external weights.
 fn write_tiny_qwen3(path: &std::path::Path) {
     fn string(out: &mut Vec<u8>, s: &str) {
