@@ -6,8 +6,9 @@ compilers do not reproduce their bytes, and regenerating them regresses `vulkan_
 byte-exact regeneration is not a usable merge gate. This tool instead records a reviewed provenance
 contract in `src/vulkan/spv/manifest.json`: for each direct `*.comp` root, the raw SHA-256 of that
 root and of its full recursive literal-include closure, plus the SHA-256 of the committed `.spv`.
-A `*_nofp64.spv` variant of an existing root is recorded with its `NO_FP64` define and its own
-artifact hash (upstream 1.8.3's `gen_spirv.sh` generates those for devices without shaderFloat64).
+A `*_nofp64.spv`, `*_nofp16.spv` or `gemm_f_mm_f16.spv` variant of an existing root is recorded
+with its define (NO_FP64, NO_FP16 or F16_ACC) and its own artifact hash (upstream's `gen_spirv.sh`
+generates those for devices without shaderFloat64/shaderFloat16 and the f16 accumulator).
 
 It never invokes a compiler or a GPU and never writes a `.spv` file. `update` bootstraps the manifest
 from the tree as it stands; `check` fails closed if any source, include, artifact, generator recipe
@@ -30,15 +31,30 @@ SHADER_DIR = "src/vulkan/shaders"
 SPV_DIR = "src/vulkan/spv"
 MANIFEST = "src/vulkan/spv/manifest.json"
 GENERATOR = "tools/gen_spirv.sh"
-# Upstream 1.8.3 generates a second artifact per selected shader with `-DNO_FP64` (see gen_spirv.sh).
-# A `name_nofp64.spv` is a variant of `name.comp`, not an orphan: the manifest records its root and define.
+# Upstream generates extra artifacts per selected shader with `-DNO_FP64` (NO_FP64), `-DNO_FP16`
+# (NO_FP16, plus NO_FP64 for the double-using kernels) and `-DF16_ACC` (gemm_f_mm_f16). A variant
+# is not an orphan: the manifest records its root and define.
+VARIANT_SUFFIXES = {
+    "_nofp64": "NO_FP64",
+    "_nofp16": "NO_FP16",
+    "_f16": "F16_ACC",
+}
+# Backwards-compatible aliases for the original single-variant manifest.
 VARIANT_SUFFIX = "_nofp64"
 VARIANT_DEFINE = "NO_FP64"
 
 
+def variant_info(stem):
+    """The `.comp` stem and define a generated variant's artifact stem maps to, or (None, None)."""
+    for suffix, define in VARIANT_SUFFIXES.items():
+        if stem.endswith(suffix):
+            return stem[: -len(suffix)], define
+    return None, None
+
+
 def variant_root(stem):
-    """The `.comp` stem a `*_nofp64.spv` variant is generated from, or None."""
-    return stem[: -len(VARIANT_SUFFIX)] if stem.endswith(VARIANT_SUFFIX) else None
+    """The `.comp` stem a generated variant is built from, or None."""
+    return variant_info(stem)[0]
 
 INCLUDE_RE = re.compile(r"^\s*#\s*include\b(.*)$")
 QUOTED_RE = re.compile(r'^\s*"([^"\r\n]+)"')
@@ -169,13 +185,13 @@ def build_manifest(root):
     # Generated variants share their root's include closure but have their own artifact and define.
     for artifact_name in direct_files(artifacts, ".spv"):
         stem = artifact_name[: -len(".spv")]
-        base = variant_root(stem)
+        base, define = variant_info(stem)
         if base is None or stem in modules or not (shaders / (base + ".comp")).is_file():
             continue
         sources = source_closure(shaders / (base + ".comp"), shaders)
         modules[stem] = {
             "root": base + ".comp",
-            "define": VARIANT_DEFINE,
+            "define": define,
             "sources": sources,
             "spv_sha256": sha256_file(artifacts / artifact_name),
         }
@@ -248,11 +264,14 @@ def check(root):
     spvs = {n[: -len(".spv")] for n in direct_files(artifacts, ".spv")}
     recorded = set(modules)
     # A variant is legitimate only when its base `.comp` exists; otherwise it is an orphan.
-    variants = {stem: variant_root(stem) for stem in spvs
-                if variant_root(stem) is not None and variant_root(stem) in roots}
+    variants = {}
+    for stem in spvs:
+        base, define = variant_info(stem)
+        if base is not None and base in roots and stem not in roots:
+            variants[stem] = (base, define)
 
     # Inventory equality: a module needs its root, its artifact and its manifest entry, and
-    # nothing may exist without the other two. A `*_nofp64` variant's root is its base `.comp`.
+    # nothing may exist without the other two. A variant's root is its base `.comp`.
     for stem in sorted(roots - spvs):
         errors.append(f"module {stem!r}: {stem}.comp has no committed {stem}.spv")
     for stem in sorted(spvs - roots - set(variants)):
@@ -271,12 +290,13 @@ def check(root):
         if not isinstance(entry, dict):
             errors.append(f"module {stem!r}: manifest entry is not a JSON object")
             continue
-        name = (variants[stem] if stem in variants else stem) + ".comp"
+        (base, define) = variants[stem] if stem in variants else (stem, None)
+        name = base + ".comp"
         if entry.get("root") != name:
             errors.append(f"module {stem!r}: manifest root {entry.get('root')!r} != {name!r}")
-        if stem in variants and entry.get("define") != VARIANT_DEFINE:
+        if stem in variants and entry.get("define") != define:
             errors.append(
-                f"module {stem!r}: define {entry.get('define')!r} != {VARIANT_DEFINE!r}"
+                f"module {stem!r}: define {entry.get('define')!r} != {define!r}"
             )
         try:
             sources = source_closure(shaders / name, shaders)

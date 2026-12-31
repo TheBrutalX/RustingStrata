@@ -107,6 +107,20 @@ class SpirvManifestTest(unittest.TestCase):
         self.manifest.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n")
         self.assertFailsContaining("define 'OTHER' != 'NO_FP64'")
 
+    def test_nofp16_and_f16_variants_are_tracked(self):
+        write(self.artifacts / "a_nofp16.spv", ARTIFACT + b"fp16-free")
+        write(self.artifacts / "a_f16.spv", ARTIFACT + b"f16-acc")
+        problems = self.errors()
+        self.assertTrue(any("a_nofp16.spv has no manifest entry" in p for p in problems), problems)
+        write_manifest(self.root)
+        self.assertEqual(self.errors(), [])
+        modules = json.loads(self.manifest.read_text())["modules"]
+        self.assertEqual(modules["a_nofp16"]["root"], "a.comp")
+        self.assertEqual(modules["a_nofp16"]["define"], "NO_FP16")
+        self.assertEqual(modules["a_f16"]["define"], "F16_ACC")
+        write(self.artifacts / "a_nofp16.spv", ARTIFACT + b"rebuilt")
+        self.assertFailsContaining("a_nofp16.spv changed")
+
     def test_removed_module_fails_until_manifest_and_artifact_agree(self):
         (self.shaders / "a.comp").unlink()
         problems = self.assertFailsContaining("orphan a.spv")
