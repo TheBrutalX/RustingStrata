@@ -774,8 +774,8 @@ impl Gpu {
             let done = r.end.done()?;
             self.stage_due(done)?;
             if done { break; }
-            // SAFETY: the word lives as long as `self`.
-            let nr = unsafe { r.err.1.read_volatile() };
+            // SAFETY: the validated host-mapped word lives as long as `self`.
+            let nr = unsafe { std::ptr::read_volatile(r.err.1.as_ptr()) };
             anyhow::ensure!(nr != u32::MAX, "the CPU did not answer the card within {} s", ROUTE_LIMIT_TICKS / 100_000_000);
             if nr != 0 && !(r.told.load(Relaxed) == nr && r.again.load(Relaxed)) {
                 if r.told.swap(nr, Relaxed) != nr {
@@ -1385,7 +1385,7 @@ const NO_MARK: usize = usize::MAX;
 /// since it is still queued (`queued_already`).
 struct RouteWait {
     /// The number of a combine that waits for a late CPU, counted from 1 (0: none, ~0: it gave up for good), in host-mapped memory.
-    err: (Buf, *mut u32),
+    err: (Buf, std::ptr::NonNull<u32>),
     /// The end of the step's work.
     end: Event,
     /// A step is queued.
@@ -1415,10 +1415,15 @@ impl RouteWait {
     fn new(hip: &Arc<ffi::Hip>) -> anyhow::Result<RouteWait> {
         let (mut p, mut d): (*mut c_void, *mut c_void) = (std::ptr::null_mut(), std::ptr::null_mut());
         hip.check(unsafe { (hip.host_malloc)(&mut p, 64, ffi::HOST_MALLOC_PORTABLE | ffi::HOST_MALLOC_MAPPED) }, "hipHostMalloc(route)")?;
-        let owner = PinnedHost { hip: hip.clone(), p };
-        hip.check(unsafe { (hip.host_device_ptr)(&mut d, p, 0) }, "hipHostGetDevicePointer(route)")?;
-        unsafe { std::ptr::write_bytes(p as *mut u8, 0, 64) };
-        Ok(RouteWait { err: (Buf::new(d as u64, 64, owner), p.cast()), end: Event::new(hip)?, on: Default::default(), told: Default::default(), late: Default::default(),
+        if p.is_null() {
+            return Err(anyhow::anyhow!("hipHostMalloc(route) returned a null host pointer"));
+        }
+        let host = std::ptr::NonNull::<u32>::new(p.cast::<u32>())
+            .ok_or_else(|| anyhow::anyhow!("hipHostMalloc(route) returned a null host pointer"))?;
+        let owner = PinnedHost { hip: hip.clone(), p: host.as_ptr().cast() };
+        hip.check(unsafe { (hip.host_device_ptr)(&mut d, host.as_ptr().cast(), 0) }, "hipHostGetDevicePointer(route)")?;
+        unsafe { std::ptr::write_bytes(host.as_ptr().cast::<u8>(), 0, 64) };
+        Ok(RouteWait { err: (Buf::new(d as u64, 64, owner), host), end: Event::new(hip)?, on: Default::default(), told: Default::default(), late: Default::default(),
             stalled: Default::default(), again: Default::default(), ops: Default::default(), combines: Default::default(), skip: Default::default(),
             copies: Default::default(), staged: NO_MARK.into(), seq: Default::default(), puts: Default::default() })
     }

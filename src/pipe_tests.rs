@@ -26,7 +26,7 @@ impl<'m> Rig<'m> {
         assert!(g.pipe_fits());
         let (tx, jobs) = channel();
         let stats = Mutex::new(Stats { slot_list: (0..ns).map(|i| super::idle_slot(&g, i)).collect(), ..Default::default() });
-        Rig { g, ctl, s: Sched { held: vec![false; ns], freed: vec![0; ns], who: vec![0; ns], piped: true, ..Default::default() }, jobs, tx, stats }
+        Rig { g, ctl, s: Sched { held: vec![false; ns], prefill: vec![false; ns], freed: vec![0; ns], who: vec![0; ns], piped: true, ..Default::default() }, jobs, tx, stats }
     }
     /// Slot `s` takes prompt `id`, as an admitted chat does.
     fn admit(&mut self, s: usize, id: usize, n: usize) {
@@ -48,6 +48,12 @@ impl<'m> Rig<'m> {
     fn until_idle(&mut self) { while self.s.decoding() > 0 { self.dispatch(); } }
     fn ops(&self) -> usize { self.ctl.iter().map(|c| c.ops.load(SeqCst)).sum() }
     fn wide(&self) -> usize { self.ctl.iter().map(|c| c.wide.load(SeqCst)).sum() }
+}
+
+#[test]
+fn active_treats_a_missing_prefill_vector_as_idle() {
+    let s = Sched { held: vec![false, true], ..Default::default() };
+    assert_eq!(s.active(), vec![false, true]);
 }
 
 /// What reply `id` of `n` steps gives alone in a model with one slot.

@@ -9310,7 +9310,8 @@ impl Sched {
 
     /// Slots a request holds or is prefilling now; `GpuModel` may reclaim only from the others.
     fn active(&self) -> Vec<bool> {
-        (0..self.held.len()).map(|i| self.held[i] || self.prefill[i] || self.pinned.get(i).copied().unwrap_or(false)).collect()
+        (0..self.held.len()).map(|i| self.held[i] || self.prefill.get(i).copied().unwrap_or(false)
+            || self.pinned.get(i).copied().unwrap_or(false)).collect()
     }
 
     /// Whether any queued decode step or speculative job (`SpecStep`/`Verify`/`Rollback`) still targets `slot`.
