@@ -1,5 +1,6 @@
 /target
 /target-win
+/.glsld/
 
 /.omp
 /.nvim
@@ -8,3 +9,5 @@
 /CLAUDE.md
 /.agents
 /DeepSeekAndGLMOptimizePlan.md
+__pycache__/
+*.gpu

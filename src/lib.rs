@@ -28,6 +28,8 @@ pub mod cuda;
 mod crew;
 pub mod vulkan;
 pub mod hip;
+#[cfg(target_os = "macos")]
+pub mod metal;
 pub mod gpu_model;
 pub mod cpu_moe;
 pub mod expert_cache;
@@ -60,6 +62,10 @@ pub mod slot_archive;
 pub mod slot_segments;
 #[cfg(feature = "cvec")]
 pub mod cvec;
+pub mod kv_stream;
+pub mod kv_bus;
+pub mod kv_pool;
+pub mod kv_runtime;
 
 /// Fixtures shared by the unit tests (a tiny GGUF built in a temp file).
 #[cfg(test)]
