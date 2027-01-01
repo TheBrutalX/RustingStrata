@@ -1,6 +1,7 @@
 use clap::{Args, Parser, Subcommand};
 use anyhow::Context;
 mod score;
+mod voice;
 use rusting_strata::{spark, memory};
 use rusting_strata::calibrate::{self, KnobSpec, Knobs, Measurement, Objective, SearchConfig, Workload};
 use std::cell::RefCell;
@@ -1163,6 +1164,16 @@ impl Engine {
         }
     }
 
+    fn media_path(&self, model: &Path, tok: &Tokenizer, sources: &[String]) -> anyhow::Result<PathBuf> {
+        if sources.iter().any(|s| vision::audio::is_audio(s)) {
+            anyhow::ensure!(tok.is_minicpm_o55(), "audio input requires MiniCPM-o 5.5");
+            if sources.iter().all(|s| vision::audio::is_audio(s)) {
+                return vision::audio::sibling(model);
+            }
+        }
+        self.mmproj_for(model).context("image or video input needs --mmproj")
+    }
+
     /// Whether `--vram-margin` was given (or sent by `/api/load`). The floor and the reserves only apply then; a run
     /// without it keeps the 512 MB of slot margin and budgets it had before them.
     fn margin_given(&self) -> bool { !self.vram_margin.is_empty() }
@@ -2175,6 +2186,17 @@ fn media_grids(mmproj: &Path, images: &[String], keep_raw: bool) -> anyhow::Resu
     let mut projector = None;
     let mut m = Media { grids: vec![], hashes: vec![], owner: vec![], group: vec![], stamps: vec![], raw: vec![] };
     for (si, src) in images.iter().enumerate() {
+        if vision::audio::is_audio(src) {
+            let path = vision::audio::sibling(mmproj)?;
+            let bytes = vision::load_remote_bytes(src, 1 << 20)?;
+            m.grids.push((vision::audio::tokens(&bytes)?, 1));
+            m.hashes.push(image_key(&path, src));
+            m.owner.push(si);
+            m.group.push(0);
+            m.stamps.push(vec![]);
+            m.raw.push(keep_raw.then_some(bytes));
+            continue;
+        }
         let key = image_key(mmproj, src);
         if let Some(url) = rusting_strata::chat::video_source(src) {
             let cached = {
@@ -2275,9 +2297,12 @@ where
     for &i in &missing {
         if !unique.iter().any(|&j| hashes[j] == hashes[i]) { unique.push(i); }
     }
-    let projector = VisionProjector::open(mmproj)?;
+    let projector = images.iter().any(|s| !vision::audio::is_audio(s)).then(|| VisionProjector::open(mmproj)).transpose()?;
     let vram_need = if vision::gpu_enabled() {
-        unique.iter().map(|&i| projector.vram_bytes(grids[i].0, grids[i].1)).max().unwrap_or(0)
+        unique.iter().map(|&i| match &projector {
+            Some(p) if !vision::audio::is_audio(&images[media.owner[i]]) => p.vram_bytes(grids[i].0, grids[i].1),
+            _ => 128 << 20,
+        }).max().unwrap_or(0)
     } else {
         0
     };
@@ -2286,6 +2311,14 @@ where
         let mut videos_done: Vec<usize> = Vec::new();
         for &i in &unique {
             let si = media.owner[i];
+            if vision::audio::is_audio(&images[si]) {
+                let bytes = media.raw[si].as_deref().context("missing audio bytes")?;
+                let feats = vision::audio::encode(&vision::audio::sibling(mmproj)?, bytes)?;
+                anyhow::ensure!(feats.len() == grids[i].0, "audio token count mismatch");
+                encoded.push((hashes[i], grids[i], std::sync::Arc::new(feats)));
+                continue;
+            }
+            let projector = projector.as_ref().context("missing vision projector")?;
             if let Some(url) = rusting_strata::chat::video_source(&images[si]) {
                 if videos_done.contains(&si) { continue; }
                 videos_done.push(si);
@@ -2294,7 +2327,7 @@ where
                     None => vision::load_remote_bytes(url, vision::video::max_video_bytes()).context("video")?,
                 };
                 let t0 = Instant::now();
-                let video = vision::encode_video(&projector, &vision::VideoSource::Bytes(std::sync::Arc::from(bytes)))?;
+                let video = vision::encode_video(projector, &vision::VideoSource::Bytes(std::sync::Arc::from(bytes)))?;
                 // The spans of one source are consecutive: this video's first, then one for each group.
                 let first = i - media.group[i];
                 anyhow::ensure!(video.groups.len() == media.stamps[si].len() && video.groups.iter().all(|g| (g.nx, g.ny) == grids[first]),
@@ -2310,7 +2343,7 @@ where
                 None => vision::load_image(&images[si])?,
             };
             let t0 = Instant::now();
-            let (feats, nx, ny) = vision::encode_image(&projector, &img)?;
+            let (feats, nx, ny) = vision::encode_image(projector, &img)?;
             anyhow::ensure!((nx, ny) == grids[i] && feats.len() == grids[i].0 * grids[i].1,
                 "image changed between size check and encode ({}x{} vs {}x{})", nx, ny, grids[i].0, grids[i].1);
             say!("image: {nx}x{ny} tokens encoded in {:.1} s", t0.elapsed().as_secs_f64());
@@ -2332,6 +2365,26 @@ where
         }
     }
     Ok(out)
+}
+
+// Keep MiniCPM media inside the user turn. A bare audio prefix can make the
+// decoder emit the end-of-speech token immediately.
+fn minicpm_user(text: &str, count: usize, video: bool) -> String {
+    if video {
+        if text.contains("<video>") { text.to_owned() } else { format!("<video>{text}") }
+    } else if text.contains("<image>") {
+        text.replace("<image>", rusting_strata::chat::IMAGE_MARK)
+    } else {
+        format!("{}{text}", rusting_strata::chat::IMAGE_MARK.repeat(count))
+    }
+}
+
+fn wav_source(path: &Path) -> anyhow::Result<String> {
+    use base64::Engine as _;
+    anyhow::ensure!(path.metadata()?.len() <= 1 << 20, "WAV exceeds 1 MiB");
+    let bytes = std::fs::read(path)?;
+    vision::audio::tokens(&bytes)?;
+    Ok(format!("data:audio/wav;base64,{}", base64::engine::general_purpose::STANDARD.encode(bytes)))
 }
 
 /// Decode and encode every `--image` with the projector at `mmproj`. Encodings are kept in a bounded LRU cache.
@@ -2365,17 +2418,24 @@ fn build_video_prompt(tok: &Tokenizer, input: &ImageInput, stamps: &[String], pr
     let n_mark = prompt.matches("<video>").count();
     anyhow::ensure!(n_mark <= 1, "prompt has {n_mark} <video> placeholders for one --video");
     let (before, after) = prompt.split_once("<video>").unwrap_or(("", prompt));
+    if tok.is_minicpm_o55() {
+        let text = format!("{before}{}{after}", rusting_strata::chat::IMAGE_MARK);
+        return vision::prompt::minicpm_prompt(tok, &text, &input.grids, &[stamps.to_vec()], &[]);
+    }
     vision::video::video_prompt(tok, before, stamps, after, &input.grids)
 }
 
 /// Expand `<image>` placeholders into the projector's vision tokens and assign M-RoPE positions.
 fn build_image_prompt(tok: &Tokenizer, input: &ImageInput, images: &[String], prompt: &str) -> anyhow::Result<vision::Prompt> {
-    build_media_prompt(tok, input, &vec![Vec::new(); images.len()], prompt)
+    build_media_prompt(tok, input, &vec![Vec::new(); images.len()], images, prompt)
 }
 
 /// Like `build_image_prompt` for sources that may be videos: `stamps` has one entry per source, and a video's entry
 /// puts each group's `<t seconds>` line before its vision tokens, as llama.cpp's mtmd lays out a Qwen3-VL video.
-fn build_media_prompt(tok: &Tokenizer, input: &ImageInput, stamps: &[Vec<String>], prompt: &str) -> anyhow::Result<vision::Prompt> {
+fn build_media_prompt(tok: &Tokenizer, input: &ImageInput, stamps: &[Vec<String>], sources: &[String], prompt: &str) -> anyhow::Result<vision::Prompt> {
+    if tok.is_minicpm_o55() {
+        return vision::prompt::minicpm_prompt(tok, prompt, &input.grids, stamps, sources);
+    }
     let (start, end, pad) = (
         tok.token_id("<|vision_start|>").context("tokenizer has no <vision_start|>")?,
         tok.token_id("<|vision_end|>").context("tokenizer has no <vision_end|>")?,
@@ -3008,6 +3068,13 @@ fn json_out_path(s: &str) -> Result<PathBuf, String> {
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// MiniCPM-o speech synthesis or live duplex audio over stdin/stdout.
+    Voice {
+        #[command(flatten)]
+        voice: voice::Options,
+        #[command(flatten)]
+        engine: Engine,
+    },
     /// Serve layers of a model to another machine.
     RpcWorker {
         #[arg(long)]
@@ -3065,9 +3132,12 @@ enum Cmd {
         #[arg(long, action = clap::ArgAction::Append)]
         image: Vec<String>,
         /// Video file (one per run, not with --image), attached to the conversation. Needs --mmproj (or a sibling
-        /// mmproj next to the model) and a qwen3vl_merger projector.
+        /// mmproj next to the model) and a Qwen3-VL or MiniCPM-o 5.5 projector.
         #[arg(long)]
         video: Option<PathBuf>,
+        /// MiniCPM-o 5.5 audio input, mono 16 kHz PCM16 WAV up to 30 seconds.
+        #[arg(long, conflicts_with = "video")]
+        audio: Option<PathBuf>,
         #[command(flatten)]
         engine: Engine,
     },
@@ -3301,9 +3371,12 @@ enum Cmd {
         #[arg(long, action = clap::ArgAction::Append)]
         image: Vec<String>,
         /// Video file (one per run, not with --image); goes where the prompt has `<video>`, else before it. Needs
-        /// --mmproj and a qwen3vl_merger projector.
+        /// --mmproj and a Qwen3-VL or MiniCPM-o 5.5 projector.
         #[arg(long)]
         video: Option<PathBuf>,
+        /// MiniCPM-o 5.5 audio input, mono 16 kHz PCM16 WAV up to 30 seconds.
+        #[arg(long, conflicts_with = "video")]
+        audio: Option<PathBuf>,
         #[command(flatten)]
         engine: Engine,
     },
@@ -3730,10 +3803,11 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
     // no-op unless enabled: models that never reach Engine::runner
     // (own-arch/Spark CPU paths) still get spill protection when armed.
     // Info/tokenize/stats/update/check/interface/calibrate do not arm.
-    if matches!(&cmd, Cmd::RpcWorker { .. } | Cmd::Score { .. } | Cmd::Generate { .. } | Cmd::Perplexity { .. } | Cmd::Bench { .. } | Cmd::Chat { .. } | Cmd::Serve { .. }) {
+    if matches!(&cmd, Cmd::Voice { .. } | Cmd::RpcWorker { .. } | Cmd::Score { .. } | Cmd::Generate { .. } | Cmd::Perplexity { .. } | Cmd::Bench { .. } | Cmd::Chat { .. } | Cmd::Serve { .. }) {
         rusting_strata::memory::arm_ram_guards();
     }
     match cmd {
+        Cmd::Voice { voice, engine } => voice::run(voice, engine)?,
         Cmd::Stats => {
             let f = usage_file();
             let u = serve::Usage::load(&f)?;
@@ -3871,7 +3945,10 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             r.finish()?;
             println!("{}", serde_json::json!({"argmax": argmax, "top5": top5}));
         }
-        Cmd::Generate { model, prompt, n, image, video, mut engine } => {
+        Cmd::Generate { model, prompt, n, mut image, video, audio, mut engine } => {
+            if let Some(path) = audio {
+                image.push(wav_source(&path)?);
+            }
             anyhow::ensure!(engine.rpc.is_empty() || (image.is_empty() && video.is_none()), "images do not work with --rpc");
             let (interval, pretty, graph) = engine.status_options()?;
             term::live(true, interval, pretty, graph);
@@ -3997,7 +4074,11 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 std::io::stdin().read_to_string(&mut s)?;
                 s
             } else { prompt };
-            let prompt = if let Some(prefix) = &engine.spark_think_prefix && engine.think_default {
+            let prompt = if tok.is_minicpm_o55() && (!image.is_empty() || video.is_some()) && !prompt.contains("<|im_start|>") {
+                let (tpl, jinja) = template(&g, &engine)?;
+                let msg = Msg::new("user", &minicpm_user(&prompt, image.len(), video.is_some()));
+                tpl.prompt(jinja.as_ref(), &[msg], &[], engine.think_default, engine.preserve_thinking, true)?
+            } else if let Some(prefix) = &engine.spark_think_prefix && engine.think_default {
                 if let Some((before, user)) = prompt.rsplit_once("<|user|>") {
                     format!("{before}<|user|>{prefix}{}", user.trim_start_matches(prefix.as_str()))
                 } else {
@@ -4011,8 +4092,8 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 None
             } else {
                 anyhow::ensure!(image.is_empty() || video.is_none(), "--video and --image cannot be combined");
-                let mmproj = engine.mmproj_for(&model);
-                let mmproj = mmproj.as_deref().context(if video.is_some() { "--video needs --mmproj" } else { "--image needs --mmproj" })?;
+                let path = engine.media_path(&model, &tok, &image)?;
+                let mmproj = path.as_path();
                 if let Some(v) = &video {
                     let (input, stamps) = load_video(mmproj, v)?;
                     Some((build_video_prompt(&tok, &input, &stamps, &prompt)?, input))
@@ -4220,6 +4301,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             let tok = Tokenizer::from_gguf(&g)?;
             let mut r = engine.text_runner(&m, &model)?;
             let mut results = Vec::with_capacity(pp.len());
+            let mut runs = Vec::new();
             for (depth, n) in pp.into_iter().enumerate() {
                 let ids = prose(&tok, n)?;
                 // Match the model-specific benches. Keep first-use work out of the samples.
@@ -4234,16 +4316,30 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                     let l = r.prefill(&ids)?;
                     p.push(n as f64 / t.elapsed().as_secs_f64());
                     let t = Instant::now();
-                    let k = if let Runner::Spark(m) = &mut r {
-                        // On prose Spark V1 Chat often emits an end marker immediately.
+                    let output = if let Runner::Spark(m) = &mut r {
                         // Time exactly tg forward steps, including after a marker.
                         let mut logits = l;
-                        for _ in 0..tg { logits = m.prefill(&[ops::argmax(&logits) as u32])?; }
-                        tg
+                        let mut tokens = Vec::with_capacity(tg);
+                        for _ in 0..tg {
+                            let id = ops::argmax(&logits) as u32;
+                            logits = m.prefill(&[id])?;
+                            tokens.push(id);
+                        }
+                        tokens
                     } else {
-                        decode(&mut r, &tok, engine.mtp() > 0, &mut Sampler::greedy(), l, tg, None, &mut |_| Ok(false))?.0.len()
+                        decode(&mut r, &tok, engine.mtp() > 0, &mut Sampler::greedy(), l, tg, None, &mut |_| Ok(false))?.0
                     };
-                    d.push(k as f64 / t.elapsed().as_secs_f64());
+                    d.push(output.len() as f64 / t.elapsed().as_secs_f64());
+                    if json_out.is_some() {
+                        // Count actual tokens (EOS may stop early) and fingerprint the
+                        // output outside the timed section, without storing user text.
+                        let hash = |ts: &[u32]| {
+                            let bytes: Vec<_> = ts.iter().flat_map(|t| t.to_le_bytes()).collect();
+                            format!("{:016x}", rusting_strata::gguf::fnv1a64(&bytes))
+                        };
+                        runs.push(json!({"pp":n, "prompt_fnv1a64":hash(&ids), "generated":output.len(),
+                            "output_fnv1a64":hash(&output), "prefill_tok_s":p.last(), "decode_tok_s":d.last()}));
+                    }
                 }
                 let (prefill, decode_stat) = (Stat::of(&p), Stat::of(&d));
                 println!("pp {n:6}: prefill {} tok/s | tg {tg}: decode {} tok/s", prefill.text(), decode_stat.text());
@@ -4277,6 +4373,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 let mut record = bench_record(&meta, &results, r.expert_summary().as_ref(), unix_time);
                 // The arch-specific benchners print this; putting it in the JSON too gives tools one reliable source.
                 let drafts = if let Runner::Gpu(g) = &r { g.drafts } else { (0, 0) };
+                record["runs"] = json!(runs);
                 record["drafts"] = json!({"made": drafts.0, "accepted": drafts.1});
                 stream_cli::add_bench_json(&mut record, &engine, &r, &m);
                 let mut line = serde_json::to_string(&record)?;
@@ -4455,7 +4552,10 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             #[cfg(not(unix))]
             std::process::exit(cmd.status()?.code().unwrap_or(1));
         }
-        Cmd::Chat { model, system, n, image, video, mut engine } => {
+        Cmd::Chat { model, system, n, mut image, video, audio, mut engine } => {
+            if let Some(path) = audio {
+                image.push(wav_source(&path)?);
+            }
             let _ = effective_kv(&engine.kv, engine.k.as_deref(), engine.v.as_deref())?;
             let (interval, pretty, graph) = engine.status_options()?;
             term::live(false, interval, pretty, graph);
@@ -4576,8 +4676,8 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             let m = engine.load_text_model(&g, aux_g.as_ref())?;
             let tok = Tokenizer::from_gguf(&g)?;
             let image_input = if image.is_empty() { None } else {
-                let mmproj = engine.mmproj_for(&model);
-                let mmproj = mmproj.as_deref().context("--image needs --mmproj")?;
+                let path = engine.media_path(&model, &tok, &image)?;
+                let mmproj = path.as_path();
                 Some(load_images(mmproj, &image)?)
             };
             anyhow::ensure!(image_input.is_none() || video.is_none(), "--video and --image cannot be combined");
@@ -4591,6 +4691,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 None => (None, Vec::new()),
             };
             // The video belongs to the first user turn: `<video>` goes in front of that line.
+            let omni_media = tok.is_minicpm_o55() && !image.is_empty();
             let mut video_pending = video_input.is_some();
             let mut r = engine.text_runner(&m, &model)?;
             let mut smp = engine.sampler();
@@ -4610,7 +4711,12 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 let mut line = String::new();
                 if stdin.lock().read_line(&mut line)? == 0 { break; }
                 if line.trim().is_empty() { continue; }
-                let text = if video_pending { video_pending = false; format!("<video>{}", line.trim_end()) } else { line.trim_end().to_string() };
+                let text = if omni_media && msgs.len() == system.is_some() as usize {
+                    minicpm_user(line.trim_end(), image.len(), false)
+                } else if video_pending {
+                    video_pending = false;
+                    format!("<video>{}", line.trim_end())
+                } else { line.trim_end().to_string() };
                 msgs.push(Msg::new("user", &text));
                 engine.prepare_thinking(&mut msgs, None);
                 // Keep room for a reply: drop the oldest user/assistant pairs (never the system message) while the
@@ -4624,8 +4730,8 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                     msgs.pop();
                     continue;
                 }
-                // The first exchange carries the `<video>` placeholder, so it stays; the next oldest go instead.
-                let keep = first + if video_input.is_some() { 2 } else { 0 };
+                // Keep the first exchange when it carries media and drop the next oldest instead.
+                let keep = first + if video_input.is_some() || omni_media { 2 } else { 0 };
                 let mut dropped = 0;
                 while over(&msgs)? {
                     if msgs.len() < keep + 3 {
@@ -9159,8 +9265,8 @@ impl Client {
         let (logits, reused, s, started) = loop {
             match r.recv_timeout(Duration::from_millis(250)) {
                 Ok(x) => break x?,
-                // A client that left is flagged, and the wait goes on: the model drops the chat if it is still queued
-                // (the channel closes), or sends its slot if the prefill already started, which `handle` then frees.
+                // The worker drops queued jobs and checks active prompts between chunks.
+                // Keep waiting so a slot handed off just as the client left is still freed.
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => if !gone.load(Relaxed) && self.conn.as_ref().is_some_and(serve::gone) {
                     gone.store(true, Relaxed);
                 },
@@ -10377,7 +10483,9 @@ impl Serving {
                                     g.set_slot_cvec(*sl, job_cvec(c))?;
                                     list.push((*sl, *owner, conversation.as_deref(), &ids[..], *sys, *keep));
                                 }
-                                g.prefill_slots(&list, &mut between)
+                                g.prefill_slots_cancellable(&list, &mut between, &|i| {
+                                    matches!(&adm[i].1, Job::Chat { gone, .. } if gone.load(Relaxed))
+                                })
                             })();
                             match prefill_res {
                                 Ok(v) => v.into_iter().map(|r| r.map_err(|e| serve::copy_err(&e))).collect(),
@@ -10385,25 +10493,25 @@ impl Serving {
                             }
                         } else {
                             match &adm[0] {
-                                (sl, Job::Chat { ids, sys, keep, owner, conversation, .. }) => {
+                                (sl, Job::Chat { ids, sys, keep, owner, conversation, gone, #[cfg(feature = "cvec")] cvec, .. }) => {
                                     g.use_slot(*sl);
                                     g.owner = *owner;
                                     g.conversation = conversation.clone();
-                                    #[cfg(feature = "cvec")]
-                                    let r = g.set_slot_cvec(*sl, job_cvec(&adm[0].1)).and_then(|()| g.prefill_cached_with(ids, *sys, *keep, &mut between));
-                                    #[cfg(not(feature = "cvec"))]
-                                    let r = g.prefill_cached_with(ids, *sys, *keep, &mut between);
-                                    vec![r]
+                                    vec![serve::PrefillWatch::Flag(gone.clone()).run(|| {
+                                        #[cfg(feature = "cvec")]
+                                        g.set_slot_cvec(*sl, *cvec)?;
+                                        g.prefill_cached_with(ids, *sys, *keep, &mut between)
+                                    })]
                                 }
-                                (sl, Job::Image { p, embs, hashes, sys, keep, owner, .. }) => {
+                                (sl, Job::Image { p, embs, hashes, sys, keep, owner, gone, #[cfg(feature = "cvec")] cvec, .. }) => {
                                     g.use_slot(*sl);
                                     g.owner = *owner;
                                     g.conversation = None;
-                                    #[cfg(feature = "cvec")]
-                                    let r = g.set_slot_cvec(*sl, job_cvec(&adm[0].1)).and_then(|()| g.prefill_image_cached_with(p, embs, hashes, *sys, *keep, &mut between));
-                                    #[cfg(not(feature = "cvec"))]
-                                    let r = g.prefill_image_cached_with(p, embs, hashes, *sys, *keep, &mut between);
-                                    vec![r]
+                                    vec![serve::PrefillWatch::Flag(gone.clone()).run(|| {
+                                        #[cfg(feature = "cvec")]
+                                        g.set_slot_cvec(*sl, *cvec)?;
+                                        g.prefill_image_cached_with(p, embs, hashes, *sys, *keep, &mut between)
+                                    })]
                                 }
                                 _ => unreachable!(),
                             }
@@ -11759,8 +11867,8 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, mut l: Option<&mu
                     let prompt = rusting_strata::muse_glimmer::render(&req.messages, &req.tools, effort);
                     let images: Vec<String> = req.messages.iter().flat_map(|m| m.images.iter().cloned()).collect();
                     if images.is_empty() { return rusting_strata::muse_glimmer::count_prompt_tokens(l.tok, &prompt, &[]); }
-                    let mmproj = e.mmproj_for(&l.target.path);
-                    let mmproj = mmproj.as_deref().context("image input needs --mmproj")?;
+                    let path = e.media_path(&l.target.path, l.tok, &images)?;
+                    let mmproj = path.as_path();
                     let grids = media_grids(mmproj, &images, false)?.grids;
                     return rusting_strata::muse_glimmer::count_prompt_tokens(l.tok, &prompt, &grids);
                 }
@@ -11770,11 +11878,11 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, mut l: Option<&mu
                 let (prompt, _, _, _) = render_chat(tpl, l.jinja, l.jinja_template.as_deref(), &req, think, preserve)?;
                 let images: Vec<String> = req.messages.iter().flat_map(|m| m.images.iter().cloned()).collect();
                 Ok(if images.is_empty() { l.tok.encode(&prompt)?.len() } else {
-                    let mmproj = e.mmproj_for(&l.target.path);
-                    let mmproj = mmproj.as_deref().context("image input needs --mmproj")?;
+                    let path = e.media_path(&l.target.path, l.tok, &images)?;
+                    let mmproj = path.as_path();
                     let media = media_grids(mmproj, &images, false)?;
                     let input = ImageInput { grids: media.grids, embeddings: vec![], hashes: media.hashes };
-                    build_media_prompt(l.tok, &input, &media.stamps, &prompt)?.ids.len()
+                    build_media_prompt(l.tok, &input, &media.stamps, &images, &prompt)?.ids.len()
                 })
             });
             match n {
@@ -11871,6 +11979,11 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, mut l: Option<&mu
                         st.record(last);
                         Ok(())
                     }
+                    Err(err) if err.is::<serve::ClientGone>() => {
+                        st.finish_request();
+                        detail!("request {i}: client disconnected during prefill");
+                        Ok(())
+                    }
                     Err(err) => {
                         say!("request: {err:#}");
                         let b = serve::error_reply(&w, head_sent || req.head_out.get(), &err);
@@ -11904,16 +12017,16 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, mut l: Option<&mu
                     hist_ids = h?;
                     return Ok((None, None, ids?));
                 }
-                let mmproj = e.mmproj_for(&l.target.path);
-                let mmproj = mmproj.as_deref().context("image input needs --mmproj")?;
+                let path = e.media_path(&l.target.path, l.tok, &images)?;
+                let mmproj = path.as_path();
                 let media = media_grids(mmproj, &images, true)?;
                 let grid_only = ImageInput { grids: media.grids.clone(), embeddings: vec![], hashes: media.hashes.clone() };
-                let p = build_media_prompt(tok, &grid_only, &media.stamps, &prompt)?;
+                let p = build_media_prompt(tok, &grid_only, &media.stamps, &images, &prompt)?;
                 // The history's rows are kept for the next turn, as `chat` keeps its tokens (#143).
                 let history = render_history.clone();
                 let n_img: usize = req.messages[..n_hist].iter().map(|m| m.images.len()).sum();
                 let (first, first_stamps) = media.prefix(n_img);
-                let keep = build_media_prompt(tok, &first, first_stamps, &history).ok()
+                let keep = build_media_prompt(tok, &first, first_stamps, &images[..n_img], &history).ok()
                     .filter(|h| p.ids.starts_with(&h.ids)).map_or(0, |h| h.ids.len());
                 // Skip encoding images whose token spans are already in the KV prefix cache.
                 let cached_prefix = r.cached_image_prefix(&p.cache_keys(&media.hashes), keep);
@@ -12066,6 +12179,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, mut l: Option<&mu
                     None => r.chat(ids.clone(), &hist_ids,
                                    if system.is_empty() { &[] } else { &sys_ids }, &mut _live, effort_tag)?,
                 });
+                let run = || serve::PrefillWatch::socket(&w)?.run(run);
                 let (chat_ids, chat_logits, chat_cached) = if progress {
                     let first = chunk(json!({"role": "assistant", "content": null}), None);
                     serve::alive_progress(&w, live_prompt_len, first, run)
@@ -16667,6 +16781,14 @@ mod effort_levels_tests {
         assert_eq!(e("raon1", Template::Xml, None), ["none", "high"]);
     }
 
+    #[test]
+    fn minicpm_cli_keeps_media_inside_turn() {
+        let mark = rusting_strata::chat::IMAGE_MARK;
+        assert_eq!(super::minicpm_user("listen", 1, false), format!("{mark}listen"));
+        assert_eq!(super::minicpm_user("a<image>b", 1, false), format!("a{mark}b"));
+        assert_eq!(super::minicpm_user("watch", 0, true), "<video>watch");
+    }
+
     /// A video among the request's sources gets the ids `video_prompt` gives it, which follow mtmd: the text around the
     /// stamps is tokenized apart from them. Needs a tokenizer (`STRATA_QWEN4`).
     #[test]
@@ -16679,12 +16801,12 @@ mod effort_levels_tests {
         for (before, after) in [("<|im_start|>user\n", "\nWhat happens?<|im_end|>\n<|im_start|>assistant\n"), ("Describe it. ", " Thanks."), ("", "")] {
             let want = vision::video::video_prompt(&tok, before, &stamps, after, &[(10, 8); 3]).unwrap();
             let input = ImageInput { grids: vec![(10, 8); 3], embeddings: vec![], hashes: vec![] };
-            let got = build_media_prompt(&tok, &input, &[stamps.clone()], &format!("{before}{mark}{after}")).unwrap();
+            let got = build_media_prompt(&tok, &input, &[stamps.clone()], &[], &format!("{before}{mark}{after}")).unwrap();
             assert_eq!(got.ids, want.ids, "{before:?} {after:?}");
         }
         // An image beside it keeps its single span, and the order of the marks is the order of the sources.
         let input = ImageInput { grids: vec![(4, 4), (10, 8), (10, 8), (10, 8)], embeddings: vec![], hashes: vec![] };
-        let p = build_media_prompt(&tok, &input, &[vec![], stamps.clone()], &format!("a{mark}b{mark}c")).unwrap();
+        let p = build_media_prompt(&tok, &input, &[vec![], stamps.clone()], &[], &format!("a{mark}b{mark}c")).unwrap();
         assert_eq!(p.images.len(), 4);
         assert_eq!(p.images.iter().map(|s| s.n_tokens()).collect::<Vec<_>>(), [16, 80, 80, 80]);
     }

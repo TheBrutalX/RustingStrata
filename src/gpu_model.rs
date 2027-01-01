@@ -4452,6 +4452,7 @@ impl<'a> GpuModel<'a> {
             let stop = end.min(to) - span.start;
             if k < stop { py.boundary(self)?; }
             while k < stop {
+                crate::serve::check_prefill()?;
                 py.image_row_yield(self)?;
                 let j = span.start + k;
                 let n = self.prefill_image_rows(&e[k..stop], &p.positions[j..span.start + stop], &p.ids[j..span.start + stop])?;
@@ -4464,6 +4465,15 @@ impl<'a> GpuModel<'a> {
         }
         text(self, i, to, &mut logits, py)?;
         Ok(logits)
+    }
+
+    /// Append a projected audio row at the current text position.
+    pub fn step_audio(&mut self, row: &[f32], pad: u32) -> anyhow::Result<Vec<f32>> {
+        self.ensure_expert_caches_available()?;
+        self.check_stream_ready()?;
+        ensure!(row.len() == self.m.cfg.n_embd && (pad as usize) < self.m.cfg.n_vocab, "invalid audio embedding");
+        let p = self.pos as i32 + self.rope_offset;
+        self.stream_operation(|model| model.step_embed(row, [p; 4], pad))
     }
 
     /// `step` for an image token: `x` is its embedding (a projector row), `pos` its M-RoPE positions [t, y, x, z],
@@ -10716,22 +10726,24 @@ impl<'a> GpuModel<'a> {
                 Mixer::Attn { q, k, v, gate: Some(gate), o, kc, vc, .. } if c.arch == "minicpm5_moe" => {
                     ensure!(self.rows.is_empty() && self.rope_offset == 0 && !self.mrope && kw == 0,
                         "MiniCPM5 decode supports single-slot rows only (no --parallel slots, M-RoPE or windowed KV)");
-                    g.batch(&mut || {
-                        mv2(q, k, "qg", "kraw")?;
-                        mv(v, "h", ne, "v", kv)?;
-                        mv(gate, "h", ne, "q", nh * hd)
-                    })?;
-                    if use_rope {
-                        // Upstream used the scalar `rope_neox(.., c.rope_base)`; the fork's config carries a full
-                        // `RopeParams` plan (plain/linear/YaRN), so take the parameterized form with the same base.
-                        g.rope_neox_with_params(p("qg"), hd, nh, nh, c.n_rot, rope, &c.rope)?;
-                        g.rope_neox_with_params(p("kraw"), hd, nkv, nkv, c.n_rot, rope, &c.rope)?;
+                    if nt != 1 || !g.minicpm5_qkvg([q, k, v, gate], p("hq"), [p("q"), p("kraw"), p("v"), p("att")])? {
+                        g.batch(&mut || {
+                            mv2(k, v, "kraw", "v")?;
+                            mv2(q, gate, "q", "att")
+                        })?;
                     }
+                    // Once the gate has been packed into qg, its source can hold the attention result.
+                    // The fork's config carries a full `RopeParams` plan (plain/linear/YaRN); pass it through
+                    // the parameterized fused Q/K rotation (CUDA packs the gate when the plan is plain).
+                    let packed = use_rope && g.minicpm5_rope(p("q"), p("kraw"), p("att"), p("qg"), hd, nh, nkv, nt, c.n_rot, rope, &c.rope)?;
+                    let out = if packed { "att" } else { "qg" };
+                    let xq = if packed && g.gemv_input(o.ty) == crate::backend::GemvInput::Q8_32 { p("attq") } else { 0 };
                     g.kv_store(p("kraw"), p("v"), kc[self.cur].addr(), vc[self.cur].addr(), kv, nt, step, hd)?;
-                    g.attn_decode_q(p("qg"), kc[self.cur].addr(), vc[self.cur].addr(), 0, p("att"), p("attp"), step,
-                        nh, nkv, hd, 1.0 / (hd as f32).sqrt(), gq, nt, 0, 0, 0, 0, 0)?;
-                    g.sigmoid_mul(p("att"), p("q"), nt * nh * hd)?;
-                    mv(o, "att", nh * hd, "mix", ne)?;
+                    let aq = g.attn_decode_q(p("q"), kc[self.cur].addr(), vc[self.cur].addr(), if packed { p("qg") } else { 0 }, p(out), p("attp"), step,
+                        nh, nkv, hd, 1.0 / (hd as f32).sqrt(), gq, nt, xq, 0, 0, 0, 0)?;
+                    if !packed { g.sigmoid_mul(p(out), p("att"), nt * nh * hd)?; }
+                    if aq != 0 { g.gemvq(o, p(out), nh * hd, aq, p("mix"), ne, nt)?; }
+                    else { mv(o, out, nh * hd, "mix", ne)?; }
                 }
                 Mixer::Attn { q, k, v, qn, kn, o, kc, vc, qsa, .. } => {
                     let (qn, kn) = (qn.as_ref().context("missing Q normalization")?, kn.as_ref().context("missing K normalization")?);

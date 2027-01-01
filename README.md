@@ -4,14 +4,15 @@
 
 RustingStrata is a pure-Rust inference engine for GGUF models, built for MoE models that do not fit in VRAM. Experts
 that do not fit in VRAM run on the CPU at the same time as the GPU work. It runs on CUDA and Vulkan with no C++ build
-step and no ggml, and it has a chat page and an OpenAI-compatible server.
+step and no ggml for language inference. It has a chat page and an OpenAI-compatible server.
+[MiniCPM-o speech output](docs/MINICPM_VOICE.md) uses an optional native Token2Wav library.
 
 ## Supported models
 
 [Qwen3](docs/MODELS.md#qwen-models), [Qwen3-Next](docs/MODELS.md#qwen-models),
 [Qwen3.5/3.6](docs/MODELS.md#qwen-models), [Qwen3.8-Flash-Next](docs/MODELS.md#qwen-models),
 [Qwen4-35B-A3B](docs/MODELS.md#qwen4-35b-a3b-ud-q5_k_m-395-gb), [MiniCPM5](docs/MODELS.md#minicpm5-15b-a25b),
-[Mellum 2.1 Instruct](docs/MODELS.md#mellum-21-12b-a25b-instruct),
+[MiniCPM-o 5.5](docs/MODELS.md#minicpm-o-55), [Mellum 2.1 Instruct](docs/MODELS.md#mellum-21-12b-a25b-instruct),
 [SenseNova-Loop](docs/MODELS.md#sensenova-loop), [Recursive Flint](docs/MODELS.md#recursive-flint),
 [Inkling 2 Mini](docs/MODELS.md#inkling-2-mini-iq4_nl-176-gb),
 [NemoChonk Nano](docs/MODELS.md#nemochonk-nano-95b-a7b-iq2_m-35-gb-q4_k_m-59-gb-mxfp4-60-gb),
@@ -29,7 +30,7 @@ and [Muse Glimmer 1.5](docs/MODELS.md#muse-glimmer-15-30b).
 
 See the [model table](docs/MODELS.md#architectures) for GPU support, decoding options and limits per model.
 
-Version 1.9.4.
+Version 1.9.5.
 
 ## Numbers
 
@@ -218,6 +219,6 @@ and the GPU forward in `src/gpu_model.rs`. The GPU backends are `src/cuda/`, `sr
 
 ## License
 
-RustingStrata is released under the [RustingStrata License 1.0](LICENSE.md). You may use, modify and distribute it,
+RustingStrata is released under the [RustingStrata License 1.0 with an additional restriction on training by Anthropic](LICENSE.md). You may use, modify and distribute it,
 including for commercial services, as long as you keep the license and credit Vasyl Trefilov as the original author.
 You may not sell RustingStrata itself.

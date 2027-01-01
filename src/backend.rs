@@ -1068,6 +1068,16 @@ pub trait Backend: Send {
     fn rope_neox_with_params(&self, x: u64, stride: usize, heads: usize, per: usize, n_rot: usize, step: u64, rope: &RopeParams) -> anyhow::Result<()> {
         self.rope_pairs_with_params(x, stride, heads, per, n_rot, step, rope, 0, n_rot / 2)
     }
+    /// Optional single-token projections of one quantized row into Q, K, V and gate.
+    fn minicpm5_qkvg(&self, _w: [&GpuTensor; 4], _xq: u64, _out: [u64; 4]) -> anyhow::Result<bool> { Ok(false) }
+    /// Rotate Q/K in place. True means the gate was also packed into the second half
+    /// of each 2*hd head of packed, ready for the attention merge. `rope` is the fork's full
+    /// plain/linear/YaRN plan; backends without the fused pack fall back to the parameterized rotation.
+    fn minicpm5_rope(&self, q: u64, k: u64, _gate: u64, _packed: u64, hd: usize, nh: usize, nkv: usize, nt: usize, n_rot: usize, step: u64, rope: &RopeParams) -> anyhow::Result<bool> {
+        self.rope_neox_with_params(q, hd, nt * nh, nh, n_rot, step, rope)?;
+        self.rope_neox_with_params(k, hd, nt * nkv, nkv, n_rot, step, rope)?;
+        Ok(false)
+    }
     /// Upstream-compatible scalar `rope_pairs`: pairs `lo..hi` of plain RoPE with `base`.
     fn rope_pairs(&self, x: u64, stride: usize, heads: usize, per: usize, n_rot: usize, step: u64, base: f32, lo: usize, hi: usize) -> anyhow::Result<()> {
         self.rope_pairs_with_params(x, stride, heads, per, n_rot, step, &RopeParams::plain(base, n_rot), lo, hi)
