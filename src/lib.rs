@@ -38,6 +38,7 @@ pub mod serve;
 pub mod chat;
 pub mod jinja;
 pub mod vision;
+pub mod speech;
 pub mod hf;
 pub mod update;
 pub mod mcp;

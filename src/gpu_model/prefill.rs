@@ -480,7 +480,8 @@ impl GpuModel<'_> {
     /// with, from its current position on), a context checkpoint is taken at each chunk boundary whose position
     /// reaches `ck_next` (`checkpoint_due`), before the chunk runs.
     fn prefill_with_ckpt(&mut self, tokens: &[u32], prompt: Option<&[u32]>, between: &mut dyn FnMut(&mut Self) -> anyhow::Result<()>) -> anyhow::Result<Vec<f32>> {
-        let short = |s: &mut Self| { let r = s.step_all_inner(tokens); crate::term::prefilled(tokens.len()); r };
+        crate::serve::check_prefill()?;
+        let short = |s: &mut Self| { let logits = s.step_all_inner(tokens)?; crate::term::prefilled(tokens.len()); Ok(logits) };
         if self.pf_missing() {
             if let Some((min, _)) = self.pf_chunk_bounds() {
                 if let Err(e) = self.pf_set(min) { crate::say!("prefill buffer: {e:#}; the prompt goes through the decode step"); }
@@ -526,7 +527,12 @@ impl GpuModel<'_> {
                     // from or the one the end of the history saves. Taken before `between`, which may end the
                     // prefill early: the checkpoint of the last completed boundary stays for the next attempt.
                     if let Some(prompt) = prompt { self.checkpoint_due(prompt)?; }
-                    let cur = self.cur; between(self)?; self.use_slot(cur);
+                    crate::serve::check_prefill()?;
+                    let cur = self.cur;
+                    let result = between(self);
+                    self.use_slot(cur);
+                    result?;
+                    crate::serve::check_prefill()?;
                 }
                 self.kv_room(ch.len())?;
                 self.prefill_chunk(ch, None, None)?;
@@ -652,6 +658,8 @@ impl GpuModel<'_> {
             }
             let mut r = Ok(());
             for (ci, ch) in tokens.chunks(chunk).enumerate() {
+                // Close the input and drain already submitted chunks before reattaching the parts.
+                if let Err(e) = crate::serve::check_prefill() { r = Err(e); break; }
                 match send_chunk(|out| self.prefill_chunk_to(ch, None, None, Some(out)), ci, head_free.as_ref(), &head_tx) {
                     Err(e) => { r = Err(e); break; }
                     Ok(false) => break,
@@ -1075,7 +1083,15 @@ impl GpuModel<'_> {
     /// jobs' slots are reset (as before); a per-job admission failure leaves the healthy jobs/contexts untouched.
     pub fn prefill_slots(&mut self, jobs: &[(usize, u64, Option<&str>, &[u32], usize, usize)], between: &mut dyn FnMut(&mut Self) -> anyhow::Result<()>)
         -> anyhow::Result<Vec<anyhow::Result<(Vec<f32>, usize)>>> {
-        let r = self.prefill_slots_run(jobs, between);
+        self.prefill_slots_cancellable(jobs, between, &|_| false)
+    }
+
+    /// The callback takes the job index. A dropped client loses only its own slot,
+    /// even when the same forward also contains the end of another prompt.
+    pub fn prefill_slots_cancellable(&mut self, jobs: &[(usize, u64, Option<&str>, &[u32], usize, usize)],
+        between: &mut dyn FnMut(&mut Self) -> anyhow::Result<()>, cancelled: &dyn Fn(usize) -> bool)
+        -> anyhow::Result<Vec<anyhow::Result<(Vec<f32>, usize)>>> {
+        let r = self.prefill_slots_run(jobs, between, cancelled);
         for j in jobs { self.kv_clear_request(j.0); }
         match r {
             Ok(v) => Ok(v),
@@ -1086,7 +1102,8 @@ impl GpuModel<'_> {
         }
     }
 
-    fn prefill_slots_run(&mut self, jobs: &[(usize, u64, Option<&str>, &[u32], usize, usize)], between: &mut dyn FnMut(&mut Self) -> anyhow::Result<()>)
+    fn prefill_slots_run(&mut self, jobs: &[(usize, u64, Option<&str>, &[u32], usize, usize)],
+        between: &mut dyn FnMut(&mut Self) -> anyhow::Result<()>, cancelled: &dyn Fn(usize) -> bool)
         -> anyhow::Result<Vec<anyhow::Result<(Vec<f32>, usize)>>> {
         self.ensure_expert_caches_available()?;
         use crate::backend::ATT_SPLITS;
@@ -1160,9 +1177,19 @@ impl GpuModel<'_> {
         self.use_slot(jobs[*admitted.last().unwrap()].0);
         // The attention partials hold `cap` rows at ATT_SPLITS splits; short prompts need fewer splits a row.
         let splits = admitted.iter().map(|&ji| jobs[ji].3.len()).max().unwrap().div_ceil(256).clamp(1, ATT_SPLITS);
-        let (mut out, mut first) = (vec![], true);
+        let mut out = vec![None; self.slots()];
+        let mut dropped = vec![false; self.slots()];
+        let mut filtered = Vec::new();
+        let mut first = true;
         for (p, rows) in phases.iter().enumerate() {
             for ch in rows.chunks(max.min(cap * ATT_SPLITS / splits)) {
+                for (i, job) in jobs.iter().enumerate() { dropped[job.0] |= cancelled(i); }
+                let ch = if ch.iter().any(|r| dropped[r.0]) {
+                    filtered.clear();
+                    filtered.extend(ch.iter().copied().filter(|r| !dropped[r.0]));
+                    if filtered.is_empty() { continue; }
+                    &filtered[..]
+                } else { ch };
                 if !first {
                     let cur = self.cur;
                     let r = between(self);
@@ -1170,12 +1197,13 @@ impl GpuModel<'_> {
                     r?;
                 }
                 first = false;
-                out.extend(self.batch_rows(ch, false)?);
+                let logits = self.batch_rows(ch, false)?;
                 // Each slot's last prompt row stays in the tail slab only until the next `batch_rows` overwrites it:
                 // keep it for the slot's first MTP draft pass (`--parallel` interleaves the slots).
                 for (r, &(sl, _, last)) in ch.iter().enumerate() {
                     if last { self.stash_prefill_row(sl, r)?; }
                 }
+                for (row, (_, l)) in ch.iter().filter(|r| r.2).zip(logits) { out[row.0] = Some(l); }
                 if self.ck_max > 0 {
                     // Each prompt whose position passed its next checkpoint in this forward gets it, on its own slot,
                     // as `prefill_cached` does at a chunk boundary; not at `sys` or `keep`, where the phase's stash or
@@ -1198,7 +1226,7 @@ impl GpuModel<'_> {
             for &ji in &admitted {
                 let &(sl, owner, conversation, tokens, sys, keep) = &jobs[ji];
                 let at = if p == 0 { sys } else { keep };
-                if !rows.iter().any(|r| r.0 == sl) { continue; }
+                if dropped[sl] || !rows.iter().any(|r| r.0 == sl) { continue; }
                 self.use_slot(sl);
                 self.owner = owner;
                 self.conversation = conversation.map(str::to_string);
@@ -1212,8 +1240,10 @@ impl GpuModel<'_> {
             }
         }
         // The live sequence each slot now holds belongs to the scope of the job that prefilled it.
+        // A cancelled job is reset below and keeps no scope.
         for &ji in &admitted {
             let &(sl, owner, conversation, _, _, _) = &jobs[ji];
+            if dropped[sl] { continue; }
             self.use_slot(sl);
             self.owner = owner;
             self.conversation = conversation.map(str::to_string);
@@ -1225,15 +1255,22 @@ impl GpuModel<'_> {
         // speculative path falls back to MTP only.
         for &ji in &admitted {
             let &(sl, _, _, tokens, _, _) = &jobs[ji];
+            if dropped[sl] { continue; }
             self.use_slot(sl);
             if let Some(ng) = self.ngram.as_mut() { ng.begin(tokens); }
         }
-        let out: Vec<(Vec<f32>, usize)> = out.into_iter()
-            .zip(reused.iter().map(|&(_, n)| n))
-            .map(|((_, l), n)| (l, n))
-            .collect();
-        for ((l, n), &ji) in out.into_iter().zip(&admitted) {
-            results[ji] = Some(Ok((l, n)));
+        for &(ji, n) in &reused {
+            let sl = jobs[ji].0;
+            if dropped[sl] {
+                // Dense slots register their saved prefix before the first forward.
+                // Discard it because its KV rows may never have been written.
+                self.use_slot(sl);
+                self.reset()?;
+                results[ji] = Some(Err(crate::serve::ClientGone.into()));
+            } else {
+                let l = out[sl].take().context("missing prompt logits")?;
+                results[ji] = Some(Ok((l, n)));
+            }
         }
         Ok(results.into_iter().map(|r| r.expect("every job was resolved")).collect())
     }
@@ -1246,6 +1283,7 @@ impl GpuModel<'_> {
             // start (as below), then the rows of the chunk.
             let mut last = 0;
             for ch in tokens.chunks(self.tmax()) {
+                crate::serve::check_prefill()?;
                 let fill = self.mtp_synced();
                 if fill && self.pos > 0 { let r = self.row_ptr(last); self.mtp_run(&ch[..1], r, false)?; }
                 logits = self.verify(ch)?.pop().unwrap();
@@ -1255,6 +1293,7 @@ impl GpuModel<'_> {
             return Ok(logits);
         }
         for &t in tokens {
+            crate::serve::check_prefill()?;
             // The draft head's entry for `t` pairs it with the hidden state of the token before (row 0 of `x`).
             if self.pos > 0 && self.mtp_synced() { let r = self.row_ptr(0); self.mtp_run(&[t], r, false)?; }
             logits = self.step(t)?;
@@ -2963,6 +3002,50 @@ mod tests {
         assert!(split_cpu_experts(&mut missed, &off, &[], 0.02, true, true).is_empty());
         assert_eq!(split_cpu_experts(&mut missed, &off, &[], 0.02, false, true), [0]);
         assert_eq!(missed, [1]);
+    }
+
+    #[test]
+    fn cancelled_prefill_stops_at_boundary_and_slot_can_retry() {
+        let path = write_tiny_qwen3_gguf("cancel_prompt");
+        let gg = Gguf::open(&path.0).unwrap();
+        let m = Model::load(&gg).unwrap();
+        let mut g = GpuModel::load_slots(&m, StubBackend::new(), 128, 4, 0, 5).unwrap();
+        let ids: Vec<u32> = (0..100).map(|i| i % 16).collect();
+        let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let result = crate::serve::PrefillWatch::Flag(flag.clone()).run(|| {
+            g.prefill_cached_with(&ids, 0, 99, &mut |_| {
+                flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                Ok(())
+            })
+        });
+        assert!(result.unwrap_err().is::<crate::serve::ClientGone>());
+        assert!((1..99).contains(&g.slot_position(0)));
+        assert!(g.slot_saved(0).0.is_empty());
+        // The fork's live-prefix reuse resumes the tokens completed before the cancellation.
+        let resumed = g.slot_position(0);
+        assert_eq!(g.prefill_cached(&ids, 0, 99).unwrap().1, resumed);
+        assert_eq!(g.slot_position(0), ids.len());
+    }
+
+    #[test]
+    fn cancelled_prefill_in_a_batch_does_not_cancel_its_neighbor() {
+        let path = write_tiny_qwen3_gguf("cancel_batch");
+        let gg = Gguf::open(&path.0).unwrap();
+        let m = Model::load(&gg).unwrap();
+        let mut g = GpuModel::load_slots(&m, StubBackend::new(), 128, 4, 0, 5).unwrap();
+        let ids: Vec<u32> = (0..100).map(|i| i % 16).collect();
+        let jobs = [(1, 1, None, &ids[..], 0, 99), (0, 2, None, &ids[..], 0, 99)];
+        let cancel = std::cell::Cell::new(false);
+        let result = g.prefill_slots_cancellable(&jobs, &mut |_| { cancel.set(true); Ok(()) },
+            &|i| i == 0 && cancel.get()).unwrap();
+        assert!(result[0].as_ref().unwrap_err().is::<crate::serve::ClientGone>());
+        assert_eq!(g.slot_position(1), 0);
+        assert!(g.slot_saved(1).0.is_empty());
+        assert!(!result[1].as_ref().unwrap().0.is_empty());
+        assert_eq!(g.slot_position(0), ids.len());
+        assert_eq!(g.slot_saved(0).0, &ids[..99]);
+        g.use_slot(1);
+        assert_eq!(g.prefill_cached(&ids, 0, 99).unwrap().1, 0);
     }
 
     /// An error from `between` (a card that failed for good while other slots decoded) ends a batched prompt at once.

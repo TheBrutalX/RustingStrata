@@ -135,6 +135,29 @@ key. Without keys they answer only requests from the same computer that name it 
 and carry no proxy header (`Forwarded`, `X-Forwarded-*`, `X-Real-IP`). Behind a reverse proxy or a tunnel always set
 `--api-key`: a proxy that adds no such header looks like a local browser.
 
+### Chat appearance
+
+Open **Settings → Appearance** or click the palette icon in the sidebar. Purple is the default for new browsers.
+Choose purple, green, blue, dark, white or orange, or enable **Follow the model** to switch colors automatically.
+You can also change the message text size, turn on the multicolor status bar, or hide the welcome illustration.
+Turn off **Animate the welcome scene** to keep the planet still. If your device requests reduced motion,
+the scene stays still automatically.
+These preferences stay in your browser.
+
+Use the model picker beside the message box to switch models. **Settings → Models** lets you download a model
+or load a local GGUF.
+
+### Chat attachments and workspace files
+
+Use **Attach**, paste, or drop files into the chat to include them in your next message. UTF-8 text and code
+(up to 256 KB each) count toward the model's context. Images need a vision model. A message accepts up to
+12 attachments including up to four images, with a combined limit of 5 MB. You can remove attachments before sending.
+
+Open **Files** to create, upload, filter, edit or download workspace files before the first message. This works
+without Docker. Drop files into the panel to store them on the server (32 MB each). To share a supported file
+with the model, open it and choose **Attach**. Tools can also read workspace files when enabled.
+Workspace access follows the same key and local access rules as the MCP routes above.
+
 ### Run commands
 
 The model can run shell commands and keep files for each chat. Each command runs in a new Docker container, so Docker
@@ -183,6 +206,7 @@ settings: ctx 32768, kv q8, chunk 2048 (calibration), mtp 1 (preset), short 32 (
 | `--device LIST` | `0` | GPU index, or several. See [Several GPUs](#several-gpus). |
 | `--fast-cpu` | off | Without `--gpu`: a faster CPU path, for a machine without a usable GPU. |
 | `--threads N` | calibrated, else the cores | CPU threads for expert work. `--gpu` and `--fast-cpu` runs count physical cores (Linux, Windows and macOS), other runs logical ones. |
+| `--audio PATH` | off | Attach a mono 16 kHz PCM16 WAV to `chat` or `generate` with [MiniCPM-o 5.5](MODELS.md#minicpm-o-55). For spoken output see [voice](MINICPM_VOICE.md). |
 | `--mmproj PATH` | an `mmproj*.gguf` next to the model | Projector for image input. See [VISION.md](VISION.md). |
 | `--lora PATH:SCALE` | none | LoRA adapter at run time. See [LORA.md](LORA.md). |
 | `--ple FILE` | below | Qwen3.8 Flash-Next: the GGUF with the n-gram table. Or `STRATA_PLE`. |
@@ -682,6 +706,10 @@ only for the same triple, and the NVRTC version/architecture guards still apply.
 rename, so parallel processes cannot read a partial cubin.
 
 ## Server API
+
+The chat page's **Stop** button closes the request. API clients can also disconnect during prefill.
+The server checks between chunks and skips the rest of the prompt. Work already submitted to the GPU
+can still finish. If you use a reverse proxy, it needs to forward client disconnects to the server.
 
 ```bash
 curl http://127.0.0.1:8080/v1/chat/completions -H "Content-Type: application/json" \

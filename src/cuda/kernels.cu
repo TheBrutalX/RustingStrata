@@ -9174,22 +9174,23 @@ extern "C" __global__ void attn_merge(const float* part, const float* qg, float*
 // i = lane + 32 r).
 #define TOPK_R 16
 // MiniCPM5 ranks sigmoid(logit)+bias but combines experts with sigmoid(logit), without the bias.
-__device__ void minicpm5_topk_warp(const float* p, const float* bias, int n, int k, float extra_scale, int lane, int& id, float& w) {
-    float prob[TOPK_R], score[TOPK_R];
-    for (int r = 0; r < TOPK_R; r++) {
+template<int R>
+__device__ void minicpm5_select(const float* p, const float* bias, int n, int k, float extra_scale, int lane, int& id, float& w) {
+    float prob[R];
+    unsigned keys[R];
+    for (int r = 0; r < R; r++) {
         int i = lane + 32 * r;
         prob[r] = i < n ? 1.0f / (1.0f + expf(-p[i])) : 0.0f;
-        score[r] = i < n ? prob[r] + bias[i] : -INFINITY;
+        keys[r] = i < n ? ink_f2key(prob[r] + bias[i]) : 0;
     }
-    unsigned taken = 0;
     float sum = 0.0f, mine = 0.0f;
     id = 0;
     for (int j = 0; j < k; j++) {
         unsigned bk = 0, bi = 0xffffffffu;
-        for (int r = 0; r < TOPK_R; r++) {
+        for (int r = 0; r < R; r++) {
             unsigned i = lane + 32 * r;
-            unsigned key = ink_f2key(score[r]);
-            if (i < n && !(taken >> r & 1) && key > bk) { bk = key; bi = i; }
+            unsigned key = keys[r];
+            if (key > bk) { bk = key; bi = i; }
         }
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
         unsigned mk = warp_max_u(bk);
@@ -9199,7 +9200,11 @@ __device__ void minicpm5_topk_warp(const float* p, const float* bias, int n, int
         bi = __reduce_min_sync(0xffffffff, bk == mk ? bi : 0xffffffffu);
 #endif
         float selected = 0.0f;
-        if ((bi & 31) == lane) { taken |= 1u << (bi >> 5); selected = prob[bi >> 5]; }
+        // Keep the five candidates per lane in registers. A zero key cannot win.
+#pragma unroll
+        for (int r = 0; r < R; r++) {
+            if (bi == lane + 32 * r) { keys[r] = 0; selected = prob[r]; }
+        }
         selected = __shfl_sync(0xffffffff, selected, bi & 31);
         if (lane == j) { id = bi; mine = selected; }
         sum += selected;
@@ -9207,6 +9212,11 @@ __device__ void minicpm5_topk_warp(const float* p, const float* bias, int n, int
     float scale = 1.0f / fmaxf(sum, 6.103515625e-5f);
     if (extra_scale != 0.0f) scale *= extra_scale;
     w = mine * scale;
+}
+
+__device__ void minicpm5_topk_warp(const float* p, const float* bias, int n, int k, float extra_scale, int lane, int& id, float& w) {
+    if (n == 160) minicpm5_select<5>(p, bias, 160, k, extra_scale, lane, id, w);
+    else minicpm5_select<TOPK_R>(p, bias, n, k, extra_scale, lane, id, w);
 }
 
 extern "C" __global__ void minicpm5_sigmoid_mul(float* x, const float* gate, int n) {
@@ -9764,13 +9774,13 @@ __device__ __forceinline__ bool qsa_bit(const unsigned* qm, int mw, int t, int k
 // PAGED: kc/vc are the layer's pool bases and each key position resolves through the page table to a pool slot
 // (>= 0) or the ring slab (-1 - ring) — the physical position feeds the same flat phys * kvd + kvh * HD addressing
 // (paged_kv_row's math); a separate instantiation, so the contiguous codegen is untouched.
-template <int HD, bool PAGED = false>
+template <int HD, bool PAGED = false, int BQ = FA_BQ_FOR(HD)>
 __device__ __forceinline__ void attn_prefill_t(const float* q, const u16* kc, const u16* vc, const float* qg, float* out,
                                                const int* step, int T, int nh, int nkv, float scale, const unsigned* qm, int mw,
                                                const float* sink, int win, int ts,
                                                const u16* ring_k, const u16* ring_v, const int* page_table, int page_size) {
     constexpr int PQ = HD + 8;
-    constexpr int FA_BQL = FA_BQ_FOR(HD);
+    constexpr int FA_BQL = BQ;
     constexpr int FA_BKL = FA_BK_FOR(HD);
     constexpr int FA_WARPS = FA_BQL / 16;
     constexpr int FA_THREADS = FA_WARPS * 32;
@@ -10581,6 +10591,16 @@ __device__ void attn_prefill_llama(const float* q, const u16* kc, const u16* vc,
         else attn_prefill_t<HD>(q, kc, vc, qg, out, step, T, nh, nkv, scale, qm, mw, sink, win, ts, nullptr, nullptr, nullptr, 0); \
     }
 DEF_FA(64) DEF_FA(128) DEF_FA(256)
+
+// Double the number of queries sharing each K/V tile on Ampere and newer.
+// The key order and each warp's 16-row computation stay unchanged.
+#if __CUDA_ARCH__ >= 800 && K_MODE == 0 && V_MODE == 0
+extern "C" __global__ void __launch_bounds__(256) attn_wide_256(const float* q, const u16* kc, const u16* vc,
+        const float* qg, float* out, const int* step, int T, int nh, int nkv, float scale) {
+    attn_prefill_t<256, false, 128>(q, kc, vc, qg, out, step, T, nh, nkv, scale,
+        nullptr, 0, nullptr, 0, 0, nullptr, nullptr, nullptr, 0);
+}
+#endif
 
 // The paged prefill entries: kc/vc are the layer's pool bases, each key position resolving through the page table
 // (attn_prefill_t's PAGED instantiation); the QSA mask, sink and window are attn_prefill_'s. Llama numerics are not
@@ -13509,4 +13529,66 @@ extern "C" __global__ void moe_f8_col(const GemmTile* tiles, const u8* x, const 
                                       int nk, int act, float lim) { moef8_t<128, true>(tiles, x, s, xrow, y, xs, ys, rows, nk, act, lim); }
 extern "C" __global__ void moe_f8_256_col(const GemmTile* tiles, const u8* x, const float* s, const int* xrow, float* y, int xs, int ys, int rows,
                                           int nk, int act, float lim) { moef8_t<256, true>(tiles, x, s, xrow, y, xs, ys, rows, nk, act, lim); }
+#endif
+
+#if !STRATA_HIP
+// One block per head. The frequency table is shared by every layer in a graph.
+extern "C" __global__ void rope_neox_qk(float* q, float* k, int hd, int nh, int nkv, int nr, const float* gate, float* packed,
+                                        const int* step, float base, const double* fr) {
+    int t = blockIdx.x, h = blockIdx.y, i = threadIdx.x;
+    float* x = h < nh ? q + (size_t)(t * nh + h) * hd : k + (size_t)(t * nkv + h - nh) * hd;
+    // Pack the independent gate into the layout already consumed by attn_merge.
+    if (h < nh) {
+        int row = t * nh + h;
+        for (int d = i; d < hd; d += blockDim.x)
+            packed[(2 * row + 1) * hd + d] = gate[row * hd + d];
+    }
+    double theta = (double)(step[0] + t) * (fr ? fr[i] : rope_f_yarn(base, i, nr, 1.0f, 0.0f, 0.0f, 0.0f));
+    float a = x[i], b = x[i + nr / 2], s = (float)sin(theta), c = (float)cos(theta);
+    x[i] = a * c - b * s;
+    x[i + nr / 2] = a * s + b * c;
+}
+
+// Prequantized Q8_32 input. Keep the same per-lane superblock order and warp reduction.
+#define CPM_MV(NAME,T,SBB,ROWS,COLS,NR,XG) \
+extern "C" __global__ void NAME(const u8* w, const int* ids, long long stride, float* y, \
+                                long long w2, long long y2, const signed char* xq) { \
+    int k = blockIdx.y, e = ids[k], t = k / XG; \
+    if (e < 0) return; \
+    int row = blockIdx.x * (4 * NR) + threadIdx.x / 32; \
+    constexpr int rb = COLS / 256 * SBB; \
+    const u8* we = w + e * stride + blockIdx.z * w2 + row * rb; \
+    float* out = (float*)((char*)y + blockIdx.z * y2) + k * ROWS; \
+    const float* scales = (const float*)(xq + (16 / XG) * COLS) + t * (COLS / 32); \
+    gemv_rows_q<T, SBB, false, QS<T>, NR>(we, rb, 4, xq + t * COLS, scales, out, row, COLS); \
+}
+CPM_MV(cpm_gu, 12, 144, 512, 2048, 2, 16)
+CPM_MV(cpm_d4, 12, 144, 2048, 512, 4, 1)
+CPM_MV(cpm_d6, 14, 210, 2048, 512, 4, 1)
+#undef CPM_MV
+
+// One grid for the four projections. The small K/V matrices occupy just
+// their own rows, even when V is quantized differently from the others.
+extern "C" __global__ void cpm_qkvg(const u8* q, const u8* k, const u8* v, const u8* gate,
+                                  float* qo, float* ko, float* vo, float* go, const signed char* xq, int v6) {
+    int r = blockIdx.x * 4 + threadIdx.x / 32;
+    const float* d = (const float*)(xq + 2048);
+    if (r >= 8448 && v6) {
+        r -= 8448;
+        gemv_row_q<14, 210, false>(v + r * (8 * 210), xq, d, vo, r, 2048);
+        return;
+    }
+    const u8* w;
+    float* out;
+    if (r < 4096) { w = q; out = qo; }
+    else if (r < 8192) { w = gate; out = go; r -= 4096; }
+    else if (r < 8448) { w = k; out = ko; r -= 8192; }
+    else { w = v; out = vo; r -= 8448; }
+    gemv_row_q<12, 144, false>(w + r * (8 * 144), xq, d, out, r, 2048);
+}
+
+extern "C" __global__ void cpm_out(const u8* w, const signed char* xq, float* y, float scale) {
+    int r = blockIdx.x * 4 + threadIdx.x / 32;
+    gemv_row_q<12, 144, false>(w + r * (16 * 144), xq, (const float*)(xq + 4096), y, r, 4096, scale);
+}
 #endif
