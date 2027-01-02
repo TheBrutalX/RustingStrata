@@ -976,7 +976,7 @@ dependencies = [
 
 [[package]]
 name = "rusting_strata"
-version = "1.9.5"
+version = "1.9.6"
 dependencies = [
  "anyhow",
  "ash",
@@ -997,6 +997,7 @@ dependencies = [
  "objc2-metal",
  "percent-encoding",
  "rayon",
+ "ring",
  "serde",
  "serde_json",
  "socket2",

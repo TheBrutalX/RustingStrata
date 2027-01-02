@@ -1,6 +1,8 @@
 //! GPU decode forward for the architectures in `config::arch`. Routed experts resident in the expert cache run on the GPU; the
 //! rest run on the CPU (`cpu_moe`) while the GPU computes hits and the shared expert. Mirrors `model.rs`.
 
+pub mod qwen4_codec;
+pub mod kvbits;
 use crate::config::LayerKind;
 use crate::cpu_worker::{CpuWorker, TMAX};
 
@@ -1697,6 +1699,8 @@ pub struct GpuModel<'a> {
     /// `STRATA_KV_HOST` prefill: VRAM copies of one host layer's K and V cache (see `load_part`).
     kv_stage: Option<(Buf, Buf)>,
     pub gpu: Box<dyn Backend>,
+    kvbits: Option<Box<kvbits::Cache>>,
+    qwen4_direct: Option<Box<qwen4_codec::shared::Direct>>,
     layers: Vec<Layer>,
     output_norm: Option<GpuTensor>,
     /// Hyper-connection read before the head (qwen4exp, in place of output_norm).
@@ -2718,11 +2722,11 @@ impl<'a> GpuModel<'a> {
     /// `load_part` with the verify snapshots of n-gram drafts on or off (`snap`) instead of `STRATA_SPEC_SNAP`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn load_part_snap(m: &'a Model<'a>, gpu: Box<dyn Backend>, ctx: usize, chunk: usize, vram_margin: usize, k: usize, range: std::ops::Range<usize>, ns: usize, unified: bool, auto: Option<(usize, usize)>, snap: bool) -> anyhow::Result<GpuModel<'a>> {
-        Self::load_part_with_placement(m, gpu, ctx, chunk, vram_margin, k, range, ns, unified, auto, snap, None, None)
+        Self::load_part_with_placement(m, gpu, ctx, chunk, vram_margin, k, range, ns, unified, auto, snap, None, None, None)
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn load_part_with_placement(m: &'a Model<'a>, gpu: Box<dyn Backend>, ctx: usize, chunk: usize, vram_margin: usize, k: usize, range: std::ops::Range<usize>, ns: usize, unified: bool, auto: Option<(usize, usize)>, snap: bool, stream_spec: Option<(DensePlacementPlan, WeightStreamConfig)>, host_cap: Option<u64>) -> anyhow::Result<GpuModel<'a>> {
+    fn load_part_with_placement(m: &'a Model<'a>, gpu: Box<dyn Backend>, ctx: usize, chunk: usize, vram_margin: usize, k: usize, range: std::ops::Range<usize>, ns: usize, unified: bool, auto: Option<(usize, usize)>, snap: bool, stream_spec: Option<(DensePlacementPlan, WeightStreamConfig)>, host_cap: Option<u64>, prefill_kv: Option<kvbits::PrefillKv>) -> anyhow::Result<GpuModel<'a>> {
         let stream_resident = stream_spec.as_ref().map(|(plan, _)| plan.fully_resident_layer_count(m));
         let placement_guard = stream_spec.as_ref().map(|(plan, _)| plan.clone());
         ensure!((1..=255).contains(&ns), "--parallel {ns}: 1 to 255 slots");
@@ -3033,8 +3037,12 @@ impl<'a> GpuModel<'a> {
                     // The paged pool holds these layers' KV instead (kvrt Some): the contiguous caches stay empty.
                     // The paged MTP head (head_paged: layer n_layer rides the pool as the last logical layer) empties
                     // too; an unpaged head (no --kv-stream, EAGLE3, host-KV, turbo) keeps its contiguous cache.
-                    kc: if paged_kv && (il < c.n_layer || head_paged) { vec![] } else { (0..ns).map(|_| if head { gpu.alloc(gpu.kv_words(kv0 * kv, c.head_dim) * 2) } else { kv_alloc(gpu.as_ref(), il, gpu.kv_words(kv0 * kv, c.head_dim) * 2, cpu_reads) }).collect::<anyhow::Result<_>>()? },
-                    vc: if paged_kv && (il < c.n_layer || head_paged) { vec![] } else { (0..ns).map(|_| if head { gpu.alloc(gpu.kv_words_v(kv0 * kv, c.head_dim) * 2) } else { kv_alloc(gpu.as_ref(), il, gpu.kv_words_v(kv0 * kv, c.head_dim) * 2, cpu_reads) }).collect::<anyhow::Result<_>>()? },
+                    kc: if let Some(buf) = &prefill_kv {
+                        vec![buf.view(il, 0, ctx * kv * 2)?]
+                    } else if paged_kv && (il < c.n_layer || head_paged) { vec![] } else { (0..ns).map(|_| if head { gpu.alloc(gpu.kv_words(kv0 * kv, c.head_dim) * 2) } else { kv_alloc(gpu.as_ref(), il, gpu.kv_words(kv0 * kv, c.head_dim) * 2, cpu_reads) }).collect::<anyhow::Result<_>>()? },
+                    vc: if let Some(buf) = &prefill_kv {
+                        vec![buf.view(il, 1, ctx * kv * 2)?]
+                    } else if paged_kv && (il < c.n_layer || head_paged) { vec![] } else { (0..ns).map(|_| if head { gpu.alloc(gpu.kv_words_v(kv0 * kv, c.head_dim) * 2) } else { kv_alloc(gpu.as_ref(), il, gpu.kv_words_v(kv0 * kv, c.head_dim) * 2, cpu_reads) }).collect::<anyhow::Result<_>>()? },
                     qsa: if qsa_layer {
                         Some(Qsa {
                             kp: lt_mat(il, "indexer.k_proj.weight")?, qp: lt_mat(il, "indexer.q_proj.weight")?,
@@ -3728,6 +3736,8 @@ impl<'a> GpuModel<'a> {
             kv_stage.as_ref(),
             crate::host_attn::on_host,
         );
+        // measure_kv_usage skips views. Count the dedicated prefill owner once.
+        if let Some(slab) = &prefill_kv { kv_usage.device_bytes += slab.slab.len(); }
         if let Some(rt) = &kvrt {
             kv_usage.paged_device_bytes = paged_pool_bytes(&rt.pool.layout);
             kv_usage.paged_host_bytes = rt.pool.layout.host_bytes();
@@ -3999,7 +4009,7 @@ impl<'a> GpuModel<'a> {
         let short = if dense_stream.is_some() && chunk > 0 { 2 } else { 32 };
         let card = gpu.card_id();
         let model = GpuModel {
-            m, _expert_reg: expert_reg, worker, _held: held, kv_stage, gpu, layers, output_norm, output_hc, output, ple_ring, qsa,
+            m, kvbits: None, qwen4_direct: None, _expert_reg: expert_reg, worker, _held: held, kv_stage, gpu, layers, output_norm, output_hc, output, ple_ring, qsa,
             ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]),
             bufs, x, logits, amax, ids, slots, step_buf, ple_step, rope_buf, rope_offset: 0,
             mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None,
@@ -10771,7 +10781,16 @@ impl<'a> GpuModel<'a> {
                     } else {
                         g.batch(&mut || { mv2(q, k, "qg", "kraw")?; mv(v, "h", ne, "v", kv) })?;
                     }
-                    if !self.rows.is_empty() {
+                    if let Some(cache) = &self.kvbits && cache.base > 0 {
+                        // Only the single-sequence KVBits wrapper can install this cache.
+                        ensure!(nt == 1 && !kv_only && self.rows.is_empty(), "KVBits expects single-token decode");
+                        g.rms_norm(p("qg"), hd, qn.ptr, p("q"), hd, hd, nh, eps)?;
+                        g.rms_norm(p("kraw"), hd, kn.ptr, p("k"), hd, hd, nkv, eps)?;
+                        g.rope_neox(p("q"), hd, nh, nh, c.n_rot, step, c.rope_base)?;
+                        g.rope_neox(p("k"), hd, nkv, nkv, c.n_rot, step, c.rope_base)?;
+                        cache.attend(il, p("q"), p("k"), p("v"), kc[0].addr(), vc[0].addr(), p("att"), step)?;
+                        mv(o, rot("att", nh * hd, 0)?, nh * hd, "mix", ne)?;
+                    } else if !self.rows.is_empty() {
                         // One token per slot (`step_rows`): each row reads and extends its own slot's KV.
                         let at = |n: &str, r: usize, w: usize| p(n) + (4 * r * w) as u64;
                         g.batch(&mut || {
@@ -10831,9 +10850,11 @@ impl<'a> GpuModel<'a> {
                     // The fused kernel turns by `step`, a row under a window: there RoPE takes the positions in `rope`.
                     // The fused norm+rope+store kernel writes the contiguous cache; paged layers take the separate
                     // norm/rope/store path below (its store is the paged one).
+                    let packed_qsa = self.qwen4_direct.is_some();
+                    ensure!(!packed_qsa || (nt==1 && use_rope && self.rope_offset==0 && !self.mrope && kw==0 && !paged && !kv_only), "unsupported packed Qwen4 cache write");
                     if use_rope && self.rope_offset == 0 && !self.mrope && kw == 0 && !paged {
                         g.batch(&mut || g.rms_norm_rope_qk_with_params(p("qg"), qs, qn.ptr, p("q"), nt * nh, nh, p("kraw"), kn.ptr, p("k"), nt * nkv, nkv,
-                                                           hd, eps, c.n_rot, step, &c.rope, p("v"), kc[self.cur].addr(), vc[self.cur].addr()))?;
+                                                           hd, eps, c.n_rot, step, &c.rope, p("v"), if packed_qsa { 0 } else { kc[self.cur].addr() }, if packed_qsa { 0 } else { vc[self.cur].addr() }))?;
                     } else {
                         g.batch(&mut || {
                             g.rms_norm(p("qg"), qs, qn.ptr, p("q"), hd, hd, nt * nh, eps)?;
@@ -10934,7 +10955,11 @@ impl<'a> GpuModel<'a> {
                     let host = sel == 0 && sink_addr == 0 && win == 0 && il < c.n_layer && crate::host_attn::on_host(il)
                         && g.attn_host(p("q"), &kc[self.cur], &vc[self.cur], if c.q_gate { p("qg") } else { 0 }, p("att"), step, nh, nkv, hd, 1.0 / (hd as f32).sqrt(), nt)?;
                     let attq = if !host && decode_needs_attq(g.gemv_input(o.ty), o.ty, g.name(), out_gemm, dense.is_some()) { p("attq") } else { 0 };
-                    let aq = if host { 0 } else if paged {
+                    let aq = if let Some(cache) = &self.qwen4_direct {
+                        ensure!(nt==1 && !paged && win==0 && sink_addr==0 && c.q_gate && hd==256 && nkv==2,"shared Qwen4 attention geometry");
+                        cache.attend(&*self.gpu,il,p("q"),p("k"),p("v"),p("qg"),p("att"),step,sel,sst,nh)?;
+                        0
+                    } else if host { 0 } else if paged {
                         g.attn_decode_q_paged(p("q"), pool_k, pool_v, ring_k, ring_v, table, if c.q_gate { p("qg") } else { 0 }, p("att"), p("attp"), step, nh, nkv, hd,
                             1.0 / (hd as f32).sqrt(), gq, nt, page_size, attq, sel, sst, sink_addr, win)?
                     } else { g.attn_decode_q(p("q"), kc[self.cur].addr(), vc[self.cur].addr(), if c.q_gate { p("qg") } else { 0 }, p("att"), p("attp"), step, nh, nkv, hd,
