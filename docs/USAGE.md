@@ -1,7 +1,16 @@
 # Usage
 
-Every command, flag and environment variable of `rustingstrata`. Install and quick start: [README](../README.md).
-A server for other people: [HOSTING.md](HOSTING.md). Measured speeds: [BENCHMARKS.md](BENCHMARKS.md).
+[Install and start](../README.md#quick-start) · [Host a server](HOSTING.md) · [All guides](README.md)
+
+| Task | Jump to |
+|---|---|
+| Run a model | [Commands](#commands) · [Terminal](#terminal) · [Chat page](#chat-page) · [Tools](#tools-mcp) |
+| Configure inference | [Model and device](#model-and-device) · [Context and memory](#context-and-memory) · [KV cache](#kv-cache) · [Sampling](#sampling) · [Speed](#speed) |
+| Configure a server | [Flags](#server) · [Presets](#presets) · [Router](#router-file) · [Server API](#server-api) |
+| Manage resources | [Prompt caching](#prompt-caching) · [Several GPUs](#several-gpus) · [Page cache](#page-cache) · [Environment](#environment-variables) |
+
+Run `rustingstrata --help` to list commands and `rustingstrata serve --help`
+to see the options for a particular command.
 
 ## Commands
 
@@ -11,12 +20,14 @@ A server for other people: [HOSTING.md](HOSTING.md). Measured speeds: [BENCHMARK
 | `interface` | Asks for the model, the mode and the main settings, then runs the command they make. |
 | `chat --model M` | Chat in the terminal. `-n` limits a reply (default 2048 tokens). |
 | `generate --model M --prompt TEXT` | Generates `-n` tokens (default 32). `--prompt -` reads stdin. |
+| `voice` | [Read text or run a duplex voice session](MINICPM_VOICE.md). |
+| `rpc-worker` | [Run model layers on another machine](RPC.md#setup). |
 | `serve` | Chat page and API server. See [Server API](#server-api). |
-| `bench --model M` | Speed test. The default prompt repeats a paragraph. With `--prompt-file FILE`, bench repeats or truncates the file’s token IDs to each requested length. Different inputs can route tokens to different MoE experts, so match the token IDs when comparing engines. One untimed prefill at the first prompt length warms up the model. Each measured run starts with a reset. Defaults: `--pp 512,4096`, `--tg 128`, `--reps 3`. |
+| `bench --model M` | Speed test. The default prompt repeats a paragraph; `--prompt-file FILE` repeats or truncates that file’s token IDs to each requested length. One untimed prefill warms up the model and each measured run starts with a reset. Defaults: `--pp 512,4096`, `--tg 128`, `--reps 3`. Matching a result against another engine: [dev/benchmarking.md](dev/benchmarking.md). |
 | `calibrate --model M` | Measures the best settings for this machine. See [Calibration](#calibration). |
 | `stats` | Prints what `serve` answered over all runs, by model and by API key name. |
 | `update` | Replaces the binary with the newest release. `update --check` only checks. |
-| `info`, `check`, `tokenize`, `perplexity`, `score` | Developer tools. Run them with `--help`. |
+| `info`, `check`, `tokenize`, `perplexity`, `score` | Run with `--help`. See [tokenization and scoring](dev/compare-engines.md#tokenization-and-scoring). |
 
 A failed command prints one `error: ...` line and exits with status 1. Colours go only to a terminal. `NO_COLOR=1`
 turns them off.
@@ -24,29 +35,6 @@ turns them off.
 `serve` adds each answered chat to `usage.json` next to the default models folder
 (`~/.local/share/rusting_strata/usage.json` on Linux). Servers sharing that folder use `usage.json.lock` to take turns
 updating the totals. To reset `stats`, stop the servers and delete only `usage.json`.
-
-### Developer tools: `tokenize` and `score`
-
-`tokenize` encodes text with the model's GGUF tokenizer and prints `{"tokens": [...]}`:
-
-```bash
-rustingstrata tokenize --model model.gguf --input "Hello, world!"
-printf '<|im_start|>user\nhi<|im_end|>\n' | rustingstrata tokenize --model model.gguf --input - --parse-special
-```
-
-`score` teacher-forces `{"prompt": [ids], "continuation": [ids]}` (`--input -` reads stdin) and prints `{"argmax": [...], "top5": [[id, logprob], ...]}` for each continuation position.
-
-With `--full-logits PATH`, `score` also streams the raw unnormalized logits incrementally to `PATH` (refusing to overwrite or truncate an existing file):
-
-- **Format**: raw IEEE-754 `f32` little-endian (`<f4`), no header.
-- **Dimensions**: `[n_positions, vocab]`, row-major, total size `n_positions * vocab * 4` bytes where `n_positions = continuation.len()`.
-- **Position order**: `0..continuation.len()` — row `i` is the next-token distribution predicting `continuation[i]` (after `prompt` for `i = 0`, and after `prompt + continuation[..i]` for `i > 0`).
-- **Vocabulary order**: `0..vocab`, matching the model's GGUF token IDs.
-
-```bash
-rustingstrata score --model model.gguf --input prompt.json --full-logits logits.bin
-python3 -c 'import numpy as np; x = np.fromfile("logits.bin", dtype="<f4").reshape(n_pos, vocab)'
-```
 
 ## Terminal
 
@@ -176,7 +164,9 @@ instead. Commands then change the real files there, so pick a folder you can los
 in it (submodules too) is read-only for commands, and a `.git` a command makes anywhere in it is removed after it. A command can still change
 or add any file, including scripts you run later, so use a folder you can check with `git diff` before you run
 anything in it. A command can also lay out files that git reads as a bare repository; `git config --global
-safe.bareRepository explicit` makes git ignore those. The folder must exist. It cannot be the
+safe.bareRepository explicit` makes git ignore those.
+
+The folder must exist. It cannot be the
 disk root, your home folder or a folder that holds it, a hidden folder in home such as `~/.ssh`, a system folder such
 as `/etc` or `/usr`, the folder that holds `mcp.json`, or a folder another project uses. It is never deleted by the
 page: deleting the project leaves it as it is. The file list skips `.git`, `node_modules` and `target` and
@@ -206,16 +196,18 @@ settings: ctx 32768, kv q8, chunk 2048 (calibration), mtp 1 (preset), short 32 (
 | `--device LIST` | `0` | GPU index, or several. See [Several GPUs](#several-gpus). |
 | `--fast-cpu` | off | Without `--gpu`: a faster CPU path, for a machine without a usable GPU. |
 | `--threads N` | calibrated, else the cores | CPU threads for expert work. `--gpu` and `--fast-cpu` runs count physical cores (Linux, Windows and macOS), other runs logical ones. |
+| `--image PATH`, `--video PATH` | none | Attach media to a supported model. See [vision input](VISION.md). |
 | `--audio PATH` | off | Attach a mono 16 kHz PCM16 WAV to `chat` or `generate` with [MiniCPM-o 5.5](MODELS.md#minicpm-o-55). For spoken output see [voice](MINICPM_VOICE.md). |
 | `--mmproj PATH` | an `mmproj*.gguf` next to the model | Projector for image input. See [VISION.md](VISION.md). |
+| `--control-vector FILE` | none | Apply a GGUF control vector. Repeat for multiple vectors or use `--control-vector-scaled FILE:SCALE`. See `generate --help` for layer ranges and modes. |
 | `--lora PATH:SCALE` | none | LoRA adapter at run time. See [LORA.md](LORA.md). |
 | `--ple FILE` | below | Qwen3.8 Flash-Next: the GGUF with the n-gram table. Or `STRATA_PLE`. |
 | `--ple-rows MODE` | `auto` | Where the n-gram table's rows are read: `ram`, `disk` (uncached by default) or `auto`. See [Page cache](#page-cache). |
 | `--preset FILE` | none | Reads flags from a file. See [Presets](#presets). |
 | `--verbose` | off | Prints the developer lines: what the driver offers, memory details, worker counters. Add them to a bug report. |
 
-- `--fast-cpu`: on an i5-8365U with UHD 620, Qwen3.5 2B IQ4_XS decodes 7.6 tok/s against 2.5 tok/s on Vulkan. Greedy
-  text can differ from the CPU reference at a near tie.
+- `--fast-cpu`: much faster than Vulkan on a machine with no usable GPU. Greedy text can differ from the CPU
+  reference at a near tie.
 - DeepSeek, GLM, Hy4, Inkling 2, Kolibri and Gemma 4 ignore `--fast-cpu`. Models with multiple PLE layers and
   SenseNova-Loop (`sensenova_loop`) prefill token by token.
 - Q1_0, PQ2_0, Q8_1 and Q8_K files run only on the CPU, MXFP4 files on the CPU, CUDA, Vulkan and HIP. PTQ1_0 weights (Ternary Bonsai from PrismML) are copied
@@ -230,14 +222,19 @@ settings: ctx 32768, kv q8, chunk 2048 (calibration), mtp 1 (preset), short 32 (
 
 ### Context and memory
 
+Use the global `--watchdog` flag to stop inference if RAM runs critically low.
+It is off by default. A trip prints `RAM WATCHDOG TRIP` and exits with code 3.
+See [memory guard details](dev/internals.md#memory-and-cache-behavior).
+
 | Flag | Default | What it does |
 |---|---|---|
+| `--resident-layers N` | unset | Keep the first N dense layers on the GPU and stream the rest from host RAM. `--weight-stream sync` or `async` selects the transfer mode. |
 | `--ctx N` | 4096 | KV cache size in tokens. |
 | `--vram-margin MB` | not set (512 for the expert slots) | VRAM left free. `512,256` is per device in `--device` order, `0:512,1:256` per GPU index. `/api/load`'s `vram_margin` takes the same three forms. |
 | `--ram-margin MB`, `--max-ram MB` | 512, 0 | Host RAM left free, or an absolute cap. See [LORA.md](LORA.md). |
 | `--cache-ram MB` | 4096 | Host memory for parked conversations. See [Prompt caching](#prompt-caching). |
 | `--ctx-checkpoints N`, `--checkpoint-min-step N` | 8, 4096 | Saves the state every N tokens while a prompt is prefilled, at most `--ctx-checkpoints` per slot (GPU, models with recurrent layers), so a request that keeps only an earlier part of the prompt starts from there. See [Prompt caching](#prompt-caching). |
-| `--arena` | off | Reads the model into RAM at load instead of mapping it, if it fits with 6 GB to spare. On a discrete Vulkan card the experts of a main-engine MoE that is not all in VRAM (Qwen4, Qwen3.6 and the like, not the [models outside it](#models-outside-the-main-engine)) then move to host memory the GPU copies from directly. That memory stays taken while the model is loaded; on RADV the GTT size limits it, half of the RAM by default (`ttm.pages_limit`), and experts without room stay where they were. NemoChonk on Vulkan and HIP: [the experts alone](MODELS.md#vulkan-execution). On HIP, main-engine MoE models [hold expert pages in the mapped file](HIP.md#experts-outside-vram). |
+| `--arena` | off | Reads the model into RAM at load instead of mapping it, if it fits with 6 GB to spare. On a discrete Vulkan card the experts of a main-engine MoE that is not all in VRAM (Qwen4, Qwen3.6 and the like, not the [models outside it](#models-outside-the-main-engine)) then move to host memory the GPU copies from directly. That memory stays taken while the model is loaded; on RADV the GTT size limits it, half of the RAM by default (`ttm.pages_limit`), and experts without room stay where they were. NemoChonk on Vulkan and HIP: [the experts alone](MODELS.md#gpu-paths-fast-mode). On HIP, main-engine MoE models [hold expert pages in the mapped file](HIP.md#experts-outside-vram). |
 | `--tail-skip R` | 0 (off) | Skips low-ranked experts outside VRAM. Faster decode, other answers. |
 | `--kv-unified` (`serve`) | off | With `--parallel N`, `--ctx` is the total KV budget shared by the slots. See below. |
 
@@ -246,19 +243,15 @@ settings: ctx 32768, kv q8, chunk 2048 (calibration), mtp 1 (preset), short 32 (
   With `STRATA_G4_RESIDENT=1` (see [MODELS.md](MODELS.md#run-the-whole-model-on-the-card-experimental)) Gemma 4 also sizes the
   KV cache of its full-attention layers for this many positions (sliding-window layers keep a bounded ring of rows),
   and reserves 4096 without the flag.
-- `--vram-margin`: without the flag the expert slots leave 512 MB free and nothing else changes. With it, the margin is
-  target for later device allocations too. The shared guard checks allocations of at least 1 MiB. It warns once
-  when a buffer dips into the margin and refuses it if less than half would remain. The driver reports free
-  memory after other applications' allocations. On a laptop, check which GPU drives the desktop and leave room
-  for other programs, scratch and KV growth even on an idle card. Gemma 4, Kolibri and Raon
-  then also keep a reserve for their K/V cache and prompt scratch, and Inkling 2's pool leaves the margin on top of its
-  K/V room, so a given margin loads fewer experts than the same run without the flag. `--vram-margin 256` keeps more
-  experts in VRAM on a GPU that drives no display (+1-2% prefill). 128 runs out of memory. The floor is untested on CUDA.
+- `--vram-margin MB`: MB the expert slots leave free, and the target for later device allocations too. Without it the
+  slots leave 512 MB free and nothing else changes. Set 256 on a GPU that drives no display; 128 runs out of memory,
+  and the floor is untested on CUDA. The driver reports free memory after other applications' allocations, so on a
+  laptop leave room for the desktop. Gemma 4, Kolibri and Raon keep a reserve of their own inside that margin, and
+  Inkling 2's pool puts the margin on top of its K/V room, so the same number loads fewer experts than without it.
 - `--arena` drops the file from the page cache, except where it takes the experts alone. Before a later run that maps the model, `cat` the file to `/dev/null`.
 - `--tail-skip R`: a token ranks its picked experts from 0 by routed weight. An expert outside VRAM at rank R or lower
   is not computed. With Qwen3.6's 8 picks a token, `--tail-skip 6` drops at most the last two.
-- On a GTX 1660 SUPER with 1.7 GB of Qwen3.6-35B-A3B's experts in VRAM, `--tail-skip 6` decodes 6% faster and changes
-  the most likely next token at 5% of positions. The run ends with a `tail skip: N of M CPU expert picks dropped` line.
+- A run that drops any prints `tail skip: N of M CPU expert picks dropped`.
 - `--tail-skip` works on the main engine and Inkling 2, not with `--parallel`, and on Inkling 2 not with
   `--fixed-experts`. The idea is PolyStrata's route tail skip.
 
@@ -331,6 +324,7 @@ settings: ctx 32768, kv q8, chunk 2048 (calibration), mtp 1 (preset), short 32 (
 |---|---|---|
 | `--kv TYPE` | CPU: `f32`; GPU: `f16` | CPU: `f16` or `f32`. GPU: `f16`, `q8`, `q5`, `q4`, `q2`, `turbo4`, `turbo4-3`, `turbo4-2`, `turbo3`, `turbo2` or `turbo3-2`. |
 | `--k TYPE`, `--v TYPE` | from `--kv` | CUDA/Vulkan: one half alone, such as `--k f16 --v q4`. No `turbo4-3`, `turbo4-2`, `turbo3-2`. CPU accepts only matching `f16` or `f32`. |
+| `--kv-codec FILE` | off | [Serve Qwen4 with a matching cache codec](QWEN4-KV-CODEC.md). Experimental, single-slot CUDA or Vulkan. Codec prefill defaults to Q8. Also accepts `--kv q4` or `--kv f16`. |
 | `--kv-stream` | off | Pages the KV cache between host RAM and a VRAM-resident pool, so a context far larger than VRAM runs. See [KV_STREAM.md](KV_STREAM.md). |
 | `--kv-resident-mib N` | `0` (auto-size) | VRAM MiB the paged pool keeps resident for prefill. A nonzero value also turns `--kv-stream` on. |
 | `--kv-resident-mib-decode N` | `0` (auto-size) | VRAM MiB kept resident for decode. The pool grows to the larger of the two budgets; prefill keeps the smaller active cap. |
@@ -367,52 +361,19 @@ settings: ctx 32768, kv q8, chunk 2048 (calibration), mtp 1 (preset), short 32 (
 `STRATA_KV_HOST=all` keeps the KV cache of every attention layer in host RAM instead of VRAM, and the VRAM it frees
 holds expert slots. `STRATA_KV_HOST=N` moves the layers from block N on, counted from 0 (`0` is the same as `all`).
 Any other value, such as `ALL`, a negative number or a block past the last, moves nothing. The `--kv-host all` and
-`--kv-host N` flags override this variable for the current model. CUDA and HIP pin the memory and map it into the device address space.
-On CUDA, `--llama-numerics` runs decode attention on the GPU over the mapped cache to preserve the reduction order.
-Vulkan allocates the cache in host-visible memory instead (GTT
-on a discrete AMD card), which the GPU reads over PCIe; there is no CPU decode attention on Vulkan, so every layer
-decodes on the GPU over the host-backed cache — sparse layers reading only the rows they attend to, dense layers
-the whole cache each token.
+`--kv-host N` flags override this variable for the current model.
 
-- The cache is pinned memory that the GPU maps, so the page cache cannot reclaim it: 1.4 GB for 262K tokens of `q4`
-  on Qwen3.6-35B-A3B and on Qwen4-35B-A3B, 144 MB of it per attention layer. Every `--parallel` slot pins its own
-  whole `--ctx` (4 slots: 5.6 GB), even on a model without routed experts, whose cache in VRAM grows with the request
-  instead. The load does not check the RAM: size `--ctx` and `--parallel` to fit.
-- On CUDA it asks for 2 MB huge pages and takes 4 KB pages when there are none; those cost the CPU attention about
-  30% in TLB misses. On HIP the cache is `hipHostMalloc` memory: a layer the CPU decodes (dense, no sinks or
-  window) is allocated coherent, while a layer only the GPU reads (sparse) is allocated non-coherent — the GPU may
-  cache those pages, which makes its scattered reads ~2.5-3x cheaper, and the allocation no longer requires the
-  device address to equal the host address. If the allocation fails, the load stops with the `cuMemHostRegister`
-  (CUDA) or `hipHostMalloc` (HIP) error. On Vulkan the allocation is a host-visible buffer; a device with no such
-  memory type fails the load.
-- On CUDA and HIP a dense attention layer decodes on the CPU, on every logical core (`STRATA_HA_THREADS` sets the
-  count), and reads its whole cache each token, so it slows down as the context grows. That needs `--kv f16`, `q8`
-  or `q4`; with `q2`, a turbo type or different `--k` and `--v` types the GPU reads the cache over PCIe instead. On
-  Vulkan every layer takes that GPU-over-PCIe path.
-- A layer with sparse attention (Qwen4's) or a sliding window decodes on the GPU, which reads only the rows it attends
-  to over PCIe, so a long context costs it little. A layer with attention sinks also decodes on the GPU, but reads its
-  whole cache over PCIe.
-- The MTP head's layer (`n_layer`) keeps its K/V in VRAM whatever `N` is, and its draft and verify rows decode on the
-  GPU: a host-backed head would read its whole cache on the CPU every draft step, which at a long context costs more
-  than the VRAM it frees.
-- Prefill copies a layer's cache into a VRAM pair the size of one layer's K and V caches and runs the usual kernel on
-  it. Without VRAM for the pair the load says so and prefill reads the cache over PCIe, as with `STRATA_HA_NO_STAGE=1`.
+It buys experts and costs decode speed. The cache is pinned memory the GPU maps, so the page cache cannot reclaim
+it, and on CUDA and HIP a dense attention layer then decodes on the CPU on every logical core
+(`STRATA_HA_THREADS` sets the count), reading its whole cache each token: a 28K context costs most of that decode.
+A sparse, sliding-window or sink layer stays on the GPU and reads only what it attends to. The MTP head keeps its
+K/V in VRAM whatever `N` is. Every `--parallel` slot pins its own whole `--ctx`, so size `--ctx` and `--parallel`
+to fit; the load does not check the RAM. That needs `--kv f16`, `q8` or `q4` — with `q2`, a turbo type or
+different `--k` and `--v` types the GPU reads the cache over PCIe instead. On Vulkan the cache is host-visible and
+every layer decodes over the GPU on PCIe.
 
-GTX 1660 SUPER (6 GB) at a 1300 MHz clock lock, Ryzen 7 5700X with 32 GB of DDR4-3000, one slot, `--ctx 262144 --kv
-q4`, `STRATA_HA_THREADS` unset (16 threads). Decode after a short prompt and after a 28K-token one, and the prefill of
-that prompt, in tok/s:
-
-| Model | Setting | Experts in VRAM | Decode | Decode at 28K | Prefill |
-|---|---|---|---|---|---|
-| Qwen4-35B-A3B UD-IQ2_XXS | cache in VRAM | 333 | 37.6 | 34.3 | 315 |
-| | `STRATA_KV_HOST=all` | 1825 | 42.7 | 38.1 | 321 |
-| | `STRATA_KV_HOST=all --chunk 2048` | 2453 | 44.3 | 40.0 | 311 |
-| Qwen3.6-35B-A3B UD-Q2_K_XL | cache in VRAM | 1693 | 53.1 | 39.8 | 373 |
-| | `STRATA_KV_HOST=all` | 3019 | 48.6 | 17.9 | 372 |
-
-The third row also sets `--chunk 2048`, which halves Qwen4's prefill buffers (1141 to 611 MB): that VRAM holds the
-extra experts. Qwen4's sparse attention gains at every depth. Qwen3.6's dense attention loses 8% after a short prompt
-and 55% at 28K: its CPU attention reads all 28K rows of each of its 10 attention layers every token.
+How the allocations are made per backend, the huge-page and coherency rules, prefill staging, and the measured
+effect on a 6 GB card: [dev/internals.md](dev/internals.md).
 
 #### Paged KV streaming
 
@@ -421,27 +382,32 @@ layers' KV cache into a VRAM-resident pool backed by pinned host RAM: 256-token 
 two over the copy engine on a side queue that overlaps compute, and the two budgets size the pool for
 prefill and for decode. f16/q8/q4/q2 caches, QSA models and `--mtp` compose; the turbo modes are not
 paged yet, and a run that cannot use the pool says so and keeps the contiguous caches. Both model
-families page: `gpu_model`'s dense/MoE layers and Inkling 2's full-attention layers (whose clip, decode and
-prefill kernels exist on Vulkan, HIP and CUDA). On an RX 9070
-XT (gfx1201), prefill beats the Vulkan backend at 64K and 128K contexts by +17–55% and +40–56%
-respectively, and a long-running serve decodes 51% faster than the stock path. The mechanism, the
-fallbacks, what is not paged and every measured number: [KV_STREAM.md](KV_STREAM.md).
+families page. [KV_STREAM.md](KV_STREAM.md) has the flag table, the fallbacks and every measured number.
+
+--|
+| `--chat-template FILE` | the model's | Builds the prompt with a Jinja template file (`chat` and `serve`), like llama.cpp's `--chat-template-file`. |
+| `--jinja` | off | Builds the prompt with the model's own template as written, instead of the built-in renderer. |
+
+Use `--chat-template` for a finetune's or base model's template, or your own edits. Tool calls and thinking still
+follow the model's own format, so a template that changes the tool-call format breaks tool calls. The template sees
+what llama.cpp gives it: `messages`, `tools`, `add_generation_prompt`, `bos_token`, `eos_token`, `enable_thinking`,
+`preserve_thinking` and `reasoning_effort`, plus `raise_exception` and `strftime_now` (UTC). An error in the template
+stops the start with the file and line. In `serve`, an error the template raises for a request gives `400`. Both
+flags work with the Qwen-family models only.
 
 ### Sampling
 
-At `temperature=0` the sampler picks the highest logit and ignores `seed`. A positive phase-specific temperature
-can still enable sampling in that phase. Greedy output is best effort. Adaptive expert placement, batch size and
-floating-point rounding can change close decisions. For repeatability on Qwen4, keep the same backend, weights
-and prompt, use `--fixed-experts --llama-numerics --parallel 1 --mtp 0` and compare from the same cache state.
+At `temperature=0` the sampler picks the highest logit and ignores `seed`, but adaptive expert placement, batch size and
+floating-point rounding can still change a close decision. For a repeatable Qwen4 run, keep the backend, weights and
+prompt and use `--fixed-experts --llama-numerics --parallel 1 --mtp 0` from the same cache state.
 
 The defaults are the GGUF's own `general.sampling.*` values (llama.cpp's keys: `top_k`, `top_p`, `min_p`, `temp`,
-`penalty_repeat`, `penalty_last_n`); a flag given on the command line overrides its key, and a request field
-overrides both. Decoding is greedy when the GGUF sets no `general.sampling.temp` and no `--temp` is given (with
-`STRATA_VERBOSE=1` a line says so), and with `--temp 0`. A bare `serve` on a model whose GGUF sets `temp` (Qwen4's sets
-1.0, `top_k` 20 and `top_p` 0.95) samples at that temperature instead of greedily, and so skips the GPU's greedy decode
-step. The models with their own decoder (`glm5-next`, `deepseek41`, `hy_v4_flash`, `kolibri1`,
-`gigachat4`, `raon1`) stay greedy and ignore these settings; Inkling 2, NemoChonk Nano and Gemma 4 use them. The
-penalties and DRY also need a temperature above 0. They count only the tokens of the reply, and not inside a tool
+`penalty_repeat`, `penalty_last_n`); a flag on the command line overrides its key and a request field overrides both.
+Decoding is greedy when neither the GGUF nor `--temp 0` asks otherwise, with `STRATA_VERBOSE=1` a line says so. A bare
+`serve` on a model whose GGUF sets `temp` (Qwen4's sets 1.0, `top_k` 20 and `top_p` 0.95) samples at that temperature
+and so skips the GPU's greedy decode step. The models with their own decoder (`glm5-next`, `deepseek41`,
+`hy_v4_flash`, `kolibri1`, `gigachat4`, `raon1`) stay greedy and ignore these settings; Inkling 2, NemoChonk Nano and
+Gemma 4 use them. The penalties and DRY need a temperature above 0, and count only the tokens of the reply, not a tool
 call.
 
 | Flag | Default | What it does |
@@ -463,12 +429,12 @@ call.
 | Flag | Default | What it does |
 |---|---|---|
 | `--think`, `--think false` | on | Enables or disables thinking in `chat` and `serve`. SparkV1.1 also supports `generate --think`. |
-| `--thinking-budget N` | 0 (no limit) | Ends thinking after N tokens by inserting `</think>` (`chat` and `serve`). |
+| `--thinking-budget N` | 0 (no limit) | Ends thinking after N tokens by inserting ``</think>` (`chat` and `serve`). |
 | `--reasoning-effort LEVEL` | none | `serve`: the `reasoning_effort` of a request that sends none. |
 | `--preserve-thinking false` | on | Follows the template. See [Prompt caching](#prompt-caching). |
 
 `--reasoning-effort` takes `none`, `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, or a number from 0 to
-0.99 (Inkling 2). Any other value stops the start. `none` turns thinking off. The levels act only on models whose
+0.99 (Inkling 2); any other value stops the start, and `none` turns thinking off. The levels act only on models whose
 template reads one. Qwen4 takes `xhigh`, `high` and `low`.
 
 Zero disables only the **forced** closing of `--thinking-budget`: natural `<think>` / `</think>` markers written by
@@ -489,6 +455,13 @@ out as plain assistant text. See [Tool-call reply formats](#tool-call-reply-form
 | `--jinja` | off | Builds prompts with the model's own GGUF `tokenizer.chat_template` as written, instead of the built-in renderer (`chat` and `serve`). |
 | `--chat-template FILE` | the model's | Upstream's name for a Jinja prompt template file (`chat` and `serve`). Alias of `--chat-template-file`. |
 | `--chat-template-file PATH` | the model's | The fork's name for the same file; implies `--jinja` and is also served from `POST /apply-template`. |
+
+Use `--chat-template` for a finetune's or base model's template, or your own edits. Tool calls and thinking still
+follow the model's own format, so a template that changes the tool-call format breaks tool calls. The template sees what
+llama.cpp gives it: `messages`, `tools`, `add_generation_prompt`, `bos_token`, `eos_token`, `enable_thinking`,
+`preserve_thinking` and `reasoning_effort`, plus `raise_exception` and `strftime_now` (UTC). An error in the template
+stops the start with the file and line, and in `serve` an error it raises for a request gives `400`. Both flags work
+with the Qwen-family models only.
 
 Without `--jinja` the built-in renderer picks a format from markers in the template text and produces exactly the
 prompts it did before. With it every `chat_template_kwargs` key is put at the top level of the template context,
@@ -547,7 +520,7 @@ naming the flag, regardless of which name was used.
   `--kv-unified` needs `--parallel` above 1, so it always keeps a fixed chunk and reports that fallback.
 - NemoChonk Nano takes `--chunk` too, with 1024 tokens as its default. With `STRATA_NEMO_FAST=1` on CUDA, Vulkan or HIP the default
   is 8192, halved down to 1024 where the VRAM is short, and `dynamic` takes the largest chunk that fits each prompt, up to
-  `STRATA_CHUNK_MAX`. Elsewhere `dynamic` runs 1024 and says so. See [MODELS.md](MODELS.md#vulkan-fast-mode-prompts).
+  `STRATA_CHUNK_MAX`. Elsewhere `dynamic` runs 1024 and says so. See [MODELS.md](MODELS.md#gpu-paths-fast-mode).
   If adding a second GPU moves recurrent layers to the CPU, check the device order. The GPU path needs all recurrent
   projections on the first device. Try the card with more free VRAM first and set `STRATA_DS_PLAIN_FIRST=1` to keep
   plain weights there while the budget and state reserve allow. Compare the same prompt with one card and look for
@@ -605,6 +578,8 @@ naming the flag, regardless of which name was used.
 | `--model PATH` | none | The model to load. Without it the client or the chat page picks one. |
 | `--router FILE` | none | Serves the models of FILE, one loaded at a time. See [Router file](#router-file). |
 | `--default-model NAME` | none | With `--router`: the section loaded at startup. |
+| `--open` | off | Open the chat page in your browser when starting `serve`. |
+| `--max-per-key N`, `--max-waiting N` | unlimited | [Limit concurrent requests and connections](HOSTING.md#limits-per-request). |
 | `--addr ADDR` | `127.0.0.1:8080` | Address to listen on. |
 | `--models-dir DIR` | the models folder | Folder of `.gguf` models the chat page offers. |
 | `--api-key KEY` | none | The admin key: `Authorization: Bearer KEY` on every request. |
@@ -697,11 +672,10 @@ The result goes to `~/.cache/rusting_strata`, to `$XDG_CACHE_HOME/rusting_strata
 `%LOCALAPPDATA%\rusting_strata` on Windows. In a container, set `XDG_CACHE_HOME` to a mounted path: `docker run --rm`
 otherwise discards the file on exit.
 
-CUDA NVRTC cubins use that same directory by default. `STRATA_CUBIN_CACHE_DIR` moves **only** the cubins, when
-several runs or a service need to share a writable cubin directory. It is not an alias for `XDG_CACHE_HOME`:
-routing profiles, calibration results and the HIP paths stay where `XDG_CACHE_HOME` (or `%LOCALAPPDATA%`, or
-`~/.cache`) puts them. An empty value is treated as unset. The cache key is unchanged: it hashes the generated
-source, the target architecture and the NVRTC tag (toolkit version plus `STRATA_NVRTC_OPTS`); a cubin is reused
+CUDA NVRTC cubins use that same directory by default. `STRATA_CUBIN_CACHE_DIR` moves **only** the compiled kernels,
+for several runs or a service that need to share a writable cubin directory; routing profiles, calibration results
+and the HIP paths stay where `XDG_CACHE_HOME` puts them. The cache key hashes the generated source, the target
+architecture and the NVRTC tag (toolkit version plus `STRATA_NVRTC_OPTS`), so a cubin is reused
 only for the same triple, and the NVRTC version/architecture guards still apply. Writes are published by
 rename, so parallel processes cannot read a partial cubin.
 
@@ -780,7 +754,7 @@ reply comes after the model is freed: `{"status":"ok","success":true,"unloaded":
   new text.
 - A prompt longer than the context gets `400` with `prompt is too long: N tokens, the limit is M (the request exceeds
   the available context size; raise --ctx)`. Agents such as Pi start their compaction on it.
-- The prompt follows the model's own chat template, rendered like llama.cpp's `--jinja`. See [Chat template](#chat-template)
+- The prompt follows the model's own chat template, rendered like llama.cpp's `--jinja`. See [Chat templates](#chat-templates)
   to use another.
 - Inkling 2 with thinking off makes the reply start with the answer, except in a request that declares tools.
   Per-model thinking levels are in [MODELS.md](MODELS.md).
@@ -1292,14 +1266,13 @@ cards run one after the other: one request gets more memory, not twice the speed
 - `--rpc HOST:PORT` runs the first layers on a GPU in another machine. See [RPC.md](RPC.md).
 - `calibrate` ignores `--split` with a note. Each device order has its own file (`strata-<model>-dev0-1.json`,
   `-dev1-0.json`), so calibrate `--device 1,0` too to compare orders.
-- AMD cards clock down while the other card works. The fix is in [AMD.md](AMD.md). It took a two-card split from 44 to
-  57 tok/s in one report.
+- AMD cards clock down while the other card works. The fix is in [SUPPORTED_GPUS.md](SUPPORTED_GPUS.md#amd-gpus).
 
 ### Inkling 2 on several GPUs
 
 `--device 0,1` is opt-in for Inkling 2: the default is one card, even on a machine with two. With two cards the 24
 expert layers are placed as whole slabs, and the load line says how many and where. The attention and the tail stay on
-GPU 0. The kernel switches are in the [variable table](#test-and-tuning-variables).
+GPU 0. The kernel switches are in the [variable list](dev/ENV-VARS.md).
 
 ## Page cache
 
@@ -1322,95 +1295,26 @@ Experts that do not fit in VRAM are read from the GGUF through the page cache.
   table after GPU upload and warm-up. It checks available RAM every 16 MiB and stops if the remaining table
   would leave less than 4 GiB available. The table stays file-backed even with `--arena`. On Windows, both
   `auto` and `disk` use the file cache on demand. On Linux, `disk` uses `O_DIRECT` to bypass the page cache.
+  `disk` costs a few percent against `ram` where the table fits; the measurement is in
+  [results/qwen4-long-context-results.md](results/qwen4-long-context-results.md).
   To cache recently read rows, set `STRATA_PLE_CACHE_MB` to a budget in MiB per direct-read table, for example
   `STRATA_PLE_CACHE_MB=32`. The cache includes its metadata in the budget. Zero disables it.
-  Qwen4-35B-A3B UD-IQ2_XXS (11.5 GB table) on a GTX 1660 SUPER with a Ryzen 7 5700X, 32 GB of RAM and a PCIe 4.0 NVMe
-  drive, `--ctx 65536 --kv q8 --chunk 2048 --mtp 1`, two runs each against `ram` with the table already read in: a
-  28K-token prompt prefilled about 6% slower (400 against 424 tok/s) and decode was 2-3% slower (59 against 60.5 tok/s
-  after a short prompt, 50.0 against 51.3 after the 28K one), with about 2 GB read from the drive for 30K tokens. The
-  models tab and `/api/load` (`ple_rows`) set it for the next load, a `--router` section for its model.
+  The models tab and `/api/load` (`ple_rows`) set it for the next load, a `--router` section for its model.
 - A model that does not fit is not read ahead, so `serve` runs one untimed 512-token prefill at load for every model
   with routed experts. The log says `warm-up: ... s`.
-- `STRATA_HUGEPAGE=1` made decode slower on a model larger than RAM (about 69-78 against 115 tok/s). Leave it off there.
+- Leave `STRATA_HUGEPAGE=1` off for a model larger than RAM: it made decode slower there.
 
-## Test and tuning variables
+## Environment variables
 
-The model-specific name wins if both names are set. Existing scripts can keep using the old names.
-
-| Shared name | Model-specific names | Meaning |
-|---|---|---|
-| `STRATA_DUMP` | `STRATA_DS_DUMP`, `STRATA_GLM_DUMP`, `STRATA_G4_DUMP` | Directory for tensor dumps on models with these hooks. Dumping can change prefill chunking. |
-| `STRATA_FORCE` | `STRATA_GLM_FORCE`, `STRATA_G4_FORCE` | File of comma-separated token IDs for teacher forcing. |
-| `STRATA_TOP5` | `STRATA_GLM_TOP5`, `STRATA_G4_TOP5` | Print the top five log probabilities each step when set, including when set to 0. |
-| `STRATA_SPEC` | `STRATA_MUSE_SPEC`, `STRATA_RAON_SPEC` | Set to 0 to disable drafting in Muse or Raon. |
+For experiments and diagnostics, see the [developer reference](dev/ENV-VARS.md).
 
 | Variable | What it does |
 |---|---|
-| `STRATA_VK_F16_ACC=1` | Experimental FP16 partial sums for Vulkan `gemm_f_mm`. This can change logits. Disabled with `--llama-numerics` or without shaderFloat16. |
-| `STRATA_CUDA_BLAS=1` | Try cuBLAS on Ampere and newer for dense prefill chunks of at least 1024 tokens (BF16) or 2048 tokens (Q4_0, Q4_K, Q5_K, Q6_K, Q8_0). Uses FP16 inputs and FP32 accumulation, which can change greedy tokens. Reserves 128 MiB of scratch per active CUDA backend plus cuBLAS overhead. Falls back to native kernels if cuBLAS or scratch is unavailable. Leave unset for parity. Disabled with `--llama-numerics`, `STRATA_MMQ` or kernel profiling. |
-| `STRATA_KPREFILL=1` | Reuse packed tiles and batch short tails in supported CPU K-quant prefill kernels. |
-| `STRATA_Q8O=1` | Try Q8_0 activation kernels for CPU experts. This can change greedy tokens. Leave it unset for parity checks. |
-| `STRATA_VK_ATTN_ADAPTIVE=1` | Size Vulkan prefill attention slices from measured GPU timings. |
-| `STRATA_VK_ATTN_DOTK=1` | Quantize queries for int8 dot products in supported Vulkan prefill kernels. This can change greedy tokens. Leave it unset for parity checks. See [AMD.md](AMD.md). |
-| `STRATA_VK_FAST_SUM=1` | Use native subgroup sums on Intel Vulkan. This changes rounding. `--llama-numerics` disables it. |
-| `STRATA_VK_F16_TRUNC=1` | Only `tests/kernels.rs` reads this. It makes the reference round f16 values toward zero for Vulkan drivers that do so. Any value enables it, including `0`. Unset it to turn it off. It has no effect on inference. |
-| `STRATA_ATT_GQA_MIN=N` | GPU decode attention switches to its long-context kernel at position N (default 2048; 0 = always). A test for drivers that print garbage from about 2048 tokens on. On AMD cards with the AMD driver (not RADV) decode never switches to the long-context kernel; setting this variable turns that off. |
-| `STRATA_QSA_STATS=1` | Log each QSA prefill chunk by first layer and position. `gather_layers` counts layers that invoked gather. `gather_chunks=X/Y` counts chunks with at least one such layer out of all chunks on that part since load. Take differences around a request to exclude warm-up. |
-| `STRATA_QSA_SCORE=old\|s\|tile` | CUDA QSA prefill (16 rows or more) scoring kernel: `s` (default) is `qsa_score_s`, `tile` is the register-tiled `qsa_score_t`, `old` is the per-8-rows `qsa_score`. All three produce bit-identical scores; decode and verify steps keep `qsa_score`. Unknown values fall back to `s`. |
-| `STRATA_QSA_SCORE_ROWS=N` | Query rows a `qsa_score_s` CTA scores per key read, rounded to a multiple of 8 in 8..24 (default 16). Read only when `STRATA_QSA_SCORE` is `s` (the default). |
-| `STRATA_QSA_SCORE_CHECK=1` | CUDA QSA prefill diagnostic: on the first 64 rows of each chunk, run the selected prefill scorer and `qsa_score`, then log how many score bits differ (expected 0) and how many rows pick a different top-k set (expected 0). |
-| `STRATA_CUDA_QSA_GATHER=N`, `STRATA_CUDA_QSA_GATHER=auto` | CUDA QSA prefill only: from prompt position N on, eligible selected cells go through the gather kernel instead of the tile sweep. Unset or `0` keeps masked attention. `auto` resolves the model's QSA `idx_top_k` times `STRATA_CUDA_QSA_GATHER_FACTOR` (default 8 on Volta sm_70 mma884 gather, 16,384 for `idx_top_k` 2048; default 50 on other CUDA architectures); a missing top-k or overflow keeps gather off. On Volta (sm_70) the gather runs the masked tile path's mma884 QK/PV groups and softmax order, so it matches masked attention bit for bit, and its 128-thread kernel requests a 96 KiB shared-memory carveout (four CTAs per SM) even when `STRATA_SMEM_CARVEOUT` is off, leaving other kernels on that setting; other CUDA architectures keep the scalar FP32 gather with a small numerical tolerance. Experimental, measure other models and GPUs before use. |
-| `STRATA_CUDA_QSA_GATHER_FACTOR=N` | The `auto` multiplier (default 8 on Volta sm_70, 50 on other CUDA architectures), read only when the gather threshold is `auto`. An explicit value wins on every architecture; a numeric threshold keeps precedence. |
-| `STRATA_CHUNK_MIN=N`, `STRATA_CHUNK_MAX=N` | `--chunk dynamic`: tokens the buffer holds at rest (default 256, at most `--ctx`) and the most it grows to for a prompt (default 16384, at most `--ctx`); values under 64 are ignored. A longer prompt is prefilled in several passes, and more of them when the host buffer caps the growth. |
-| `STRATA_STAGE_EARLY=N`, `STRATA_STAGE_EARLY_SCALE=1` | Prefill (HIP): copy up to N of the next layer's predicted missed experts on a copy queue of their own while its attention or DeltaNet runs; with `_SCALE`, N is the window at a 16384-token chunk and shrinks with the chunk. `448` with `_SCALE` gave +5 % prefill on Qwen3.8-Flash-Next with `--chunk dynamic` (8K and 32K); without `_SCALE`, 448 slowed a `--chunk 4096` run by 4-6 %. Unset: no early copies on HIP. |
-| `STRATA_CPU_PREFILL_CHUNK` | Tokens per `--fast-cpu` prefill chunk (default 32). |
-| `STRATA_CPU_SHARED_INT=1` | `--fast-cpu`: the shared integer path also for the Q and IQ types with their own kernels. |
-| `STRATA_PTQ1_REPACK=0` | Keeps the file's PTQ1_0 layout: no RAM copy, slower. |
-| `STRATA_AVX512=1` | AVX-512 kernels for CPU experts, in a build for a CPU with AVX-512 VNNI and VBMI. Not in the release binaries. Greedy output can change at a near tie. |
-| `STRATA_NO_AVXVNNI=1` | Stock AVX2 K-quant kernels on a CPU that has AVX-VNNI and no AVX-512VL. `calibrate` measures this and writes `avx_vnni` to the calibration file; the variable wins over the file. |
-| `STRATA_AVXVNNI_VARIANT=dpwssd` | Bit-exact AVX-VNNI scale path. Unset keeps the default packed path. |
-| `STRATA_TQ_F32=1` | f32 kernel for the CPU experts of trellis files (Gyro TQ2_T, TQK6, TQK7). Slower, and greedy output differs. |
-| `STRATA_DFLASH_Q8=1` | Writes and reads `model-dflash-q8_0.gguf` for a converted DFlash draft. |
-| `STRATA_DFLASH_RECONVERT=1`, `STRATA_DFLASH_BLOCK=N` | Converts the DFlash checkpoint again. Fixes the DFlash block size. |
-| `STRATA_BATCH_MIN` | Requests decoding at once from which `--parallel` uses the batched forward. |
-| `STRATA_PIPE_DECODE=1` | `--parallel` on a CUDA `--device` split: the cards decode for different requests at the same time. See [Parallel requests](#parallel-requests). |
-| `STRATA_VISION_CPU=1` | Keeps the image encoder on the CPU with `--gpu`. See [VISION.md](VISION.md). |
-| `STRATA_IMAGE_MIN_TOKENS=N`, `STRATA_IMAGE_MAX_TOKENS=N` | Image token budget. A smaller image is scaled up to at least N tokens, a bigger one down to at most N. See [VISION.md](VISION.md). |
 | `STRATA_VERBOSE=1` | Prints the developer lines: what the driver offers, memory details, worker counters. Add them to a bug report. |
 | `STRATA_WARMUP=0` | Skips the warm-up prefill of `serve`. |
 | `STRATA_PRELOAD` | `1` forces the background read of the model files, `0` turns it off. |
-| `STRATA_PRELOAD_PLE=1` | Reads a separate PLE n-gram table shard sequentially into the evictable OS page cache in the background when the model and the table fit in RAM with 4 GB to spare, so decode does not wait on the drive for table rows. `--ple-rows` decides instead of it: `ram` reads the table in, `disk` and `auto` do not. |
-| `STRATA_PLE_RANDOM=0` | Keeps the old rule for the n-gram table: `MADV_RANDOM` only when the model does not fit in RAM. By default the table always gets it (not when `--ple-rows ram` or `STRATA_PRELOAD_PLE` reads it in), because each row fault read a read-ahead window and pushed the prompt's rows out of the page cache. |
-| `STRATA_PLE_AHEAD=0` | Does not read the n-gram table rows of a whole prompt ahead of its prefill chunks. By default a background thread pulls them into the page cache while the chunks run. |
-| `STRATA_PLE_TILE=N` | Qwen3.8 Flash-Next and Qwen4 prefill: runs the PLE block N rows at a time, so its temporaries take N rows of the prefill buffer instead of the whole chunk (about 34 % less buffer per token). Qwen4 and Qwen3.8 Flash-Next share prefill buffers between per-layer embeddings (PLE) and hyper-connections, so this can free more VRAM for experts if PLE still determines the buffer size. With `--chunk dynamic` the saved VRAM becomes expert slots. The output is bit-identical. Default 0 (off, whole chunk); 1024 was the value measured. |
-| `STRATA_MLOCK=1` | Umbrella: asks for both page locks at once — `STRATA_MLOCK_PLE` (n-gram table) and `STRATA_MLOCK_EXPERTS` (routed experts). Off by default. Set and not `0` (for example `1`) means both are asked for; unset or `0` does nothing and the two specific flags stay independent. The umbrella wins over an explicit specific `0`: `STRATA_MLOCK=1` with `STRATA_MLOCK_PLE=0` and/or `STRATA_MLOCK_EXPERTS=0` still asks for both locks, while with the umbrella unset or `0` each specific flag alone asks for only its own lock. Linux only (a documented no-op with a log line elsewhere), and best effort: each lock keeps its own RAM-fit guard and lock lifetime, both share the same `RLIMIT_MEMLOCK` (`ulimit -l` / `LimitMEMLOCK`) and can make each other fail, PLE is attempted before the experts, and a failure only warns with that lock's specific flag name and errno without aborting the model load. See the two specific rows below. |
-| `STRATA_MLOCK_PLE=1` | Off by default; Linux only elsewhere it is a no-op with a log line. `STRATA_MLOCK=1` asks for this lock too. Pins only the page-aligned byte range of `per_layer_token_embd.weight` in whichever shard or `--ple` file holds it, from model load until the mapping is dropped; dense weights and the whole shard are not locked. The whole page-rounded span is locked, including the final partial page of the file. Needs a raised `ulimit -l` / `LimitMEMLOCK` (`RLIMIT_MEMLOCK`) and shares that limit with `STRATA_MLOCK_EXPERTS`, so the two flags can make each other fail. On `ENOMEM` or any other `mlock` error the warning names `STRATA_MLOCK_PLE` and the errno, the attempted range is released and the model still loads. Like `STRATA_PRELOAD_PLE` and `STRATA_MLOCK_EXPERTS`, the lock is skipped with a warning when the model plus the PLE's additional RAM charge do not fit the RAM budget with 4 GB to spare, so pinning PLE does not push host expert pages out of the page cache. For an embedded table the additional charge is zero: the containing GGUF is already counted in full and the tensor's bytes are inside it, so only the model plus 4 GB is needed. For a separate PLE shard (`--ple` or a PLE-only file) the whole shard is still charged, so the model plus that shard plus 4 GB is needed. `STRATA_PRELOAD_PLE` only warms evictable pages while this pins them: both may be set and preload semantics are unchanged. `STRATA_DIRECT_ROWS=1` reads rows with `O_DIRECT` and bypasses the mapped-row path, so pinning the map does not pin those reads. With the flag and `STRATA_MLOCK` unset or `0` nothing is locked and timings/numbers are unchanged. |
-| `STRATA_MLOCK_EXPERTS=1` | Off by default; Linux only, a no-op with a log line elsewhere. `STRATA_MLOCK=1` asks for this lock too. Pins the page-aligned byte ranges of the routed-expert tensors (`*_exps.weight`) of the main model file, from model load until the process exits; dense weights and the n-gram table are not locked. Needs a raised `ulimit -l` / `LimitMEMLOCK` (`RLIMIT_MEMLOCK`) and shares that limit with `STRATA_MLOCK_PLE`: both locks compete for the same allowance, so one can make the other fail. On `ENOMEM` or any other `mlock` error the warning names `STRATA_MLOCK_EXPERTS` and the errno, the ranges locked before it are released and the model still loads. Skipped with a warning when the model does not fit in RAM with 4 GB to spare. With the flag and the umbrella unset or `0`, nothing is locked and timings/numbers are unchanged. |
-| `STRATA_DIRECT_ROWS` | `1` reads n-gram table rows with `O_DIRECT` on any file system, `0` never. `--ple-rows` decides instead of it: `disk` as `1`, `ram` as `0`, `auto` as unset. |
+| `STRATA_KV_HOST=all`, `STRATA_KV_HOST=N` | The KV cache in host RAM: every attention layer, or those from block N on. The `--kv-host` flag overrides it. See [KV cache in host RAM](#kv-cache-in-host-ram). |
+| `STRATA_PIPE_DECODE=1` | `--parallel` on a CUDA `--device` split: the cards decode for different requests at the same time. See [Parallel requests](#parallel-requests). |
+| `STRATA_VISION_CPU=1` | Keeps the image encoder on the CPU with `--gpu`. See [VISION.md](VISION.md). |
+| `STRATA_IMAGE_MIN_TOKENS=N`, `STRATA_IMAGE_MAX_TOKENS=N` | Image token budget. A smaller image is scaled up to at least N tokens, a bigger one down to at most N. See [VISION.md](VISION.md). |
 | `STRATA_HUGEPAGE=1` | Asks for huge pages on the model map. |
-| `STRATA_KV_HOST=all`, `STRATA_KV_HOST=N` | The KV cache in host RAM: every attention layer, or those from block N on (counted from 0). CUDA, HIP and Vulkan (GPU reads over PCIe; no CPU decode attention). The `--kv-host` flag overrides it. See [KV cache in host RAM](#kv-cache-in-host-ram). |
-| `STRATA_HA_THREADS=N` | Threads of the CPU decode attention over a host-RAM KV cache. Default: every logical core. |
-| `STRATA_HA_NO_STAGE=1` | Prefill reads a host-RAM KV cache over PCIe instead of a VRAM copy. |
-| `STRATA_HA_MAILBOX=1` | The CPU attention waits on a spinning thread instead of a stream host function (measured the same). |
-| `STRATA_HA_PROF=1` | Prints the CPU attention's time per call every 320 calls. |
-| `STRATA_COLD_KEEP=1` | Marks bytes copied to VRAM reclaimable instead of dropping them from the page cache. |
-| `STRATA_CUBIN_CACHE_DIR` | unset: `XDG_CACHE_HOME`/`LOCALAPPDATA`/`~/.cache` + `rusting_strata` | Directory for CUDA NVRTC cubins only; an empty value is unset. It does not move calibration, routing profiles or HIP paths. The key and the NVRTC version/architecture guards are unchanged. See [Calibration](#calibration). |
-| `STRATA_ADAPT_EVERY`, `STRATA_ADAPT_SWAPS` | How `serve` learns the expert placement from the reply. Default: 16 swaps every 16 tokens, or 64 every 8 when `STRATA_MLOCK_EXPERTS=1` locked the experts' pages (the log says `expert pages: locked`). |
-| `STRATA_PREFILL_PROTECT=0` | Lets a prompt place experts freely. By default a prompt in `serve` moves at most 10% of the expert slots. |
-| `STRATA_RESET_COUNTS=1` | Turns that `serve` behaviour on for other commands. |
-| `STRATA_INKLING2_MODEL` | Path to the GGUF for `tests/inkling2_forward.rs` only. |
-
-Inkling 2:
-
-| Variable | Default | What it does |
-|---|---|---|
-| `STRATA_DS_FAST_KERNELS` | `auto` | `auto`: fast kernels only with more than one device. `1` forces them on one card, `0` off on two. |
-| `STRATA_DS_PLAIN_FIRST` | unset; `chat`/`serve`/`bench` set `1` | Keeps the plain weights on GPU 0. |
-| `STRATA_DS_PF_TOKENS` | 2048 one card, 512 two | Tokens of one prompt chunk (at most 2048). |
-| `STRATA_DS_KV_TOKENS` | `--ctx` | KV rows GPU 0 must still be able to take before it gives up a slab. |
-| `STRATA_DS_PROF` | unset | Prints `inkling2: preloaded N/24 ...` and the per-chunk profile. |
-| `STRATA_DS_NO_AFFINITY` | unset | Picks the GPU per expert instead of per stacked tensor. |
-| `STRATA_DS_NO_SEG_GRAPH` | unset | Does not capture the segmented decode graph. |
-| `STRATA_CTRL_TILE` | follows `FAST_KERNELS` | `0` forces the per-token controllers. |
-| `STRATA_DS_ATTN_OLD`, `STRATA_DS_ATTN_KP4` | off | `1` selects the old, or the four-query, attention kernels. `OLD` wins over the Q8 switches. |
-| `STRATA_DS_ATTN_Q8_SHARED`, `STRATA_DS_ATTN_Q8_HD128` | on | CUDA Q8 attention kernels for head dimension 128, prefill and decode. `0` turns one off. |
